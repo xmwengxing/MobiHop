@@ -23,6 +23,9 @@ pub const AEAD_TAG_LEN: usize = 16;
 
 /// IPv6 最小外层包 1280B 扣除 40B IPv6 + 8B UDP + 32B 头 + 16B 标签后的绝对安全内层 MTU。
 pub const MIN_PMTU_V6: u16 = 1184;
+/// 严格 1280B 禁分片 IPv4 underlay 下扣除 20B IPv4 + 8B UDP + 32B 头 + 16B 标签 = 76B
+/// （实际最大 1204B），取 1200B 留 4B 安全余量。
+pub const MIN_PMTU_V4: u16 = 1200;
 /// 保守初始安全值（IPv6）。
 pub const BASE_PMTU_V6: u16 = 1200;
 /// 保守初始安全值（IPv4）。
@@ -99,7 +102,7 @@ impl AddrFamily {
 
     pub fn min_mtu(self) -> u16 {
         match self {
-            AddrFamily::V4 => BASE_PMTU_V6,
+            AddrFamily::V4 => MIN_PMTU_V4,
             AddrFamily::V6 => MIN_PMTU_V6,
         }
     }
@@ -409,13 +412,31 @@ impl DplpmtudMachine {
         self.emsgsize_fallbacks = self.emsgsize_fallbacks.saturating_add(1);
 
         let fallback = self.prev_candidate_below(failed_mtu);
-        if fallback < self.effective_mtu {
-            self.effective_mtu = fallback;
-        }
         self.upper_bound = Some(
             self.upper_bound
                 .map_or(failed_mtu, |cur| cur.min(failed_mtu)),
         );
+        // 严格 1280B 禁分片 IPv4 underlay：若升探值（如 1320）触发 EMSGSIZE 且尚未验证
+        // 当前 `effective_mtu`（如 1280）本身能否通过，不得直接锁定 SearchComplete，
+        // 而是立刻向下探测 `effective_mtu`；若它同样失败则会继续阶梯回退至 `MIN_PMTU_V4 (1200)`。
+        if failed_mtu > self.effective_mtu
+            && fallback == self.effective_mtu
+            && self.effective_mtu > self.key.addr_family.min_mtu()
+        {
+            self.state = DplpmtudState::Searching;
+            self.pending_mtu = Some(self.effective_mtu);
+            self.next_action_ms = now_ms;
+            return;
+        }
+        if fallback < self.effective_mtu {
+            self.effective_mtu = fallback;
+            if fallback > self.key.addr_family.min_mtu() {
+                self.state = DplpmtudState::Searching;
+                self.pending_mtu = Some(fallback);
+                self.next_action_ms = now_ms;
+                return;
+            }
+        }
         self.state = if self.effective_mtu <= self.key.addr_family.min_mtu() {
             DplpmtudState::Error
         } else {
@@ -1033,5 +1054,33 @@ mod tests {
         assert_eq!(table.effective_mtu(p_ok), 1320);
         assert_eq!(table.effective_mtu(p_small), MIN_PMTU_V6);
         assert_eq!(table.snapshots().len(), 2);
+    }
+
+    #[test]
+    fn dplpmtud_v4_steps_down_to_1200_on_strict_1280_underlay() {
+        let mut m = DplpmtudMachine::new(
+            key(7, PathKind::Direct, AddrFamily::V4, 1),
+            PmtuConfig::default(),
+        );
+        assert_eq!(m.effective_mtu(), BASE_PMTU_V4);
+        let p1 = m.next_probe(0).unwrap();
+        assert_eq!(p1.probe_mtu, 1320);
+
+        // 1320 撞 EMSGSIZE → 不得误锁在未经确认的 1280，应立刻探测 1280。
+        m.on_emsgsize(1320, 10);
+        assert_eq!(m.state(), DplpmtudState::Searching);
+        let p2 = m.next_probe(10).unwrap();
+        assert_eq!(p2.probe_mtu, 1280);
+
+        // 1280（外层 1356B）继续撞 EMSGSIZE → 降到 1240（外层 1316B）并立即验证。
+        m.on_emsgsize(1280, 20);
+        assert_eq!(m.effective_mtu(), 1240);
+        let p3 = m.next_probe(20).unwrap();
+        assert_eq!(p3.probe_mtu, 1240);
+
+        // 1240 仍撞 EMSGSIZE → 落到 MIN_PMTU_V4 (1200，外层 1276B <= 1280B)。
+        m.on_emsgsize(1240, 30);
+        assert_eq!(m.effective_mtu(), MIN_PMTU_V4);
+        assert_eq!(m.state(), DplpmtudState::Error);
     }
 }

@@ -742,9 +742,16 @@ impl UdpHub {
             // `readable()→recvmmsg(失败)→继续` 会忙转一整个核且零吞吐。
             let batch_n = crate::batch::batch_size();
             let mut batch = crate::batch::BatchRecv::new(batch_n);
+            #[cfg(target_os = "linux")]
+            let gro_on = {
+                use std::os::fd::AsRawFd;
+                batch.enable_gro(task_socket.as_raw_fd())
+            };
+            #[cfg(not(target_os = "linux"))]
+            let gro_on = false;
             let mut pending: VecDeque<(SocketAddr, Bytes)> = VecDeque::new();
             let mut batch_failures = 0u32;
-            tracing::info!(batch = batch.capacity(), "UDP 收包路径已就绪");
+            tracing::info!(batch = batch.capacity(), gro = gro_on, "UDP 收包路径已就绪");
             loop {
                 if pending.is_empty() {
                     match crate::batch::recv_frames(&task_socket, &mut batch).await {
@@ -2039,6 +2046,20 @@ pub(crate) async fn send_frames_to(
         if frames.len() > 1 {
             let mut sent = 0usize;
             while sent < frames.len() {
+                if let Some(res) = {
+                    use std::os::fd::AsRawFd;
+                    crate::offload_linux::send_gso_once(socket.as_raw_fd(), &frames[sent..], dst)
+                } {
+                    match res {
+                        Ok(n) if n > 0 => {
+                            sent += n;
+                            continue;
+                        }
+                        Ok(_) => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e) => return Err(e.into()),
+                    }
+                }
                 match sendmmsg_once(socket, &frames[sent..], dst) {
                     Ok(n) if n > 0 => sent += n,
                     Ok(_) => break,

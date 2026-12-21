@@ -8,14 +8,21 @@
 #[cfg(target_os = "linux")]
 mod linux_impl {
     use std::io;
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
     use std::os::fd::RawFd;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::OnceLock;
 
+    use bytes::Bytes;
     use mobihop_proto::MAX_FRAME;
 
     /// Linux `SOL_UDP` socket option constants (stable UAPI).
     const UDP_SEGMENT: libc::c_int = 103;
     const UDP_GRO: libc::c_int = 104;
+    /// 运行期遇到内核不支持/不可恢复错误时锁存关闭 GSO，避免反复失败回退。
+    static GSO_DISABLED: AtomicBool = AtomicBool::new(false);
+    /// 单次 GSO 聚合最大帧数（对齐 `sendmmsg` 64 槽上限）。
+    const MAX_GSO_FRAMES: usize = 64;
 
     /// 按环境变量判断是否显式启用了 `UDP_SEGMENT` (GSO)。
     pub fn gso_requested() -> bool {
@@ -128,6 +135,179 @@ mod linux_impl {
         Ok(parts)
     }
 
+    fn fill_sockaddr(storage: &mut libc::sockaddr_storage, dst: SocketAddr) -> libc::socklen_t {
+        match dst {
+            SocketAddr::V4(a) => {
+                // SAFETY：storage 空间 >= sockaddr_in，且按 AF_INET 初始化。
+                let sin = unsafe { &mut *(storage as *mut _ as *mut libc::sockaddr_in) };
+                sin.sin_family = libc::AF_INET as libc::sa_family_t;
+                sin.sin_port = a.port().to_be();
+                sin.sin_addr.s_addr = u32::from_ne_bytes(a.ip().octets());
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t
+            }
+            SocketAddr::V6(a) => {
+                // SAFETY：storage 空间 >= sockaddr_in6，且按 AF_INET6 初始化。
+                let sin6 = unsafe { &mut *(storage as *mut _ as *mut libc::sockaddr_in6) };
+                sin6.sin_family = libc::AF_INET6 as libc::sa_family_t;
+                sin6.sin_port = a.port().to_be();
+                sin6.sin6_addr.s6_addr = a.ip().octets();
+                sin6.sin6_scope_id = a.scope_id();
+                std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t
+            }
+        }
+    }
+
+    unsafe fn storage_to_addr(
+        storage: &libc::sockaddr_storage,
+        len: libc::socklen_t,
+    ) -> Option<SocketAddr> {
+        match storage.ss_family as libc::c_int {
+            libc::AF_INET if len as usize >= std::mem::size_of::<libc::sockaddr_in>() => {
+                let sin = &*(storage as *const _ as *const libc::sockaddr_in);
+                Some(SocketAddr::V4(SocketAddrV4::new(
+                    Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)),
+                    u16::from_be(sin.sin_port),
+                )))
+            }
+            libc::AF_INET6 if len as usize >= std::mem::size_of::<libc::sockaddr_in6>() => {
+                let sin6 = &*(storage as *const _ as *const libc::sockaddr_in6);
+                Some(SocketAddr::V6(SocketAddrV6::new(
+                    Ipv6Addr::from(sin6.sin6_addr.s6_addr),
+                    u16::from_be(sin6.sin6_port),
+                    u32::from_be(sin6.sin6_flowinfo),
+                    sin6.sin6_scope_id,
+                )))
+            }
+            _ => None,
+        }
+    }
+
+    /// 尝试以 `UDP_SEGMENT` (GSO) 聚合发送一批同目的帧（兼容 IPv4/IPv6 与双栈 v4-mapped）。
+    ///
+    /// 返回：
+    /// - `None`：未启用 / 已锁存禁用 / 当前批次不满足等长前缀聚合条件，调用方直接走 `sendmmsg`；
+    /// - `Some(Ok(count))`：成功发送了 `count` 帧；
+    /// - `Some(Err(err))`：仅 `WouldBlock` 留给调用方重试，其余内核不支持错误已锁存禁用并返回。
+    pub fn send_gso_once(
+        fd: RawFd,
+        frames: &[Bytes],
+        dst: SocketAddr,
+    ) -> Option<io::Result<usize>> {
+        if !gso_requested() || GSO_DISABLED.load(Ordering::Relaxed) || frames.len() < 2 {
+            return None;
+        }
+        let n = frames.len().min(MAX_GSO_FRAMES);
+        // 尽量取满足等长前缀规则的最大连续前缀（最后一帧可 <= seg_size）。
+        let seg = frames[0].len();
+        let hard_cap = MAX_FRAME + 32;
+        if seg == 0 || seg > hard_cap {
+            return None;
+        }
+        let mut count = 1usize;
+        for f in &frames[1..n] {
+            let l = f.len();
+            if l == seg {
+                count += 1;
+            } else if l > 0 && l < seg {
+                count += 1;
+                break;
+            } else {
+                break;
+            }
+        }
+        if count < 2 {
+            return None;
+        }
+        let total_len: usize = frames[..count].iter().map(Bytes::len).sum();
+        let mut payload = Vec::with_capacity(total_len);
+        for f in &frames[..count] {
+            payload.extend_from_slice(f);
+        }
+        let seg_size = seg as u16;
+        // SAFETY：sockaddr_storage、iovec、cmsg 均在当前栈帧内有效。
+        let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let addr_len = fill_sockaddr(&mut storage, dst);
+        let mut iov = libc::iovec {
+            iov_base: payload.as_ptr() as *mut libc::c_void,
+            iov_len: payload.len(),
+        };
+        let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<u16>() as u32) as usize };
+        let mut cbuf = [0u8; 32];
+        debug_assert!(cmsg_space <= cbuf.len());
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_name = &mut storage as *mut _ as *mut libc::c_void;
+        msg.msg_namelen = addr_len;
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
+        msg.msg_controllen = cmsg_space as _;
+        let ret = unsafe {
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            (*cmsg).cmsg_level = libc::SOL_UDP;
+            (*cmsg).cmsg_type = UDP_SEGMENT;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<u16>() as u32) as _;
+            std::ptr::write_unaligned(libc::CMSG_DATA(cmsg) as *mut u16, seg_size);
+            libc::sendmsg(fd, &msg, libc::MSG_DONTWAIT)
+        };
+        if ret < 0 {
+            let err = io::Error::last_os_error();
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::ENOPROTOOPT | libc::EOPNOTSUPP | libc::EIO | libc::EINVAL)
+            ) {
+                if !GSO_DISABLED.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(error = %err, "内核/网卡拒绝 UDP_SEGMENT (GSO)，已自动回退 sendmmsg");
+                }
+                return None;
+            }
+            return Some(Err(err));
+        }
+        Some(Ok(count))
+    }
+
+    /// 非阻塞 `recvmsg` + `UDP_GRO` 解包：严格校验 `cmsg` 段大小与帧界，兼容 IPv4/IPv6。
+    pub fn recv_gro_once(
+        fd: RawFd,
+        buf: &mut [u8],
+        cbuf: &mut [u8],
+    ) -> io::Result<Vec<(SocketAddr, Bytes)>> {
+        // SAFETY：buf、cbuf、src 在本次系统调用期间有效。
+        let mut src: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut iov = libc::iovec {
+            iov_base: buf.as_mut_ptr() as *mut libc::c_void,
+            iov_len: buf.len(),
+        };
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_name = &mut src as *mut _ as *mut libc::c_void;
+        msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as _;
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
+        msg.msg_controllen = cbuf.len() as _;
+        let ret = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_DONTWAIT) };
+        if ret < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let n = ret as usize;
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let addr = unsafe { storage_to_addr(&src, msg.msg_namelen) };
+        let Some(addr) = addr else {
+            return Ok(Vec::new());
+        };
+        let seg = unsafe { parse_gro_segment_size(&msg) };
+        if let Some(seg_size) = seg {
+            let parts = split_gro_payload(&buf[..n], seg_size)?;
+            let mut out = Vec::with_capacity(parts.len());
+            for part in parts {
+                out.push((addr, Bytes::copy_from_slice(part)));
+            }
+            return Ok(out);
+        }
+        Ok(vec![(addr, Bytes::copy_from_slice(&buf[..n]))])
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -150,6 +330,46 @@ mod linux_impl {
             assert_eq!(parts[2].len(), 100);
             assert!(split_gro_payload(&buf, 0).is_err());
             assert!(split_gro_payload(&buf, MAX_FRAME + 128).is_err());
+        }
+
+        #[test]
+        fn gso_send_and_gro_recv_roundtrip_when_supported() {
+            let (gso_ok, gro_ok) = probe_capabilities();
+            if !gso_ok || !gro_ok {
+                return;
+            }
+            use std::os::fd::AsRawFd;
+            let rx = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind rx");
+            rx.set_nonblocking(true).expect("nb rx");
+            let dst = rx.local_addr().unwrap();
+            let tx = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind tx");
+            tx.set_nonblocking(true).expect("nb tx");
+            let _ = try_enable_udp_gro_check(rx.as_raw_fd(), UDP_GRO, 1);
+
+            std::env::set_var("MH_UDP_GSO", "1");
+            let frames: Vec<Bytes> = (0..4u8).map(|i| Bytes::from(vec![i + 1; 1200])).collect();
+            let sent = send_gso_once(tx.as_raw_fd(), &frames, dst)
+                .expect("should attempt GSO")
+                .expect("GSO send should succeed");
+            assert_eq!(sent, 4);
+
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let mut buf = vec![0u8; 65535];
+            let mut cbuf = [0u8; 128];
+            let mut received = Vec::new();
+            for _ in 0..8 {
+                match recv_gro_once(rx.as_raw_fd(), &mut buf, &mut cbuf) {
+                    Ok(batch) => received.extend(batch),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("recv_gro_once failed: {e}"),
+                }
+            }
+            assert_eq!(received.len(), 4);
+            for (i, (_, frame)) in received.iter().enumerate() {
+                assert_eq!(frame.len(), 1200);
+                assert!(frame.iter().all(|&b| b == (i as u8) + 1));
+            }
+            std::env::remove_var("MH_UDP_GSO");
         }
     }
 }

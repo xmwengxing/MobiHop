@@ -52,6 +52,10 @@ pub struct BatchRecv {
     names: Vec<libc::sockaddr_storage>,
     /// 单包路径复用的缓冲（避免每帧分配 64 KiB）。
     single: Vec<u8>,
+    /// 是否已在该 socket 上成功启用 `UDP_GRO`（默认 `false`，受 `MH_UDP_GRO=1` 控制）。
+    gro_enabled: bool,
+    /// `UDP_GRO` 控制消息缓冲区。
+    gro_cbuf: [u8; 128],
 }
 
 // SAFETY：`iovec` / `mmsghdr` 里的裸指针都指向 `self` 自有的缓冲，随 `self` 一起
@@ -83,12 +87,25 @@ impl BatchRecv {
             hdrs,
             names,
             single: vec![0u8; RECV_BUF],
+            gro_enabled: false,
+            gro_cbuf: [0u8; 128],
         }
     }
 
     /// 一次 `recvmmsg` 能收的最大帧数。
     pub fn capacity(&self) -> usize {
         self.n
+    }
+
+    /// 若显式设置了 `MH_UDP_GRO=1`，尝试在指定 socket 上启用 `UDP_GRO`。
+    pub fn enable_gro(&mut self, fd: std::os::fd::RawFd) -> bool {
+        self.gro_enabled = crate::offload_linux::enable_gro_if_requested(fd);
+        self.gro_enabled
+    }
+
+    /// 当前是否处于 `UDP_GRO` 接收模式。
+    pub fn is_gro_enabled(&self) -> bool {
+        self.gro_enabled
     }
 
     /// 执行一次 `recvmmsg`（非阻塞）。
@@ -251,6 +268,28 @@ pub async fn recv_frames(
     {
         use std::os::fd::AsRawFd;
 
+        if batch.gro_enabled {
+            loop {
+                match sock.try_io(tokio::io::Interest::READABLE, || {
+                    crate::offload_linux::recv_gro_once(
+                        sock.as_raw_fd(),
+                        &mut batch.single,
+                        &mut batch.gro_cbuf,
+                    )
+                }) {
+                    Ok(frames) if !frames.is_empty() => return Ok(frames),
+                    Ok(_) => return Ok(Vec::new()),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        sock.readable().await?;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "UDP_GRO 收包异常，自动回退 recvmmsg");
+                        batch.gro_enabled = false;
+                        break;
+                    }
+                }
+            }
+        }
         if batch.capacity() > 1 {
             loop {
                 match sock.try_io(tokio::io::Interest::READABLE, || {
