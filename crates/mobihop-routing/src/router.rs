@@ -37,6 +37,33 @@ use crate::table::ForwardingTables;
 
 /// 维护 tick（活性探测 / 租约过期检查周期）。
 const MAINTENANCE_TICK: Duration = Duration::from_millis(200);
+/// Phase 3：邻居静默多久后进入空闲探测降频（ms）。
+pub const IDLE_PING_THRESHOLD_MS: u64 = 15_000;
+/// Phase 3：深度空闲阈值（ms）。
+pub const DEEP_IDLE_PING_THRESHOLD_MS: u64 = 60_000;
+/// Phase 3：`LinkQos` 的 RTT 分位环形样本容量。
+const RTT_RING_CAP: usize = 32;
+
+/// Phase 3：根据对端空闲时长与省电模式计算 Ping 探测周期（以 200ms maintenance tick 为单位）。
+///
+/// - 活跃期（`< 15s`）：每 tick（200ms）；
+/// - 桌面空闲：`15s..60s` → 10 ticks（2s），`>= 60s` → 25 ticks（5s）；
+/// - 移动/省电（`power_save = true`）：`15s..60s` → 50 ticks（10s），`>= 60s` → 125 ticks（25s）。
+pub fn adaptive_ping_interval_ticks(idle_ms: u64, power_save: bool) -> u64 {
+    if idle_ms < IDLE_PING_THRESHOLD_MS {
+        1
+    } else if idle_ms < DEEP_IDLE_PING_THRESHOLD_MS {
+        if power_save {
+            50
+        } else {
+            10
+        }
+    } else if power_save {
+        125
+    } else {
+        25
+    }
+}
 /// P1.5b：直连入口的**双向**活性窗口 —— 对端 Pong 超过它未到，出口回落中继。
 /// 取 2s：与 Ping 周期（200ms）相比留足 10 个往返，又不至于让切断后的空洞过长。
 const LINK_PROBE_TIMEOUT: Duration = Duration::from_millis(2000);
@@ -234,24 +261,66 @@ pub struct LinkQuality {
     pub samples: u32,
 }
 
-/// H3-2：每邻居 RTT 质量样本（边权专用）。
+/// Phase 3：统一链路 QoS 快照（供 PathManager / 诊断面消费，兼容既有 [`LinkQuality`]）。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LinkQosSnapshot {
+    pub rtt_min_ms: u32,
+    pub rtt_ewma_ms: f64,
+    pub rtt_p95_ms: u32,
+    pub jitter_ms: f64,
+    pub loss_rate: f64,
+    pub samples: u32,
+    /// 最近一次 RTT 样本距当前的毫秒数。
+    pub age_ms: u64,
+    /// 最近观测的对端有效吞吐（bps，0 = 未知）。
+    pub goodput_bps: u64,
+}
+
+/// H3-2：每邻居 RTT 质量样本（边权专用，Phase 3 扩展 P95 环形窗 / 样本时效 / goodput）。
 ///
 /// - `rtt_min`：窗口内最小 RTT（链路固有延迟）；
 /// - `rtt_ewma`：α=0.2 的平滑 RTT（作为宣告给全网的 `rtt_ms`）；
-/// - `jitter`：RFC 3550 §6.4.1 平滑抖动，`j += (|d| − j)/16`。
+/// - `jitter`：RFC 3550 §6.4.1 平滑抖动，`j += (|d| − j)/16`；
+/// - `ring`：固定容量 32 的 RTT 环形样本（零堆分配），用于计算 `rtt_p95`。
 ///
-/// 唯一写入点是 Pong 分支，tick 级频率，不进数据面热路径。
-#[derive(Clone, Copy, Debug, Default)]
+/// 唯一写入点是 Pong 分支（与可选的吞吐回写），tick 级频率，不进数据面热路径。
+#[derive(Clone, Copy, Debug)]
 struct LinkQos {
     rtt_min: u32,
     rtt_ewma: f64,
     jitter: f64,
     last: u32,
     samples: u32,
+    last_sample_ms: u64,
+    goodput_bps: u64,
+    ring: [u32; RTT_RING_CAP],
+    ring_len: u8,
+    ring_idx: u8,
+}
+
+impl Default for LinkQos {
+    fn default() -> Self {
+        Self {
+            rtt_min: 0,
+            rtt_ewma: 0.0,
+            jitter: 0.0,
+            last: 0,
+            samples: 0,
+            last_sample_ms: 0,
+            goodput_bps: 0,
+            ring: [0; RTT_RING_CAP],
+            ring_len: 0,
+            ring_idx: 0,
+        }
+    }
 }
 
 impl LinkQos {
     fn record(&mut self, rtt: u32) {
+        self.record_at(rtt, monotonic_ms());
+    }
+
+    fn record_at(&mut self, rtt: u32, now_ms: u64) {
         if self.samples == 0 {
             self.rtt_min = rtt;
             self.rtt_ewma = rtt as f64;
@@ -263,7 +332,26 @@ impl LinkQos {
             self.jitter += (d - self.jitter) / 16.0;
         }
         self.last = rtt;
+        self.last_sample_ms = now_ms;
         self.samples = self.samples.saturating_add(1);
+        let idx = self.ring_idx as usize;
+        self.ring[idx] = rtt;
+        self.ring_idx = ((idx + 1) % RTT_RING_CAP) as u8;
+        if (self.ring_len as usize) < RTT_RING_CAP {
+            self.ring_len += 1;
+        }
+    }
+
+    fn rtt_p95(&self) -> u32 {
+        let len = self.ring_len as usize;
+        if len == 0 {
+            return 0;
+        }
+        let mut buf = [0u32; RTT_RING_CAP];
+        buf[..len].copy_from_slice(&self.ring[..len]);
+        buf[..len].sort_unstable();
+        let rank = ((len * 95).div_ceil(100)).saturating_sub(1).min(len - 1);
+        buf[rank]
     }
 }
 
@@ -519,6 +607,12 @@ struct Inner {
     /// P2.7：每邻居 Ping/Pong 丢包率滑动窗口（**仅 maintenance tick 内读写**；
     /// `measured_loss` / `loss_samples` / `link_qualities` 只读地取走结果）。
     loss_windows: Mutex<HashMap<NodeId, LossWindow>>,
+    /// Phase 3：上一 tick 实际发出过 Ping 的邻居集合（空闲降频跳过 Ping 时不误记丢包）。
+    ping_inflight: StdMutex<HashSet<NodeId>>,
+    /// Phase 3：省电模式开关（移动后台/Doze 可拉长空闲探测周期）。
+    power_save: AtomicBool,
+    /// Phase 3：每邻居最近一次业务流量活跃的单调毫秒时间戳。
+    peer_last_active: StdMutex<HashMap<NodeId, u64>>,
     udp_probes: Mutex<HashMap<NodeId, UdpProbeWindow>>,
     /// H0-2：本机邻居声明的发布状态（上次发布的声明 + 上次实际重签时刻）。
     ///
@@ -911,6 +1005,9 @@ impl Router {
             pong_tallies: ArcSwap::from_pointee(HashMap::new()),
             pong_seen: Mutex::new(HashMap::new()),
             loss_windows: Mutex::new(HashMap::new()),
+            ping_inflight: StdMutex::new(HashSet::new()),
+            power_save: AtomicBool::new(false),
+            peer_last_active: StdMutex::new(HashMap::new()),
             udp_probes: Mutex::new(HashMap::new()),
             sync_state: Mutex::new(SyncState::default()),
             gossip_frames_sent: AtomicU64::new(0),
@@ -1244,6 +1341,16 @@ impl Router {
             self.inner.measurements.lock().await.remove(&id);
             self.inner.quality.lock().await.remove(&id);
             self.inner.loss_windows.lock().await.remove(&id);
+            self.inner
+                .ping_inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+            self.inner
+                .peer_last_active
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
             self.inner.udp_probes.lock().await.remove(&id);
             // 路径覆盖若还指着它，下一次发送会直接落到“已摘除”的邻居上。
             self.inner.remove_path_override(id);
@@ -1308,6 +1415,16 @@ impl Router {
         self.inner.relay_hops.store(Arc::new(HashMap::new()));
         *self.inner.sync_state.lock().await = SyncState::default();
         self.inner.loss_windows.lock().await.clear();
+        self.inner
+            .ping_inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.inner
+            .peer_last_active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.inner.udp_probes.lock().await.clear();
         self.inner.pong_seen.lock().await.clear();
         self.inner.replace_path_overrides(HashMap::new());
@@ -1444,6 +1561,67 @@ impl Router {
                         rtt_ms: rtts.get(id).copied().unwrap_or(0),
                         loss_rate: w.loss_rate(),
                         samples: w.samples(),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Phase 3：设置省电模式（移动后台 / Doze 时拉长空闲 Ping 周期，业务流量到来即刻恢复）。
+    pub fn set_power_save(&self, enabled: bool) {
+        self.inner.power_save.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Phase 3：读取当前是否处于省电模式。
+    pub fn is_power_save(&self) -> bool {
+        self.inner.power_save.load(Ordering::Relaxed)
+    }
+
+    /// Phase 3：标记对端有业务流量（立即退出空闲探测降频）。
+    pub fn mark_peer_active(&self, peer: NodeId) {
+        self.mark_peer_active_at(peer, monotonic_ms());
+    }
+
+    /// Phase 3：以指定单调毫秒时间戳标记对端活跃。
+    pub fn mark_peer_active_at(&self, peer: NodeId, now_ms: u64) {
+        self.inner
+            .peer_last_active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(peer, now_ms);
+    }
+
+    /// Phase 3：记录对端近期观测到的有效吞吐（bps，用于高吞吐选路偏好）。
+    pub async fn record_peer_goodput(&self, peer: NodeId, goodput_bps: u64) {
+        let mut quality = self.inner.quality.lock().await;
+        quality.entry(peer).or_default().goodput_bps = goodput_bps;
+    }
+
+    /// Phase 3：全体活跃邻居的统一 QoS 快照（min / ewma / p95 / jitter / loss / age / goodput）。
+    pub async fn link_qos_snapshots(&self) -> HashMap<NodeId, LinkQosSnapshot> {
+        let now_ms = monotonic_ms();
+        let quality = self.inner.quality.lock().await.clone();
+        let windows = self.inner.loss_windows.lock().await;
+        windows
+            .iter()
+            .map(|(id, w)| {
+                let q = quality.get(id).copied().unwrap_or_default();
+                let age_ms = if q.last_sample_ms > 0 {
+                    now_ms.saturating_sub(q.last_sample_ms)
+                } else {
+                    0
+                };
+                (
+                    *id,
+                    LinkQosSnapshot {
+                        rtt_min_ms: q.rtt_min,
+                        rtt_ewma_ms: q.rtt_ewma,
+                        rtt_p95_ms: q.rtt_p95(),
+                        jitter_ms: q.jitter,
+                        loss_rate: w.loss_rate(),
+                        samples: w.samples().min(q.samples.max(w.samples())),
+                        age_ms,
+                        goodput_bps: q.goodput_bps,
                     },
                 )
             })
@@ -1990,6 +2168,9 @@ impl Router {
             return Ok(());
         }
         let is_agent = matches!(header.msg_type, MessageType::AgentRpcStream);
+        if is_agent || matches!(header.msg_type, MessageType::Data) {
+            self.mark_peer_active(header.dst);
+        }
         let decision = match self.inner.route_decision(header.dst).await {
             Some(decision) => decision,
             None => {
@@ -2095,6 +2276,9 @@ impl Router {
         }
         let (dst, msg_type) = expected.unwrap();
         let is_agent = matches!(msg_type, MessageType::AgentRpcStream);
+        if is_agent || matches!(msg_type, MessageType::Data) {
+            self.mark_peer_active(dst);
+        }
         let Some(decision) = self.inner.route_decision(dst).await else {
             self.inner
                 .send_no_route
@@ -3367,6 +3551,14 @@ impl Inner {
         self.clear_loss_state(peer);
         {
             self.loss_windows.lock().await.remove(&peer);
+            self.ping_inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&peer);
+            self.peer_last_active
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&peer);
         }
         // H3-2：邻居摘除后丢弃其质量样本（重连重建基线，不继承旧抖动）。
         {
@@ -3421,28 +3613,56 @@ impl Inner {
                 let links = self.links.lock().await;
                 links.iter().map(|(id, link)| (*id, link.clone())).collect()
             };
+            // Phase 3：按每邻居业务空闲时长与省电模式计算本 tick 是否发送 Ping。
+            let now_ms = monotonic_ms();
+            let power_save = self.power_save.load(Ordering::Relaxed);
+            let ping_plan: HashMap<NodeId, (u64, u64)> = {
+                let mut active = self
+                    .peer_last_active
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                peers
+                    .iter()
+                    .map(|(peer, _)| {
+                        let last = *active.entry(*peer).or_insert(now_ms);
+                        let idle_ms = now_ms.saturating_sub(last);
+                        let interval = adaptive_ping_interval_ticks(idle_ms, power_save);
+                        (*peer, (idle_ms, interval))
+                    })
+                    .collect()
+            };
             // P2.7：推进每邻居 Ping/Pong 滑动窗口（**唯一写入点**，全程只在
-            // maintenance tick 内）。计数用无锁原子读取，窗口计算不碰数据面热路径。
-            // 本 tick 观测到的增量对应「上一 tick 发出的 Ping」是否收到 Pong。
+            // maintenance tick 内）。仅对上一 tick 确实发出过 Ping 的邻居推进样本，
+            // 避免空闲降频跳过探测时制造假丢包。
             {
                 let tallies = self.pong_tallies.load_full();
+                let inflight = std::mem::take(
+                    &mut *self.ping_inflight.lock().unwrap_or_else(|e| e.into_inner()),
+                );
                 let mut windows = self.loss_windows.lock().await;
                 for (peer, _) in &peers {
-                    let total = tallies
-                        .get(peer)
-                        .map(|t| t.load(Ordering::Relaxed))
-                        .unwrap_or(0);
-                    windows.entry(*peer).or_default().record(total);
+                    let entry = windows.entry(*peer).or_default();
+                    if !entry.initialized || inflight.contains(peer) {
+                        let total = tallies
+                            .get(peer)
+                            .map(|t| t.load(Ordering::Relaxed))
+                            .unwrap_or(0);
+                        entry.record(total);
+                    }
                 }
             }
             // P1.5b：**双向**活性 —— 直连入口连续收不到 Pong（本机 Ping 发得出去、
             // 对端却没回）就不是健康链路：让双入口链路立刻把出口切回中继。
-            // 只看入站帧是不够的（真机：切断后对端的帧照样能到，出口永不回落）。
+            // 只在活跃探测期（interval == 1）判定，避免空闲降频期间误降级直连。
             {
                 let mut seen = self.pong_seen.lock().await;
                 let now = Instant::now();
                 for (peer, link) in &peers {
                     if link.is_relayed() {
+                        continue;
+                    }
+                    let interval = ping_plan.get(peer).map(|(_, iv)| *iv).unwrap_or(1);
+                    if interval > 1 {
                         continue;
                     }
                     let stale = seen
@@ -3455,13 +3675,18 @@ impl Inner {
                     }
                 }
             }
-            // 活性探测：向每个邻居发 Ping。
+            // 活性探测：按自适应周期向邻居发 Ping。
             //
             // P1.6b：走 `send_probe` 而不是 `send` —— 双入口链路在「直连入口不新鲜」时
             // 仍会尝试直连。否则两端都改走中继后，没有任何帧走直连，双方直连入口
             // 永远凉，互相把对方锁死在中继上（真机：`路径档位=direct` 但 82% 走中继）。
             // Ping 是可丢弃帧，丢一个只影响丢包统计，不会让业务数据掉包。
+            let mut sent_this_tick = Vec::new();
             for (peer, link) in &peers {
+                let interval = ping_plan.get(peer).map(|(_, iv)| *iv).unwrap_or(1);
+                if !ticks.is_multiple_of(interval) {
+                    continue;
+                }
                 let ping = Ping {
                     timestamp_ms: monotonic_ms(),
                     nonce: peer.0[0] as u64,
@@ -3486,7 +3711,14 @@ impl Inner {
                             link.send_probe(Bytes::from(buf)),
                         )
                         .await;
+                        sent_this_tick.push(*peer);
                     }
+                }
+            }
+            if !sent_this_tick.is_empty() {
+                let mut inflight = self.ping_inflight.lock().unwrap_or_else(|e| e.into_inner());
+                for peer in sent_this_tick {
+                    inflight.insert(peer);
                 }
             }
             // H0-2：把**实测** RTT/丢包率写进本机邻居声明并扩散。
@@ -4123,5 +4355,39 @@ mod tests {
             before,
             "无租约过期时不得触发冗余 Dijkstra 重算"
         );
+    }
+
+    #[test]
+    fn link_qos_tracks_p95_jitter_and_goodput() {
+        let mut q = super::LinkQos::default();
+        for i in 0..20u32 {
+            let rtt = if i == 19 { 120 } else { 20 };
+            q.record_at(rtt, 1_000 + i as u64 * 200);
+        }
+        q.goodput_bps = 50_000_000;
+        assert_eq!(q.rtt_min, 20);
+        // nearest-rank P95：19/20 = 95% 的样本 <= 20，故 P95 为 20。
+        assert_eq!(q.rtt_p95(), 20);
+        // 再来一个 120ms 尖峰（2/21 ≈ 9.5% 尾部），P95 应立刻抬升至 120。
+        q.record_at(120, 5_000);
+        assert_eq!(q.rtt_p95(), 120);
+        assert!(q.jitter > 0.0);
+        assert_eq!(q.goodput_bps, 50_000_000);
+        assert_eq!(q.samples, 21);
+    }
+
+    #[test]
+    fn adaptive_ping_cadence_backs_off_and_resumes_on_traffic() {
+        // 活跃期：无论是否省电均为每 tick（200ms）。
+        assert_eq!(super::adaptive_ping_interval_ticks(0, false), 1);
+        assert_eq!(super::adaptive_ping_interval_ticks(14_999, true), 1);
+        // 桌面空闲：15s -> 2s(10 ticks)，60s -> 5s(25 ticks)。
+        assert_eq!(super::adaptive_ping_interval_ticks(15_000, false), 10);
+        assert_eq!(super::adaptive_ping_interval_ticks(60_000, false), 25);
+        // 移动/省电（Doze）：15s -> 10s(50 ticks)，60s -> 25s(125 ticks)。
+        assert_eq!(super::adaptive_ping_interval_ticks(15_000, true), 50);
+        assert_eq!(super::adaptive_ping_interval_ticks(60_000, true), 125);
+        // 业务流量到来将 idle_ms 归零，立刻回到 200ms 探测。
+        assert_eq!(super::adaptive_ping_interval_ticks(0, true), 1);
     }
 }

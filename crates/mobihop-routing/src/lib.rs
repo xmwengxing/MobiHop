@@ -14,10 +14,13 @@ pub mod router;
 pub mod table;
 
 pub use descriptor::{
-    os_label_from_capabilities, with_os_capability_bits, DescriptorSizes, NatProfile,
-    NeighborEntry, NodeDescriptor, SharedRelaySummary, TrimReport, CAP_EXIT_NODE, CAP_OS_ANDROID,
-    CAP_OS_IOS, CAP_OS_LINUX, CAP_OS_MACOS, CAP_OS_MASK, CAP_OS_OTHER, CAP_OS_WINDOWS, CAP_RELAY,
-    CAP_SUBNET_GATEWAY, DESCRIPTOR_MAX_BYTES, MAX_ANNOUNCED_RELAYS, MAX_PROFILE_ENDPOINTS,
+    decode_peer_relay_meta, encode_peer_relay_bits, is_peer_relay_eligible,
+    os_label_from_capabilities, with_os_capability_bits, with_peer_relay_meta, DescriptorSizes,
+    NatProfile, NeighborEntry, NodeDescriptor, PeerRelayMeta, RelayCapacityTier, RelayLoadTier,
+    SharedRelaySummary, TrimReport, CAP_EXIT_NODE, CAP_OS_ANDROID, CAP_OS_IOS, CAP_OS_LINUX,
+    CAP_OS_MACOS, CAP_OS_MASK, CAP_OS_OTHER, CAP_OS_WINDOWS, CAP_PEER_RELAY_CAP_MASK,
+    CAP_PEER_RELAY_CONSTRAINED, CAP_PEER_RELAY_LOAD_MASK, CAP_RELAY, CAP_SUBNET_GATEWAY,
+    DESCRIPTOR_MAX_BYTES, MAX_ANNOUNCED_RELAYS, MAX_PROFILE_ENDPOINTS,
 };
 pub use error::RoutingError;
 pub use fragment::{
@@ -31,5 +34,8 @@ pub use route::{
     compute_forward_table, compute_routes, edge_cost, edge_cost_quality, RouteDecision,
     LOSS_WEIGHT, RELAY_PENALTY_MS, W_JITTER, W_RTT_MIN, W_RTT_VAR,
 };
-pub use router::Router;
+pub use router::{
+    adaptive_ping_interval_ticks, LinkQosSnapshot, Router, DEEP_IDLE_PING_THRESHOLD_MS,
+    IDLE_PING_THRESHOLD_MS,
+};
 pub use table::{ForwardingTables, VirtualIpTable};

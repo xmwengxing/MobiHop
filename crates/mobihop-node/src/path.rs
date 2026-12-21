@@ -60,12 +60,74 @@ impl PathId {
     }
 }
 
+/// 路径承载层级（Phase 3 四级级联：`DirectV6`/`DirectV4` → `PeerRelay` → `DedicatedRelay` → `WsEdge`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PathTier {
+    DirectV6 = 0,
+    DirectV4 = 1,
+    PeerRelay = 2,
+    DedicatedRelay = 3,
+    WsEdge = 4,
+}
+
+impl PathTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DirectV6 => "direct_v6",
+            Self::DirectV4 => "direct_v4",
+            Self::PeerRelay => "peer_relay",
+            Self::DedicatedRelay => "dedicated_relay",
+            Self::WsEdge => "ws_edge",
+        }
+    }
+}
+
+/// 多目标选路偏好（Phase 3）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PathPreference {
+    #[default]
+    Balanced,
+    LowLatency,
+    HighThroughput,
+}
+
+impl PathPreference {
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("low_latency" | "low-latency" | "latency") => Self::LowLatency,
+            Some("high_throughput" | "high-throughput" | "throughput") => Self::HighThroughput,
+            _ => Self::Balanced,
+        }
+    }
+}
+
+/// 统一链路质量快照（Phase 3：直接对接路由层 `LinkQosSnapshot`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PathQos {
+    pub rtt_min_ms: u32,
+    pub rtt_ewma_ms: f64,
+    pub rtt_p95_ms: u32,
+    pub jitter_ms: f64,
+    pub loss_rate: f64,
+    pub goodput_bps: u64,
+    pub samples: u32,
+    pub age_ms: u64,
+}
+
 /// 候选路径的测量与状态。
 #[derive(Clone, Debug, PartialEq)]
 pub struct PathCandidate {
     pub path: PathId,
     pub rtt_ms: u32,
     pub loss_rate: f64,
+    /// Phase 3：统一 QoS 快照（`None` 时退回传统 `rtt_ms + loss_rate × 500 + relay_penalty` 口径）。
+    pub qos: Option<PathQos>,
+    /// Phase 3：四级级联层级。
+    pub tier: PathTier,
+    /// Phase 3：中继容量/限速拒绝率产生的额外惩罚（ms）。
+    pub relay_load_penalty_ms: f64,
+    /// Phase 3：连续满足更优条件的确认样本数（防抖）。
+    pub confirm_count: u32,
     /// 是否已被探测验证（先探测后切换的凭据）。
     pub validated: bool,
     /// 是否失效（链路丢失 / 中继宕机）。
@@ -75,24 +137,133 @@ pub struct PathCandidate {
 
 impl PathCandidate {
     pub fn new(path: PathId, now_ms: u64) -> Self {
+        let tier = match path {
+            PathId::Direct(_) => PathTier::DirectV4,
+            PathId::Relay(_) => PathTier::DedicatedRelay,
+        };
         Self {
             path,
             rtt_ms: 0,
             loss_rate: 0.0,
+            qos: None,
+            tier,
+            relay_load_penalty_ms: 0.0,
+            confirm_count: 0,
             validated: false,
             failed: false,
             last_probe_ms: now_ms,
         }
     }
 
-    /// 路径代价（越小越好）：`RTT + 丢包率×500 + 中继惩罚`。
+    /// 路径代价（越小越好）：均衡模式与传统公式保持兼容。
     pub fn score(&self) -> f64 {
-        self.rtt_ms as f64 + self.loss_rate * LOSS_WEIGHT + self.path.relay_penalty_ms() as f64
+        self.score_with_preference(PathPreference::Balanced)
+    }
+
+    /// 按策略权重计算多目标代价（越小越好）。
+    pub fn score_with_preference(&self, pref: PathPreference) -> f64 {
+        let loss = self.qos.map(|q| q.loss_rate).unwrap_or(self.loss_rate);
+        let base_latency = match self.qos {
+            Some(q) if q.samples > 0 => {
+                let delta = (q.rtt_ewma_ms - q.rtt_min_ms as f64).max(0.0);
+                let p95_tail = (q.rtt_p95_ms as f64 - q.rtt_ewma_ms).max(0.0);
+                match pref {
+                    PathPreference::Balanced => {
+                        q.rtt_min_ms as f64 + 1.5 * delta + 2.0 * q.jitter_ms + 0.25 * p95_tail
+                    }
+                    PathPreference::LowLatency => {
+                        q.rtt_min_ms as f64 + 2.0 * delta + 3.0 * q.jitter_ms + 0.5 * p95_tail
+                    }
+                    PathPreference::HighThroughput => q.rtt_ewma_ms + 1.0 * q.jitter_ms,
+                }
+            }
+            _ => self.rtt_ms as f64,
+        };
+        let loss_weight = match pref {
+            PathPreference::Balanced => LOSS_WEIGHT,
+            PathPreference::LowLatency => LOSS_WEIGHT * 0.8,
+            PathPreference::HighThroughput => LOSS_WEIGHT * 1.4,
+        };
+        // 高吞吐倾向时给予已观测高 goodput 适量减分（上限 25ms，不掩盖高丢包/高延迟）。
+        let goodput_bonus = if pref == PathPreference::HighThroughput {
+            self.qos
+                .map(|q| ((q.goodput_bps as f64) / 1_000_000.0).min(25.0))
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        (base_latency
+            + loss * loss_weight
+            + self.path.relay_penalty_ms() as f64
+            + self.relay_load_penalty_ms
+            - goodput_bonus)
+            .max(0.0)
+    }
+
+    fn effective_rtt(&self) -> f64 {
+        self.qos
+            .filter(|q| q.samples > 0)
+            .map(|q| q.rtt_ewma_ms + q.jitter_ms)
+            .unwrap_or(self.rtt_ms as f64)
+    }
+
+    fn effective_loss(&self) -> f64 {
+        self.qos.map(|q| q.loss_rate).unwrap_or(self.loss_rate)
     }
 
     fn usable(&self) -> bool {
         self.validated && !self.failed
     }
+}
+
+/// Phase 3：Pareto 支配过滤 —— 剔除在延迟、丢包、中继负载三个维度均劣于另一可用候选的劣质路径。
+pub fn pareto_front<'a>(candidates: &[&'a PathCandidate]) -> Vec<&'a PathCandidate> {
+    candidates
+        .iter()
+        .copied()
+        .filter(|cand| {
+            !candidates.iter().any(|other| {
+                if other.path == cand.path {
+                    return false;
+                }
+                let o_rtt = other.effective_rtt();
+                let c_rtt = cand.effective_rtt();
+                let o_loss = other.effective_loss();
+                let c_loss = cand.effective_loss();
+                let o_load = other.relay_load_penalty_ms;
+                let c_load = cand.relay_load_penalty_ms;
+                let no_worse = o_rtt <= c_rtt && o_loss <= c_loss && o_load <= c_load;
+                let strictly_better = o_rtt < c_rtt || o_loss < c_loss || o_load < c_load;
+                no_worse && strictly_better
+            })
+        })
+        .collect()
+}
+
+/// Phase 3：按四级级联选出首个可用候选（`DirectV6/V4` → `PeerRelay` → `DedicatedRelay` → `WsEdge`）。
+pub fn select_four_tier_cascade<'a>(candidates: &[&'a PathCandidate]) -> Option<&'a PathCandidate> {
+    candidates
+        .iter()
+        .copied()
+        .filter(|c| c.usable())
+        .min_by(|a, b| {
+            a.tier
+                .cmp(&b.tier)
+                .then_with(|| a.score().total_cmp(&b.score()))
+                .then_with(|| a.path.cmp(&b.path))
+        })
+}
+
+/// Phase 3：对端路径决策诊断摘要（供完整 WebUI / 诊断接口消费）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct PathDecisionSummary {
+    pub dst: NodeId,
+    pub active: Option<PathId>,
+    pub tier: Option<PathTier>,
+    pub score: Option<f64>,
+    pub candidate_count: usize,
+    pub pareto_count: usize,
+    pub last_reason: Option<&'static str>,
 }
 
 // ---------------------------------------------------------------------------
@@ -117,6 +288,12 @@ pub struct PathConfig {
     pub switch_cooldown_ms: u64,
     /// 探测超时（毫秒）；超时未验证的候选不参与选路。
     pub probe_timeout_ms: u64,
+    /// Phase 3：多目标策略偏好。
+    pub preference: PathPreference,
+    /// Phase 3：最小驻留时间（ms）；故障 failover 自动绕过。
+    pub min_dwell_ms: u64,
+    /// Phase 3：主动优化切换需连续确认样本数；故障 failover 自动绕过。
+    pub confirm_samples: u32,
 }
 
 impl Default for PathConfig {
@@ -125,6 +302,22 @@ impl Default for PathConfig {
             hysteresis_ms: 10.0,
             switch_cooldown_ms: 1_000,
             probe_timeout_ms: 2_000,
+            preference: PathPreference::Balanced,
+            // 保持既有单测语义兼容；生产运行时使用 `PathConfig::anti_flapping()`。
+            min_dwell_ms: 0,
+            confirm_samples: 1,
+        }
+    }
+}
+
+impl PathConfig {
+    /// Phase 3 生产抗抖动推荐配置（最小驻留 3s + 连续 2 样本确认）。
+    pub fn anti_flapping(preference: PathPreference) -> Self {
+        Self {
+            preference,
+            min_dwell_ms: 3_000,
+            confirm_samples: 2,
+            ..Self::default()
         }
     }
 }
@@ -421,27 +614,128 @@ impl PathManager {
         removed
     }
 
-    /// 当前最优的可用候选（已验证、未失效、代价最小）。
+    /// 当前最优的可用候选（Phase 3：Pareto 过滤后按策略偏好权重择优）。
     fn best_usable(&self, dst: NodeId) -> Option<&PathCandidate> {
-        self.candidates
+        let usable: Vec<&PathCandidate> = self
+            .candidates
             .get(&dst)?
             .iter()
             .filter(|c| c.usable())
-            .min_by(|a, b| {
-                a.score()
-                    .total_cmp(&b.score())
-                    .then_with(|| a.path.cmp(&b.path))
-            })
+            .collect();
+        if usable.is_empty() {
+            return None;
+        }
+        let front = pareto_front(&usable);
+        let pool = if front.is_empty() { &usable } else { &front };
+        let pref = self.cfg.preference;
+        pool.iter().copied().min_by(|a, b| {
+            a.score_with_preference(pref)
+                .total_cmp(&b.score_with_preference(pref))
+                .then_with(|| a.tier.cmp(&b.tier))
+                .then_with(|| a.path.cmp(&b.path))
+        })
     }
 
     /// 当前激活路径的代价。
     fn active_score(&self, dst: NodeId) -> Option<f64> {
         let active = *self.active.get(&dst)?;
+        let pref = self.cfg.preference;
         self.candidates
             .get(&dst)?
             .iter()
             .find(|c| c.path == active)
-            .map(|c| c.score())
+            .map(|c| c.score_with_preference(pref))
+    }
+
+    /// Phase 3：写入统一 `PathQos` 快照（同时同步 `rtt_ms` 与 `loss_rate` 便于兼容观测）。
+    pub fn on_probe_qos(&mut self, dst: NodeId, path: PathId, qos: PathQos) {
+        let now = self.now_ms;
+        let entry = self.candidates.entry(dst).or_default();
+        if let Some(c) = entry.iter_mut().find(|c| c.path == path) {
+            c.rtt_ms = qos.rtt_ewma_ms.round().max(0.0) as u32;
+            c.loss_rate = qos.loss_rate;
+            c.qos = Some(qos);
+            c.last_probe_ms = now;
+        } else {
+            let mut c = PathCandidate::new(path, now);
+            c.rtt_ms = qos.rtt_ewma_ms.round().max(0.0) as u32;
+            c.loss_rate = qos.loss_rate;
+            c.qos = Some(qos);
+            entry.push(c);
+        }
+    }
+
+    /// Phase 3：设置候选路径的四级级联层级。
+    pub fn set_candidate_tier(&mut self, dst: NodeId, path: PathId, tier: PathTier) {
+        if let Some(c) = self
+            .candidates
+            .entry(dst)
+            .or_default()
+            .iter_mut()
+            .find(|c| c.path == path)
+        {
+            c.tier = tier;
+        }
+    }
+
+    /// Phase 3：把盲中继容量利用率和最近限速拒绝增量接入 `PathId::Relay(relay)` 评分。
+    ///
+    /// 返回因中继拥塞触发自动切换的记录列表。
+    pub fn update_relay_capacity(
+        &mut self,
+        relay: NodeId,
+        rejected_delta: u64,
+        utilization: f64,
+    ) -> Vec<SwitchRecord> {
+        let util = utilization.clamp(0.0, 1.0);
+        let penalty = util * 60.0
+            + if rejected_delta > 0 { 120.0 } else { 0.0 }
+            + if rejected_delta >= 100 { 200.0 } else { 0.0 };
+        let target_path = PathId::Relay(relay);
+        let mut affected = Vec::new();
+        for (dst, list) in &mut self.candidates {
+            if let Some(c) = list.iter_mut().find(|c| c.path == target_path) {
+                if (c.relay_load_penalty_ms - penalty).abs() > f64::EPSILON {
+                    c.relay_load_penalty_ms = penalty;
+                    affected.push(*dst);
+                }
+            }
+        }
+        let mut switches = Vec::new();
+        for dst in affected {
+            if let Some(rec) = self.reevaluate(dst) {
+                switches.push(rec);
+            }
+        }
+        switches
+    }
+
+    /// Phase 3：导出指定对端的路径决策诊断摘要。
+    pub fn decision_summary(&self, dst: NodeId) -> Option<PathDecisionSummary> {
+        let list = self.candidates.get(&dst)?;
+        let usable: Vec<&PathCandidate> = list.iter().filter(|c| c.usable()).collect();
+        let front = pareto_front(&usable);
+        let active = self.active.get(&dst).copied();
+        let pref = self.cfg.preference;
+        let (tier, score) = active
+            .and_then(|aid| list.iter().find(|c| c.path == aid))
+            .map(|c| (Some(c.tier), Some(c.score_with_preference(pref))))
+            .unwrap_or((None, None));
+        let last_reason = self
+            .switch_log
+            .iter()
+            .rev()
+            .find(|r| r.dst == dst)
+            .map(|r| r.reason);
+        Some(PathDecisionSummary {
+            dst,
+            active,
+            tier,
+            score,
+            candidate_count: list.len(),
+            pareto_count: front.len(),
+            last_reason,
+        })
     }
 
     fn record_switch(&mut self, dst: NodeId, to: PathId, reason: &'static str) -> SwitchRecord {
@@ -494,15 +788,56 @@ impl PathManager {
 
         // 滞回：新路径必须明显更优。
         let cur_score = self.active_score(dst)?;
-        if best.path == cur || best.score() + self.cfg.hysteresis_ms >= cur_score {
+        let pref = self.cfg.preference;
+        let best_score = best.score_with_preference(pref);
+        if best.path == cur || best_score + self.cfg.hysteresis_ms >= cur_score {
+            if let Some(list) = self.candidates.get_mut(&dst) {
+                for c in list {
+                    c.confirm_count = 0;
+                }
+            }
             return None;
         }
-        // 冷却：切换后冷却期内不再切换。
+        // 冷却与最小驻留时间：主动优化切换必须过了两者，故障 failover 在上方已绕过。
         let last = self.last_switch_ms.get(&dst).copied().unwrap_or(0);
-        if self.now_ms.saturating_sub(last) < self.cfg.switch_cooldown_ms {
+        let min_wait = self.cfg.switch_cooldown_ms.max(self.cfg.min_dwell_ms);
+        if self.now_ms.saturating_sub(last) < min_wait {
             return None;
         }
-        Some(self.record_switch(dst, best.path, "探测到更优路径"))
+        // 连续样本确认防抖。
+        let required = self.cfg.confirm_samples.max(1);
+        let confirmed = if let Some(list) = self.candidates.get_mut(&dst) {
+            let mut ok = false;
+            for c in list {
+                if c.path == best.path {
+                    c.confirm_count = c.confirm_count.saturating_add(1);
+                    ok = c.confirm_count >= required;
+                    if ok {
+                        c.confirm_count = 0;
+                    }
+                } else {
+                    c.confirm_count = 0;
+                }
+            }
+            ok
+        } else {
+            false
+        };
+        if !confirmed {
+            return None;
+        }
+        let reason = if best.relay_load_penalty_ms < 1.0
+            && self
+                .candidates
+                .get(&dst)
+                .and_then(|cs| cs.iter().find(|c| c.path == cur))
+                .is_some_and(|c| c.relay_load_penalty_ms >= 100.0)
+        {
+            "中继限速拥塞：切往更优路径"
+        } else {
+            "探测到更优路径"
+        };
+        Some(self.record_switch(dst, best.path, reason))
     }
 
     /// 链路丢失：标记失效并立即重新评估（返回切换记录）。
@@ -638,6 +973,27 @@ impl PathManager {
         records
     }
 
+    /// Phase 3：实测闭环（完整 `PathQos` 快照版，供 `node.rs` 生产 tick 调用）。
+    pub fn apply_real_measurements_qos(
+        &mut self,
+        measurements: &[(NodeId, PathQos)],
+        min_samples: u32,
+    ) -> Vec<SwitchRecord> {
+        let mut records = Vec::new();
+        for &(dst, qos) in measurements {
+            if qos.samples < min_samples {
+                continue;
+            }
+            let path = PathId::Direct(dst);
+            self.on_probe_qos(dst, path, qos);
+            self.mark_validated(dst, path);
+            if let Some(rec) = self.reevaluate(dst) {
+                records.push(rec);
+            }
+        }
+        records
+    }
+
     /// 从 `NetworkMonitor` 拉取并应用事件（节点运行时调用点）。
     pub fn poll_monitor(&mut self, monitor: &dyn NetworkMonitor) -> usize {
         let events = monitor.poll();
@@ -646,5 +1002,144 @@ impl PathManager {
             total += self.on_network_change(event);
         }
         total
+    }
+}
+
+#[cfg(test)]
+mod phase3_tests {
+    use super::*;
+
+    fn id(n: u8) -> NodeId {
+        NodeId([n; 8])
+    }
+
+    #[test]
+    fn pareto_front_filters_dominated_candidates() {
+        let r1 = id(1);
+        let r2 = id(2);
+        let r3 = id(3);
+        let mut a = PathCandidate::new(PathId::Relay(r1), 0);
+        a.rtt_ms = 20;
+        a.loss_rate = 0.01;
+        let mut b = PathCandidate::new(PathId::Relay(r2), 0);
+        b.rtt_ms = 60;
+        b.loss_rate = 0.05; // 严格被 a 支配
+        let mut c = PathCandidate::new(PathId::Relay(r3), 0);
+        c.rtt_ms = 35;
+        c.loss_rate = 0.0; // 与 a 互不支配
+        let refs = vec![&a, &b, &c];
+        let front = pareto_front(&refs);
+        assert_eq!(front.len(), 2);
+        assert!(front.iter().any(|x| x.path == PathId::Relay(r1)));
+        assert!(front.iter().any(|x| x.path == PathId::Relay(r3)));
+    }
+
+    #[test]
+    fn relay_congestion_triggers_switch_to_idle_backup_relay() {
+        let dst = id(10);
+        let relay_a = id(1);
+        let relay_b = id(2);
+        let mut pm = PathManager::new(PathConfig::default());
+        pm.on_probe(dst, PathId::Relay(relay_a), 20, 0.0);
+        pm.mark_validated(dst, PathId::Relay(relay_a));
+        pm.on_probe(dst, PathId::Relay(relay_b), 35, 0.0);
+        pm.mark_validated(dst, PathId::Relay(relay_b));
+        assert_eq!(pm.reevaluate(dst).unwrap().to, Some(PathId::Relay(relay_a)));
+
+        pm.advance(2_000);
+        let switches = pm.update_relay_capacity(relay_a, 150, 0.95);
+        assert_eq!(switches.len(), 1);
+        assert_eq!(switches[0].to, Some(PathId::Relay(relay_b)));
+        assert_eq!(switches[0].reason, "中继限速拥塞：切往更优路径");
+    }
+
+    #[test]
+    fn anti_flapping_requires_dwell_and_confirm_while_failover_is_instant() {
+        let dst = id(20);
+        let r1 = id(1);
+        let r2 = id(2);
+        let mut pm = PathManager::new(PathConfig::anti_flapping(PathPreference::Balanced));
+        pm.on_probe(dst, PathId::Relay(r1), 50, 0.0);
+        pm.mark_validated(dst, PathId::Relay(r1));
+        assert_eq!(pm.reevaluate(dst).unwrap().to, Some(PathId::Relay(r1)));
+
+        // 新路径更优但未过最小驻留时间（3s）。
+        pm.on_probe(dst, PathId::Relay(r2), 15, 0.0);
+        pm.mark_validated(dst, PathId::Relay(r2));
+        pm.advance(1_000);
+        assert!(pm.reevaluate(dst).is_none());
+
+        // 过最小驻留时间后，首样本只累计 confirm_count（需连续 2 次）。
+        pm.advance(2_500);
+        assert!(pm.reevaluate(dst).is_none());
+        assert_eq!(pm.reevaluate(dst).unwrap().to, Some(PathId::Relay(r2)));
+
+        // 故障切换必须无视最小驻留与确认次数，立即生效。
+        pm.advance(100);
+        let fail = pm.on_link_loss(dst, PathId::Relay(r2));
+        assert_eq!(fail.unwrap().to, Some(PathId::Relay(r1)));
+    }
+
+    #[test]
+    fn four_tier_cascade_prefers_v6_v4_peer_dedicated_ws() {
+        let dst = id(30);
+        let peer_r = id(3);
+        let ded_r = id(4);
+        let ws_r = id(5);
+        let mut pm = PathManager::new(PathConfig::default());
+        pm.on_probe(dst, PathId::Relay(ws_r), 20, 0.0);
+        pm.set_candidate_tier(dst, PathId::Relay(ws_r), PathTier::WsEdge);
+        pm.mark_validated(dst, PathId::Relay(ws_r));
+
+        pm.on_probe(dst, PathId::Relay(ded_r), 20, 0.0);
+        pm.set_candidate_tier(dst, PathId::Relay(ded_r), PathTier::DedicatedRelay);
+        pm.mark_validated(dst, PathId::Relay(ded_r));
+
+        pm.on_probe(dst, PathId::Relay(peer_r), 20, 0.0);
+        pm.set_candidate_tier(dst, PathId::Relay(peer_r), PathTier::PeerRelay);
+        pm.mark_validated(dst, PathId::Relay(peer_r));
+
+        let cands = pm.candidates(dst);
+        let best = select_four_tier_cascade(&cands.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(best.tier, PathTier::PeerRelay);
+    }
+
+    #[test]
+    fn preference_weights_favor_low_latency_or_high_throughput() {
+        let dst = id(40);
+        let a = PathId::Direct(dst);
+        let b = PathId::Relay(id(9));
+        let mut low_lat = PathCandidate::new(a, 0);
+        low_lat.qos = Some(PathQos {
+            rtt_min_ms: 10,
+            rtt_ewma_ms: 12.0,
+            rtt_p95_ms: 15,
+            jitter_ms: 1.0,
+            loss_rate: 0.0,
+            goodput_bps: 2_000_000,
+            samples: 10,
+            age_ms: 100,
+        });
+        let mut high_tp = PathCandidate::new(b, 0);
+        high_tp.qos = Some(PathQos {
+            rtt_min_ms: 12,
+            rtt_ewma_ms: 14.0,
+            rtt_p95_ms: 20,
+            jitter_ms: 2.0,
+            loss_rate: 0.0,
+            goodput_bps: 80_000_000,
+            samples: 10,
+            age_ms: 100,
+        });
+        assert!(
+            low_lat.score_with_preference(PathPreference::LowLatency)
+                < high_tp.score_with_preference(PathPreference::LowLatency)
+        );
+        // 高吞吐模式下 goodput 加分显著缩小与直连的差距。
+        let gap_lat = high_tp.score_with_preference(PathPreference::LowLatency)
+            - low_lat.score_with_preference(PathPreference::LowLatency);
+        let gap_tp = high_tp.score_with_preference(PathPreference::HighThroughput)
+            - low_lat.score_with_preference(PathPreference::HighThroughput);
+        assert!(gap_tp < gap_lat);
     }
 }

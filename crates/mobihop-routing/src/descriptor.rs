@@ -149,6 +149,87 @@ pub const CAP_SUBNET_GATEWAY: u32 = 0x02;
 /// 能力位：出口节点。
 pub const CAP_EXIT_NODE: u32 = 0x04;
 
+/// Phase 3：Peer Relay 容量等级（bits 6–7，仅 `CAP_RELAY` 置位时有意义；旧节点安全忽略）。
+pub const CAP_PEER_RELAY_CAP_MASK: u32 = 0x3 << 6;
+/// Phase 3：Peer Relay 当前负载等级（bits 8–9）。
+pub const CAP_PEER_RELAY_LOAD_MASK: u32 = 0x3 << 8;
+/// Phase 3：受限节点提示（bit 10：电池/移动/计费网络，不应作为默认大流量中继）。
+pub const CAP_PEER_RELAY_CONSTRAINED: u32 = 1 << 10;
+
+/// Peer Relay 容量等级（脱敏提示，不含地址或凭据）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RelayCapacityTier {
+    Low = 0,
+    Medium = 1,
+    High = 2,
+    Unlimited = 3,
+}
+
+/// Peer Relay 负载等级。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RelayLoadTier {
+    Idle = 0,
+    Moderate = 1,
+    Busy = 2,
+    Overloaded = 3,
+}
+
+/// Peer Relay 签名能力元数据（编码进 `capabilities: u32` 空闲高位，100% 兼容旧节点验签）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerRelayMeta {
+    pub capacity: RelayCapacityTier,
+    pub load: RelayLoadTier,
+    pub constrained: bool,
+}
+
+/// 将 [`PeerRelayMeta`] 编码为能力位掩码（含 `CAP_RELAY`）。
+pub fn encode_peer_relay_bits(meta: PeerRelayMeta) -> u32 {
+    let mut bits = CAP_RELAY;
+    bits |= (meta.capacity as u32) << 6;
+    bits |= (meta.load as u32) << 8;
+    if meta.constrained {
+        bits |= CAP_PEER_RELAY_CONSTRAINED;
+    }
+    bits
+}
+
+/// 幂等地更新能力位中的 Peer Relay 元数据。
+pub fn with_peer_relay_meta(capabilities: u32, meta: PeerRelayMeta) -> u32 {
+    let mask = CAP_PEER_RELAY_CAP_MASK | CAP_PEER_RELAY_LOAD_MASK | CAP_PEER_RELAY_CONSTRAINED;
+    (capabilities & !mask) | encode_peer_relay_bits(meta)
+}
+
+/// 从签名 `capabilities` 解码 Peer Relay 元数据（未声明 `CAP_RELAY` 时返回 `None`）。
+pub fn decode_peer_relay_meta(capabilities: u32) -> Option<PeerRelayMeta> {
+    if (capabilities & CAP_RELAY) == 0 {
+        return None;
+    }
+    let capacity = match (capabilities & CAP_PEER_RELAY_CAP_MASK) >> 6 {
+        1 => RelayCapacityTier::Medium,
+        2 => RelayCapacityTier::High,
+        3 => RelayCapacityTier::Unlimited,
+        _ => RelayCapacityTier::Low,
+    };
+    let load = match (capabilities & CAP_PEER_RELAY_LOAD_MASK) >> 8 {
+        1 => RelayLoadTier::Moderate,
+        2 => RelayLoadTier::Busy,
+        3 => RelayLoadTier::Overloaded,
+        _ => RelayLoadTier::Idle,
+    };
+    let constrained = (capabilities & CAP_PEER_RELAY_CONSTRAINED) != 0;
+    Some(PeerRelayMeta {
+        capacity,
+        load,
+        constrained,
+    })
+}
+
+/// 判断节点是否适合作为自动选路的 Peer Relay 候选（未受限且未过载）。
+pub fn is_peer_relay_eligible(capabilities: u32) -> bool {
+    decode_peer_relay_meta(capabilities)
+        .is_some_and(|m| !m.constrained && m.load != RelayLoadTier::Overloaded)
+}
+
 /// 能力位：操作系统（bits 3–5，值 ×8）。编码进既有 `capabilities` u32 并随描述符
 /// 签名——老节点会忽略未知能力位且验签字节不变（新增描述符字段则会让混合版本
 /// 网格互不可见，能力宣告字段踩过这个边界），故 OS 信息走能力位而非新字段。
@@ -1149,5 +1230,52 @@ mod budget_tests {
         assert!(!report.over_budget);
         assert_eq!(report.before, before);
         assert_eq!(report.after, before);
+    }
+
+    #[test]
+    fn peer_relay_meta_roundtrip_and_eligibility() {
+        let base = CAP_OS_LINUX | CAP_SUBNET_GATEWAY | CAP_EXIT_NODE;
+        let meta = PeerRelayMeta {
+            capacity: RelayCapacityTier::High,
+            load: RelayLoadTier::Moderate,
+            constrained: false,
+        };
+        let encoded = with_peer_relay_meta(base, meta);
+        // 不得与 OS 位、子网网关或出口节点位冲突。
+        assert_eq!(encoded & CAP_OS_MASK, CAP_OS_LINUX);
+        assert_ne!(encoded & CAP_SUBNET_GATEWAY, 0);
+        assert_ne!(encoded & CAP_EXIT_NODE, 0);
+        assert_ne!(encoded & CAP_RELAY, 0);
+        assert_eq!(decode_peer_relay_meta(encoded), Some(meta));
+        assert!(is_peer_relay_eligible(encoded));
+
+        // 未声明 CAP_RELAY 时返回 None，且不入选 Peer Relay。
+        assert_eq!(decode_peer_relay_meta(base), None);
+        assert!(!is_peer_relay_eligible(base));
+
+        // 受限节点与过载节点自动排除。
+        let constrained = with_peer_relay_meta(
+            CAP_OS_ANDROID,
+            PeerRelayMeta {
+                capacity: RelayCapacityTier::Medium,
+                load: RelayLoadTier::Idle,
+                constrained: true,
+            },
+        );
+        assert!(!is_peer_relay_eligible(constrained));
+
+        let overloaded = with_peer_relay_meta(
+            encoded,
+            PeerRelayMeta {
+                capacity: RelayCapacityTier::High,
+                load: RelayLoadTier::Overloaded,
+                constrained: false,
+            },
+        );
+        assert!(!is_peer_relay_eligible(overloaded));
+        assert_eq!(
+            decode_peer_relay_meta(overloaded).unwrap().load,
+            RelayLoadTier::Overloaded
+        );
     }
 }

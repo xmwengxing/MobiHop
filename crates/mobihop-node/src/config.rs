@@ -180,6 +180,15 @@ pub struct Config {
     /// Phase 1：是否启用每对端 TCP SYN/SYN-ACK MSS Clamping 兜底（默认开启）。
     #[serde(default = "default_pmtu_enabled")]
     pub tcp_mss_clamp: bool,
+    /// Phase 3：是否允许本机作为低负载 Peer Relay 为同网对端转发（默认关闭，防止普通设备/手机意外耗电耗流量）。
+    #[serde(default)]
+    pub peer_relay_enabled: bool,
+    /// Phase 3：Peer Relay 最大转发速率配额（kbps；`0` = 不额外限制，仅在 `peer_relay_enabled = true` 时生效）。
+    #[serde(default)]
+    pub peer_relay_max_kbps: u64,
+    /// Phase 3：多目标路径偏好（`"balanced"` | `"low_latency"` | `"high_throughput"`，默认均衡）。
+    #[serde(default)]
+    pub path_preference: Option<String>,
     /// 本机向 mesh 宣告的代理子网 CIDR（M5；非空即作为子网网关）。
     #[serde(default)]
     pub advertise_subnets: Vec<IpNet>,
@@ -1519,6 +1528,7 @@ impl Config {
         if let Some(v) = self.path_probe_timeout_ms {
             cfg.probe_timeout_ms = v;
         }
+        cfg.preference = crate::path::PathPreference::parse(self.path_preference.as_deref());
         cfg
     }
 

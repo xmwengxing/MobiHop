@@ -2155,6 +2155,35 @@ pub(crate) async fn run_impl_scoped(
             .context("set tags")?;
     }
 
+    // Phase 3：仅在显式启用 `peer_relay_enabled` 时宣告 Peer Relay 能力位，
+    // 防止普通设备或手机在默认配置下被当作中继耗电耗流量。
+    if config.peer_relay_enabled {
+        let capacity = if config.peer_relay_max_kbps == 0 {
+            mobihop_routing::RelayCapacityTier::Unlimited
+        } else if config.peer_relay_max_kbps >= 50_000 {
+            mobihop_routing::RelayCapacityTier::High
+        } else if config.peer_relay_max_kbps >= 10_000 {
+            mobihop_routing::RelayCapacityTier::Medium
+        } else {
+            mobihop_routing::RelayCapacityTier::Low
+        };
+        let meta = mobihop_routing::PeerRelayMeta {
+            capacity,
+            load: mobihop_routing::RelayLoadTier::Idle,
+            constrained: cfg!(any(target_os = "android", target_os = "ios")),
+        };
+        let caps = mobihop_routing::encode_peer_relay_bits(meta);
+        router
+            .set_capabilities(caps)
+            .await
+            .context("advertise peer relay capability")?;
+        tracing::info!(
+            ?capacity,
+            max_kbps = config.peer_relay_max_kbps,
+            "Peer Relay 能力已宣告"
+        );
+    }
+
     // Harmony H1：把本机智能体能力宣告写入签名描述符并全网扩散。
     //
     // B-2：`up` 模式**自动宣告**内置四件套（与 `mcp-bridge` 模式同逻辑），用户不必
@@ -3306,7 +3335,11 @@ pub(crate) async fn run_impl_scoped(
     // M6：Path Manager 装配到运行时状态与 RPC。
     // 静态配置的 seed / relay 是 UdpHub 直接邻居，启动时即视为已建立并验证的直连路径；
     // 动态发现的路径仍须 `mark_validated` 后才参与选路（先探测后切换）。
-    let path_manager = Arc::new(StdMutex::new(PathManager::new(config.path_config())));
+    let mut path_cfg = config.path_config();
+    let anti = crate::path::PathConfig::anti_flapping(path_cfg.preference);
+    path_cfg.min_dwell_ms = anti.min_dwell_ms;
+    path_cfg.confirm_samples = anti.confirm_samples;
+    let path_manager = Arc::new(StdMutex::new(PathManager::new(path_cfg)));
     let initial_path_events = {
         let mut pm = path_manager.lock().expect("path manager lock");
         let mut records = Vec::new();
@@ -3463,35 +3496,62 @@ pub(crate) async fn run_impl_scoped(
             let router = router.clone();
             let paths = path_manager.clone();
             let sink = plugin_sink.clone();
+            let instance_scope = node_id.to_string();
             move || {
                 let router = router.clone();
                 let paths = paths.clone();
                 let sink = sink.clone();
+                let instance_scope = instance_scope.clone();
                 async move {
                     let mut tick = tokio::time::interval(Duration::from_secs(1));
                     let mut last_tick = tokio::time::Instant::now();
+                    let mut prev_rejected: std::collections::HashMap<NodeId, u64> =
+                        std::collections::HashMap::new();
                     loop {
                         tick.tick().await;
                         let elapsed = last_tick.elapsed();
                         last_tick = tokio::time::Instant::now();
-                        // 1) 本机实测快照（只读旁路，不改 `measurements` / Gossip 语义）。
-                        let rtts = router.measured_rtts().await;
-                        let mut batch = Vec::with_capacity(rtts.len());
-                        for (dst, rtt) in rtts {
-                            let loss = router.measured_loss(dst).await;
-                            let samples = router.loss_samples(dst).await;
-                            batch.push((dst, rtt, loss, samples));
-                        }
-                        // 2) 喂进选路状态机（样本门槛 / 滞回 / 冷却 / 回滚都在其内部）。
-                        // Lead 复核：**唯一**权威 tick —— 无论有无样本都必须推进时钟，
-                        // 否则 `now_ms` 在安静期停在旧值，冷却/时延计算被扭曲；
-                        // batch 为空时 `apply_real_measurements` 无事可做，安全。
-                        let records = {
+                        // 1) 本机统一 QoS 快照（min / ewma / p95 / jitter / loss / age / goodput）。
+                        let snapshots = router.link_qos_snapshots().await;
+                        let batch_qos: Vec<(NodeId, crate::path::PathQos)> = snapshots
+                            .into_iter()
+                            .map(|(dst, s)| {
+                                (
+                                    dst,
+                                    crate::path::PathQos {
+                                        rtt_min_ms: s.rtt_min_ms,
+                                        rtt_ewma_ms: s.rtt_ewma_ms,
+                                        rtt_p95_ms: s.rtt_p95_ms,
+                                        jitter_ms: s.jitter_ms,
+                                        loss_rate: s.loss_rate,
+                                        goodput_bps: s.goodput_bps,
+                                        samples: s.samples,
+                                        age_ms: s.age_ms,
+                                    },
+                                )
+                            })
+                            .collect();
+                        // 1b) 读取盲中继限速拒绝增量，供拥塞切流闭环消费。
+                        let relay_snaps =
+                            crate::relay_capacity::snapshots_for_instance(&instance_scope);
+                        // 2) 喂进选路状态机（Pareto / 策略偏好 / 防抖 / 故障即时切换）。
+                        let mut records = {
                             let mut pm = paths.lock().expect("path manager lock");
-                            path_manager_tick_step(&mut pm, elapsed, &batch)
+                            path_manager_tick_step_qos(&mut pm, elapsed, &batch_qos)
                         };
+                        if !relay_snaps.is_empty() {
+                            let mut pm = paths.lock().expect("path manager lock");
+                            for (relay, limit) in relay_snaps {
+                                let prev = prev_rejected
+                                    .insert(relay, limit.rejected_packets)
+                                    .unwrap_or(limit.rejected_packets);
+                                let delta = limit.rejected_packets.saturating_sub(prev);
+                                let util = if delta > 0 { 1.0 } else { 0.0 };
+                                records.extend(pm.update_relay_capacity(relay, delta, util));
+                            }
+                        }
                         for rec in records {
-                            tracing::info!(reason = rec.reason, "实测 RTT/丢包触发选路切换");
+                            tracing::info!(reason = rec.reason, "实测 QoS/中继负载触发选路切换");
                             if let Some(event) = plugin_events::path_event(&rec) {
                                 plugin_events::dispatch(&sink, event);
                             }
@@ -5020,6 +5080,16 @@ pub fn path_manager_tick_step(
 ) -> Vec<crate::path::SwitchRecord> {
     pm.advance(elapsed.as_millis() as u64);
     pm.apply_real_measurements(batch, mobihop_routing::router::LOSS_MIN_SAMPLES)
+}
+
+/// Phase 3：path-manager-tick 的统一 `PathQos` 单步逻辑。
+pub fn path_manager_tick_step_qos(
+    pm: &mut PathManager,
+    elapsed: Duration,
+    batch: &[(NodeId, crate::path::PathQos)],
+) -> Vec<crate::path::SwitchRecord> {
+    pm.advance(elapsed.as_millis() as u64);
+    pm.apply_real_measurements_qos(batch, mobihop_routing::router::LOSS_MIN_SAMPLES)
 }
 
 /// 构造一条 `Register`：令牌中继提交 `BLAKE3(token)` 摘要，盲中继携带 `room_tag`。
