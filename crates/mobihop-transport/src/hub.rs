@@ -29,6 +29,7 @@ use tokio::sync::{mpsc, Mutex};
 
 use crate::error::TransportError;
 use crate::link::{BoxFuture, LinkTransportKind, PeerLink};
+use crate::qos::{peer_inbox, PeerInboxRx, PeerInboxTx};
 
 /// P4.1 修复：WSS 降级期探针帧的上报槽（`(来源地址, 完整帧)`）。
 ///
@@ -116,6 +117,7 @@ fn update_high_water(slot: &AtomicUsize, value: usize) {
     }
 }
 
+#[cfg(test)]
 #[inline]
 fn note_peer_enqueue(tx: &mpsc::Sender<Bytes>, queued_bytes: &AtomicUsize, frame_len: usize) {
     let pkts = PEER_CHANNEL_CAP.saturating_sub(tx.capacity());
@@ -527,8 +529,8 @@ impl DirectSeen {
 
 #[derive(Clone)]
 struct PeerEntry {
-    tx: mpsc::Sender<Bytes>,
-    rx: Arc<Mutex<mpsc::Receiver<Bytes>>>,
+    tx: PeerInboxTx,
+    rx: Arc<Mutex<PeerInboxRx>>,
     /// Phase 0：当前已入队等待消费的估算字节数（仅用于高水位观测）。
     queued_bytes: Arc<AtomicUsize>,
     /// P1.5b：该地址是某个双入口链路的**直连入口**时，指向其新鲜度时间戳。
@@ -542,8 +544,8 @@ struct PeerEntry {
 struct LegEntry {
     /// 该对端帧必须来自的中继地址（防伪造）。
     via: SocketAddr,
-    tx: mpsc::Sender<Bytes>,
-    rx: Arc<Mutex<mpsc::Receiver<Bytes>>>,
+    tx: PeerInboxTx,
+    rx: Arc<Mutex<PeerInboxRx>>,
     /// Phase 0：当前已入队等待消费的估算字节数（与直连入口共享）。
     queued_bytes: Arc<AtomicUsize>,
     /// 升级后填入直连地址；`None` = 纯中继腿。
@@ -903,7 +905,12 @@ impl UdpHub {
                                         "直连候选入口通道满/已关闭，丢帧"
                                     );
                                 } else {
-                                    note_peer_enqueue(&tx, &queued_bytes, frame_len);
+                                    queued_bytes.store(tx.queued_bytes(), Ordering::Relaxed);
+                                    update_high_water(
+                                        &QUEUE_HIGH_WATER_BYTES,
+                                        tx.high_water_bytes(),
+                                    );
+                                    let _ = frame_len;
                                 }
                                 continue;
                             }
@@ -917,7 +924,12 @@ impl UdpHub {
                                     let n = PEER_DROPS.fetch_add(1, Ordering::Relaxed) + 1;
                                     tracing::warn!(drops = n, %peer, "中继入口通道满/已关闭，丢帧");
                                 } else {
-                                    note_peer_enqueue(&tx, &queued_bytes, frame_len);
+                                    queued_bytes.store(tx.queued_bytes(), Ordering::Relaxed);
+                                    update_high_water(
+                                        &QUEUE_HIGH_WATER_BYTES,
+                                        tx.high_water_bytes(),
+                                    );
+                                    let _ = frame_len;
                                 }
                                 continue;
                             }
@@ -987,7 +999,11 @@ impl UdpHub {
                         let n = PEER_DROPS.fetch_add(1, Ordering::Relaxed) + 1;
                         tracing::warn!(drops = n, %addr, "peers 通道满丢帧（P1.2 诊断计数）");
                     } else {
-                        note_peer_enqueue(&entry.tx, &entry.queued_bytes, frame_len);
+                        entry
+                            .queued_bytes
+                            .store(entry.tx.queued_bytes(), Ordering::Relaxed);
+                        update_high_water(&QUEUE_HIGH_WATER_BYTES, entry.tx.high_water_bytes());
+                        let _ = frame_len;
                     }
                     continue;
                 }
@@ -1021,12 +1037,14 @@ impl UdpHub {
                 UNKNOWN_SRC.fetch_add(1, Ordering::Relaxed);
                 UNKNOWN_SRC_LAST.store(Self::pack_last_addr(addr), Ordering::Relaxed);
                 trace_direct(DirectTraceKind::RxUnknown, addr);
-                let (tx, rx) = mpsc::channel(PEER_CHANNEL_CAP);
+                let (tx, rx) = peer_inbox();
                 let rx = Arc::new(Mutex::new(rx));
                 let queued_bytes = Arc::new(AtomicUsize::new(0));
                 let frame_len = frame.len();
                 if tx.try_send(frame).is_ok() {
-                    note_peer_enqueue(&tx, &queued_bytes, frame_len);
+                    queued_bytes.store(tx.queued_bytes(), Ordering::Relaxed);
+                    update_high_water(&QUEUE_HIGH_WATER_BYTES, tx.high_water_bytes());
+                    let _ = frame_len;
                 }
                 // K1：该地址曾经建过直连链路（`link_to` 登记）。链路重建会先删 peers 条目，
                 // 之后同一地址的首帧落到这里；若不按登记表恢复标记，整条链路会被重新记成
@@ -1539,7 +1557,7 @@ impl UdpHub {
         // 建腿即登记 `via` 为已知中继地址：demux 的收侧分账（`from_relay_via`）
         // 只需一次 O(1) 查询，不必每帧遍历中继腿。
         self.note_relay_addr(via);
-        let (tx, rx) = mpsc::channel(PEER_CHANNEL_CAP);
+        let (tx, rx) = peer_inbox();
         let rx = Arc::new(Mutex::new(rx));
         let queued_bytes = Arc::new(AtomicUsize::new(0));
         let direct = new_direct_slot(None);
@@ -1843,7 +1861,7 @@ impl UdpHub {
                 ingress_direct: ingress,
             };
         }
-        let (tx, rx) = mpsc::channel(PEER_CHANNEL_CAP);
+        let (tx, rx) = peer_inbox();
         let rx = Arc::new(Mutex::new(rx));
         let queued_bytes = Arc::new(AtomicUsize::new(0));
         let ingress = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -1880,7 +1898,7 @@ impl UdpHub {
     fn promote_direct_ingress_locked(
         &self,
         addr: SocketAddr,
-        rx: &Arc<Mutex<mpsc::Receiver<Bytes>>>,
+        rx: &Arc<Mutex<PeerInboxRx>>,
     ) -> Arc<std::sync::atomic::AtomicBool> {
         let peers = self.peers.load();
         let Some(entry) = peers.get(&addr) else {
@@ -1911,7 +1929,7 @@ pub struct HubLink {
     socket_is_v6: bool,
     /// 发送目标：中继地址（双入口链路在直连失效时也用它）。
     peer: SocketAddr,
-    rx: Arc<Mutex<mpsc::Receiver<Bytes>>>,
+    rx: Arc<Mutex<PeerInboxRx>>,
     /// Phase 0：当前已入队估算字节数（与 demux / `PeerEntry` / `LegEntry` 共享）。
     queued_bytes: Arc<AtomicUsize>,
     /// P1.5b：纯中继腿（从未升级为双入口）。
@@ -2193,11 +2211,11 @@ impl PeerLink for HubLink {
             out.push(first);
             while out.len() < max {
                 match rx.try_recv() {
-                    Ok(frame) => {
+                    Some(frame) => {
                         total_bytes += frame.len();
                         out.push(frame);
                     }
-                    Err(_) => break,
+                    None => break,
                 }
             }
             note_peer_dequeue(&self.queued_bytes, total_bytes);

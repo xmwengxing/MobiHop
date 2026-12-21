@@ -19,8 +19,10 @@ pub mod hub_relay;
 pub mod link;
 pub mod memory;
 pub mod nat;
+pub mod offload_linux;
 pub mod pmtu;
 pub mod protect;
+pub mod qos;
 pub mod rebinding;
 pub mod socket_pool;
 pub mod stun;
@@ -48,6 +50,11 @@ pub use pmtu::{
 };
 pub use protect::{
     clear_android_socket_protector, protect_raw_fd, set_android_socket_protector, SocketProtector,
+};
+pub use qos::{
+    classify_wire_frame, peer_inbox, peer_inbox_with_config, qos_drops_snapshot, PeerInboxRx,
+    PeerInboxTx, QosQueue, QosQueueConfig, DEFAULT_CONTROL_RESERVE_BYTES,
+    DEFAULT_INTERACTIVE_HEADROOM_BYTES, DEFAULT_PEER_DATA_BYTES, DEFAULT_PEER_PACKET_CAP,
 };
 pub use rebinding::{
     decode_rebind_msg, derive_rebinding_key, encode_rebind_frame, is_rebind_payload,

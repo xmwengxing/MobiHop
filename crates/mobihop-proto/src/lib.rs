@@ -25,7 +25,10 @@ pub use control_plane::{
     RegisterRequest, RegisterResponse, RevokeRequest, SignedAcl,
 };
 pub use device_credential::{DeviceCredential, RevocationList};
-pub use header::{Flags, Header, MessageType, NodeId};
+pub use header::{
+    classify_ip_qos, frame_qos_class, qos_class_for_msg_type, Flags, Header, MessageType, NodeId,
+    QOS_CLASS_BULK, QOS_CLASS_CONTROL, QOS_CLASS_INTERACTIVE,
+};
 
 /// 报文头魔数 'M'。
 pub const MAGIC: u8 = 0x4D;

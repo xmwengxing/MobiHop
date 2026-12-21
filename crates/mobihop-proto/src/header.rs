@@ -188,6 +188,115 @@ impl Flags {
     }
 }
 
+/// Phase 4：`Header::key_meta` 低 4 位 QoS 类别 —— 控制面 / 关键帧（最高优先级）。
+pub const QOS_CLASS_CONTROL: u8 = 0;
+/// Phase 4：`Header::key_meta` 低 4 位 QoS 类别 —— 交互流（Agent RPC、ICMP/DNS/TCP ACK/小包）。
+pub const QOS_CLASS_INTERACTIVE: u8 = 1;
+/// Phase 4：`Header::key_meta` 低 4 位 QoS 类别 —— 大流量吞吐（默认普通大帧）。
+pub const QOS_CLASS_BULK: u8 = 2;
+
+/// Phase 4：根据消息类型映射默认 QoS 类别。
+#[inline]
+pub fn qos_class_for_msg_type(msg_type: MessageType) -> u8 {
+    match msg_type {
+        MessageType::Handshake
+        | MessageType::Ping
+        | MessageType::HolePunch
+        | MessageType::Gossip
+        | MessageType::RelayMgmt
+        | MessageType::UdpProbe
+        | MessageType::DeviceCredential
+        | MessageType::Revocation => QOS_CLASS_CONTROL,
+        MessageType::AgentRpcStream => QOS_CLASS_INTERACTIVE,
+        MessageType::Data => QOS_CLASS_BULK,
+    }
+}
+
+/// Phase 4：基于 IPv4/IPv6 包头的零分配交互/大包分类。
+///
+/// - ICMP / ICMPv6 → `QOS_CLASS_INTERACTIVE`
+/// - UDP 端口 53（DNS）→ `QOS_CLASS_INTERACTIVE`
+/// - TCP 控制标志（SYN/FIN/RST）或纯 ACK（载荷 ≤ 64B）→ `QOS_CLASS_INTERACTIVE`
+/// - 小包（总长 ≤ 256B）→ `QOS_CLASS_INTERACTIVE`
+/// - 其余 → `QOS_CLASS_BULK`
+pub fn classify_ip_qos(packet: &[u8]) -> u8 {
+    if packet.is_empty() {
+        return QOS_CLASS_BULK;
+    }
+    if packet.len() <= 256 {
+        return QOS_CLASS_INTERACTIVE;
+    }
+    let version = packet[0] >> 4;
+    let (proto, l4) = match version {
+        4 if packet.len() >= 20 => {
+            let ihl = ((packet[0] & 0x0F) as usize) * 4;
+            if ihl < 20 || packet.len() < ihl {
+                return QOS_CLASS_BULK;
+            }
+            (packet[9], &packet[ihl..])
+        }
+        6 if packet.len() >= 40 => (packet[6], &packet[40..]),
+        _ => return QOS_CLASS_BULK,
+    };
+    match proto {
+        // ICMP / ICMPv6
+        1 | 58 => QOS_CLASS_INTERACTIVE,
+        // UDP: DNS (53)
+        17 if l4.len() >= 4 => {
+            let src_port = u16::from_be_bytes([l4[0], l4[1]]);
+            let dst_port = u16::from_be_bytes([l4[2], l4[3]]);
+            if src_port == 53 || dst_port == 53 {
+                QOS_CLASS_INTERACTIVE
+            } else {
+                QOS_CLASS_BULK
+            }
+        }
+        // TCP: SYN / FIN / RST or small ACK
+        6 if l4.len() >= 20 => {
+            let data_off = ((l4[12] >> 4) as usize) * 4;
+            if data_off < 20 || l4.len() < data_off {
+                return QOS_CLASS_BULK;
+            }
+            let flags = l4[13];
+            let is_ctrl_flag = (flags & 0b0000_0111) != 0; // FIN | SYN | RST
+            let is_ack = (flags & 0b0001_0000) != 0;
+            let payload_len = l4.len() - data_off;
+            if is_ctrl_flag || (is_ack && payload_len <= 64) {
+                QOS_CLASS_INTERACTIVE
+            } else {
+                QOS_CLASS_BULK
+            }
+        }
+        _ => QOS_CLASS_BULK,
+    }
+}
+
+/// Phase 4：从已解码的 32B 帧头提取 QoS 类别（v1 帧数据流恒归 `QOS_CLASS_BULK`）。
+#[inline]
+pub fn frame_qos_class(header: &Header) -> u8 {
+    match header.msg_type {
+        MessageType::Handshake
+        | MessageType::Ping
+        | MessageType::HolePunch
+        | MessageType::Gossip
+        | MessageType::RelayMgmt
+        | MessageType::UdpProbe
+        | MessageType::DeviceCredential
+        | MessageType::Revocation => QOS_CLASS_CONTROL,
+        MessageType::AgentRpcStream => QOS_CLASS_INTERACTIVE,
+        MessageType::Data => {
+            if header.version == crate::VERSION {
+                match header.qos_class() {
+                    QOS_CLASS_CONTROL | QOS_CLASS_INTERACTIVE => QOS_CLASS_INTERACTIVE,
+                    _ => QOS_CLASS_BULK,
+                }
+            } else {
+                QOS_CLASS_BULK
+            }
+        }
+    }
+}
+
 /// 32 字节报文头。Magic 为固定值，编解码时校验；`version` 可变（H2 双栈：向旧对端降级发 `0x01`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
@@ -254,13 +363,23 @@ impl Header {
         self.key_meta >> 4
     }
 
-    /// H2：buf[5] 低 4 位，qos_class（H2 只写 0）。
+    /// H2：buf[5] 低 4 位，qos_class（Phase 4 启用；v1 帧恒为 0）。
     pub fn qos_class(self) -> u8 {
         self.key_meta & 0x0F
     }
 
     pub fn with_key_meta(mut self, key_meta: u8) -> Self {
         self.key_meta = key_meta;
+        self
+    }
+
+    /// Phase 4：设置 `key_meta` 低 4 位 QoS 类别（保留高 4 位 `key_slot`；v1 帧保持 0 兼容）。
+    pub fn with_qos_class(mut self, qos: u8) -> Self {
+        if self.version == crate::LEGACY_VERSION {
+            self.key_meta = 0;
+        } else {
+            self.key_meta = (self.key_meta & 0xF0) | (qos & 0x0F);
+        }
         self
     }
 
@@ -364,5 +483,55 @@ impl Header {
             dst,
             counter,
         })
+    }
+}
+
+#[cfg(test)]
+mod qos_tests {
+    use super::*;
+
+    #[test]
+    fn qos_class_preserves_key_slot_and_zeroes_on_v1() {
+        let h2 = Header::new(MessageType::Data, NodeId([1; 8]), NodeId([2; 8]), 1, 100)
+            .with_key_meta(5 << 4)
+            .with_qos_class(QOS_CLASS_INTERACTIVE);
+        assert_eq!(h2.key_slot(), 5);
+        assert_eq!(h2.qos_class(), QOS_CLASS_INTERACTIVE);
+        assert_eq!(frame_qos_class(&h2), QOS_CLASS_INTERACTIVE);
+
+        let h1 = h2
+            .with_version(crate::LEGACY_VERSION)
+            .with_qos_class(QOS_CLASS_INTERACTIVE);
+        assert_eq!(h1.key_meta, 0);
+        assert_eq!(frame_qos_class(&h1), QOS_CLASS_BULK);
+    }
+
+    #[test]
+    fn classify_ip_qos_distinguishes_interactive_and_bulk() {
+        // 小包（<=256B）归为交互流
+        assert_eq!(classify_ip_qos(&[0x45; 64]), QOS_CLASS_INTERACTIVE);
+        // 大包 IPv4 ICMP 归为交互流
+        let mut icmp = vec![0u8; 400];
+        icmp[0] = 0x45;
+        icmp[9] = 1;
+        assert_eq!(classify_ip_qos(&icmp), QOS_CLASS_INTERACTIVE);
+        // 大包 IPv4 UDP DNS (53) 归为交互流
+        let mut dns = vec![0u8; 400];
+        dns[0] = 0x45;
+        dns[9] = 17;
+        dns[22] = 0;
+        dns[23] = 53;
+        assert_eq!(classify_ip_qos(&dns), QOS_CLASS_INTERACTIVE);
+        // 大包 IPv4 TCP 数据流归为 Bulk
+        let mut bulk = vec![0u8; 1200];
+        bulk[0] = 0x45;
+        bulk[9] = 6;
+        bulk[32] = 0x50; // data offset = 20B
+        bulk[33] = 0x10; // ACK with >64B payload
+        assert_eq!(classify_ip_qos(&bulk), QOS_CLASS_BULK);
+        // IPv4 TCP SYN 归为交互流
+        let mut syn = bulk.clone();
+        syn[33] = 0x02;
+        assert_eq!(classify_ip_qos(&syn), QOS_CLASS_INTERACTIVE);
     }
 }

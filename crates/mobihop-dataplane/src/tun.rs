@@ -13,13 +13,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use mobihop_transport::BoxFuture;
 #[cfg(all(feature = "tappers", not(target_os = "android")))]
-use tappers::Interface;
-#[cfg(all(
-    feature = "tappers",
-    not(target_os = "windows"),
-    not(target_os = "android")
-))]
-use tappers::Tun;
+use tappers::{Interface, Tun};
 use tokio::sync::watch;
 
 use crate::error::DataPlaneError;
@@ -58,14 +52,37 @@ pub trait TunDevice: Send + Sync {
     }
 }
 
+/// Phase 4：Windows 专用 Wintun I/O 线程通道容量（消除每包 `spawn_blocking` 调度开销）。
+#[cfg(all(feature = "tappers", target_os = "windows"))]
+const WIN_TUN_QUEUE_CAP: usize = 256;
+
 /// tappers 适配的 TUN 设备。
 #[cfg(all(feature = "tappers", not(target_os = "android")))]
 pub struct TappersTun {
     name: String,
     #[cfg(target_os = "windows")]
-    inner: tappers::tokio::AsyncTun,
+    rx_rx: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Result<Bytes, String>>>,
+    #[cfg(target_os = "windows")]
+    tx_tx: tokio::sync::mpsc::Sender<Bytes>,
+    #[cfg(target_os = "windows")]
+    stop: Arc<AtomicBool>,
+    #[cfg(target_os = "windows")]
+    tx_thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
     #[cfg(not(target_os = "windows"))]
     inner: tokio::io::unix::AsyncFd<Tun>,
+}
+
+#[cfg(all(feature = "tappers", target_os = "windows"))]
+impl Drop for TappersTun {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        // tx_tx 随字段 Drop 自动关闭，专用写线程会立即唤醒并退出。
+        if let Ok(mut slot) = self.tx_thread.lock() {
+            if let Some(handle) = slot.take() {
+                let _ = handle;
+            }
+        }
+    }
 }
 
 #[cfg(all(feature = "tappers", not(target_os = "android")))]
@@ -83,27 +100,89 @@ impl TappersTun {
     }
 
     /// 创建并拉起指定名称的 TUN 设备（需管理员/root）。
+    #[cfg(target_os = "windows")]
+    pub fn create(interface_name: &str) -> Result<Self, DataPlaneError> {
+        let iface = Interface::new(interface_name)
+            .map_err(|e| DataPlaneError::Tun(format!("invalid interface name: {e}")))?;
+        let tun = Tun::new_named(iface).map_err(|e| DataPlaneError::Tun(e.to_string()))?;
+        // 不在此调用 set_up：接口启用、IP/MTU 与路由统一由 platform::configure 经
+        // netsh 下发（唯一写入口）。Wintun 适配器刚创建时索引绑定可能尚未完成，
+        // 在这里额外 SetIfEntry 既多余又会和 netsh 抢时序。
+        let name = tun
+            .name()
+            .map_err(|e| DataPlaneError::Tun(e.to_string()))?
+            .name()
+            .to_string_lossy()
+            .into_owned();
+        let tun = Arc::new(tun);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (rx_tx, rx_rx) = tokio::sync::mpsc::channel(WIN_TUN_QUEUE_CAP);
+        let (tx_tx, mut tx_rx) = tokio::sync::mpsc::channel::<Bytes>(WIN_TUN_QUEUE_CAP);
+
+        // 专用读线程：复用单份栈缓冲，彻底消除每包 `spawn_blocking` + 堆分配。
+        let tun_rx = tun.clone();
+        let stop_rx = stop.clone();
+        std::thread::Builder::new()
+            .name("mhop-wintun-rx".into())
+            .spawn(move || {
+                let mut buf = [0u8; RECV_BUF];
+                while !stop_rx.load(Ordering::Acquire) {
+                    match tun_rx.recv(&mut buf) {
+                        Ok(0) => continue,
+                        Ok(n) => {
+                            if rx_tx
+                                .blocking_send(Ok(Bytes::copy_from_slice(&buf[..n])))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = rx_tx.blocking_send(Err(e.to_string()));
+                            break;
+                        }
+                    }
+                }
+            })
+            .map_err(|e| DataPlaneError::Tun(format!("spawn wintun rx thread: {e}")))?;
+
+        // 专用写线程：一次唤醒后非阻塞排空整批待写包。
+        let tun_tx = tun;
+        let stop_tx = stop.clone();
+        let tx_handle = std::thread::Builder::new()
+            .name("mhop-wintun-tx".into())
+            .spawn(move || {
+                while !stop_tx.load(Ordering::Acquire) {
+                    let Some(first) = tx_rx.blocking_recv() else {
+                        break;
+                    };
+                    if let Err(e) = tun_tx.send(&first) {
+                        tracing::debug!(error = %e, "wintun 写包失败");
+                    }
+                    while let Ok(pkt) = tx_rx.try_recv() {
+                        if let Err(e) = tun_tx.send(&pkt) {
+                            tracing::debug!(error = %e, "wintun 批量写包失败");
+                        }
+                    }
+                }
+            })
+            .map_err(|e| DataPlaneError::Tun(format!("spawn wintun tx thread: {e}")))?;
+
+        Ok(Self {
+            name,
+            rx_rx: tokio::sync::Mutex::new(rx_rx),
+            tx_tx,
+            stop,
+            tx_thread: std::sync::Mutex::new(Some(tx_handle)),
+        })
+    }
+
+    /// 创建并拉起指定名称的 TUN 设备（需管理员/root）。
+    #[cfg(not(target_os = "windows"))]
     pub fn create(interface_name: &str) -> Result<Self, DataPlaneError> {
         let iface = Interface::new(interface_name)
             .map_err(|e| DataPlaneError::Tun(format!("invalid interface name: {e}")))?;
 
-        #[cfg(target_os = "windows")]
-        let (inner, name) = {
-            let tun = tappers::tokio::AsyncTun::new_named(iface)
-                .map_err(|e| DataPlaneError::Tun(e.to_string()))?;
-            // 不在此调用 set_up：接口启用、IP/MTU 与路由统一由 platform::configure 经
-            // netsh 下发（唯一写入口）。Wintun 适配器刚创建时索引绑定可能尚未完成，
-            // 在这里额外 SetIfEntry 既多余又会和 netsh 抢时序。
-            let name = tun
-                .name()
-                .map_err(|e| DataPlaneError::Tun(e.to_string()))?
-                .name()
-                .to_string_lossy()
-                .into_owned();
-            (tun, name)
-        };
-
-        #[cfg(not(target_os = "windows"))]
         let (inner, name) = {
             let mut tun = Tun::new_named(iface).map_err(|e| DataPlaneError::Tun(e.to_string()))?;
             tun.set_nonblocking(true)
@@ -136,13 +215,12 @@ impl TunDevice for TappersTun {
     #[cfg(target_os = "windows")]
     fn recv(&self) -> BoxFuture<'_, Result<Bytes, DataPlaneError>> {
         Box::pin(async move {
-            let mut buf = [0u8; RECV_BUF];
-            let n = self
-                .inner
-                .recv(&mut buf)
-                .await
-                .map_err(|e| DataPlaneError::Tun(e.to_string()))?;
-            Ok(Bytes::copy_from_slice(&buf[..n]))
+            let mut rx = self.rx_rx.lock().await;
+            match rx.recv().await {
+                Some(Ok(pkt)) => Ok(pkt),
+                Some(Err(e)) => Err(DataPlaneError::Tun(e)),
+                None => Err(DataPlaneError::Tun("wintun rx thread closed".into())),
+            }
         })
     }
 
@@ -168,10 +246,50 @@ impl TunDevice for TappersTun {
     #[cfg(target_os = "windows")]
     fn send(&self, packet: Bytes) -> BoxFuture<'_, Result<(), DataPlaneError>> {
         Box::pin(async move {
-            self.inner
-                .send(&packet)
+            self.tx_tx
+                .send(packet)
                 .await
-                .map_err(|e| DataPlaneError::Tun(e.to_string()))?;
+                .map_err(|_| DataPlaneError::Tun("wintun tx thread closed".into()))
+        })
+    }
+
+    #[cfg(target_os = "windows")]
+    fn recv_batch(&self, max: usize) -> BoxFuture<'_, Result<Vec<Bytes>, DataPlaneError>> {
+        Box::pin(async move {
+            let max = max.max(1);
+            let mut rx = self.rx_rx.lock().await;
+            let first = match rx.recv().await {
+                Some(Ok(pkt)) => pkt,
+                Some(Err(e)) => return Err(DataPlaneError::Tun(e)),
+                None => return Err(DataPlaneError::Tun("wintun rx thread closed".into())),
+            };
+            let mut out = Vec::with_capacity(max.min(32));
+            out.push(first);
+            while out.len() < max {
+                match rx.try_recv() {
+                    Ok(Ok(pkt)) => out.push(pkt),
+                    Ok(Err(e)) => {
+                        if out.is_empty() {
+                            return Err(DataPlaneError::Tun(e));
+                        }
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    #[cfg(target_os = "windows")]
+    fn send_batch(&self, packets: Vec<Bytes>) -> BoxFuture<'_, Result<(), DataPlaneError>> {
+        Box::pin(async move {
+            for packet in packets {
+                self.tx_tx
+                    .send(packet)
+                    .await
+                    .map_err(|_| DataPlaneError::Tun("wintun tx thread closed".into()))?;
+            }
             Ok(())
         })
     }

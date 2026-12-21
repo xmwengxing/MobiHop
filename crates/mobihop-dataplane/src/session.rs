@@ -11,8 +11,8 @@
 //! - rekey 新会话替换旧会话，旧会话保留 [`REKEY_DRAIN`] 仅用于解密排水。
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
@@ -25,8 +25,9 @@ use mobihop_crypto::session::{
 };
 use mobihop_crypto::CryptoError;
 use mobihop_proto::{
-    decode_frame_exact, decode_msg, encode_frame, encode_msg, AgentRpcFrame, Flags, HandshakeMsg,
-    Header, MessageType, NodeId, SignedAcl, HEADER_LEN, MAX_FRAME,
+    classify_ip_qos, decode_frame_exact, decode_msg, encode_frame, encode_msg, AgentRpcFrame,
+    Flags, HandshakeMsg, Header, MessageType, NodeId, SignedAcl, HEADER_LEN, MAX_FRAME,
+    QOS_CLASS_INTERACTIVE,
 };
 use mobihop_routing::Router;
 use tokio::sync::{mpsc, oneshot};
@@ -573,12 +574,25 @@ impl SessionKeys {
 /// Phase 2：已通过 AEAD 解密 + 防重放校验的入站帧回调（携带 `(peer, header_counter)`）。
 pub type AuthRxObserver = Arc<dyn Fn(NodeId, u64) + Send + Sync>;
 
+/// Phase 4：每对端并发 AEAD 快速通道条目（单一真源：`Actor` 与 `SessionManager` 共享同一 `Arc`）。
+///
+/// 不同对端持有独立 `StdMutex<PeerSession>`，可在多核上真正并行执行 AEAD 加解密，
+/// 无需全部排队在单个 Actor 任务中；nonce 单调性、重放窗口与 rekey 槽位仍严格受该锁保护。
+struct FastPeerEntry {
+    session: StdMutex<PeerSession>,
+    version: AtomicU8,
+}
+
 /// 会话管理句柄（克隆共享同一 actor）。
 #[derive(Clone)]
 pub struct SessionManager {
+    self_id: NodeId,
     tx: mpsc::Sender<Event>,
+    tun_tx: mpsc::Sender<Bytes>,
     router: Router,
     counters: Arc<TrafficCounters>,
+    /// Phase 4：已建立会话的并发分片表（`dst/src -> Arc<FastPeerEntry>`）。
+    fast_sessions: Arc<RwLock<HashMap<NodeId, Arc<FastPeerEntry>>>>,
     /// M7：已安装并验签的 ACL 执行引擎（None = 未配置，直通以兼容 M0–M6）。
     acl: Arc<RwLock<Option<AclEngine>>>,
     /// 绑定 ACL 的 `network_id`（防跨网策略重放）；与 actor 共享，可热轮换。
@@ -673,14 +687,17 @@ impl SessionManager {
             Arc::new(RwLock::new(HashMap::new()));
         let gate: Arc<RwLock<Option<Arc<dyn InboundGate>>>> = Arc::new(RwLock::new(None));
         let auth_rx_observer: Arc<RwLock<Option<AuthRxObserver>>> = Arc::new(RwLock::new(None));
+        let fast_sessions: Arc<RwLock<HashMap<NodeId, Arc<FastPeerEntry>>>> =
+            Arc::new(RwLock::new(HashMap::new()));
         let actor = Actor {
             self_id,
             tunnel,
             keys: keys.clone(),
             seen_generation: keys.generation(),
             router: router.clone(),
-            tun_tx,
+            tun_tx: tun_tx.clone(),
             sessions: HashMap::new(),
+            fast_sessions: fast_sessions.clone(),
             pending: HashMap::new(),
             deferred: HashMap::new(),
             deferred_confirm: HashMap::new(),
@@ -706,9 +723,12 @@ impl SessionManager {
             }
         });
         Self {
+            self_id,
             tx,
+            tun_tx,
             router,
             counters,
+            fast_sessions,
             acl,
             keys,
             peer_tags,
@@ -871,11 +891,136 @@ impl SessionManager {
             .map(|e| e.stats())
     }
 
+    /// Phase 4：尝试在调用线程直接持每对端独立锁加密出站帧（零 Actor 队列跳）。
+    ///
+    /// 仅当会话已建立且不需要 rekey 时返回 `Some(frame)`；其余情况返回 `None`，
+    /// 由调用方回落 Actor 慢路径（握手 / rekey / 保帧 / 限长告警）。
+    fn try_fast_seal_data(&self, dst: NodeId, packet: &[u8]) -> Option<Bytes> {
+        if packet.len() > MAX_PLAINTEXT {
+            return None;
+        }
+        let entry = self
+            .fast_sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&dst)?
+            .clone();
+        let version = entry.version.load(Ordering::Relaxed);
+        let mut ps = entry.session.lock().unwrap_or_else(|e| e.into_inner());
+        if ps.current().needs_rekey() {
+            return None;
+        }
+        Actor::seal_outbound(
+            &mut ps,
+            version,
+            MessageType::Data,
+            self.self_id,
+            dst,
+            packet,
+        )
+        .ok()
+    }
+
+    /// Phase 4：尝试在调用线程直接持每对端独立锁解密并交付常规加密 `Data` 帧。
+    ///
+    /// 解密失败、无会话、非 Data 帧或 `tun_tx` 满时返回 `false`，交回 Actor 慢路径处理。
+    fn try_fast_inbound_data(&self, frame: &Bytes) -> bool {
+        if self.tun_tx.capacity() == 0 {
+            return false;
+        }
+        let Ok((header, ciphertext)) = decode_frame_exact(frame) else {
+            return false;
+        };
+        if header.msg_type != MessageType::Data || !header.flags.encrypted() {
+            return false;
+        }
+        let peer = header.src;
+        let Some(entry) = self
+            .fast_sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&peer)
+            .cloned()
+        else {
+            return false;
+        };
+        let Ok(aad) = header.aad_bytes() else {
+            return false;
+        };
+        let plaintext = {
+            let mut ps = entry.session.lock().unwrap_or_else(|e| e.into_inner());
+            decrypt_with_slots(
+                &mut ps,
+                &header,
+                &aad,
+                ciphertext,
+                &self.counters.decrypt_attempts,
+            )
+        };
+        let Some(packet) = plaintext else {
+            return false;
+        };
+        if header.version == mobihop_proto::VERSION
+            || header.version == mobihop_proto::LEGACY_VERSION
+        {
+            entry.version.store(header.version, Ordering::Relaxed);
+        }
+        let bucket = self.counters.peer_counter(peer);
+        self.counters.record_rx_with(&bucket, packet.len());
+        if let Some(cb) = self
+            .auth_rx_observer
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .cloned()
+        {
+            cb(peer, header.counter);
+        }
+        let decision = {
+            let acl_guard = self.acl.read().unwrap_or_else(|e| e.into_inner());
+            match acl_guard.as_ref() {
+                None => None,
+                Some(engine) => {
+                    let tags_guard = self.peer_tags.read().unwrap_or_else(|e| e.into_inner());
+                    Some(match tags_guard.get(&peer) {
+                        Some(tags) => engine.check_with_tags(&packet, peer, self.self_id, tags),
+                        None => engine.check(&packet, peer, self.self_id),
+                    })
+                }
+            }
+        };
+        if decision == Some(AclDecision::Deny) {
+            return true;
+        }
+        {
+            let gate_guard = self.gate.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(gate) = gate_guard.as_ref() {
+                if !gate.admit(peer, &packet) {
+                    return true;
+                }
+            }
+        }
+        match self.tun_tx.try_send(packet) {
+            Ok(()) => true,
+            Err(_) => {
+                // 前序已通过 AEAD + 防重放，不可回退 Actor 重复解密；直接计丢包。
+                self.counters.queue_dropped.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+        }
+    }
+
     /// 提交一个出站 IP 包（目的节点已解析）。
     ///
     /// H0-3：事件队列**有界**。满时计 `queue_blocked` 并阻塞等待（`send().await`），
     /// 背压顺着 TUN 读循环向上传——丢包不在这一层发生。
     pub async fn outbound(&self, dst: NodeId, packet: Bytes) {
+        if let Some(frame) = self.try_fast_seal_data(dst, &packet) {
+            let _ = self.router.send_frame(frame).await;
+            let bucket = self.counters.peer_counter(dst);
+            self.counters.record_tx_with(&bucket, packet.len());
+            return;
+        }
         match self.tx.try_send(Event::Outbound { dst, packet }) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(ev)) => {
@@ -894,8 +1039,60 @@ impl SessionManager {
         if items.is_empty() {
             return;
         }
-        let n = items.len() as u64;
-        let ev = Event::OutboundBatch { items };
+        let mut fallback = Vec::new();
+        let mut batch_dst: Option<NodeId> = None;
+        let mut batch_frames: Vec<Bytes> = Vec::new();
+        let mut batch_bytes = 0usize;
+        let mut batch_pkts = 0usize;
+        for (dst, packet) in items {
+            if let Some(frame) = self.try_fast_seal_data(dst, &packet) {
+                if batch_dst.is_some_and(|cur| cur != dst) {
+                    let prev = batch_dst.unwrap();
+                    let _ = self
+                        .router
+                        .send_frames(std::mem::take(&mut batch_frames))
+                        .await;
+                    let bucket = self.counters.peer_counter(prev);
+                    self.counters
+                        .tx_packets
+                        .fetch_add(batch_pkts as u64, Ordering::Relaxed);
+                    self.counters
+                        .tx_bytes
+                        .fetch_add(batch_bytes as u64, Ordering::Relaxed);
+                    bucket
+                        .tx_bytes
+                        .fetch_add(batch_bytes as u64, Ordering::Relaxed);
+                    batch_bytes = 0;
+                    batch_pkts = 0;
+                }
+                batch_dst = Some(dst);
+                batch_bytes += packet.len();
+                batch_pkts += 1;
+                batch_frames.push(frame);
+            } else {
+                fallback.push((dst, packet));
+            }
+        }
+        if let Some(dst) = batch_dst {
+            if !batch_frames.is_empty() {
+                let _ = self.router.send_frames(batch_frames).await;
+                let bucket = self.counters.peer_counter(dst);
+                self.counters
+                    .tx_packets
+                    .fetch_add(batch_pkts as u64, Ordering::Relaxed);
+                self.counters
+                    .tx_bytes
+                    .fetch_add(batch_bytes as u64, Ordering::Relaxed);
+                bucket
+                    .tx_bytes
+                    .fetch_add(batch_bytes as u64, Ordering::Relaxed);
+            }
+        }
+        if fallback.is_empty() {
+            return;
+        }
+        let n = fallback.len() as u64;
+        let ev = Event::OutboundBatch { items: fallback };
         match self.tx.try_send(ev) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(ev)) => {
@@ -978,6 +1175,9 @@ impl SessionManager {
     /// H0-3：满时丢弃并计 `queue_dropped`（Router 侧已有 1024 帧有界队列作第一道背压，
     /// 这里不再阻塞解密循环）。
     pub fn inbound(&self, frame: Bytes) {
+        if self.try_fast_inbound_data(&frame) {
+            return;
+        }
         if self.tx.try_send(Event::Inbound { frame }).is_err() {
             self.counters.queue_dropped.fetch_add(1, Ordering::Relaxed);
         }
@@ -988,8 +1188,21 @@ impl SessionManager {
         if frames.is_empty() {
             return;
         }
-        let n = frames.len() as u64;
-        if self.tx.try_send(Event::InboundBatch { frames }).is_err() {
+        let mut slow = Vec::new();
+        for frame in frames {
+            if !self.try_fast_inbound_data(&frame) {
+                slow.push(frame);
+            }
+        }
+        if slow.is_empty() {
+            return;
+        }
+        let n = slow.len() as u64;
+        if self
+            .tx
+            .try_send(Event::InboundBatch { frames: slow })
+            .is_err()
+        {
             self.counters.queue_dropped.fetch_add(n, Ordering::Relaxed);
         }
     }
@@ -1118,7 +1331,8 @@ struct Actor {
     seen_generation: u64,
     router: Router,
     tun_tx: mpsc::Sender<Bytes>,
-    sessions: HashMap<NodeId, PeerSession>,
+    sessions: HashMap<NodeId, Arc<FastPeerEntry>>,
+    fast_sessions: Arc<RwLock<HashMap<NodeId, Arc<FastPeerEntry>>>>,
     pending: HashMap<NodeId, Pending>,
     /// H0-4：密钥耗尽但因**描述符/握手条件不满足**暂时发不出去的帧。
     ///
@@ -1238,8 +1452,13 @@ impl Actor {
             return;
         }
         if self.sessions.contains_key(&dst) {
-            let rekey =
-                self.sessions[&dst].current().needs_rekey() && !self.pending.contains_key(&dst);
+            let rekey = self.sessions[&dst]
+                .session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .current()
+                .needs_rekey()
+                && !self.pending.contains_key(&dst);
             if rekey {
                 if let Some(back) = self
                     .start_initiator(dst, VecDeque::from([QueuedPayload::Agent(payload)]))
@@ -1274,15 +1493,18 @@ impl Actor {
     /// 加密、AAD、计数器语义完全一致。
     async fn encrypt_send_agent(&mut self, dst: NodeId, payload: Bytes) {
         let version = self.outbound_version(dst);
-        let sealed = match self.sessions.get_mut(&dst) {
-            Some(ps) => Self::seal_outbound(
-                ps,
-                version,
-                MessageType::AgentRpcStream,
-                self.self_id,
-                dst,
-                &payload,
-            ),
+        let sealed = match self.sessions.get(&dst) {
+            Some(entry) => {
+                let mut ps = entry.session.lock().unwrap_or_else(|e| e.into_inner());
+                Self::seal_outbound(
+                    &mut ps,
+                    version,
+                    MessageType::AgentRpcStream,
+                    self.self_id,
+                    dst,
+                    &payload,
+                )
+            }
             None => return,
         };
         match sealed {
@@ -1319,9 +1541,14 @@ impl Actor {
             return Err(SealError::TooLarge);
         }
         let counter = ps.current().send_counter();
-        // H2：向旧对端（v1）不写槽位——它把非零 buf[5] 当保留字段拒绝。
+        // H2 + Phase 4：向旧对端（v1）不写 key_meta；v2 高 4 位写入 key_slot、低 4 位写入 qos_class。
         let key_meta = if version == mobihop_proto::VERSION {
-            ps.current_slot << 4 // qos_class 0
+            let qos = match msg_type {
+                MessageType::AgentRpcStream => QOS_CLASS_INTERACTIVE,
+                MessageType::Data => classify_ip_qos(payload),
+                _ => 0,
+            };
+            (ps.current_slot << 4) | (qos & 0x0F)
         } else {
             0
         };
@@ -1354,8 +1581,13 @@ impl Actor {
             return;
         }
         if self.sessions.contains_key(&dst) {
-            let rekey =
-                self.sessions[&dst].current().needs_rekey() && !self.pending.contains_key(&dst);
+            let rekey = self.sessions[&dst]
+                .session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .current()
+                .needs_rekey()
+                && !self.pending.contains_key(&dst);
             if rekey {
                 if let Some(back) = self
                     .start_initiator(dst, VecDeque::from([QueuedPayload::Data(packet)]))
@@ -1385,9 +1617,17 @@ impl Actor {
 
     async fn encrypt_send(&mut self, dst: NodeId, packet: Bytes) {
         let version = self.outbound_version(dst);
-        let sealed = match self.sessions.get_mut(&dst) {
-            Some(ps) => {
-                Self::seal_outbound(ps, version, MessageType::Data, self.self_id, dst, &packet)
+        let sealed = match self.sessions.get(&dst) {
+            Some(entry) => {
+                let mut ps = entry.session.lock().unwrap_or_else(|e| e.into_inner());
+                Self::seal_outbound(
+                    &mut ps,
+                    version,
+                    MessageType::Data,
+                    self.self_id,
+                    dst,
+                    &packet,
+                )
             }
             None => return,
         };
@@ -1421,9 +1661,15 @@ impl Actor {
                 crate::engine::record_drop(crate::engine::DropReason::SessionRejected);
                 continue;
             }
-            let ready = self.sessions.contains_key(&dst)
-                && !(self.sessions[&dst].current().needs_rekey()
-                    && !self.pending.contains_key(&dst));
+            let ready = self.sessions.get(&dst).is_some_and(|entry| {
+                !(entry
+                    .session
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .current()
+                    .needs_rekey()
+                    && !self.pending.contains_key(&dst))
+            });
             if !ready {
                 self.flush_encrypted_batch(&mut batch_dst, &mut frames, &mut payload_lens)
                     .await;
@@ -1435,9 +1681,17 @@ impl Actor {
                     .await;
             }
             let version = self.outbound_version(dst);
-            let sealed = match self.sessions.get_mut(&dst) {
-                Some(ps) => {
-                    Self::seal_outbound(ps, version, MessageType::Data, self.self_id, dst, &packet)
+            let sealed = match self.sessions.get(&dst) {
+                Some(entry) => {
+                    let mut ps = entry.session.lock().unwrap_or_else(|e| e.into_inner());
+                    Self::seal_outbound(
+                        &mut ps,
+                        version,
+                        MessageType::Data,
+                        self.self_id,
+                        dst,
+                        &packet,
+                    )
                 }
                 None => continue,
             };
@@ -1639,7 +1893,7 @@ impl Actor {
         // 真机上表现为「远端节点重启后跨设备调用永久 30s 超时且毫无线索」。
         // 现在计数 + WARN，并作废本地可能已过期的会话，让下一帧出站自动重新握手。
         let plaintext = {
-            let Some(ps) = self.sessions.get_mut(&peer) else {
+            let Some(entry) = self.sessions.get(&peer) else {
                 self.counters.record_session_missing();
                 tracing::warn!(
                     peer = %peer,
@@ -1647,8 +1901,9 @@ impl Actor {
                 );
                 return;
             };
+            let mut ps = entry.session.lock().unwrap_or_else(|e| e.into_inner());
             decrypt_with_slots(
-                ps,
+                &mut ps,
                 header,
                 &aad,
                 ciphertext,
@@ -1694,7 +1949,7 @@ impl Actor {
         let peer = header.src;
         // D-P1-09：与 `on_agent_rpc` 同因同治——「无会话槽」与「解密失败」不再静默。
         let plaintext = {
-            let Some(ps) = self.sessions.get_mut(&peer) else {
+            let Some(entry) = self.sessions.get(&peer) else {
                 self.counters.record_session_missing();
                 tracing::warn!(
                     peer = %peer,
@@ -1702,8 +1957,9 @@ impl Actor {
                 );
                 return;
             };
+            let mut ps = entry.session.lock().unwrap_or_else(|e| e.into_inner());
             decrypt_with_slots(
-                ps,
+                &mut ps,
                 header,
                 &aad,
                 ciphertext,
@@ -1773,6 +2029,10 @@ impl Actor {
     /// （排队帧不能丢）。
     fn invalidate_stale_session(&mut self, peer: NodeId) {
         if self.sessions.remove(&peer).is_some() {
+            self.fast_sessions
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&peer);
             self.counters.record_session_reset();
             tracing::warn!(peer = %peer, "已作废本地过期会话，下一帧出站将自动重新握手（D-P1-09 自愈）");
         }
@@ -2014,22 +2274,30 @@ impl Actor {
     fn install_session(&mut self, peer: NodeId, session: Session) {
         // 握手成功计数（P2.6b 观测：区分「握手未完成」与「没发包」）。
         self.counters.record_handshake_ok();
-        if let Some(ps) = self.sessions.get_mut(&peer) {
+        let version = self.outbound_version(peer);
+        if let Some(entry) = self.sessions.get(&peer) {
             // H2：分配新 slot（环形），保留旧会话在原槽位以便乱序帧解密。
+            let mut ps = entry.session.lock().unwrap_or_else(|e| e.into_inner());
             let new_slot = (ps.current_slot + 1) % 16;
             ps.slots[new_slot as usize] = Some((session, Instant::now()));
             ps.current_slot = new_slot;
+            entry.version.store(version, Ordering::Relaxed);
         } else {
             let mut slots: [Option<(mobihop_crypto::session::Session, Instant)>; 16] =
                 std::array::from_fn(|_| None);
             slots[0] = Some((session, Instant::now()));
-            self.sessions.insert(
-                peer,
-                PeerSession {
+            let entry = Arc::new(FastPeerEntry {
+                session: StdMutex::new(PeerSession {
                     slots,
                     current_slot: 0,
-                },
-            );
+                }),
+                version: AtomicU8::new(version),
+            });
+            self.sessions.insert(peer, entry.clone());
+            self.fast_sessions
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(peer, entry);
         }
     }
 
@@ -2045,6 +2313,10 @@ impl Actor {
     /// N3：摘除单个对端的会话状态（会话、半开握手、排队载荷、线速记录）。
     fn drop_session(&mut self, peer: NodeId) {
         self.sessions.remove(&peer);
+        self.fast_sessions
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&peer);
         self.pending.remove(&peer);
         self.deferred.remove(&peer);
         self.deferred_confirm.remove(&peer);
@@ -2058,6 +2330,10 @@ impl Actor {
         if generation != self.seen_generation {
             self.seen_generation = generation;
             self.sessions.clear();
+            self.fast_sessions
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             self.pending.clear();
             self.deferred.clear();
             self.deferred_confirm.clear();
@@ -2132,8 +2408,12 @@ impl Actor {
         self.retry_deferred().await;
         // 当前 pending 深度快照（每 tick 刷新一次，代价一次原子 store）。
         self.counters.record_pending(self.pending.len());
-        for ps in self.sessions.values_mut() {
-            ps.drain_expired(now);
+        for entry in self.sessions.values() {
+            entry
+                .session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain_expired(now);
         }
     }
 
@@ -2224,16 +2504,22 @@ impl Actor {
             || header.version == mobihop_proto::LEGACY_VERSION
         {
             self.peer_version.insert(header.src, header.version);
+            if let Some(entry) = self.sessions.get(&header.src) {
+                entry.version.store(header.version, Ordering::Relaxed);
+            }
         }
     }
 
     fn session_infos(&self) -> Vec<PeerSessionInfo> {
         self.sessions
             .iter()
-            .map(|(id, ps)| PeerSessionInfo {
-                node_id: *id,
-                epoch_id: ps.current().epoch_id(),
-                send_counter: ps.current().send_counter(),
+            .map(|(id, entry)| {
+                let ps = entry.session.lock().unwrap_or_else(|e| e.into_inner());
+                PeerSessionInfo {
+                    node_id: *id,
+                    epoch_id: ps.current().epoch_id(),
+                    send_counter: ps.current().send_counter(),
+                }
             })
             .collect()
     }
@@ -2457,6 +2743,7 @@ mod h0_4_tests {
             router,
             tun_tx,
             sessions: HashMap::new(),
+            fast_sessions: Arc::new(RwLock::new(HashMap::new())),
             pending: HashMap::new(),
             deferred: HashMap::new(),
             deferred_confirm: HashMap::new(),
