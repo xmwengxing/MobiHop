@@ -23,6 +23,8 @@ mod linux_impl {
     static GSO_DISABLED: AtomicBool = AtomicBool::new(false);
     /// 单次 GSO 聚合最大帧数（对齐 `sendmmsg` 64 槽上限）。
     const MAX_GSO_FRAMES: usize = 64;
+    /// 单次 GSO 聚合最大载荷字节数（留足 IPv4/IPv6 + UDP 头空间，避免超过 65507 触发 `EMSGSIZE`）。
+    const MAX_GSO_BYTES: usize = 65_000;
 
     /// 按环境变量判断是否显式启用了 `UDP_SEGMENT` (GSO)。
     pub fn gso_requested() -> bool {
@@ -148,8 +150,8 @@ mod linux_impl {
             SocketAddr::V6(a) => {
                 // SAFETY：storage 空间 >= sockaddr_in6，且按 AF_INET6 初始化。
                 let sin6 = unsafe { &mut *(storage as *mut _ as *mut libc::sockaddr_in6) };
-                sin6.sin_family = libc::AF_INET6 as libc::sa_family_t;
-                sin6.sin_port = a.port().to_be();
+                sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+                sin6.sin6_port = a.port().to_be();
                 sin6.sin6_addr.s6_addr = a.ip().octets();
                 sin6.sin6_scope_id = a.scope_id();
                 std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t
@@ -204,12 +206,18 @@ mod linux_impl {
             return None;
         }
         let mut count = 1usize;
+        let mut total_len = seg;
         for f in &frames[1..n] {
             let l = f.len();
+            if total_len + l > MAX_GSO_BYTES {
+                break;
+            }
             if l == seg {
                 count += 1;
+                total_len += l;
             } else if l > 0 && l < seg {
                 count += 1;
+                total_len += l;
                 break;
             } else {
                 break;
@@ -218,7 +226,6 @@ mod linux_impl {
         if count < 2 {
             return None;
         }
-        let total_len: usize = frames[..count].iter().map(Bytes::len).sum();
         let mut payload = Vec::with_capacity(total_len);
         for f in &frames[..count] {
             payload.extend_from_slice(f);
