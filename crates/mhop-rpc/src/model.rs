@@ -523,6 +523,9 @@ pub struct StatusSnapshot {
     /// 云监测台自动上报运行态（不含任何上报令牌）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monitoring: Option<MonitoringStatusSnapshot>,
+    /// Phase 1：每路径 DPLPMTUD 状态与 ICMP PTB / TCP MSS 钳制计数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pmtu_status: Option<PmtuStatusSnapshot>,
 }
 
 /// 云监测台自动上报运行态快照（只含公开遥测状态，绝不含 `monitoring_token`）。
@@ -717,6 +720,35 @@ pub struct RelayLimitSnapshot {
     pub max_bps: u64,
     /// 本房间累计被中继丢弃的帧数（房间级）。
     pub rejected_packets: u64,
+}
+
+/// Phase 1：单对端每路径 DPLPMTUD 状态快照（camelCase）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PmtuPeerStatus {
+    pub peer: String,
+    pub path_kind: String,
+    pub addr_family: String,
+    pub state: String,
+    pub effective_mtu: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upper_bound: Option<u16>,
+    pub blackhole_fallbacks: u64,
+    pub emsgsize_fallbacks: u64,
+}
+
+/// Phase 1：节点级每路径 PMTU 汇总快照（camelCase）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PmtuStatusSnapshot {
+    pub probe_enabled: bool,
+    pub mss_clamp_enabled: bool,
+    pub ptb_injected: u64,
+    pub mss_clamped: u64,
+    pub blackhole_fallbacks: u64,
+    pub emsgsize_fallbacks: u64,
+    #[serde(default)]
+    pub peers: Vec<PmtuPeerStatus>,
 }
 
 /// K0：STUN 探测画像（HTTP 视图）。

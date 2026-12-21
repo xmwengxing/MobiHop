@@ -21,6 +21,7 @@ use tokio::sync::mpsc;
 
 use crate::dispatch::{DispatchDecision, Dispatcher};
 use crate::ip;
+use crate::pmtu_feedback::PmtuFeedbackHandle;
 use crate::proxy::{FlowProtocol, FlowRequest, ProxyFlowBridge};
 use crate::session::{InboundAgentRpc, SessionManager};
 use crate::sink::{FrameSink, SinkKind};
@@ -301,6 +302,37 @@ pub fn spawn_bounded(
         requests.map(|tx| FrameSink::bounded(tx, SinkKind::AgentRequest)),
         responses.map(|tx| FrameSink::bounded(tx, SinkKind::AgentResponse)),
         unified,
+        None,
+    )
+}
+
+/// Phase 1：在 [`spawn_bounded`] 基础上挂载每路径 PMTU 双保险反馈（ICMP PTB 回注 + TCP MSS Clamping）。
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_bounded_with_pmtu(
+    tun: Arc<dyn TunDevice>,
+    router: Router,
+    data_rx: mpsc::Receiver<Bytes>,
+    tunnel: TunnelKey,
+    network_id: [u8; 32],
+    psk: [u8; 32],
+    control: Option<mpsc::Sender<Bytes>>,
+    requests: Option<mpsc::Sender<InboundAgentRpc>>,
+    responses: Option<mpsc::Sender<InboundAgentRpc>>,
+    unified: Option<Arc<UnifiedTunnel>>,
+    pmtu: Option<Arc<PmtuFeedbackHandle>>,
+) -> SessionManager {
+    spawn_full_with_sinks(
+        tun,
+        router,
+        data_rx,
+        tunnel,
+        network_id,
+        psk,
+        control.map(|tx| FrameSink::bounded(tx, SinkKind::Control)),
+        requests.map(|tx| FrameSink::bounded(tx, SinkKind::AgentRequest)),
+        responses.map(|tx| FrameSink::bounded(tx, SinkKind::AgentResponse)),
+        unified,
+        pmtu,
     )
 }
 
@@ -329,6 +361,7 @@ fn spawn_full(
         agent_tx.map(|tx| FrameSink::unbounded(tx, SinkKind::AgentRequest)),
         agent_responses.map(|tx| FrameSink::unbounded(tx, SinkKind::AgentResponse)),
         unified,
+        None,
     )
 }
 
@@ -345,6 +378,7 @@ fn spawn_full_with_sinks(
     agent_tx: Option<FrameSink<InboundAgentRpc>>,
     agent_responses: Option<FrameSink<InboundAgentRpc>>,
     unified: Option<Arc<UnifiedTunnel>>,
+    pmtu: Option<Arc<PmtuFeedbackHandle>>,
 ) -> SessionManager {
     let (tun_tx, tun_rx) = mpsc::channel::<Bytes>(TUN_WRITE_CAP);
     let sessions = SessionManager::spawn_with_agent_sinks(
@@ -352,16 +386,18 @@ fn spawn_full_with_sinks(
         tunnel,
         network_id,
         psk,
-        tun_tx,
+        tun_tx.clone(),
         agent_tx,
         agent_responses,
     );
 
-    // TUN 读 → 分流（五类决策）→ 会话出站 / 代理流 / 丢弃。
+    // TUN 读 → 分流（五类决策）→ 每路径 PMTU 检查/PTB/MSS 钳制 → 会话出站 / 代理流 / 丢弃。
     {
         let tun = tun.clone();
         let router = router.clone();
         let sessions = sessions.clone();
+        let pmtu = pmtu.clone();
+        let ptb_tun_tx = tun_tx;
         tokio::spawn(async move {
             loop {
                 let Ok(packets) = tun.recv_batch(TUN_BATCH).await else {
@@ -377,18 +413,14 @@ fn spawn_full_with_sinks(
 
                     // Phase G2：装配了分流器就走五类决策；否则保持 M6 的
                     // 「LPM → Exit Node」两段式（无分流器的部署行为不变）。
-                    if let Some(unified) = &unified {
+                    let dst_node = if let Some(unified) = &unified {
                         let l4 = ip::l4(&packet);
                         let dst_port = l4.and_then(|(_, ports)| ports).map(|(_, dst)| dst);
-                        // `Router::tables()` 返回共享引用，直接借用即可；逐包 `router.clone()`
-                        // 会在 TUN 出站循环里每包多做一次 `Arc` 克隆。
                         let decision = unified
                             .dispatcher
                             .decide(dst_ip, dst_port, &|addr| router.tables().resolve_ip(addr));
                         match decision {
-                            DispatchDecision::Tunnel { next, .. } => {
-                                outbound.push((next, packet));
-                            }
+                            DispatchDecision::Tunnel { next, .. } => next,
                             DispatchDecision::ProxyFlow => {
                                 let request = flow_request(&packet, dst_ip, dst_port);
                                 match (&unified.flow_intents, request) {
@@ -397,19 +429,39 @@ fn spawn_full_with_sinks(
                                     }
                                     _ => record_drop(DropReason::ProxyUnbridged),
                                 }
+                                continue;
                             }
-                            // 本地直连：不归隧道（已由分流器计数）。
-                            DispatchDecision::LocalDirect => {}
-                            // 丢弃原因已由分流器计数（bypass / 未解析 / 无出口）。
-                            DispatchDecision::Drop(_) => {}
+                            DispatchDecision::LocalDirect | DispatchDecision::Drop(_) => continue,
                         }
-                        continue;
-                    }
-
-                    let Some(dst_node) = router.resolve_or_exit(dst_ip) else {
-                        record_drop(DropReason::NoRoute);
-                        continue;
+                    } else {
+                        let Some(dst_node) = router.resolve_or_exit(dst_ip) else {
+                            record_drop(DropReason::NoRoute);
+                            continue;
+                        };
+                        dst_node
                     };
+
+                    if let Some(pmtu) = &pmtu {
+                        let eff_mtu = pmtu.effective_mtu(dst_node);
+                        if packet.len() > eff_mtu as usize {
+                            let is_v6 = (packet[0] >> 4) == 6;
+                            let is_v4_df = (packet[0] >> 4) == 4
+                                && packet.len() >= 20
+                                && (packet[6] & 0x40) != 0;
+                            if is_v6 || is_v4_df {
+                                if let Some(ptb) =
+                                    pmtu.build_ptb_if_allowed(dst_node, &packet, eff_mtu)
+                                {
+                                    let _ = ptb_tun_tx.try_send(ptb);
+                                }
+                                continue;
+                            }
+                        }
+                        if let Some(clamped) = pmtu.clamp_mss_if_needed(&packet, eff_mtu) {
+                            outbound.push((dst_node, clamped));
+                            continue;
+                        }
+                    }
                     outbound.push((dst_node, packet));
                 }
                 if !outbound.is_empty() {
@@ -451,15 +503,65 @@ fn spawn_full_with_sinks(
         });
     }
 
-    // 解密入站包 → TUN 写。
+    // 解密入站包 → 可选 TCP SYN-ACK MSS 钳制 → TUN 写。
     {
         let tun = tun.clone();
+        let router = router.clone();
+        let pmtu = pmtu.clone();
         tokio::spawn(async move {
-            tun_write_loop(tun, tun_rx).await;
+            if let Some(pmtu) = pmtu {
+                tun_write_loop_with_pmtu(tun, tun_rx, router, pmtu).await;
+            } else {
+                tun_write_loop(tun, tun_rx).await;
+            }
         });
     }
 
     sessions
+}
+
+/// Phase 1：带入站 TCP SYN/SYN-ACK MSS 钳制的 TUN 写循环。
+pub async fn tun_write_loop_with_pmtu(
+    tun: Arc<dyn TunDevice>,
+    mut tun_rx: mpsc::Receiver<Bytes>,
+    router: Router,
+    pmtu: Arc<PmtuFeedbackHandle>,
+) {
+    while let Some(first) = tun_rx.recv().await {
+        let mut batch = Vec::with_capacity(TUN_BATCH);
+        batch.push(clamp_inbound_packet(&router, &pmtu, first));
+        while batch.len() < TUN_BATCH {
+            match tun_rx.try_recv() {
+                Ok(packet) => batch.push(clamp_inbound_packet(&router, &pmtu, packet)),
+                Err(_) => break,
+            }
+        }
+        if let Err(e) = tun.send_batch(batch).await {
+            let n = TUN_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::error!(
+                errors = n,
+                error = %e,
+                interface = tun.name(),
+                "TUN 写入失败，停止向本机协议栈交付（入站上行已中断）"
+            );
+            break;
+        }
+    }
+}
+
+#[inline]
+fn clamp_inbound_packet(router: &Router, pmtu: &PmtuFeedbackHandle, packet: Bytes) -> Bytes {
+    if !pmtu.mss_clamp_enabled() || !crate::pmtu_feedback::is_tcp_syn_fast(&packet) {
+        return packet;
+    }
+    let Some(src_ip) = ip::src_addr(&packet) else {
+        return packet;
+    };
+    let Some(src_node) = router.tables().resolve_ip(src_ip) else {
+        return packet;
+    };
+    let eff_mtu = pmtu.effective_mtu(src_node);
+    pmtu.clamp_mss_if_needed(&packet, eff_mtu).unwrap_or(packet)
 }
 
 /// 解密后的入站包 → TUN 写循环。

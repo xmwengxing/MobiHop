@@ -494,6 +494,10 @@ impl LocalDoctor {
     ) -> (Vec<DoctorCheck>, Vec<ManualRecommendation>) {
         let stun = crate::punch_runtime::stun_status(&self.stun);
         let (nat_topo_check, topology) = nat_topology_check_with_kind(facts, &stun, config);
+        let mut mtu_item = mtu_check(config, facts);
+        if let Ok(node_id) = crate::config::parse_node_id(&self.node_id) {
+            append_pmtu_evidence(&mut mtu_item, node_id);
+        }
         let mut checks = vec![
             permission_check(facts),
             tun_check(facts),
@@ -505,7 +509,7 @@ impl LocalDoctor {
             udp_check(&stun, config),
             nat_check(&stun),
             nat_topo_check,
-            mtu_check(config, facts),
+            mtu_item,
             firewall_check(facts),
             live_path_check(config, &self.hooks),
             security_check(config, facts),
@@ -1633,6 +1637,35 @@ fn nat_check(stun: &crate::punch_runtime::StunProbeStatus) -> DoctorCheck {
         suggestion: (severity != DoctorSeverity::Ok)
             .then(|| "对称 / 受限 NAT 下优先保留中继路径；不要仅凭 NAT 类型关闭中继。".to_string()),
         actions: Vec::new(),
+    }
+}
+
+fn append_pmtu_evidence(check: &mut DoctorCheck, node_id: mobihop_proto::NodeId) {
+    let Some(pmtu) = crate::pmtu_runtime::status_for(node_id) else {
+        return;
+    };
+    check.evidence.push(format!(
+        "DPLPMTUD：探测{} · MSS钳制{} · 对端 {} 个 · PTB回注 {} · MSS改写 {} · 黑洞回退 {} · EMSGSIZE {}",
+        if pmtu.probe_enabled { "开启" } else { "关闭" },
+        if pmtu.mss_clamp_enabled { "开启" } else { "关闭" },
+        pmtu.peers.len(),
+        pmtu.ptb_injected,
+        pmtu.mss_clamped,
+        pmtu.blackhole_fallbacks,
+        pmtu.emsgsize_fallbacks,
+    ));
+    for peer in pmtu.peers.iter().take(8) {
+        check.evidence.push(format!(
+            "  - 对端 {} ({}/{}): 有效 MTU {} B · 状态 {}{}",
+            peer.peer,
+            peer.path_kind,
+            peer.addr_family,
+            peer.effective_mtu,
+            peer.state,
+            peer.upper_bound
+                .map(|ub| format!(" · 上界 {ub} B"))
+                .unwrap_or_default()
+        ));
     }
 }
 

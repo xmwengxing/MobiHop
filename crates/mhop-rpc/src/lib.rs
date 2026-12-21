@@ -93,8 +93,8 @@ pub use model::{
     AgentPathStatus, AgentTool, ApiErrorBody, BootstrapPeer, BootstrapRelay, BootstrapSnapshot,
     CapabilityFeature, CapabilitySnapshot, CapabilityStatus, ControlStatusSnapshot,
     HandshakeHealth, InboundSelfCheck, McpConfig, MonitoringStatusSnapshot, PeerInfo,
-    RelayLimitSnapshot, RouteEntry, RouteRequest, SandboxConfig, SandboxDir, StatusSnapshot,
-    StunProbeSnapshot, WsEvent,
+    PmtuPeerStatus, PmtuStatusSnapshot, RelayLimitSnapshot, RouteEntry, RouteRequest,
+    SandboxConfig, SandboxDir, StatusSnapshot, StunProbeSnapshot, WsEvent,
 };
 pub use multi::{
     MultiAddRequest, MultiControl, MultiControlError, MultiInstanceState, MultiManagerState,

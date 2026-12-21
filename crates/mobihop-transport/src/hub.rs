@@ -695,6 +695,10 @@ impl UdpHub {
         // 注意：Linux 会把值钳制到 net.core.rmem_max / wmem_max；Windows 上
         // `SO_RCVBUF` 直接决定内核接收队列，是 RTT 25 ms 级别链路上的吞吐上限。
         let _ = tune_socket_buffers(&socket);
+        // Phase 1：启用 OS 级 DF（Don't Fragment），使超限探测触发真实 EMSGSIZE 而非静默分片。
+        if let Err(e) = crate::pmtu::set_dont_fragment(&socket, socket_is_v6) {
+            tracing::debug!(error = %e, is_v6 = socket_is_v6, "UDP DF socket option 不可用，降级为无 DF 探测");
+        }
         let peers = Arc::new(ArcSwap::from_pointee(
             HashMap::<SocketAddr, PeerEntry>::new(),
         ));
@@ -1411,6 +1415,31 @@ impl UdpHub {
         let wire = wire_dst(self.socket_is_v6, addr);
         send_frame_to(&self.socket, &frame, wire).await?;
         Ok(())
+    }
+
+    /// Phase 1：发送 DF 约束的 PMTU 探测帧。
+    ///
+    /// 返回值：
+    /// - `Ok(true)`：已成功交由内核发出；
+    /// - `Ok(false)`：命中 `EMSGSIZE` / `WSAEMSGSIZE`（调用方应立即回退 PMTU）；
+    /// - `Err(_)`：其它 I/O 错误。
+    pub async fn send_pmtu_probe_to(
+        &self,
+        addr: SocketAddr,
+        frame: Bytes,
+    ) -> Result<bool, TransportError> {
+        let wire = wire_dst(self.socket_is_v6, addr);
+        match send_frame_to(&self.socket, &frame, wire).await {
+            Ok(()) => Ok(true),
+            Err(e) => {
+                if matches!(e, TransportError::Io(ref io) if is_emsgsize(io)) {
+                    record_egress_send_error(&e, 1);
+                    Ok(false)
+                } else {
+                    Err(e)
+                }
+            }
+        }
     }
 
     /// M4：直连建立后为一个新地址建立（或复用已有）入站链路；语义同 [`Self::link_to`]，

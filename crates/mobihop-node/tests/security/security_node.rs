@@ -156,6 +156,8 @@ fn base_config(psk: &str, network_name: &str) -> Config {
         interface_name: "mh0".into(),
         routes: Vec::new(),
         mtu: 1384,
+        pmtu_probe_enabled: true,
+        tcp_mss_clamp: true,
         advertise_subnets: Vec::new(),
         tags: Vec::new(),
         gateway_mode: None,

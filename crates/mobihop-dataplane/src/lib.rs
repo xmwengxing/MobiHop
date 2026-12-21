@@ -13,6 +13,7 @@ pub mod fdtun;
 pub mod gateway;
 pub mod ip;
 pub mod platform;
+pub mod pmtu_feedback;
 pub mod proxy;
 pub mod session;
 pub mod sink;
@@ -30,6 +31,7 @@ pub use dispatch::{
 };
 pub use engine::{
     drop_counters, record_drop, spawn as spawn_engine, spawn_bounded as spawn_engine_bounded,
+    spawn_bounded_with_pmtu as spawn_engine_bounded_with_pmtu,
     spawn_with_agent as spawn_engine_with_agent, spawn_with_control as spawn_engine_with_control,
     spawn_with_control_and_agent as spawn_engine_with_control_and_agent, DropReason,
 };
@@ -43,6 +45,10 @@ pub use fdtun::FdTun;
 pub use gateway::{
     build_gateway, internet_checksum, GatewayConfig, GatewayMode, KernelNatGateway,
     Nat44Translator, SubnetGateway, UserNatGateway, KERNEL_NAT_TABLE, NAT_SESSION_TTL,
+};
+pub use pmtu_feedback::{
+    build_icmp_ptb, clamp_tcp_mss, icmpv6_checksum, is_tcp_syn_fast, rfc1624_update_u16,
+    PmtuFeedbackHandle, PtbRateLimiter,
 };
 pub use proxy::{Flow, FlowError, FlowProtocol, FlowRequest, ProxyFlowBridge, Socks5Bridge};
 pub use session::{

@@ -46,6 +46,7 @@ pub mod path;
 pub mod plugin_events;
 #[cfg(all(feature = "agent", feature = "plugin-wasm"))]
 pub mod plugin_tools;
+pub mod pmtu_runtime;
 pub mod portmap;
 pub mod profiles;
 pub mod punch;

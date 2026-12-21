@@ -1061,6 +1061,11 @@ impl mhop_rpc::server::NodeView for RpcState {
         })
     }
 
+    /// Phase 1：每路径 DPLPMTUD 状态与黑洞/PTB/MSS 计数。
+    fn pmtu_status(&self) -> Option<mhop_rpc::PmtuStatusSnapshot> {
+        crate::pmtu_runtime::status_for(self.router.self_id())
+    }
+
     /// K8（U-20）：入站地址自检（宣告地址 vs 内核出站源地址）。
     fn inbound_selfcheck(&self) -> Option<mhop_rpc::InboundSelfCheck> {
         self.self_check

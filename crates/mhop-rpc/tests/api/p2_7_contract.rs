@@ -303,6 +303,40 @@ fn status_snapshot_contract_is_camel_case_with_defaults() {
     assert!(v["rttMs"].is_null());
     assert!(v["lossRate"].is_null());
     assert!(v["pathTier"].is_null());
+    assert!(
+        v.get("pmtuStatus").is_none(),
+        "未配置 PMTU 时不应输出冗余键"
+    );
+
+    let with_pmtu = StatusSnapshot {
+        node_id: "aa".into(),
+        network_name: "net".into(),
+        pmtu_status: Some(mhop_rpc::PmtuStatusSnapshot {
+            probe_enabled: true,
+            mss_clamp_enabled: true,
+            ptb_injected: 3,
+            mss_clamped: 5,
+            blackhole_fallbacks: 1,
+            emsgsize_fallbacks: 2,
+            peers: vec![mhop_rpc::PmtuPeerStatus {
+                peer: "0102030405060708".into(),
+                path_kind: "direct".into(),
+                addr_family: "v6".into(),
+                state: "search_complete".into(),
+                effective_mtu: 1240,
+                upper_bound: Some(1280),
+                blackhole_fallbacks: 1,
+                emsgsize_fallbacks: 2,
+            }],
+        }),
+        ..Default::default()
+    };
+    let pv = serde_json::to_value(&with_pmtu).unwrap();
+    assert_eq!(pv["pmtuStatus"]["probeEnabled"], true);
+    assert_eq!(pv["pmtuStatus"]["ptbInjected"], 3);
+    assert_eq!(pv["pmtuStatus"]["mssClamped"], 5);
+    assert_eq!(pv["pmtuStatus"]["peers"][0]["effectiveMtu"], 1240);
+    assert_eq!(pv["pmtuStatus"]["peers"][0]["addrFamily"], "v6");
 }
 
 // ---------------------------------------------------------------------------

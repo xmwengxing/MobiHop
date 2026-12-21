@@ -45,9 +45,9 @@ use crate::doctor::{
 use crate::logs::{LogLevelUpdate, LogLevelView, LogTail};
 use crate::model::{
     AgentTool, ApiErrorBody, AuditEntry, BootstrapPeer, CapabilitySnapshot, DirectEgressEvidence,
-    FuseResponse, HandshakeHealth, McpConfig, PeerInfo, RelayLimitSnapshot, RouteEntry,
-    RouteRequest, RouteSource, SandboxConfig, SandboxDir, StatusSnapshot, StunProbeResponse,
-    TransportConfig, WsEvent,
+    FuseResponse, HandshakeHealth, McpConfig, PeerInfo, PmtuStatusSnapshot, RelayLimitSnapshot,
+    RouteEntry, RouteRequest, RouteSource, SandboxConfig, SandboxDir, StatusSnapshot,
+    StunProbeResponse, TransportConfig, WsEvent,
 };
 use crate::multi::{
     MultiAddRequest, MultiControl, MultiControlError, MultiDisableRequest, MultiRemoveRequest,
@@ -437,6 +437,11 @@ pub trait NodeView: Send + Sync {
 
     /// U-26 方案 A：盲中继下发的房间容量（默认 `None`，节点侧覆盖）。
     fn relay_limit(&self) -> Option<RelayLimitSnapshot> {
+        None
+    }
+
+    /// Phase 1：每路径 DPLPMTUD 状态与黑洞/PTB/MSS 计数。
+    fn pmtu_status(&self) -> Option<PmtuStatusSnapshot> {
         None
     }
 
@@ -1651,6 +1656,7 @@ async fn status(
         edge_room: view.edge_room(),
         agent_path: view.agent_path_status(),
         monitoring: view.monitoring_status(),
+        pmtu_status: view.pmtu_status(),
     }))
 }
 
@@ -2033,6 +2039,54 @@ async fn prometheus_text(state: &ApiState) -> String {
             "mobihop_udp_queue_high_water_bytes {}",
             a.queue_high_water_bytes
         );
+    }
+
+    // Phase 1：每路径 DPLPMTUD 与黑洞治理指标。
+    if let Some(pmtu) = view.pmtu_status() {
+        let _ = writeln!(
+            out,
+            "# HELP mobihop_pmtu_effective_mtu_bytes 每对端当前有效内层 MTU（字节）"
+        );
+        let _ = writeln!(out, "# TYPE mobihop_pmtu_effective_mtu_bytes gauge");
+        for peer in &pmtu.peers {
+            let _ = writeln!(
+                out,
+                "mobihop_pmtu_effective_mtu_bytes{{peer=\"{}\",path=\"{}\",family=\"{}\"}} {}",
+                peer.peer, peer.path_kind, peer.addr_family, peer.effective_mtu
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP mobihop_pmtu_blackhole_fallbacks_total DPLPMTUD 黑洞超时回退累计次数"
+        );
+        let _ = writeln!(out, "# TYPE mobihop_pmtu_blackhole_fallbacks_total counter");
+        let _ = writeln!(
+            out,
+            "mobihop_pmtu_blackhole_fallbacks_total {}",
+            pmtu.blackhole_fallbacks
+        );
+        let _ = writeln!(
+            out,
+            "# HELP mobihop_pmtu_emsgsize_fallbacks_total DPLPMTUD 命中 EMSGSIZE 回退累计次数"
+        );
+        let _ = writeln!(out, "# TYPE mobihop_pmtu_emsgsize_fallbacks_total counter");
+        let _ = writeln!(
+            out,
+            "mobihop_pmtu_emsgsize_fallbacks_total {}",
+            pmtu.emsgsize_fallbacks
+        );
+        let _ = writeln!(
+            out,
+            "# HELP mobihop_pmtu_ptb_injected_total 回注本机 TUN 的 ICMPv4/v6 PTB 报文数"
+        );
+        let _ = writeln!(out, "# TYPE mobihop_pmtu_ptb_injected_total counter");
+        let _ = writeln!(out, "mobihop_pmtu_ptb_injected_total {}", pmtu.ptb_injected);
+        let _ = writeln!(
+            out,
+            "# HELP mobihop_pmtu_mss_clamped_total 钳制过的 TCP SYN/SYN-ACK MSS 报文数"
+        );
+        let _ = writeln!(out, "# TYPE mobihop_pmtu_mss_clamped_total counter");
+        let _ = writeln!(out, "mobihop_pmtu_mss_clamped_total {}", pmtu.mss_clamped);
     }
 
     // D-P2-06：智能体通道（0x07 AgentRpcStream）独立路径遥测（与控制面 pathTier 分离）。

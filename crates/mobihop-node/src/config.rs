@@ -52,6 +52,10 @@ fn default_mtu() -> u16 {
     mobihop_dataplane::MAX_PLAINTEXT as u16
 }
 
+fn default_pmtu_enabled() -> bool {
+    true
+}
+
 /// P2.1 / A4：默认公共 STUN 服务器池（`host:port`，探测任务启动时并发异步解析）。
 ///
 /// 国内低时延 IPv4 节点前置（芒果 TV、小米、B站、腾讯 QQ），配合三路全球双栈
@@ -170,6 +174,12 @@ pub struct Config {
     /// 隧道 MTU（默认 1384 = MAX_FRAME - AEAD 标签）。
     #[serde(default = "default_mtu")]
     pub mtu: u16,
+    /// Phase 1：是否启用每路径 RFC 8899 DPLPMTUD 认证探测（默认开启）。
+    #[serde(default = "default_pmtu_enabled")]
+    pub pmtu_probe_enabled: bool,
+    /// Phase 1：是否启用每对端 TCP SYN/SYN-ACK MSS Clamping 兜底（默认开启）。
+    #[serde(default = "default_pmtu_enabled")]
+    pub tcp_mss_clamp: bool,
     /// 本机向 mesh 宣告的代理子网 CIDR（M5；非空即作为子网网关）。
     #[serde(default)]
     pub advertise_subnets: Vec<IpNet>,

@@ -2608,7 +2608,32 @@ pub(crate) async fn run_impl_scoped(
     // N6：Cloudflare 边缘房间。房间号由当前网络凭据派生；配置可在保存后热切换。
     let edge_room = crate::edge_room::EdgeRoomHandle::spawn(router.clone(), node_id, &config);
 
-    // P4.1 修复：WSS 降级期经 UDP socket 直收的探针帧。
+    // Phase 1：初始化每路径 RFC 8899 DPLPMTUD 管理表与网络代次计数。
+    let pmtu_key = mobihop_transport::pmtu::derive_pmtu_probe_key(&network_id, &psk);
+    let pmtu_table = std::sync::Arc::new(mobihop_transport::pmtu::PmtuTable::new(
+        mobihop_transport::pmtu::PmtuConfig {
+            max_mtu: config.mtu,
+            ..Default::default()
+        },
+        pmtu_key,
+    ));
+    let pmtu_net_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    crate::pmtu_runtime::register(
+        node_id,
+        &pmtu_table,
+        config.pmtu_probe_enabled,
+        config.tcp_mss_clamp,
+    );
+    crate::pmtu_runtime::spawn_probe_loop(
+        pmtu_table.clone(),
+        node_id,
+        hub.clone(),
+        router.clone(),
+        pmtu_net_gen.clone(),
+        config.pmtu_probe_enabled,
+    );
+
+    // P4.1 修复：WSS 降级期经 UDP socket 直收的探针帧（含 Phase 1 `MPMT` 认证 PMTU 探针）。
     //
     // 降级后 `forget(对端udp地址)` 拆掉了该地址的 peers 条目，对端的 UDP 探针
     // 落到“未知来源”分支；UdpHub 现在把它们单独上报，这里原路回显并记账 ——
@@ -2616,6 +2641,7 @@ pub(crate) async fn run_impl_scoped(
     {
         let router = router.clone();
         let hub = hub.clone();
+        let pmtu_table = pmtu_table.clone();
         let mut probes = hub.observe_probes();
         tokio::spawn(async move {
             while let Some((addr, frame)) = probes.recv().await {
@@ -2623,6 +2649,18 @@ pub(crate) async fn run_impl_scoped(
                     continue;
                 };
                 if header.msg_type != MessageType::UdpProbe {
+                    continue;
+                }
+                if crate::pmtu_runtime::handle_incoming_probe(
+                    &pmtu_table,
+                    node_id,
+                    &hub,
+                    addr,
+                    header.src,
+                    payload,
+                )
+                .await
+                {
                     continue;
                 }
                 if let Some(reply) = router
@@ -2962,7 +3000,11 @@ pub(crate) async fn run_impl_scoped(
     // `0x07` 帧走同一条 E2E 会话（与 `0x04 Data` 同纪律），中继只见密文。
     // ISS-P2-08：数据面统一走「有界」装配入口 —— control / agent 投递端满时
     // 丢帧 + 计数（`sink_drop_counters`），不阻塞解密流水线，也不无界堆积内存。
-    let sessions = mobihop_dataplane::engine::spawn_bounded(
+    let pmtu_feedback = std::sync::Arc::new(mobihop_dataplane::PmtuFeedbackHandle::new(
+        pmtu_table.clone(),
+        config.tcp_mss_clamp,
+    ));
+    let sessions = mobihop_dataplane::engine::spawn_bounded_with_pmtu(
         tun.clone(),
         router.clone(),
         data_rx,
@@ -2975,6 +3017,7 @@ pub(crate) async fn run_impl_scoped(
         dispatcher
             .as_ref()
             .map(|d| std::sync::Arc::new(mobihop_dataplane::engine::UnifiedTunnel::new(d.clone()))),
+        Some(pmtu_feedback),
     );
 
     // Phase G2：出口节点的入站准入 —— 目的不在 mesh 的入站包必须授权 + 配额通过
@@ -3421,6 +3464,7 @@ pub(crate) async fn run_impl_scoped(
             let tun_name_for_monitor = interface.clone();
             let mesh_cidrs_for_monitor = config.mesh_cidrs();
             let snapshot_fn = host_snapshot_fn.clone();
+            let pmtu_net_gen = pmtu_net_gen.clone();
             move || {
                 let router = router.clone();
                 let paths = paths.clone();
@@ -3432,6 +3476,7 @@ pub(crate) async fn run_impl_scoped(
                 let tun_name_for_monitor = tun_name_for_monitor.clone();
                 let mesh_cidrs_for_monitor = mesh_cidrs_for_monitor.clone();
                 let snapshot_fn = snapshot_fn.clone();
+                let pmtu_net_gen = pmtu_net_gen.clone();
                 async move {
                     let mut tick = tokio::time::interval(Duration::from_secs(2));
                     // ISS-P0-02 / Lead 复核：模型化时钟只由 `path-manager-tick` 推进。
@@ -3453,6 +3498,8 @@ pub(crate) async fn run_impl_scoped(
                         for event in &events {
                             tracing::info!(?event, "检测到网络变化");
                         }
+                        // Phase 1：网络接口/地址变化递增代次，促使各路径 DPLPMTUD 复位到保守值并重探。
+                        pmtu_net_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         // 网络地址/接口变化时刷新本机 Host 候选、清除失败冷却并即时唤醒重打洞。
                         if local_addr.ip().is_unspecified() {
                             let seed_addrs: Vec<SocketAddr> = seeds_for_monitor
