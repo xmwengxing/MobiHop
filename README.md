@@ -66,26 +66,26 @@ mobihop status --json
 ### Docker node
 
 ```bash
-MOBIHOP_IMAGE=ghcr.io/xmwengxing/mobihop-node:0.3.0-beta.2 \
+MOBIHOP_IMAGE=ghcr.io/xmwengxing/mobihop-node:0.3.0-beta.3 \
   docker compose -f deploy/docker-compose.node.yml up -d
 ```
 
-The node uses host networking with `/dev/net/tun` and `NET_ADMIN`, starts unconfigured, and serves its console at `http://<host-ip>:19900/`. For air-gapped hosts, load the offline `MobiHop-0.3.0-beta.2-docker-<arch>.tar` image and point `MOBIHOP_IMAGE` at the loaded tag. See [Docker & NAS](docs/guide/en/04-self-hosting-and-ops/docker-and-nas.md).
+The node uses host networking with `/dev/net/tun` and `NET_ADMIN`, starts unconfigured, and serves its console at `http://<host-ip>:19900/`. For air-gapped hosts, load the offline `MobiHop-0.3.0-beta.3-docker-<arch>.tar` image and point `MOBIHOP_IMAGE` at the loaded tag. See [Docker & NAS](docs/guide/en/04-self-hosting-and-ops/docker-and-nas.md).
 
-> **Beta release:** MobiHop `0.3.0-beta.2` is a beta release. Downloads and checksums are available on the Releases page.
+> **Beta release:** MobiHop `0.3.0-beta.3` is a beta release. Downloads and checksums are available on the Releases page.
 
 ## Installation matrix
 
 | Platform | Artifact / install | Signing & notes |
 |---|---|---|
-| Windows 10/11 x64 | `MobiHop-0.3.0-beta.2-windows-setup.exe` (NSIS) or `MobiHop-0.3.0-beta.2-windows-x64.zip`; includes service, tray, Wintun, and bundled plugins | Unsigned unless commercial signing is configured; verify with `SHA256SUMS`. |
-| macOS 13+ (Intel + Apple Silicon) | `MobiHop-0.3.0-beta.2-macos-universal.dmg` or `.tar.gz` (Universal `MobiHop.app` + LaunchDaemon + tray agent) | Ad-hoc signed and not notarized unless Apple signing credentials are configured; first launch may require right-click → Open. |
-| Linux amd64 | `MobiHop-0.3.0-beta.2-linux-amd64.deb` or `.tar.gz` (CLI + desktop tray + systemd + 3 bundled plugins) | Unsigned package; verify with `SHA256SUMS`. |
-| Linux armhf (armv7) | `MobiHop-0.3.0-beta.2-linux-armhf.deb` (CLI-only, glibc ≥ 2.28, systemd) | Unsigned deb. Linux arm64 CLI build is also available. |
-| Synology DSM 7.x | `MobiHop-0.3.0-beta.2-dsm-{armv7,amd64,arm64}.tar.gz` (root install script package) | DSM 7 does not allow unsigned root `.spk` packages, so no `.spk` is shipped. |
-| Docker (amd64 / arm64 / armv7) | GHCR `ghcr.io/xmwengxing/mobihop-node:0.3.0-beta.2` or offline `MobiHop-0.3.0-beta.2-docker-<arch>.tar` | Multi-arch image; minimal image excludes plugins and agent executors. |
-| Android 8.0+ | `MobiHop-0.3.0-beta.2-android.apk` (release-signed when Android keystore credentials are configured) or debug fallback | Sideload distribution only; debug fallback is not release-signed. |
-| npm CLI | `@mobihop/cli@0.3.0-beta.2` + 6 platform packages (`win32-x64`, `linux-x64/arm64/armv7`, `darwin-x64/arm64`) | Zero lifecycle scripts; platform binaries via `optionalDependencies`; beta versions use the `next` dist-tag. |
+| Windows 10/11 x64 | `MobiHop-0.3.0-beta.3-windows-setup.exe` (NSIS) or `MobiHop-0.3.0-beta.3-windows-x64.zip`; includes service, tray, Wintun, and bundled plugins | Unsigned unless commercial signing is configured; verify with `SHA256SUMS`. |
+| macOS 13+ (Intel + Apple Silicon) | `MobiHop-0.3.0-beta.3-macos-universal.dmg` or `.tar.gz` (Universal `MobiHop.app` + LaunchDaemon + tray agent) | Ad-hoc signed and not notarized unless Apple signing credentials are configured; first launch may require right-click → Open. |
+| Linux amd64 | `MobiHop-0.3.0-beta.3-linux-amd64.deb` or `.tar.gz` (CLI + desktop tray + systemd + 3 bundled plugins) | Unsigned package; verify with `SHA256SUMS`. |
+| Linux armhf (armv7) | `MobiHop-0.3.0-beta.3-linux-armhf.deb` (CLI-only, glibc ≥ 2.28, systemd) | Unsigned deb. Linux arm64 CLI build is also available. |
+| Synology DSM 7.x | `MobiHop-0.3.0-beta.3-dsm-{armv7,amd64,arm64}.tar.gz` (root install script package) | DSM 7 does not allow unsigned root `.spk` packages, so no `.spk` is shipped. |
+| Docker (amd64 / arm64 / armv7) | GHCR `ghcr.io/xmwengxing/mobihop-node:0.3.0-beta.3` or offline `MobiHop-0.3.0-beta.3-docker-<arch>.tar` | Multi-arch image; minimal image excludes plugins and agent executors. |
+| Android 8.0+ | `MobiHop-0.3.0-beta.3-android.apk` (release-signed when Android keystore credentials are configured) or debug fallback | Sideload distribution only; debug fallback is not release-signed. |
+| npm CLI | `@mobihop/cli@0.3.0-beta.3` + 6 platform packages (`win32-x64`, `linux-x64/arm64/armv7`, `darwin-x64/arm64`) | Zero lifecycle scripts; platform binaries via `optionalDependencies`; beta versions use the `next` dist-tag. |
 | Not supported yet | iOS, Windows ARM64, HarmonyOS, OpenWrt | Not supported in this release. |
 
 All release assets are built from a tagged commit and accompanied by `SHA256SUMS`, SPDX/CycloneDX SBOMs, and third-party license notices.

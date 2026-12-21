@@ -1,6 +1,6 @@
 # MobiHop 路线图
 
-## 当前版本：0.3.0-beta.2
+## 当前版本：0.3.0-beta.3
 
 - 自研混合后量子握手（X25519 + ML-KEM-768）与端到端加密 Mesh 虚拟网络
 - Windows、Linux、macOS 桌面端与 Android 客户端
@@ -20,7 +20,7 @@
 
 # MobiHop Roadmap
 
-## Current release: 0.3.0-beta.2
+## Current release: 0.3.0-beta.3
 
 - Self-developed hybrid post-quantum handshake (X25519 + ML-KEM-768) and end-to-end encrypted mesh VPN
 - Windows, Linux, and macOS desktop apps plus an Android client

@@ -1,6 +1,6 @@
 {
   "name": "@mobihop/cli-darwin-x64",
-  "version": "0.3.0-beta.2",
+  "version": "0.3.0-beta.3",
   "description": "Precompiled macOS Intel (x64) binary for @mobihop/cli",
   "author": "xmwengxing",
   "license": "AGPL-3.0-only",

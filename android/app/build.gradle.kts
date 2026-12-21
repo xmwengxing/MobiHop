@@ -42,7 +42,7 @@ android {
         minSdk = 26
         targetSdk = 34
         versionCode = (project.findProperty("mhopVersionCode") as String?)?.toIntOrNull() ?: 300
-        versionName = (project.findProperty("mhopVersionName") as String?) ?: "0.3.0-beta.2"
+        versionName = (project.findProperty("mhopVersionName") as String?) ?: "0.3.0-beta.3"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
