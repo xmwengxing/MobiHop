@@ -3172,7 +3172,9 @@ mod platform {
     use super::{is_global_ipv6, PlatformFacts};
     #[cfg(target_os = "macos")]
     use super::{parse_macos_default_route, parse_macos_interface_mtu};
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::net::Ipv4Addr;
+    #[cfg(not(any(target_os = "android", target_os = "macos")))]
+    use std::net::Ipv6Addr;
     use std::path::Path;
 
     pub fn collect(interface: &str, data_dir: &Path) -> PlatformFacts {
@@ -3189,7 +3191,8 @@ mod platform {
             ..Default::default()
         };
         facts.iface_name = Some(interface.to_string());
-        if cfg!(target_os = "macos") {
+        #[cfg(target_os = "macos")]
+        {
             let out = std::process::Command::new("/sbin/ifconfig")
                 .arg(interface)
                 .output()
@@ -3209,7 +3212,9 @@ mod platform {
                     facts.iface_mtu = None;
                 }
             }
-        } else {
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
             facts.iface_present = Some(Path::new("/sys/class/net").join(interface).is_dir());
             facts.iface_mtu =
                 std::fs::read_to_string(Path::new("/sys/class/net").join(interface).join("mtu"))
@@ -3217,12 +3222,16 @@ mod platform {
                     .and_then(|text| text.trim().parse().ok());
         }
 
-        if cfg!(target_os = "android") || cfg!(target_os = "macos") {
-            if cfg!(target_os = "android") {
+        #[cfg(any(target_os = "android", target_os = "macos"))]
+        {
+            #[cfg(target_os = "android")]
+            {
                 facts.tun_path = Some("Android VpnService TUN".to_string());
                 facts.tun_available = Some(true);
                 facts.is_admin = None;
-            } else {
+            }
+            #[cfg(target_os = "macos")]
+            {
                 facts.tun_path = Some("utun (macOS PF_SYSTEM)".to_string());
                 facts.tun_available = Some(true);
                 facts.is_admin = Some(unsafe { libc::geteuid() == 0 });
@@ -3250,7 +3259,9 @@ mod platform {
                     }
                 }
             }
-        } else {
+        }
+        #[cfg(not(any(target_os = "android", target_os = "macos")))]
+        {
             let tun = Path::new("/dev/net/tun");
             facts.tun_path = Some(tun.display().to_string());
             facts.tun_available = Some(
@@ -3348,7 +3359,7 @@ mod platform {
     }
 
     /// 从 `/proc/net/if_inet6` 读取全局单播 IPv6（去重）。
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "android", target_os = "macos")))]
     fn read_global_ipv6() -> Vec<Ipv6Addr> {
         let Ok(text) = std::fs::read_to_string("/proc/net/if_inet6") else {
             return Vec::new();
@@ -3373,7 +3384,7 @@ mod platform {
     }
 
     /// 从 `/proc/net/fib_trie` 读取本机 IPv4（`host LOCAL` 条目，去重）。
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "android", target_os = "macos")))]
     fn read_local_ipv4() -> Result<Vec<Ipv4Addr>, String> {
         let text = std::fs::read_to_string("/proc/net/fib_trie")
             .map_err(|e| format!("读取 /proc/net/fib_trie 失败: {e}"))?;
