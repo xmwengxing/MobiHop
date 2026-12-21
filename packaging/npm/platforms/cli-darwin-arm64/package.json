@@ -1,6 +1,6 @@
 {
   "name": "@mobihop/cli-darwin-arm64",
-  "version": "0.3.0-beta.1",
+  "version": "0.3.0-beta.2",
   "description": "Precompiled macOS Apple Silicon (arm64) binary for @mobihop/cli",
   "author": "xmwengxing",
   "license": "AGPL-3.0-only",

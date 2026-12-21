@@ -66,26 +66,26 @@ mobihop status --json
 ### Docker 节点
 
 ```bash
-MOBIHOP_IMAGE=ghcr.io/xmwengxing/mobihop-node:0.3.0-beta.1 \
+MOBIHOP_IMAGE=ghcr.io/xmwengxing/mobihop-node:0.3.0-beta.2 \
   docker compose -f deploy/docker-compose.node.yml up -d
 ```
 
-节点使用 host 网络、`/dev/net/tun` 与 `NET_ADMIN`，首次启动为未入网状态，控制台位于 `http://<宿主机IP>:19900/`。离线环境请加载 `MobiHop-0.3.0-beta.1-docker-<arch>.tar` 镜像并把 `MOBIHOP_IMAGE` 指向本地标签。详见 [Docker 与 NAS](docs/guide/zh/04-self-hosting-and-ops/docker-and-nas.md)。
+节点使用 host 网络、`/dev/net/tun` 与 `NET_ADMIN`，首次启动为未入网状态，控制台位于 `http://<宿主机IP>:19900/`。离线环境请加载 `MobiHop-0.3.0-beta.2-docker-<arch>.tar` 镜像并把 `MOBIHOP_IMAGE` 指向本地标签。详见 [Docker 与 NAS](docs/guide/zh/04-self-hosting-and-ops/docker-and-nas.md)。
 
-> **Beta 版本：** MobiHop `0.3.0-beta.1` 为 Beta 预发布版本，下载文件与校验值请见 Releases 页面。
+> **Beta 版本：** MobiHop `0.3.0-beta.2` 为 Beta 预发布版本，下载文件与校验值请见 Releases 页面。
 
 ## 安装矩阵
 
 | 平台 | 产物 / 安装方式 | 签名与说明 |
 |---|---|---|
-| Windows 10/11 x64 | `MobiHop-0.3.0-beta.1-windows-setup.exe`（NSIS）或 `MobiHop-0.3.0-beta.1-windows-x64.zip`；含服务、托盘、Wintun 与内置插件 | 未配置商业签名证书时未签名，请核对 `SHA256SUMS`。 |
-| macOS 13+（Intel + Apple Silicon） | `MobiHop-0.3.0-beta.1-macos-universal.dmg` 或 `.tar.gz`（Universal `MobiHop.app` + LaunchDaemon + 托盘代理） | 未配置 Apple 签名与公证凭据时为 ad-hoc 签名、未公证，首次打开可能需右键 → 打开。 |
-| Linux amd64 | `MobiHop-0.3.0-beta.1-linux-amd64.deb` 或 `.tar.gz`（CLI + 桌面托盘 + systemd + 3 个内置插件） | 未签名包，请核对 `SHA256SUMS`。 |
-| Linux armhf（armv7） | `MobiHop-0.3.0-beta.1-linux-armhf.deb`（CLI-only，glibc ≥ 2.28，systemd） | 未签名 deb。另提供 Linux arm64 CLI 构建。 |
-| 群晖 DSM 7.x | `MobiHop-0.3.0-beta.1-dsm-{armv7,amd64,arm64}.tar.gz`（root 安装脚本包） | DSM 7 不允许未签名 root `.spk` 套件，因此不发布 `.spk`。 |
-| Docker（amd64 / arm64 / armv7） | GHCR `ghcr.io/xmwengxing/mobihop-node:0.3.0-beta.1` 或离线 `MobiHop-0.3.0-beta.1-docker-<arch>.tar` | 多架构镜像；最小镜像不含插件与智能体执行器。 |
-| Android 8.0+ | `MobiHop-0.3.0-beta.1-android.apk`（配置 Android keystore 凭据时 release 签名）或 debug 回退包 | 仅侧载分发；debug 回退包非 release 签名。 |
-| npm CLI | `@mobihop/cli@0.3.0-beta.1` + 6 个平台子包（`win32-x64`、`linux-x64/arm64/armv7`、`darwin-x64/arm64`） | 零生命周期脚本，平台二进制经 `optionalDependencies` 内置；Beta 版本使用 `next` dist-tag。 |
+| Windows 10/11 x64 | `MobiHop-0.3.0-beta.2-windows-setup.exe`（NSIS）或 `MobiHop-0.3.0-beta.2-windows-x64.zip`；含服务、托盘、Wintun 与内置插件 | 未配置商业签名证书时未签名，请核对 `SHA256SUMS`。 |
+| macOS 13+（Intel + Apple Silicon） | `MobiHop-0.3.0-beta.2-macos-universal.dmg` 或 `.tar.gz`（Universal `MobiHop.app` + LaunchDaemon + 托盘代理） | 未配置 Apple 签名与公证凭据时为 ad-hoc 签名、未公证，首次打开可能需右键 → 打开。 |
+| Linux amd64 | `MobiHop-0.3.0-beta.2-linux-amd64.deb` 或 `.tar.gz`（CLI + 桌面托盘 + systemd + 3 个内置插件） | 未签名包，请核对 `SHA256SUMS`。 |
+| Linux armhf（armv7） | `MobiHop-0.3.0-beta.2-linux-armhf.deb`（CLI-only，glibc ≥ 2.28，systemd） | 未签名 deb。另提供 Linux arm64 CLI 构建。 |
+| 群晖 DSM 7.x | `MobiHop-0.3.0-beta.2-dsm-{armv7,amd64,arm64}.tar.gz`（root 安装脚本包） | DSM 7 不允许未签名 root `.spk` 套件，因此不发布 `.spk`。 |
+| Docker（amd64 / arm64 / armv7） | GHCR `ghcr.io/xmwengxing/mobihop-node:0.3.0-beta.2` 或离线 `MobiHop-0.3.0-beta.2-docker-<arch>.tar` | 多架构镜像；最小镜像不含插件与智能体执行器。 |
+| Android 8.0+ | `MobiHop-0.3.0-beta.2-android.apk`（配置 Android keystore 凭据时 release 签名）或 debug 回退包 | 仅侧载分发；debug 回退包非 release 签名。 |
+| npm CLI | `@mobihop/cli@0.3.0-beta.2` + 6 个平台子包（`win32-x64`、`linux-x64/arm64/armv7`、`darwin-x64/arm64`） | 零生命周期脚本，平台二进制经 `optionalDependencies` 内置；Beta 版本使用 `next` dist-tag。 |
 | 暂不支持 | iOS、Windows ARM64、HarmonyOS、OpenWrt | 本版本暂不支持。 |
 
 全部发布产物均来自打了 tag 的提交，并附带 `SHA256SUMS`、SPDX/CycloneDX SBOM 与第三方许可证清单。

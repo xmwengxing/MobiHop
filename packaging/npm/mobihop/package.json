@@ -1,6 +1,6 @@
 {
   "name": "@mobihop/cli",
-  "version": "0.3.0-beta.1",
+  "version": "0.3.0-beta.2",
   "description": "MobiHop cross-platform mesh networking CLI (precompiled platform binaries, no postinstall scripts)",
   "keywords": [
     "mobihop",
@@ -41,11 +41,11 @@
     "access": "public"
   },
   "optionalDependencies": {
-    "@mobihop/cli-win32-x64": "0.3.0-beta.1",
-    "@mobihop/cli-linux-x64": "0.3.0-beta.1",
-    "@mobihop/cli-linux-arm64": "0.3.0-beta.1",
-    "@mobihop/cli-linux-armv7": "0.3.0-beta.1",
-    "@mobihop/cli-darwin-x64": "0.3.0-beta.1",
-    "@mobihop/cli-darwin-arm64": "0.3.0-beta.1"
+    "@mobihop/cli-win32-x64": "0.3.0-beta.2",
+    "@mobihop/cli-linux-x64": "0.3.0-beta.2",
+    "@mobihop/cli-linux-arm64": "0.3.0-beta.2",
+    "@mobihop/cli-linux-armv7": "0.3.0-beta.2",
+    "@mobihop/cli-darwin-x64": "0.3.0-beta.2",
+    "@mobihop/cli-darwin-arm64": "0.3.0-beta.2"
   }
 }
