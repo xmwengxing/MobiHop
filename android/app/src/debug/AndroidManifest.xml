@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <application>
+        <!-- 仅 debug 构建暴露：便于 adb 真机验收协助码/直连流程（不进入 release 包）。 -->
+        <activity
+            android:name=".remotedesktop.session.RemoteDesktopActivity"
+            android:exported="true"
+            tools:replace="android:exported" />
+
+        <!-- 仅 debug 构建暴露：远程桌面虚拟输入调试/真机验收壳（不进入 release 包）。 -->
+        <activity
+            android:name=".remotedesktop.debug.RemoteInputDebugActivity"
+            android:exported="true"
+            android:label="MobiHop 虚拟输入调试"
+            android:screenOrientation="sensorLandscape"
+            android:theme="@style/Theme.MobiHop" />
+    </application>
+</manifest>

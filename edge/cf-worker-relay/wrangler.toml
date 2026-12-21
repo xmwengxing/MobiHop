@@ -1,0 +1,43 @@
+# P4.2：MobiHop 零知识边缘盲中继（Cloudflare Workers + Durable Objects）
+#
+# 一个 network_hash = 一个 Durable Object 实例（房间隔离由 DO 单例语义保证）。
+# 部署：npx wrangler deploy
+# 本地联调：npx wrangler dev （需要 wrangler，且本机可联网安装；见 README）
+
+name = "mobihop-edge-relay"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+# 房间 DO 绑定。Worker 用 idFromName(network_hash) 取同名实例。
+[durable_objects]
+bindings = [{ name = "MESH_ROOM", class_name = "MeshRoom" }]
+
+# 声明式 DO 导出（Wrangler ≥ 4.107 / 2026-06 后的新流程）。
+# 本实现刻意**只用内存状态**（不落盘任何载荷）；SQLite 仅为类生命周期声明。
+[exports.MeshRoom]
+type = "durable-object"
+storage = "sqlite"
+
+# 监测 D1 绑定（独立库，不再与旧 mobihop-monitor 共用）。
+[[d1_databases]]
+binding = "DB"
+database_name = "mobihop-edge-relay-monitor"
+database_id = "959a5468-3ea9-444b-8df2-74f798d97efe"
+
+# 保留策略：每日 UTC 03:17 清理过期会话、7 天前历史样本、90 天离线设备。
+# 走 Cloudflare Cron Trigger（免费额度内），与 HTTP 请求路径完全隔离。
+[triggers]
+crons = ["17 3 * * *"]
+
+# 默认限速 / 容量（可在 dashboard 或 `wrangler deploy --var` 覆盖）。
+# 2026.12.3：每发送方 4 MiB/s、8000 pkt/s（2026.12.2 为 1 MiB/s、2000 pkt/s）。
+# ⚠️ 必须与 src/index.ts 的 DEFAULT_LIMITS 一致，避免「默认值」与「部署值」漂移。
+# 取值依据与 Cloudflare 免费额度边界见 README.md 的「限速与免费额度」一节。
+[vars]
+WINDOW_MS = "1000"
+MAX_BYTES_PER_WINDOW = "4194304"
+MAX_PACKETS_PER_WINDOW = "8000"
+MAX_PEERS_PER_ROOM = "512"
+
+# 生产建议：为 Worker 绑定自定义域（WSS URL 使用该域名；证书由 CF 自动签发）。
+# routes = [{ pattern = "edge.example.com", custom_domain = true }]

@@ -1,0 +1,310 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://mobihop.dev/schemas/mhop-plugin/1",
+  "title": "MobiHop Plugin Manifest (mhop-plugin.toml)",
+  "description": "Manifest schema for MobiHop Extension Platform plugins. Validates, installs and hashes this manifest; also covers declarative, external MCP/A2A and native-companion runtime configuration.",
+  "type": "object",
+  "required": ["id", "name", "version", "plugin_type", "runtime", "permissions"],
+  "properties": {
+    "manifest_version": {
+      "type": "integer",
+      "description": "Manifest format version. Current: 1.",
+      "default": 1,
+      "minimum": 1
+    },
+    "id": {
+      "type": "string",
+      "description": "Unique plugin id in reverse-domain style, e.g. com.example.lan-broadcast.",
+      "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)+$"
+    },
+    "name": {
+      "type": "string",
+      "description": "Human-readable plugin name.",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "version": {
+      "type": "string",
+      "description": "Plugin version (semver).",
+      "pattern": "^\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$"
+    },
+    "description": {
+      "type": "string",
+      "description": "Short description shown in plugin center.",
+      "maxLength": 256
+    },
+    "author": {
+      "type": "string",
+      "description": "Plugin author / developer id."
+    },
+    "license": {
+      "type": "string",
+      "description": "SPDX license identifier, e.g. MIT, Apache-2.0."
+    },
+    "homepage": {
+      "type": "string",
+      "format": "uri",
+      "description": "Project homepage URL."
+    },
+    "repository": {
+      "type": "string",
+      "format": "uri",
+      "description": "Source repository URL."
+    },
+    "min_mobihop_version": {
+      "type": "string",
+      "description": "Minimum MobiHop version required (semver).",
+      "pattern": "^\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$"
+    },
+    "supported_os": {
+      "type": "array",
+      "description": "Supported operating systems.",
+      "items": {
+        "type": "string",
+        "enum": ["windows", "linux", "macos"]
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "plugin_type": {
+      "type": "string",
+      "description": "Plugin category.",
+      "enum": ["network-connector", "application-adapter", "agent-connector", "workflow", "ui-extension"]
+    },
+    "runtime": {
+      "type": "string",
+      "description": "Execution runtime.",
+      "enum": ["declarative", "wasm-component", "native-companion", "external-service"]
+    },
+    "entrypoint": {
+      "type": "string",
+      "description": "Entrypoint path relative to plugin root (wasm file, binary, or service URL)."
+    },
+    "boot_load": {
+      "type": "boolean",
+      "default": false,
+      "description": "Whether the plugin service can be loaded at OS boot before any user logs in (native-companion only). When true the full-console plugin card shows a 'boot load' switch (default on); plugins without it (e.g. relay deployment) do not."
+    },
+    "ui": {
+      "type": "object",
+      "description": "UI extension configuration.",
+      "required": ["index"],
+      "properties": {
+        "index": {
+          "type": "string",
+          "description": "Path to ui/index.html relative to plugin root."
+        },
+        "title": {
+          "type": "string",
+          "description": "Display title in plugin center."
+        },
+        "icon": {
+          "type": "string",
+          "description": "Icon path or emoji."
+        },
+        "window": {
+          "type": "string",
+          "enum": ["embedded", "standalone", "both"],
+          "default": "embedded",
+          "description": "How the plugin UI opens: embedded (in-console panel, default), standalone (independent host window), both (standalone preferred, embedded fallback)."
+        }
+      },
+      "additionalProperties": false
+    },
+    "declarative": {
+      "type": "object",
+      "description": "Declarative runtime service mappings (required when runtime is declarative).",
+      "required": ["services"],
+      "properties": {
+        "services": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": {
+            "type": "object",
+            "required": ["name", "protocol", "listen_port", "target_host", "target_port"],
+            "additionalProperties": false,
+            "properties": {
+              "name": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
+              "description": { "type": "string", "maxLength": 256 },
+              "protocol": { "type": "string", "enum": ["tcp", "udp"] },
+              "listen_port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+              "target_host": { "type": "string", "minLength": 1, "maxLength": 253 },
+              "target_port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+            }
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "external": {
+      "type": "object",
+      "description": "External MCP/A2A service configuration (optional; defaults to MCP).",
+      "properties": {
+        "protocol": { "type": "string", "enum": ["mcp", "a2a"], "default": "mcp" }
+      },
+      "additionalProperties": false
+    },
+    "config": {
+      "type": "object",
+      "description": "Optional non-secret plugin configuration schema. Only enum, boolean, bounded string and bounded number are allowed; secrets/tokens must not be declared here. The Core validates values and stores them under plugins/config/<id>.json.",
+      "required": ["schema_version", "items"],
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "type": "integer",
+          "description": "Config schema version. Current: 1. Bump when keys/types/ranges change incompatibly.",
+          "const": 1
+        },
+        "items": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "required": ["key", "type", "options", "default"],
+                "additionalProperties": false,
+                "properties": {
+                  "key": { "type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,63}$" },
+                  "type": { "const": "enum" },
+                  "title": { "type": "string", "minLength": 1, "maxLength": 64 },
+                  "description": { "type": "string", "maxLength": 256 },
+                  "options": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 32,
+                    "uniqueItems": true,
+                    "items": { "type": "string", "minLength": 1, "maxLength": 64 }
+                  },
+                  "default": { "type": "string" }
+                }
+              },
+              {
+                "type": "object",
+                "required": ["key", "type", "default"],
+                "additionalProperties": false,
+                "properties": {
+                  "key": { "type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,63}$" },
+                  "type": { "const": "boolean" },
+                  "title": { "type": "string", "minLength": 1, "maxLength": 64 },
+                  "description": { "type": "string", "maxLength": 256 },
+                  "default": { "type": "boolean" }
+                }
+              },
+              {
+                "type": "object",
+                "required": ["key", "type", "max_length", "default"],
+                "additionalProperties": false,
+                "properties": {
+                  "key": { "type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,63}$" },
+                  "type": { "const": "string" },
+                  "title": { "type": "string", "minLength": 1, "maxLength": 64 },
+                  "description": { "type": "string", "maxLength": 256 },
+                  "min_length": { "type": "integer", "minimum": 0, "maximum": 1024 },
+                  "max_length": { "type": "integer", "minimum": 1, "maximum": 1024 },
+                  "default": { "type": "string", "maxLength": 1024 }
+                }
+              },
+              {
+                "type": "object",
+                "required": ["key", "type", "default"],
+                "additionalProperties": false,
+                "properties": {
+                  "key": { "type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,63}$" },
+                  "type": { "const": "number" },
+                  "title": { "type": "string", "minLength": 1, "maxLength": 64 },
+                  "description": { "type": "string", "maxLength": 256 },
+                  "min": { "type": "number" },
+                  "max": { "type": "number" },
+                  "default": { "type": "number" }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "permissions": {
+      "type": "object",
+      "description": "Explicitly declared permissions. Unlisted = denied.",
+      "properties": {
+        "network_read": { "type": "boolean", "default": false },
+        "network_send": { "type": "boolean", "default": false },
+        "network_service_register": { "type": "boolean", "default": false },
+        "network_connect": { "type": "boolean", "default": false },
+        "network_udp_hook_ports": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 1, "maximum": 65535 },
+          "uniqueItems": true,
+          "description": "Local UDP ports the plugin may listen on (bypass)."
+        },
+        "device_read": { "type": "boolean", "default": false },
+        "agent_read": { "type": "boolean", "default": false },
+        "agent_session": { "type": "boolean", "default": false },
+        "agent_task": { "type": "boolean", "default": false },
+        "workspace_files_read": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Whitelisted directories for file read; parent traversal is rejected by the manifest validator."
+        },
+        "workspace_files_write": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Whitelisted directories for file write; parent traversal is rejected by the manifest validator."
+        },
+        "workspace_git": { "type": "boolean", "default": false },
+        "events_subscribe": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Event topics the plugin may subscribe to."
+        },
+        "gossip_meta_keys": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Gossip meta keys the plugin may write."
+        },
+        "packet_subtypes": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 16, "maximum": 255 },
+          "uniqueItems": true,
+          "description": "Custom packet subtypes to register (0x10-0xFF)."
+        },
+        "audit_write": { "type": "boolean", "default": false },
+        "audit_export": { "type": "boolean", "default": false },
+        "native_rpc": { "type": "boolean", "default": false, "description": "Allow a Native Companion process to receive local JSON-RPC requests." },
+        "agent_process": { "type": "boolean", "default": false, "description": "Start managed processes through host-sessions create (argv array, never a shell string)." },
+        "agent_pty": { "type": "boolean", "default": false, "description": "Write / resize / read the PTY of sessions owned by this plugin (host-terminal)." },
+        "agent_session_control": { "type": "boolean", "default": false, "description": "List / get / attach / detach / interrupt / terminate sessions owned by this plugin (host-sessions)." },
+        "agent_web_proxy": { "type": "boolean", "default": false, "description": "Start / list / stop loopback web proxies owned by this plugin (host-webproxy)." },
+        "http_loopback": { "type": "boolean", "default": false, "description": "P2-1: send bounded HTTP requests to literal loopback / localhost targets only (http-request)." },
+        "native_data_dir": { "type": "boolean", "default": false, "description": "Pass the host-controlled data directory (MHOP_DATA_DIR) to the native companion for legacy local data migration." },
+        "relay_apply": { "type": "boolean", "default": false, "description": "Allow the plugin UI to request applying a relay endpoint / preferred edge IP to node config after host confirmation (single write path)." }
+      },
+      "additionalProperties": false
+    },
+    "dependencies": {
+      "type": "object",
+      "description": "Plugin dependencies (plugin id -> version range).",
+      "additionalProperties": { "type": "string" }
+    },
+    "signature": {
+      "type": "object",
+      "description": "Digital signature block. Signature material is parsed and verified by the host when available.",
+      "additionalProperties": false,
+      "properties": {
+        "algorithm": { "type": "string", "enum": ["ed25519"] },
+        "public_key": { "type": "string" },
+        "signature": { "type": "string" },
+        "hash": { "type": "string", "description": "SHA-256 of the package (canonical manifest without the signature block plus other files)." }
+      }
+    },
+    "update_url": {
+      "type": "string",
+      "format": "uri",
+      "description": "Update endpoint URL."
+    }
+  },
+  "additionalProperties": false
+}

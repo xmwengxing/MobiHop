@@ -1,0 +1,956 @@
+//! RD9 双向剪贴板同步（防回环 SHA-256 去重 + 大小上限 + 无静态 user32 依赖）。
+//!
+//! 安全约束：
+//! - 仅同步纯文本（UTF-8），单次上限 128 KiB；
+//! - 绝不把剪贴板明文写入日志或审计记录；
+//! - Windows 使用运行时 `LoadLibraryW("user32.dll")` / `kernel32.dll`，避免 Session 0 崩溃；
+//! - Linux 按需调用 `xclip` / `xsel`。
+
+use sha2::{Digest, Sha256};
+
+/// 剪贴板单次同步文本上限（128 KiB）。
+pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 128 * 1024;
+/// 单次剪贴板文件列表最多同步 32 个文件。
+pub const MAX_CLIPBOARD_FILES: usize = 32;
+/// 自动双向文件复制粘贴的单次总大小上限（50 MiB，避免误复制大镜像拖垮隧道）。
+pub const AUTO_SYNC_MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
+/// 自动双向文件复制粘贴的单次文件数上限。
+pub const AUTO_SYNC_MAX_FILES: usize = 8;
+
+/// 计算文件列表的稳定指纹（路径 + 大小 + 修改时间），用于双向文件剪贴板去重防回环。
+pub fn files_fingerprint(paths: &[std::path::PathBuf]) -> String {
+    let mut entries: Vec<String> = paths
+        .iter()
+        .map(|p| {
+            let meta = std::fs::metadata(p).ok();
+            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let mtime = meta
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            format!("{}|{size}|{mtime}", p.to_string_lossy())
+        })
+        .collect();
+    entries.sort();
+    text_sha256(&entries.join("\n"))
+}
+
+/// 剪贴板文件列表防回环去重器。
+#[derive(Debug, Default)]
+pub struct FileClipboardDeduper {
+    last_fp: Option<String>,
+}
+
+impl FileClipboardDeduper {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 过滤出符合自动同步大小/数量上限的文件列表；若有变化返回 `Some(files)` 并记录指纹。
+    pub fn check_and_mark(
+        &mut self,
+        paths: &[std::path::PathBuf],
+    ) -> Option<Vec<std::path::PathBuf>> {
+        if paths.is_empty() {
+            return None;
+        }
+        let fp = files_fingerprint(paths);
+        if self.last_fp.as_deref() == Some(fp.as_str()) {
+            return None;
+        }
+        self.last_fp = Some(fp);
+        let mut total = 0u64;
+        let mut eligible = Vec::new();
+        for p in paths.iter().take(AUTO_SYNC_MAX_FILES) {
+            let Ok(meta) = std::fs::metadata(p) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let sz = meta.len();
+            if sz == 0 || total.saturating_add(sz) > AUTO_SYNC_MAX_FILE_BYTES {
+                continue;
+            }
+            total = total.saturating_add(sz);
+            eligible.push(p.clone());
+        }
+        if eligible.is_empty() {
+            None
+        } else {
+            Some(eligible)
+        }
+    }
+
+    /// 记录远端刚写入本机剪贴板的文件列表，防止下一次轮询回传给远端。
+    pub fn mark_remote(&mut self, paths: &[std::path::PathBuf]) {
+        if !paths.is_empty() {
+            self.last_fp = Some(files_fingerprint(paths));
+        }
+    }
+}
+
+/// 计算文本内容的 SHA-256 十六进制摘要（用于去重防回环）。
+pub fn text_sha256(text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+/// 剪贴板防回环去重器。
+#[derive(Debug, Default)]
+pub struct ClipboardDeduper {
+    last_hash: Option<String>,
+}
+
+impl ClipboardDeduper {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 校验文本大小并检查是否为新内容；若内容变化返回 `Ok(Some(hash))`，重复返回 `Ok(None)`。
+    pub fn check_and_mark(&mut self, text: &str) -> Result<Option<String>, String> {
+        if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+            return Err(format!(
+                "clipboard text exceeds {} KiB limit",
+                MAX_CLIPBOARD_TEXT_BYTES / 1024
+            ));
+        }
+        let hash = text_sha256(text);
+        if self.last_hash.as_deref() == Some(hash.as_str()) {
+            return Ok(None);
+        }
+        self.last_hash = Some(hash.clone());
+        Ok(Some(hash))
+    }
+
+    /// 记录远端刚写入本机的内容摘要，防止下一次轮询把它回传给远端。
+    pub fn mark_remote(&mut self, hash: String) {
+        self.last_hash = Some(hash);
+    }
+}
+
+/// 读取当前系统剪贴板文本。
+pub fn read_system_text() -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        win_clip::read_text()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_clip::read_text()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_clip::read_text()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        Err("system clipboard not supported on this platform".into())
+    }
+}
+
+/// 写入文本到当前系统剪贴板。
+pub fn write_system_text(text: &str) -> Result<(), String> {
+    if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+        return Err(format!(
+            "clipboard text exceeds {} KiB limit",
+            MAX_CLIPBOARD_TEXT_BYTES / 1024
+        ));
+    }
+    #[cfg(windows)]
+    {
+        win_clip::write_text(text)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_clip::write_text(text)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_clip::write_text(text)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = text;
+        Err("system clipboard not supported on this platform".into())
+    }
+}
+
+/// 读取当前系统剪贴板中的文件路径列表。
+///
+/// Windows 使用 `CF_HDROP`；Linux 读取 `text/uri-list`（Wayland `wl-paste` 优先，
+/// 其次 X11 `xclip`/`xsel`）；macOS 通过 `osascript` 读取 `NSPasteboard` 的文件 URL。
+/// 仅返回存在的普通文件（过滤目录与不存在路径），最多 `MAX_CLIPBOARD_FILES` 个。
+pub fn read_system_files() -> Result<Vec<std::path::PathBuf>, String> {
+    #[cfg(windows)]
+    {
+        win_clip::read_files()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_clip::read_files()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_clip::read_files()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+/// 将本地文件路径列表写入系统剪贴板，方便用户在远端桌面直接粘贴文件
+/// （Windows `Ctrl+V` / Linux `Ctrl+V` / macOS `Cmd+V`）。
+pub fn write_system_files(paths: &[std::path::PathBuf]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Err("no files to write to clipboard".into());
+    }
+    if paths.len() > MAX_CLIPBOARD_FILES {
+        return Err(format!(
+            "clipboard file count exceeds {} limit",
+            MAX_CLIPBOARD_FILES
+        ));
+    }
+    #[cfg(windows)]
+    {
+        win_clip::write_files(paths)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_clip::write_files(paths)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_clip::write_files(paths)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = paths;
+        Err("system file clipboard is not supported on this platform".into())
+    }
+}
+
+/// 将文件路径编码为 Linux `text/uri-list` 内容（每行一个 `file://` URI，UTF-8 百分号编码）。
+///
+/// 平台无关纯函数，便于单测；非 UTF-8 路径会被跳过（符合 `text/uri-list` 的 URI 文本约束）。
+pub fn encode_uri_list(paths: &[std::path::PathBuf]) -> String {
+    let mut out = String::new();
+    for p in paths {
+        let Some(s) = p.to_str() else { continue };
+        out.push_str(&uri_for_path(s));
+        out.push('\n');
+    }
+    out
+}
+
+/// 将 `text/uri-list` 内容解析为本地路径列表（忽略注释行 `#` 与非 `file://` 条目，
+/// 无法识别的 URI 编码按原样保留）。平台无关纯函数，便于单测。
+pub fn decode_uri_list(content: &str) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let uri = line.trim();
+        if uri.is_empty() || uri.starts_with('#') {
+            continue;
+        }
+        let Some(rest) = uri.strip_prefix("file://") else {
+            continue;
+        };
+        // file://host/path -> /path；file:///path -> /path；file:/path -> /path
+        let path_part = if rest.starts_with('/') {
+            rest.to_string()
+        } else if let Some(slash) = rest.find('/') {
+            rest[slash..].to_string()
+        } else {
+            rest.to_string()
+        };
+        let decoded = percent_decode(&path_part);
+        if !decoded.is_empty() {
+            out.push(std::path::PathBuf::from(decoded));
+            if out.len() >= MAX_CLIPBOARD_FILES {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn uri_for_path(path: &str) -> String {
+    let mut out = String::from("file://");
+    for &b in path.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(v) = u8::from_str_radix(hex, 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 构造 Windows `CF_HDROP` 的 `DROPFILES` + 双 NUL 结尾 UTF-16LE 缓冲区（平台无关纯函数，便于单测）。
+pub fn build_dropfiles_blob(paths: &[std::path::PathBuf]) -> Vec<u8> {
+    // DROPFILES 固定 20 字节头：pFiles(u32)=20, pt.x(i32)=0, pt.y(i32)=0, fNC(i32)=0, fWide(i32)=1
+    let mut wide: Vec<u16> = Vec::new();
+    for p in paths {
+        let s = p.to_string_lossy();
+        wide.extend(s.encode_utf16());
+        wide.push(0);
+    }
+    wide.push(0);
+    let mut out = Vec::with_capacity(20 + wide.len() * 2);
+    out.extend_from_slice(&20u32.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&1i32.to_le_bytes());
+    for u in wide {
+        out.extend_from_slice(&u.to_le_bytes());
+    }
+    out
+}
+
+#[cfg(windows)]
+mod win_clip {
+    use std::ffi::c_void;
+    use std::ptr;
+    use std::sync::{Mutex, OnceLock};
+
+    /// Windows `OpenClipboard(NULL)` 按进程而非按线程归属，同进程并发调用会互相提前
+    /// `CloseClipboard` 导致句柄失效/访问违规；串行化所有剪贴板 Win32 访问。
+    static CLIPBOARD_LOCK: Mutex<()> = Mutex::new(());
+
+    use windows::core::{s, w, PCSTR};
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    const CF_UNICODETEXT: u32 = 13;
+    const CF_HDROP: u32 = 15;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    const GMEM_ZEROINIT: u32 = 0x0040;
+
+    type OpenClipboardFn = unsafe extern "system" fn(*mut c_void) -> i32;
+    type CloseClipboardFn = unsafe extern "system" fn() -> i32;
+    type EmptyClipboardFn = unsafe extern "system" fn() -> i32;
+    type GetClipboardDataFn = unsafe extern "system" fn(u32) -> *mut c_void;
+    type SetClipboardDataFn = unsafe extern "system" fn(u32, *mut c_void) -> *mut c_void;
+    type GlobalAllocFn = unsafe extern "system" fn(u32, usize) -> *mut c_void;
+    type GlobalFreeFn = unsafe extern "system" fn(*mut c_void) -> *mut c_void;
+    type GlobalLockFn = unsafe extern "system" fn(*mut c_void) -> *mut c_void;
+    type GlobalUnlockFn = unsafe extern "system" fn(*mut c_void) -> i32;
+    type DragQueryFileWFn = unsafe extern "system" fn(*mut c_void, u32, *mut u16, u32) -> u32;
+    type OpenInputDesktopFn = unsafe extern "system" fn(u32, i32, u32) -> usize;
+    type SetThreadDesktopFn = unsafe extern "system" fn(usize) -> i32;
+
+    struct ClipApi {
+        open: OpenClipboardFn,
+        close: CloseClipboardFn,
+        empty: EmptyClipboardFn,
+        get_data: GetClipboardDataFn,
+        set_data: SetClipboardDataFn,
+        global_alloc: GlobalAllocFn,
+        global_free: GlobalFreeFn,
+        global_lock: GlobalLockFn,
+        global_unlock: GlobalUnlockFn,
+        drag_query_file: Option<DragQueryFileWFn>,
+        open_input_desktop: Option<OpenInputDesktopFn>,
+        set_thread_desktop: Option<SetThreadDesktopFn>,
+    }
+
+    thread_local! {
+        static CLIP_THREAD_ATTACHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// 经服务/Session 0 重拉起的进程里，tokio 工作线程可能未绑定到交互桌面，
+    /// 直接调用 OpenClipboard 会失败；先附着输入桌面一次。
+    fn ensure_thread_desktop(a: &ClipApi) {
+        CLIP_THREAD_ATTACHED.with(|attached| {
+            if attached.get() {
+                return;
+            }
+            attached.set(true);
+            if let (Some(open_input), Some(set_thread)) =
+                (a.open_input_desktop, a.set_thread_desktop)
+            {
+                unsafe {
+                    let desktop = open_input(0, 0, 0x01FF);
+                    if desktop != 0 {
+                        let _ = set_thread(desktop);
+                    }
+                }
+            }
+        });
+    }
+
+    unsafe fn sym<T: Copy>(m: HMODULE, name: PCSTR) -> Option<T> {
+        let p = GetProcAddress(m, name)?;
+        Some(std::mem::transmute_copy::<_, T>(&p))
+    }
+
+    fn api() -> Option<&'static ClipApi> {
+        static API: OnceLock<Option<ClipApi>> = OnceLock::new();
+        API.get_or_init(|| unsafe {
+            let user = LoadLibraryW(w!("user32.dll")).ok()?;
+            let k32 = LoadLibraryW(w!("kernel32.dll")).ok()?;
+            let shell = LoadLibraryW(w!("shell32.dll")).ok();
+            Some(ClipApi {
+                open: sym(user, s!("OpenClipboard"))?,
+                close: sym(user, s!("CloseClipboard"))?,
+                empty: sym(user, s!("EmptyClipboard"))?,
+                get_data: sym(user, s!("GetClipboardData"))?,
+                set_data: sym(user, s!("SetClipboardData"))?,
+                global_alloc: sym(k32, s!("GlobalAlloc"))?,
+                global_free: sym(k32, s!("GlobalFree"))?,
+                global_lock: sym(k32, s!("GlobalLock"))?,
+                global_unlock: sym(k32, s!("GlobalUnlock"))?,
+                drag_query_file: shell.and_then(|m| sym(m, s!("DragQueryFileW"))),
+                open_input_desktop: sym(user, s!("OpenInputDesktop")),
+                set_thread_desktop: sym(user, s!("SetThreadDesktop")),
+            })
+        })
+        .as_ref()
+    }
+
+    pub fn read_text() -> Result<String, String> {
+        let _guard = CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let a = api().ok_or_else(|| "Windows clipboard API unavailable".to_string())?;
+        ensure_thread_desktop(a);
+        unsafe {
+            if (a.open)(ptr::null_mut()) == 0 {
+                return Err("OpenClipboard failed (clipboard busy)".into());
+            }
+            let result = (|| {
+                let handle = (a.get_data)(CF_UNICODETEXT);
+                if handle.is_null() {
+                    return Ok(String::new());
+                }
+                let ptr_u16 = (a.global_lock)(handle) as *const u16;
+                if ptr_u16.is_null() {
+                    return Err("GlobalLock failed".into());
+                }
+                let mut len = 0usize;
+                let max_units = super::MAX_CLIPBOARD_TEXT_BYTES / 2;
+                while len < max_units && *ptr_u16.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr_u16, len);
+                let text = String::from_utf16_lossy(slice);
+                let _ = (a.global_unlock)(handle);
+                Ok(text)
+            })();
+            let _ = (a.close)();
+            result
+        }
+    }
+
+    pub fn write_text(text: &str) -> Result<(), String> {
+        let _guard = CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let a = api().ok_or_else(|| "Windows clipboard API unavailable".to_string())?;
+        ensure_thread_desktop(a);
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        wide.push(0);
+        let bytes = wide.len() * 2;
+        unsafe {
+            if (a.open)(ptr::null_mut()) == 0 {
+                return Err("OpenClipboard failed (clipboard busy)".into());
+            }
+            let res = (|| {
+                if (a.empty)() == 0 {
+                    return Err("EmptyClipboard failed".into());
+                }
+                let hmem = (a.global_alloc)(GMEM_MOVEABLE, bytes);
+                if hmem.is_null() {
+                    return Err("GlobalAlloc failed".into());
+                }
+                let dst = (a.global_lock)(hmem) as *mut u16;
+                if dst.is_null() {
+                    let _ = (a.global_free)(hmem);
+                    return Err("GlobalLock failed".into());
+                }
+                ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+                let _ = (a.global_unlock)(hmem);
+                if (a.set_data)(CF_UNICODETEXT, hmem).is_null() {
+                    let _ = (a.global_free)(hmem);
+                    return Err("SetClipboardData failed".into());
+                }
+                Ok(())
+            })();
+            let _ = (a.close)();
+            res
+        }
+    }
+
+    pub fn read_files() -> Result<Vec<std::path::PathBuf>, String> {
+        let _guard = CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let a = api().ok_or_else(|| "Windows clipboard API unavailable".to_string())?;
+        ensure_thread_desktop(a);
+        let Some(query) = a.drag_query_file else {
+            return Ok(Vec::new());
+        };
+        unsafe {
+            if (a.open)(ptr::null_mut()) == 0 {
+                return Err("OpenClipboard failed (clipboard busy)".into());
+            }
+            let result = (|| {
+                let hdrop = (a.get_data)(CF_HDROP);
+                if hdrop.is_null() {
+                    return Ok(Vec::new());
+                }
+                let count = query(hdrop, 0xFFFF_FFFF, ptr::null_mut(), 0) as usize;
+                if count == 0 || count > 4096 {
+                    return Ok(Vec::new());
+                }
+                let limit = count.min(super::MAX_CLIPBOARD_FILES);
+                let mut paths = Vec::with_capacity(limit);
+                for idx in 0..limit {
+                    let needed = query(hdrop, idx as u32, ptr::null_mut(), 0) as usize;
+                    if needed == 0 || needed > 32_768 {
+                        continue;
+                    }
+                    let mut buf = vec![0u16; needed + 1];
+                    let written =
+                        query(hdrop, idx as u32, buf.as_mut_ptr(), buf.len() as u32) as usize;
+                    if written > 0 {
+                        let p = std::path::PathBuf::from(String::from_utf16_lossy(&buf[..written]));
+                        if p.is_file() {
+                            paths.push(p);
+                        }
+                    }
+                }
+                Ok(paths)
+            })();
+            let _ = (a.close)();
+            result
+        }
+    }
+
+    pub fn write_files(paths: &[std::path::PathBuf]) -> Result<(), String> {
+        let _guard = CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let a = api().ok_or_else(|| "Windows clipboard API unavailable".to_string())?;
+        ensure_thread_desktop(a);
+        let blob = super::build_dropfiles_blob(paths);
+        unsafe {
+            if (a.open)(ptr::null_mut()) == 0 {
+                return Err("OpenClipboard failed (clipboard busy)".into());
+            }
+            let res = (|| {
+                if (a.empty)() == 0 {
+                    return Err("EmptyClipboard failed".into());
+                }
+                let hmem = (a.global_alloc)(GMEM_MOVEABLE | GMEM_ZEROINIT, blob.len());
+                if hmem.is_null() {
+                    return Err("GlobalAlloc failed".into());
+                }
+                let dst = (a.global_lock)(hmem) as *mut u8;
+                if dst.is_null() {
+                    let _ = (a.global_free)(hmem);
+                    return Err("GlobalLock failed".into());
+                }
+                ptr::copy_nonoverlapping(blob.as_ptr(), dst, blob.len());
+                let _ = (a.global_unlock)(hmem);
+                if (a.set_data)(CF_HDROP, hmem).is_null() {
+                    let _ = (a.global_free)(hmem);
+                    return Err("SetClipboardData(CF_HDROP) failed".into());
+                }
+                Ok(())
+            })();
+            let _ = (a.close)();
+            res
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_clip {
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+
+    fn is_wayland() -> bool {
+        std::env::var_os("WAYLAND_DISPLAY").is_some()
+    }
+
+    fn run_output(cmd: &str, args: &[&str]) -> Result<Vec<u8>, String> {
+        let out = Command::new(cmd)
+            .args(args)
+            .output()
+            .map_err(|e| format!("{cmd} unavailable: {e}"))?;
+        if out.status.success() {
+            Ok(out.stdout)
+        } else {
+            Err(format!("{cmd} failed with status {}", out.status))
+        }
+    }
+
+    fn run_stdin(cmd: &str, args: &[&str], data: &[u8]) -> Result<(), String> {
+        let mut child = Command::new(cmd)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("{cmd} unavailable: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(data);
+        }
+        let status = child
+            .wait()
+            .map_err(|e| format!("{cmd} wait failed: {e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("{cmd} failed with status {status}"))
+        }
+    }
+
+    pub fn read_text() -> Result<String, String> {
+        if is_wayland() {
+            if let Ok(out) = run_output("wl-paste", &["--no-newline"]) {
+                return Ok(String::from_utf8_lossy(&out).into_owned());
+            }
+        }
+        for (cmd, args) in [
+            ("xclip", &["-o", "-selection", "clipboard"][..]),
+            ("xsel", &["-ob"][..]),
+        ] {
+            if let Ok(out) = run_output(cmd, args) {
+                return Ok(String::from_utf8_lossy(&out).into_owned());
+            }
+        }
+        if is_wayland() {
+            // Wayland-only 兜底：wl-paste 已尝试过，再试 xclip/xsel 之后才报错
+            if let Ok(out) = run_output("wl-paste", &[]) {
+                return Ok(String::from_utf8_lossy(&out).into_owned());
+            }
+        }
+        Err(
+            "neither wl-paste (Wayland) nor xclip/xsel (X11) is available on this Linux host"
+                .into(),
+        )
+    }
+
+    pub fn write_text(text: &str) -> Result<(), String> {
+        if is_wayland() && run_stdin("wl-copy", &[], text.as_bytes()).is_ok() {
+            return Ok(());
+        }
+        for (cmd, args) in [
+            ("xclip", &["-i", "-selection", "clipboard"][..]),
+            ("xsel", &["-ib"][..]),
+        ] {
+            if run_stdin(cmd, args, text.as_bytes()).is_ok() {
+                return Ok(());
+            }
+        }
+        Err("neither wl-copy (Wayland) nor xclip/xsel (X11) is available on this Linux host".into())
+    }
+
+    pub fn read_files() -> Result<Vec<PathBuf>, String> {
+        let candidates: Vec<(String, Vec<String>)> = if is_wayland() {
+            vec![
+                (
+                    "wl-paste".into(),
+                    vec![
+                        "--type".into(),
+                        "text/uri-list".into(),
+                        "--no-newline".into(),
+                    ],
+                ),
+                (
+                    "xclip".into(),
+                    vec![
+                        "-o".into(),
+                        "-selection".into(),
+                        "clipboard".into(),
+                        "-t".into(),
+                        "text/uri-list".into(),
+                    ],
+                ),
+            ]
+        } else {
+            vec![(
+                "xclip".into(),
+                vec![
+                    "-o".into(),
+                    "-selection".into(),
+                    "clipboard".into(),
+                    "-t".into(),
+                    "text/uri-list".into(),
+                ],
+            )]
+        };
+        let mut last_err = None;
+        for (cmd, args) in &candidates {
+            let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+            match run_output(cmd, &arg_refs) {
+                Ok(bytes) => {
+                    let content = String::from_utf8_lossy(&bytes).into_owned();
+                    let paths: Vec<PathBuf> = super::decode_uri_list(&content)
+                        .into_iter()
+                        .filter(|p| p.is_file())
+                        .collect();
+                    return Ok(paths);
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        // xsel 兜底（纯 X11 老系统）：无类型参数时返回当前剪贴板文本，解析为 uri-list 尝试
+        if !is_wayland() {
+            if let Ok(bytes) = run_output("xsel", &["-ob"]) {
+                let content = String::from_utf8_lossy(&bytes).into_owned();
+                let paths: Vec<PathBuf> = super::decode_uri_list(&content)
+                    .into_iter()
+                    .filter(|p| p.is_file())
+                    .collect();
+                if !paths.is_empty() {
+                    return Ok(paths);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| "no clipboard file reader available".into()))
+    }
+
+    pub fn write_files(paths: &[PathBuf]) -> Result<(), String> {
+        let uri_list = super::encode_uri_list(paths);
+        if uri_list.is_empty() {
+            return Err("no encodable file paths for clipboard".into());
+        }
+        if is_wayland()
+            && run_stdin("wl-copy", &["--type", "text/uri-list"], uri_list.as_bytes()).is_ok()
+        {
+            return Ok(());
+        }
+        for (cmd, args) in [
+            (
+                "xclip",
+                &["-i", "-selection", "clipboard", "-t", "text/uri-list"][..],
+            ),
+            ("xsel", &["-ib"][..]),
+        ] {
+            if run_stdin(cmd, args, uri_list.as_bytes()).is_ok() {
+                return Ok(());
+            }
+        }
+        Err("neither wl-copy (Wayland) nor xclip/xsel (X11) is available on this Linux host".into())
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_clip {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    pub fn read_text() -> Result<String, String> {
+        // 优先 pbpaste（系统自带）；失败回退 osascript 的 NSString 通用剪贴板读取
+        let out = Command::new("pbpaste").output();
+        match out {
+            Ok(o) if o.status.success() => {
+                return Ok(String::from_utf8_lossy(&o.stdout).into_owned());
+            }
+            _ => {}
+        }
+        let script = "use scripting additions\ntry\n  set the clipboard to (the clipboard as «class utf8»)\n  return the clipboard as string\non error\n  return \"\"\nend try";
+        let out = Command::new("osascript")
+            .args(["-e", script])
+            .output()
+            .map_err(|e| format!("osascript unavailable: {e}"))?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout)
+                .trim_end_matches('\n')
+                .to_string())
+        } else {
+            Err("pbpaste/osascript failed to read macOS clipboard text".into())
+        }
+    }
+
+    pub fn write_text(text: &str) -> Result<(), String> {
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut child = Command::new("pbcopy")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("pbcopy unavailable: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(text.as_bytes())
+                .map_err(|e| format!("write to pbcopy failed: {e}"))?;
+        }
+        let status = child
+            .wait()
+            .map_err(|e| format!("pbcopy wait failed: {e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("pbcopy failed with status {status}"))
+        }
+    }
+
+    // 通过 osascript 读取 NSPasteboard 上的文件 URL（与 Finder Cmd+C 兼容）。
+    // 返回以换行分隔的 POSIX 路径列表，路径中若含换行符会被上层过滤掉。
+    pub fn read_files() -> Result<Vec<PathBuf>, String> {
+        // 通过 osascript 读取 NSPasteboard 上的文件 URL（与 Finder Cmd+C 兼容）。
+        let script = r#"use scripting additions
+set resultText to ""
+try
+  set i to 1
+  repeat
+    try
+      set oneFile to item i of (the clipboard as «class furl»)
+      set resultText to resultText & (POSIX path of oneFile) & linefeed
+    on error
+      exit repeat
+    end try
+    set i to i + 1
+    if i > 32 then exit repeat
+  end repeat
+end try
+return resultText"#;
+        let out = Command::new("osascript")
+            .args(["-e", script])
+            .output()
+            .map_err(|e| format!("osascript unavailable: {e}"))?;
+        if !out.status.success() {
+            return Ok(Vec::new());
+        }
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let mut paths = Vec::new();
+        for line in text.lines() {
+            let p = line.trim();
+            if p.is_empty() {
+                continue;
+            }
+            let pb = PathBuf::from(p);
+            if pb.is_file() {
+                paths.push(pb);
+                if paths.len() >= super::MAX_CLIPBOARD_FILES {
+                    break;
+                }
+            }
+        }
+        Ok(paths)
+    }
+
+    pub fn write_files(paths: &[PathBuf]) -> Result<(), String> {
+        // 通过 osascript 把路径列表设置为 NSPasteboard 的文件 URL，让 Finder Cmd+V 可直接粘贴。
+        // 路径里的双引号/反斜杠做 AppleScript 字符串转义；含换行符的路径交由上层过滤。
+        let mut files_expr = String::new();
+        for (i, p) in paths.iter().enumerate() {
+            let Some(s) = p.to_str() else { continue };
+            if s.contains('\n') || s.contains('\r') {
+                continue;
+            }
+            let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+            if i > 0 {
+                files_expr.push_str(", ");
+            }
+            files_expr.push_str(&format!("POSIX file \"{escaped}\""));
+        }
+        if files_expr.is_empty() {
+            return Err("no encodable file paths for clipboard".into());
+        }
+        let script = format!(
+            "use scripting additions\nset the clipboard to {{{files_expr}}}\nreturn \"ok\""
+        );
+        let out = Command::new("osascript")
+            .args(["-e", &script])
+            .output()
+            .map_err(|e| format!("osascript unavailable: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "osascript failed to write macOS file clipboard: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deduper_prevents_echo_loop_and_enforces_size_limit() {
+        let mut d = ClipboardDeduper::new();
+        let h1 = d.check_and_mark("hello MobiHop").unwrap().expect("new");
+        assert_eq!(d.check_and_mark("hello MobiHop").unwrap(), None);
+
+        // 模拟远端写入后标记摘要，不应再次回传
+        let h2 = text_sha256("from remote");
+        d.mark_remote(h2);
+        assert_eq!(d.check_and_mark("from remote").unwrap(), None);
+        assert_ne!(h1, text_sha256("from remote"));
+
+        let huge = "a".repeat(MAX_CLIPBOARD_TEXT_BYTES + 1);
+        assert!(d.check_and_mark(&huge).is_err());
+    }
+
+    #[test]
+    fn dropfiles_blob_has_valid_header_and_double_nul_utf16() {
+        let paths = vec![
+            std::path::PathBuf::from(r"C:\Temp\a.txt"),
+            std::path::PathBuf::from(r"C:\Temp\中文.png"),
+        ];
+        let blob = build_dropfiles_blob(&paths);
+        assert!(blob.len() > 20);
+        // pFiles = 20, fWide = 1
+        assert_eq!(u32::from_le_bytes(blob[0..4].try_into().unwrap()), 20);
+        assert_eq!(i32::from_le_bytes(blob[16..20].try_into().unwrap()), 1);
+        // 结尾为两个 UTF-16 NUL（4 个 0 字节）
+        assert_eq!(&blob[blob.len() - 4..], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn uri_list_roundtrip_percent_encodes_spaces_and_non_ascii() {
+        let paths = vec![
+            std::path::PathBuf::from("/tmp/hello world.txt"),
+            std::path::PathBuf::from("/tmp/中文 文件.png"),
+        ];
+        let encoded = encode_uri_list(&paths);
+        assert!(encoded.starts_with("file:///tmp/hello%20world.txt\n"));
+        assert!(encoded.contains("file:///tmp/%E4%B8%AD%E6%96%87"));
+        let decoded = decode_uri_list(&encoded);
+        assert_eq!(decoded, paths);
+    }
+
+    #[test]
+    fn uri_list_decode_skips_comments_and_remote_hosts() {
+        let content = "# comment\nfile:///tmp/a.txt\nfile://nas/share/b.bin\nhttp://example.com/x\n\nfile:///tmp/%E4%B8%AD%E6%96%87.txt\n";
+        let decoded = decode_uri_list(content);
+        assert_eq!(
+            decoded,
+            vec![
+                std::path::PathBuf::from("/tmp/a.txt"),
+                std::path::PathBuf::from("/share/b.bin"),
+                std::path::PathBuf::from("/tmp/中文.txt"),
+            ]
+        );
+    }
+}

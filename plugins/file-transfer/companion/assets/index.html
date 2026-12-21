@@ -1,0 +1,2118 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<link rel="icon" href="data:," />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>MobiHop 文件传输</title>
+<style>
+:root { color-scheme: dark; --bg:#0b1020; --card:#121a2e; --card2:#0f1728; --line:#24304a; --text:#e7ecf7; --muted:#96a3bd; --accent:#5eead4; --accent2:#38bdf8; --danger:#fb7185; --warn:#fbbf24; --ok:#65d39a; }
+* { box-sizing: border-box; }
+html, body { max-width: 100%; overflow-x: hidden; }
+body { margin:0; background:var(--bg); color:var(--text); font:14px/1.55 "Segoe UI","Microsoft YaHei",system-ui,sans-serif; }
+main { max-width:1480px; margin:0 auto; padding:18px 16px 44px; }
+header.top { display:flex; flex-wrap:wrap; gap:10px; align-items:flex-start; justify-content:space-between; margin-bottom:12px; }
+h1 { font-size:21px; margin:0 0 2px; }
+.sub { color:var(--muted); margin:0; font-size:12px; }
+.tabs { display:flex; gap:4px; flex-wrap:wrap; background:#0d1426; border:1px solid var(--line); border-radius:10px; padding:3px; }
+.tabs button { background:transparent; color:var(--muted); padding:6px 12px; border-radius:7px; font-weight:600; }
+.tabs button[aria-selected="true"] { background:#22304d; color:var(--text); }
+.overview { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:8px; margin:0 0 12px; }
+@media (max-width:900px) { .overview { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+.stat { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:9px 11px; min-width:0; }
+.stat .k { color:var(--muted); font-size:11px; }
+.stat .v { margin-top:3px; font-weight:650; font-size:13px; word-break:break-word; }
+.grid { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+@media (max-width:900px) { .grid { grid-template-columns:1fr; } }
+.card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px; min-width:0; }
+.card h2 { font-size:15px; margin:0 0 10px; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.card h3 { font-size:13px; margin:14px 0 4px; color:#cbd5e1; }
+.row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+.row.tight { gap:6px; }
+label { color:var(--muted); font-size:12px; }
+input,select,button { font:inherit; }
+input,select { background:#0d1426; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:7px 9px; min-width:0; max-width:100%; }
+input:focus-visible, select:focus-visible, button:focus-visible, .crumb:focus-visible, tr.dir:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+input[type=number] { width:96px; }
+button { background:var(--accent); color:#04231f; border:0; border-radius:8px; padding:8px 13px; font-weight:650; cursor:pointer; }
+button.secondary { background:#22304d; color:var(--text); }
+button.danger { background:var(--danger); color:#2a0710; }
+button.small { padding:5px 9px; font-size:12px; border-radius:7px; }
+button:disabled { opacity:.45; cursor:not-allowed; }
+.kv { display:flex; justify-content:space-between; gap:12px; padding:3px 0; color:var(--muted); font-size:12px; }
+.kv b { color:var(--text); font-weight:600; max-width:72%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; text-align:right; }
+.incoming,.queue,.history { margin-top:8px; display:flex; flex-direction:column; gap:8px; }
+.item { border:1px solid var(--line); border-radius:9px; padding:9px 10px; background:var(--card2); min-width:0; }
+.item .name { font-weight:650; word-break:break-all; }
+.item .meta { color:var(--muted); font-size:12px; margin-top:2px; word-break:break-word; }
+.item .actions { display:flex; gap:6px; margin-top:7px; flex-wrap:wrap; align-items:center; }
+.status { font-size:12px; color:var(--muted); min-height:18px; word-break:break-word; }
+.status.error { color:var(--danger); }
+.status.ok { color:var(--ok); }
+.badge { display:inline-block; border:1px solid var(--line); border-radius:999px; padding:1px 8px; font-size:11px; color:var(--muted); white-space:nowrap; }
+.badge.on { color:var(--accent); border-color:#2f6f67; }
+.badge.ok { color:var(--ok); border-color:#2f6f67; }
+.badge.warn { color:#fcd34d; border-color:#7c5c1e; }
+.progress { height:7px; background:#0d1426; border:1px solid #1d2940; border-radius:999px; overflow:hidden; margin-top:7px; }
+.progress > i { display:block; height:100%; width:0; background:linear-gradient(90deg,var(--accent2),var(--accent)); transition:width .15s linear; }
+.dropzone { margin-top:8px; border:1px dashed #3a4a66; border-radius:10px; padding:11px 12px; color:var(--muted); font-size:12px; background:rgba(13,20,38,.55); }
+.dropzone.hot { border-color:var(--accent); color:var(--accent); }
+.empty { color:var(--muted); font-size:12px; padding:6px 0; }
+.table-wrap { overflow-x:auto; }
+table { width:100%; border-collapse:collapse; font-size:12px; min-width:640px; }
+th,td { text-align:left; padding:6px 5px; border-bottom:1px solid var(--line); vertical-align:top; }
+th { color:var(--muted); font-weight:500; white-space:nowrap; }
+td.name { max-width:260px; word-break:break-all; }
+.fail { color:var(--danger); }
+.oktext { color:var(--accent); }
+.msg-row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-top:12px; }
+.hidden { display:none !important; }
+.mono { font-family:ui-monospace,Consolas,monospace; }
+.peerbar-card { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:0 0 12px; padding:10px 12px; background:var(--card); border:1px solid var(--line); border-radius:12px; }
+.peerbar-card select { max-width:230px; }
+.peerbar-card input[name=peerIp] { width:150px; }
+.peerbar-card input[name=peerPort] { width:88px; }
+.tab-panel { min-width:0; }
+.browse-grid { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:14px; }
+@media (max-width:900px) { .browse-grid { grid-template-columns:minmax(0,1fr); } }
+.pane { background:var(--card); border:1px solid var(--line); border-radius:12px; min-height:420px; display:flex; flex-direction:column; overflow:hidden; min-width:0; }
+.panehead { display:flex; align-items:center; gap:7px; padding:10px 12px; border-bottom:1px solid var(--line); background:#161f33; flex-wrap:wrap; }
+.panehead strong { font-size:14px; white-space:nowrap; }
+.breadcrumb { display:flex; align-items:center; gap:2px; flex-wrap:wrap; min-width:0; flex:1; }
+.crumb { background:transparent; border:0; color:var(--accent2); padding:2px 4px; border-radius:5px; font-size:12px; cursor:pointer; font-weight:500; }
+.crumb:hover:not(:disabled) { text-decoration:underline; }
+.crumb:disabled { opacity:.75; cursor:default; }
+.crumb-sep { color:var(--muted); font-size:11px; }
+.list-wrap { overflow:auto; flex:1; max-height:56vh; }
+#tab-browse table { width:100%; border-collapse:collapse; table-layout:fixed; min-width:0; font-size:13px; }
+#tab-browse th, #tab-browse td { text-align:left; padding:7px 10px; border-bottom:1px solid #202a38; vertical-align:middle; }
+#tab-browse th { font-size:11px; letter-spacing:.04em; color:var(--muted); font-weight:600; white-space:nowrap; }
+#tab-browse th.col-size, #tab-browse td.col-size { width:86px; }
+#tab-browse th.col-time, #tab-browse td.col-time { width:142px; }
+#tab-browse th.col-act, #tab-browse td.col-act { width:108px; }
+@media (max-width:640px) { #tab-browse th.col-time, #tab-browse td.col-time { display:none; } #tab-browse th.col-size, #tab-browse td.col-size { width:74px; } #tab-browse th.col-act, #tab-browse td.col-act { width:94px; } }
+#tab-browse tr.dir { cursor:pointer; }
+#tab-browse tr.dir:hover, #tab-browse tbody tr:hover { background:#1a2438; }
+.file-name { display:flex; align-items:center; gap:7px; word-break:break-all; min-width:0; }
+.file-name .icon { width:16px; text-align:center; color:var(--accent2); flex:none; }
+#tab-browse .empty { padding:34px 16px; text-align:center; color:var(--muted); font-size:13px; }
+.err { color:var(--danger); }
+.ok { color:var(--ok); }
+.panefoot { border-top:1px solid var(--line); padding:8px 12px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; min-height:42px; }
+.pane-status { font-size:12px; color:var(--muted); flex:1; min-width:120px; word-break:break-word; }
+.pane-progress { height:6px; background:#0d1426; border:1px solid #263244; border-radius:999px; overflow:hidden; width:100%; display:none; }
+.pane-progress > i { display:block; height:100%; width:0; background:linear-gradient(90deg,var(--accent2),var(--accent)); }
+.panefoot .progress-wrap { width:100%; }
+.load-more { margin:8px 10px; width:calc(100% - 20px); }
+.browse-status { margin-top:10px; padding:8px 12px; border:1px solid var(--line); border-radius:10px; background:var(--card); }
+.pane-body { display:flex; flex:1; min-height:0; }
+.pane-main { flex:1; min-width:0; display:flex; flex-direction:column; }
+.tree { width:186px; flex:none; border-right:1px solid var(--line); background:#0d1526; overflow:auto; max-height:56vh; padding:6px 4px; font-size:12px; }
+@media (max-width:760px) { .tree { width:138px; } }
+.tree-node { display:flex; align-items:center; gap:2px; border-radius:6px; min-width:0; }
+.tree-node:hover { background:#1a2438; }
+.tree-node.active { background:#22304d; }
+.tree-toggle { background:transparent; color:var(--muted); border:0; padding:1px 4px; font-size:10px; width:18px; flex:none; cursor:pointer; }
+.tree-label { background:transparent; color:var(--text); border:0; padding:3px 4px; text-align:left; font-weight:500; font-size:12px; flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; cursor:pointer; }
+.tree-children { margin-left:12px; }
+.tree-root-icon { color:var(--accent2); }
+.panehead select { max-width:170px; }
+.pane-main.drop-hot { outline:2px dashed var(--accent); outline-offset:-3px; background:rgba(94,234,212,.05); }
+#tab-browse tr[draggable="true"] { cursor:grab; }
+.ctx-menu { position:fixed; z-index:90; min-width:170px; background:#161f33; border:1px solid var(--line); border-radius:9px; padding:4px; box-shadow:0 10px 30px rgba(0,0,0,.45); }
+.ctx-menu button { display:block; width:100%; text-align:left; background:transparent; color:var(--text); font-weight:500; padding:7px 10px; border-radius:6px; }
+.ctx-menu button:hover { background:#22304d; }
+.ctx-menu button.danger { color:var(--danger); }
+.modal-mask { position:fixed; inset:0; z-index:95; background:rgba(4,8,18,.65); display:flex; align-items:center; justify-content:center; padding:16px; }
+.modal { width:min(560px,100%); max-height:82vh; display:flex; flex-direction:column; background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px; }
+.modal h2 { margin:0 0 10px; font-size:15px; }
+.modal .picker-roots { display:flex; gap:6px; flex-wrap:wrap; margin-bottom:8px; }
+.modal .picker-list { overflow:auto; border:1px solid var(--line); border-radius:9px; min-height:120px; max-height:42vh; background:var(--card2); }
+.modal .picker-row { display:flex; align-items:center; gap:7px; padding:7px 10px; border-bottom:1px solid #1e293b; cursor:pointer; }
+.modal .picker-row:hover { background:#1a2438; }
+.root-item { border:1px solid var(--line); border-radius:10px; padding:9px 10px; background:var(--card2); display:flex; flex-direction:column; gap:6px; margin-bottom:8px; }
+.root-item .row input[type=text] { flex:1; min-width:120px; }
+.root-item .path { color:var(--muted); font-size:12px; word-break:break-all; }
+.root-item label { display:inline-flex; align-items:center; gap:4px; color:var(--text); }
+.perm-grid { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+@media (max-width:900px) { .perm-grid { grid-template-columns:1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <header class="top">
+    <div>
+      <h1>MobiHop 文件传输</h1>
+      <p class="sub">经当前虚拟网络直连；默认信任已通过组网密钥认证的网内设备。所有传输完成后校验 SHA-256。</p>
+    </div>
+    <div class="row tight">
+      <nav class="tabs" role="tablist" aria-label="文件传输功能">
+        <button id="tab-btn-browse" type="button" role="tab" aria-selected="true" aria-controls="tab-browse">文件浏览</button>
+        <button id="tab-btn-transfer" type="button" role="tab" aria-selected="false" aria-controls="tab-transfer">发送与接收</button>
+        <button id="tab-btn-sync" type="button" role="tab" aria-selected="false" aria-controls="tab-sync">同步与设置</button>
+        <button id="tab-btn-history" type="button" role="tab" aria-selected="false" aria-controls="tab-history">传输历史</button>
+      </nav>
+      <button id="btn-refresh-all" class="secondary" type="button" aria-label="刷新面板数据">刷新</button>
+    </div>
+  </header>
+
+  <section class="overview" aria-label="状态总览">
+    <div class="stat"><div class="k">本机虚拟 IP</div><div class="v" id="self-ip">—</div></div>
+    <div class="stat"><div class="k">后台接收</div><div class="v" id="listen-state">未监听</div><div class="sub" id="bind-state">—</div></div>
+    <div class="stat"><div class="k">待接收</div><div class="v" id="incoming-count">0 个</div></div>
+    <div class="stat"><div class="k">最近同步</div><div class="v" id="sync-overview">未启用</div></div>
+    <div class="stat"><div class="k">传输统计（本实例）</div><div class="v" id="metrics-overview">—</div></div>
+  </section>
+
+  <section class="peerbar-card" aria-label="对端连接设置">
+    <label for="peer-select">对端设备</label>
+    <select id="peer-select"><option value="manual">手动输入 IP</option></select>
+    <input name="peerIp" id="peer-ip" placeholder="对端虚拟 IP" aria-label="对端虚拟 IP" />
+    <input name="peerPort" id="peer-port" type="number" min="1" max="65535" value="47821" aria-label="对端端口" />
+    <button id="connect" type="button">连接并浏览</button>
+    <span class="badge" id="conn-badge">未连接</span>
+    <span class="sub">发送、浏览、拉取/推送共用此对端；端口需与对端后台接收端口一致。</span>
+  </section>
+
+  <section id="tab-browse" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-browse">
+    <div class="browse-grid">
+      <section class="pane" aria-label="本机文件">
+        <div class="panehead"><strong>本机</strong><select id="localRoot" aria-label="本机根目录"></select><nav class="breadcrumb" id="localCrumb" aria-label="本机路径"></nav><button id="localMkdir" class="secondary small" type="button" aria-label="在本机当前目录新建文件夹">新建文件夹</button><button id="localAdd" class="secondary small" type="button" aria-label="添加文件到本机当前目录">添加文件</button><button id="localOpenDir" class="secondary small" type="button" aria-label="在系统文件管理器中打开本机当前目录">打开文件夹</button><button id="localRefresh" class="secondary small" type="button" aria-label="刷新本机目录">刷新</button><input id="localFileInput" type="file" multiple class="hidden" aria-hidden="true" /></div>
+        <div class="pane-body"><aside class="tree" id="localTree" aria-label="本机目录树"></aside><div class="pane-main" id="localDrop"><div class="list-wrap"><table><thead><tr><th>名称</th><th class="col-size">大小</th><th class="col-time">修改</th><th class="col-act">操作</th></tr></thead><tbody id="localList"></tbody></table><button id="localMore" class="secondary small load-more hidden" type="button">加载更多</button></div></div></div>
+        <div class="panefoot"><div class="pane-status" id="localStatus">就绪</div><div class="progress-wrap"><div class="pane-progress" id="localProgress"><i></i></div></div></div>
+      </section>
+      <section class="pane" aria-label="对端文件">
+        <div class="panehead"><strong>对端</strong><select id="remoteRoot" aria-label="对端根目录"></select><nav class="breadcrumb" id="remoteCrumb" aria-label="对端路径"></nav><button id="remoteMkdir" class="secondary small" type="button" aria-label="在对端当前目录新建文件夹">新建文件夹</button><button id="remoteRefresh" class="secondary small" type="button" aria-label="刷新对端目录">刷新</button></div>
+        <div class="pane-body"><aside class="tree" id="remoteTree" aria-label="对端目录树"></aside><div class="pane-main" id="remoteDrop"><div class="list-wrap"><table><thead><tr><th>名称</th><th class="col-size">大小</th><th class="col-time">修改</th><th class="col-act">操作</th></tr></thead><tbody id="remoteList"></tbody></table><button id="remoteMore" class="secondary small load-more hidden" type="button">加载更多</button></div></div></div>
+        <div class="panefoot"><div class="pane-status" id="remoteStatus">未连接：请填写对端虚拟 IP 和端口后点击“连接并浏览”</div><div class="progress-wrap"><div class="pane-progress" id="remoteProgress"><i></i></div></div></div>
+      </section>
+    </div>
+    <div id="browse-status" class="status browse-status" role="status" aria-live="polite">就绪</div>
+    <p class="sub" style="margin-top:8px">像 FTP 一样操作：双栏显示两端授权的磁盘/文件夹树；拖动文件或文件夹到另一栏即可推送/拉取，右键选择“发送到对端目录/拉取到本机目录”，也可用行内按钮。对端能看到哪些盘符由“同步与设置”页的“磁盘与权限”决定。</p>
+  </section>
+
+  <section id="tab-transfer" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-transfer">
+    <div class="grid">
+      <section class="card" aria-labelledby="send-title">
+        <h2 id="send-title">发送文件 <span class="badge" id="send-queue-badge">队列空闲</span></h2>
+        <p class="status">发送到上方“对端设备”栏填写的虚拟 IP 与端口；对端默认自动接收。</p>
+        <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="添加要发送的文件">
+          拖拽文件到这里，或点击下方选择文件（可多选，逐个发送）
+        </div>
+        <div class="row" style="margin-top:8px">
+          <input id="file" type="file" multiple style="flex:1;min-width:200px" aria-label="选择要发送的文件" />
+          <button id="btn-add-files" class="secondary" type="button">加入队列</button>
+        </div>
+        <div id="send-status" class="status" role="status" aria-live="polite"></div>
+        <div class="row tight" style="margin-top:6px">
+          <button id="btn-send-clear" class="secondary small" type="button">清除已完成</button>
+        </div>
+        <div class="queue" id="queue" aria-live="polite"><div class="empty">队列为空：选择或拖入文件后开始发送。</div></div>
+      </section>
+
+      <section class="card" aria-labelledby="recv-title">
+        <h2 id="recv-title">共享目录与待接收</h2>
+        <div class="kv"><span>共享目录</span><b id="download-dir">—</b></div>
+        <div class="row" style="margin-top:8px">
+          <button id="btn-open-dir" class="secondary" type="button">打开共享目录</button>
+          <span class="status" id="receive-status" role="status" aria-live="polite"></span>
+        </div>
+        <p class="status">后台启动时已自动开始接收；收到的文件和本机放入的文件都在上面的共享目录里，可在顶部“后台接收”查看状态。</p>
+        <h3 style="font-size:13px;margin:14px 0 4px;color:#cbd5e1">待接收文件</h3>
+        <div class="incoming" id="incoming" aria-live="polite"><div class="empty">当前为自动接收：对方发来的文件会直接保存到共享目录。</div></div>
+      </section>
+    </div>
+  </section>
+
+  <section id="tab-sync" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-sync">
+    <div class="card" style="margin-bottom:14px">
+      <h2>磁盘与权限 <span class="badge" id="roots-badge">本机目录授权</span></h2>
+      <div class="perm-grid">
+        <div>
+          <h3 style="margin-top:0">本机允许网内设备访问的磁盘/文件夹</h3>
+          <p class="status">只有列表里的目录会出现在对端双栏树中。默认仅开放「共享目录」；可添加盘符（如 C:\）或任意文件夹，并按目录设置只读/读写/删除权限。路径逃逸、符号链接与插件内部文件始终被拒绝。</p>
+          <div id="rootList"><div class="empty">读取中…</div></div>
+          <div class="root-item">
+            <div class="row">
+              <select id="disk-select" aria-label="选择磁盘"><option value="">选择磁盘或手动填写路径</option></select>
+              <input id="root-path-input" type="text" placeholder="或输入绝对路径，如 D:\资料" aria-label="新目录绝对路径" />
+            </div>
+            <div class="row">
+              <input id="root-name-input" type="text" placeholder="显示名称（可选）" aria-label="新目录显示名称" />
+              <label><input id="new-root-read" type="checkbox" checked /> 可读</label>
+              <label><input id="new-root-write" type="checkbox" /> 可写</label>
+              <label><input id="new-root-delete" type="checkbox" /> 可删除</label>
+              <button id="btn-add-root" class="secondary small" type="button">添加目录</button>
+            </div>
+          </div>
+          <div id="roots-status" class="status" role="status" aria-live="polite"></div>
+        </div>
+        <div>
+          <h3 style="margin-top:0">对端访问策略</h3>
+          <div class="row" style="flex-direction:column;align-items:flex-start;gap:7px">
+            <label><input id="access-enabled" type="checkbox" checked /> 允许网内设备浏览本机授权的目录</label>
+            <label><input id="access-write" type="checkbox" checked /> 允许网内设备写入（仍受各目录写权限限制）</label>
+            <label><input id="access-delete" type="checkbox" /> 允许网内设备删除/重命名（删除进入回收站）</label>
+          </div>
+          <div class="row" style="margin-top:8px">
+            <label for="access-peers">允许的设备</label>
+            <input id="access-peers" type="text" style="flex:1;min-width:200px" placeholder="虚拟 IP 或节点 ID，逗号分隔；留空=组网内全部设备" aria-label="允许访问的设备" />
+          </div>
+          <div class="row" style="margin-top:8px">
+            <label for="conflict-policy">同名冲突处理</label>
+            <select id="conflict-policy" aria-label="同名文件冲突策略">
+              <option value="rename">保留副本（自动追加序号，默认）</option>
+              <option value="overwrite">覆盖已存在文件</option>
+              <option value="skip">跳过已存在文件</option>
+            </select>
+          </div>
+          <div class="msg-row">
+            <button id="btn-save-access" class="secondary" type="button">保存权限策略</button>
+          </div>
+          <p class="status">组网已完成设备密钥认证；此处是对已认证设备的细粒度文件权限，默认信任全部网内设备。</p>
+        </div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>后台接收与文件夹同步</h2>
+      <div class="grid">
+        <div>
+          <h3 style="margin-top:0">后台接收策略</h3>
+          <div class="row">
+            <label for="auto-accept">接收策略</label>
+            <select id="auto-accept" aria-label="后台接收策略">
+              <option value="all">自动接收（默认，信任组网内设备）</option>
+              <option value="off">每次确认（手动接受）</option>
+            </select>
+          </div>
+          <p class="status" id="auto-hint"></p>
+          <p class="status">组网时已经完成设备密钥认证；本插件默认信任网内设备，保存后立即生效。</p>
+        </div>
+        <div>
+          <h3 style="margin-top:0">单向文件夹同步</h3>
+          <div class="row">
+            <label><input id="sync-enabled" type="checkbox" /> 启用</label>
+            <label for="sync-interval">间隔（秒，2–3600）</label>
+            <input id="sync-interval" type="number" min="2" max="3600" value="5" aria-label="同步间隔秒数" />
+          </div>
+          <div class="row" style="margin-top:8px">
+            <input id="sync-folder" placeholder="本机源目录绝对路径" aria-label="同步源目录" style="flex:1;min-width:190px" />
+          </div>
+          <div class="row" style="margin-top:8px">
+            <input id="sync-peer" placeholder="对端虚拟 IP" aria-label="同步对端虚拟 IP" style="flex:1;min-width:120px" />
+            <input id="sync-port" type="number" min="1" max="65535" value="47821" aria-label="同步对端端口" />
+          </div>
+          <p class="status" id="sync-live" role="status" aria-live="polite">只新增/修改，不传播删除；同名文件保存为副本，不覆盖。</p>
+        </div>
+      </div>
+      <div class="msg-row">
+        <button id="btn-save-settings" type="button">保存后台设置</button>
+        <button id="btn-sync-now" class="secondary" type="button">立即同步</button>
+        <button id="btn-stop-daemon" class="danger" type="button">停止后台服务</button>
+        <span id="settings-status" class="status" role="status" aria-live="polite"></span>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-history" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-history">
+    <section class="card" aria-labelledby="hist-title">
+      <h2 id="hist-title">传输历史</h2>
+      <div class="row tight">
+        <label for="hist-direction">方向</label>
+        <select id="hist-direction" aria-label="筛选方向">
+          <option value="">全部</option><option value="send">发送</option><option value="receive">接收</option>
+        </select>
+        <label for="hist-status">结果</label>
+        <select id="hist-status" aria-label="筛选结果">
+          <option value="">全部</option><option value="completed">成功</option><option value="failed">失败</option>
+        </select>
+        <label for="hist-page-size">每页</label>
+        <select id="hist-page-size" aria-label="每页条数">
+          <option value="10">10</option><option value="20" selected>20</option><option value="50">50</option>
+        </select>
+        <span style="flex:1"></span>
+        <button id="hist-prev" class="secondary small" type="button">上一页</button>
+        <span class="status" id="hist-page-info">—</span>
+        <button id="hist-next" class="secondary small" type="button">下一页</button>
+      </div>
+      <div class="history table-wrap" id="history"><div class="empty">暂无记录</div></div>
+    </section>
+  </section>
+  <div id="ctxMenu" class="ctx-menu hidden" role="menu"></div>
+  <div id="pickerMask" class="modal-mask hidden" role="dialog" aria-modal="true" aria-labelledby="pickerTitle">
+    <div class="modal">
+      <h2 id="pickerTitle">选择目标目录</h2>
+      <div class="picker-roots" id="pickerRoots"></div>
+      <div class="row tight" style="margin-bottom:6px"><nav class="breadcrumb" id="pickerCrumb"></nav></div>
+      <div class="picker-list" id="pickerList"></div>
+      <div class="row" style="margin-top:10px;justify-content:flex-end">
+        <button id="pickerCancel" class="secondary" type="button">取消</button>
+        <button id="pickerConfirm" type="button">传送到当前目录</button>
+      </div>
+      <div id="pickerStatus" class="status" role="status" aria-live="polite"></div>
+    </div>
+  </div>
+</main>
+<script>
+(() => {
+  const params = new URLSearchParams(location.search);
+  let token = params.get("token") || sessionStorage.getItem("mhftPanelToken") || "";
+  if (token) sessionStorage.setItem("mhftPanelToken", token);
+  const initialPeerIp = params.get("peerIp") || sessionStorage.getItem("mhftPeerIp") || "";
+  const initialPeerPort = params.get("peerPort") || sessionStorage.getItem("mhftPeerPort") || "47821";
+  if (initialPeerIp) sessionStorage.setItem("mhftPeerIp", initialPeerIp);
+  if (initialPeerPort) sessionStorage.setItem("mhftPeerPort", initialPeerPort);
+  if (location.search) history.replaceState(null, "", location.pathname);
+
+  const $ = (id) => document.getElementById(id);
+  const fmt = (value) => value === null || value === undefined ? "" : String(value);
+  let lastPeers = "";
+  let settingsLoaded = false;
+  let lastSettings = null;
+  let refreshTimer = null;
+  let refreshing = false;
+  let histOffset = 0;
+  let histTotal = 0;
+  let histNext = null;
+  let histSignature = "";
+  let lastState = { peers: [], incoming: [], tasks: [], downloadDir: "", selfIp: "" };
+  const incomingNodes = new Map();
+  const queue = [];
+  let activeJob = null;
+  let jobSeq = 0;
+  const PAGE = 200;
+  const browseState = {
+    localPath: "", remotePath: "", connected: false, busy: false, connecting: false,
+    localEntries: [], localNext: null,
+    remoteEntries: [], remoteNext: null,
+    localRoot: "share", remoteRoot: "share",
+    localRoots: [], remoteRoots: [], disks: [],
+    treeVersion: 0,
+    tree: {
+      local: { expanded: new Set(), children: new Map() },
+      remote: { expanded: new Set(), children: new Map() }
+    },
+    activeTaskId: null, activeKind: null, activeName: "", activePane: null,
+    localReqId: 0, remoteReqId: 0, autoConnectAttempted: false
+  };
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+  function setStatus(id, text, kind) {
+    const node = typeof id === "string" ? $(id) : id;
+    node.textContent = text || "";
+    node.className = "status" + (kind ? " " + kind : "");
+  }
+  function fmtSize(n) {
+    if (!Number.isFinite(n) || n < 0) return "—";
+    if (n < 1024) return n + " B";
+    if (n < 1048576) return (n / 1024).toFixed(1) + " KiB";
+    if (n < 1073741824) return (n / 1048576).toFixed(1) + " MiB";
+    return (n / 1073741824).toFixed(2) + " GiB";
+  }
+  function fmtTime(ms) {
+    try { return ms ? new Date(ms).toLocaleString() : "—"; } catch (_) { return "—"; }
+  }
+  function fmtDuration(sec) {
+    if (!Number.isFinite(sec) || sec < 0) return "—";
+    if (sec < 60) return Math.ceil(sec) + " 秒";
+    if (sec < 3600) return Math.floor(sec / 60) + " 分 " + Math.round(sec % 60) + " 秒";
+    return Math.floor(sec / 3600) + " 小时 " + Math.floor((sec % 3600) / 60) + " 分";
+  }
+  async function getJson(path) {
+    const response = await fetch(path, { cache: "no-store", headers: { "X-MobiHop-Token": token } });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.error || ("HTTP " + response.status));
+    return payload;
+  }
+  async function postJson(path, body) {
+    const response = await fetch(path, {
+      method: "POST",
+      headers: { "content-type": "application/json", "X-MobiHop-Token": token },
+      body: JSON.stringify(body || {})
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.error || ("HTTP " + response.status));
+    return payload;
+  }
+  function safeError(error) { return String((error && error.message) || error || "未知错误"); }
+
+  // ---------- 页签 ----------
+  const tabIds = { browse: "tab-browse", transfer: "tab-transfer", sync: "tab-sync", history: "tab-history" };
+  function showTab(name) {
+    if (!tabIds[name]) name = "browse";
+    for (const [key, id] of Object.entries(tabIds)) {
+      $(id).classList.toggle("hidden", key !== name);
+      $("tab-btn-" + key).setAttribute("aria-selected", key === name ? "true" : "false");
+    }
+    if (name === "history") void loadHistory();
+    if (name === "browse" && browseState.connected && !browseState.remoteEntries.length) void loadRemote(browseState.remotePath, true);
+  }
+  for (const key of Object.keys(tabIds)) {
+    $("tab-btn-" + key).addEventListener("click", () => showTab(key));
+  }
+
+  // ---------- 设置 ----------
+  function syncHint() {
+    const mode = $("auto-accept").value;
+    const hint = $("auto-hint");
+    if (mode === "all") {
+      hint.textContent = "默认：自动接收网内设备发送的文件，直接保存到共享目录。";
+      hint.className = "status ok";
+    } else {
+      hint.textContent = "关闭自动接收；每个文件需在“发送与接收”页签的待接收列表中点击接受。";
+      hint.className = "status";
+    }
+  }
+  function currentSync() {
+    return {
+      enabled: $("sync-enabled").checked,
+      folder: $("sync-folder").value.trim(),
+      peerIp: $("sync-peer").value.trim(),
+      peerPort: Number($("sync-port").value) || 0,
+      intervalSecs: Number($("sync-interval").value) || 5
+    };
+  }
+  function validateSync(sync) {
+    if (!sync.enabled) return null;
+    if (!sync.folder) return "启用同步时需要填写本机源目录绝对路径。";
+    if (!/^([a-zA-Z]:[\\/]|\/)/.test(sync.folder)) return "同步源目录必须是绝对路径（例如 C:\\\\transfers 或 /home/user/share）。";
+    if (!sync.peerIp) return "启用同步时需要填写对端虚拟 IP。";
+    if (!sync.peerPort || sync.peerPort < 1 || sync.peerPort > 65535) return "同步对端端口必须在 1–65535 之间。";
+    if (!Number.isFinite(sync.intervalSecs) || sync.intervalSecs < 2 || sync.intervalSecs > 3600) return "同步间隔必须在 2–3600 秒之间。";
+    return null;
+  }
+  async function loadSettings(force) {
+    try {
+      const data = await getJson("/api/settings");
+      lastSettings = data.settings || {};
+      const active = document.activeElement;
+      const editing = active && ["auto-accept","sync-enabled","sync-folder","sync-peer","sync-port","sync-interval"].includes(active.id) && !force;
+      if (!editing) {
+        $("auto-accept").value = lastSettings.autoAccept === "off" ? "off" : "all";
+        const sync = lastSettings.sync || {};
+        $("sync-enabled").checked = !!sync.enabled;
+        $("sync-folder").value = sync.folder || "";
+        $("sync-peer").value = sync.peerIp || "";
+        $("sync-port").value = sync.peerPort || 47821;
+        $("sync-interval").value = sync.intervalSecs || 5;
+      }
+      settingsLoaded = true;
+      syncHint();
+      await loadRootsPanel(force);
+    } catch (error) {
+      setStatus("settings-status", "设置读取失败：" + safeError(error), "error");
+    }
+  }
+  function remoteAccessValues() {
+    return {
+      allowBrowse: $("access-enabled").checked,
+      allowWrite: $("access-write").checked,
+      allowDelete: $("access-delete").checked,
+      allowedPeers: $("access-peers").value.split(/[\s,;，；]+/).map((v) => v.trim()).filter(Boolean)
+    };
+  }
+  async function saveSettings() {
+    const sync = currentSync();
+    const invalid = validateSync(sync);
+    if (invalid) { setStatus("settings-status", invalid, "error"); return; }
+    const button = $("btn-save-settings");
+    button.disabled = true;
+    setStatus("settings-status", "保存中…");
+    try {
+      const remoteAccess = remoteAccessValues();
+      const conflictPolicy = $("conflict-policy").value;
+      await postJson("/api/settings", {
+        autoAccept: $("auto-accept").value,
+        sync,
+        remoteAccess,
+        conflictPolicy
+      });
+      setStatus("settings-status", "已保存并立即生效" + (sync.enabled ? "，同步马上执行。" : "。"), "ok");
+      lastSettings = { ...(lastSettings || {}), autoAccept: $("auto-accept").value, sync, remoteAccess, conflictPolicy };
+      syncHint();
+      await refresh(true);
+    } catch (error) {
+      setStatus("settings-status", "保存失败：" + safeError(error), "error");
+    } finally {
+      button.disabled = false;
+    }
+  }
+  function rootById(side, id) {
+    const list = side === "local" ? browseState.localRoots : browseState.remoteRoots;
+    return list.find((root) => root.id === id) || null;
+  }
+  function rootName(side, id) {
+    const root = rootById(side, id);
+    return root ? (root.name || root.path || id) : (id === "share" ? "共享目录" : id || "根目录");
+  }
+  function fillRootSelect(side) {
+    const select = side === "local" ? $("localRoot") : $("remoteRoot");
+    const list = side === "local" ? browseState.localRoots : browseState.remoteRoots;
+    const current = side === "local" ? browseState.localRoot : browseState.remoteRoot;
+    select.textContent = "";
+    if (side === "remote" && !browseState.connected) {
+      const opt = el("option", "", "未连接"); opt.value = ""; select.appendChild(opt); select.disabled = true; return;
+    }
+    select.disabled = false;
+    for (const root of list) {
+      const perm = [root.read ? "读" : "", root.write ? "写" : "", root.delete ? "删" : ""].filter(Boolean).join("/");
+      const opt = el("option", "", (root.name || root.id) + " · " + (root.path || "") + (perm ? "（" + perm + "）" : ""));
+      opt.value = root.id;
+      select.appendChild(opt);
+    }
+    if (list.some((root) => root.id === current)) select.value = current;
+    else if (list.length) select.value = list[0].id;
+    if (side === "local") browseState.localRoot = select.value || "share";
+    else browseState.remoteRoot = select.value || "share";
+  }
+  async function loadRootsPanel(force) {
+    const data = await getJson("/api/roots");
+    browseState.localRoots = (data.roots || []).filter((root) => root.enabled !== false && root.exists !== false);
+    browseState.disks = data.disks || [];
+    const active = document.activeElement;
+    const editingPolicy = !force && active && ["access-enabled","access-write","access-delete","access-peers","conflict-policy"].includes(active.id);
+    if (!editingPolicy) {
+      const access = data.remoteAccess || {};
+      $("access-enabled").checked = access.allowBrowse !== false;
+      $("access-write").checked = access.allowWrite !== false;
+      $("access-delete").checked = !!access.allowDelete;
+      $("access-peers").value = (access.allowedPeers || []).join(", ");
+      $("conflict-policy").value = data.conflictPolicy || "rename";
+    }
+    renderRootsSettings(data.roots || []);
+    fillRootSelect("local");
+    fillDiskSelect();
+    renderTree("local");
+  }
+  function fillDiskSelect() {
+    const select = $("disk-select");
+    const previous = select.value;
+    select.textContent = "";
+    const head = el("option", "", "选择磁盘或手动填写路径"); head.value = ""; select.appendChild(head);
+    for (const disk of browseState.disks) {
+      const opt = el("option", "", disk.name + " · " + disk.path);
+      opt.value = disk.path;
+      select.appendChild(opt);
+    }
+    if ([...select.options].some((o) => o.value === previous)) select.value = previous;
+  }
+  function renderRootsSettings(roots) {
+    const box = $("rootList");
+    box.textContent = "";
+    for (const root of roots) {
+      const card = el("div", "root-item");
+      const row1 = el("div", "row");
+      const nameInput = el("input");
+      nameInput.type = "text"; nameInput.value = root.name || ""; nameInput.setAttribute("aria-label", "目录名称");
+      nameInput.disabled = root.id === "share";
+      row1.appendChild(nameInput);
+      const save = el("button", "secondary small", "保存"); save.type = "button";
+      row1.appendChild(save);
+      if (root.id !== "share") {
+        const remove = el("button", "danger small", "移除"); remove.type = "button";
+        row1.appendChild(remove);
+        remove.addEventListener("click", async () => {
+          if (!confirm("从授权目录中移除 " + (root.name || root.path) + "？不会删除磁盘上的文件。")) return;
+          try {
+            await postJson("/api/roots/remove", { id: root.id });
+            setStatus("roots-status", "已移除授权目录。", "ok");
+            await loadRootsPanel(true);
+          } catch (error) { setStatus("roots-status", "移除失败：" + safeError(error), "error"); }
+        });
+      }
+      card.appendChild(row1);
+      card.appendChild(el("div", "path", root.path + (root.id === "share" ? "（内置共享目录/默认接收目录）" : "")));
+      const row2 = el("div", "row");
+      const mkLabel = (text, checked, disabled, title) => {
+        const label = el("label"); const cb = document.createElement("input");
+        cb.type = "checkbox"; cb.checked = checked; cb.disabled = !!disabled; cb.title = title || "";
+        label.append(cb, document.createTextNode(text));
+        return { label, cb };
+      };
+      const readBox = mkLabel("可读", root.read !== false, root.id === "share" && root.read !== false, "允许对端查看/拉取该目录");
+      const writeBox = mkLabel("可写", !!root.write, false, "允许对端推送/新建目录");
+      const deleteBox = mkLabel("可删除", !!root.delete, root.id === "share", "允许对端删除/重命名；内置共享目录固定关闭");
+      writeBox.cb.addEventListener("change", () => { if (writeBox.cb.checked) readBox.cb.checked = true; });
+      deleteBox.cb.addEventListener("change", () => { if (deleteBox.cb.checked) { writeBox.cb.checked = true; readBox.cb.checked = true; } });
+      row2.append(readBox.label, writeBox.label, deleteBox.label);
+      if (root.id !== "share") {
+        const enabledLabel = mkLabel("启用", root.enabled !== false, false, "停用后对端不可见");
+        row2.appendChild(enabledLabel.label);
+        card.appendChild(row2);
+        save.addEventListener("click", () => saveRootRow(root.id, nameInput, readBox.cb, writeBox.cb, deleteBox.cb, enabledLabel.cb));
+        card._enabledBox = enabledLabel.cb;
+      } else {
+        card.appendChild(row2);
+        save.addEventListener("click", () => saveRootRow("share", nameInput, readBox.cb, writeBox.cb, deleteBox.cb, { checked: true }));
+      }
+      box.appendChild(card);
+    }
+    if (!roots.length) box.appendChild(el("div", "empty", "暂无授权目录"));
+  }
+  async function saveRootRow(id, nameInput, readBox, writeBox, deleteBox, enabledBox) {
+    const root = (await getJson("/api/roots")).roots.find((item) => item.id === id);
+    if (!root) { setStatus("roots-status", "目录不存在。", "error"); return; }
+    try {
+      await postJson("/api/roots", {
+        id,
+        name: nameInput.value.trim(),
+        path: root.path,
+        read: readBox.checked,
+        write: writeBox.checked,
+        delete: deleteBox.checked,
+        enabled: enabledBox.checked !== false
+      });
+      setStatus("roots-status", "已保存目录权限，立即生效。", "ok");
+      await loadRootsPanel(true);
+    } catch (error) { setStatus("roots-status", "保存失败：" + safeError(error), "error"); }
+  }
+  async function addRoot() {
+    const path = $("root-path-input").value.trim();
+    if (!path) { setStatus("roots-status", "请选择磁盘或填写目录绝对路径。", "error"); return; }
+    try {
+      await postJson("/api/roots", {
+        name: $("root-name-input").value.trim(),
+        path,
+        read: $("new-root-read").checked || $("new-root-write").checked || $("new-root-delete").checked,
+        write: $("new-root-write").checked || $("new-root-delete").checked,
+        delete: $("new-root-delete").checked,
+        enabled: true
+      });
+      $("root-path-input").value = ""; $("root-name-input").value = "";
+      $("new-root-write").checked = false; $("new-root-delete").checked = false;
+      setStatus("roots-status", "已添加授权目录，双栏左栏和对端树中可立即看到。", "ok");
+      await loadRootsPanel(true);
+    } catch (error) { setStatus("roots-status", "添加失败：" + safeError(error), "error"); }
+  }
+
+  // ---------- 对端 ----------
+  function peerValues() {
+    return {
+      ip: $("peer-ip").value.trim(),
+      port: Number($("peer-port").value)
+    };
+  }
+  function rememberPeer() {
+    const peer = peerValues();
+    sessionStorage.setItem("mhftPeerIp", peer.ip || "");
+    sessionStorage.setItem("mhftPeerPort", String(peer.port || "47821"));
+  }
+  function renderPeers(peers) {
+    const key = JSON.stringify(peers || []);
+    if (key === lastPeers) return;
+    lastPeers = key;
+    const select = $("peer-select");
+    const current = select.value;
+    select.textContent = "";
+    const manual = el("option", "", "手动输入 IP");
+    manual.value = "manual";
+    select.appendChild(manual);
+    for (const peer of peers || []) {
+      if (!peer.virtualIp) continue;
+      const option = el("option", "", (peer.alias || peer.nodeId || "未命名设备") + " · " + peer.virtualIp);
+      option.value = peer.virtualIp;
+      select.appendChild(option);
+    }
+    const ip = $("peer-ip").value.trim();
+    if ([...select.options].some((o) => o.value === current) && current !== "manual") select.value = current;
+    else if (ip && [...select.options].some((o) => o.value === ip)) select.value = ip;
+    else select.value = "manual";
+  }
+  function updatePeerInput() {
+    const selected = $("peer-select").value;
+    if (selected !== "manual") $("peer-ip").value = selected;
+    rememberPeer();
+    browseState.autoConnectAttempted = false;
+  }
+  $("peer-select").addEventListener("change", updatePeerInput);
+  $("peer-ip").value = initialPeerIp;
+  $("peer-port").value = initialPeerPort;
+  ["peer-ip", "peer-port"].forEach((id) => {
+    $(id).addEventListener("change", () => { rememberPeer(); browseState.autoConnectAttempted = false; });
+  });
+
+  // ---------- 待接收（按 id 复用 DOM，点击期间不重建） ----------
+  function renderIncoming(items) {
+    const box = $("incoming");
+    const list = items || [];
+    const seen = new Set();
+    for (const item of list) {
+      seen.add(item.id);
+      let entry = incomingNodes.get(item.id);
+      if (!entry) {
+        const card = el("div", "item");
+        const name = el("div", "name", item.name);
+        const meta = el("div", "meta");
+        const countdown = el("div", "meta");
+        const actions = el("div", "actions");
+        const accept = el("button", "small", "接受");
+        const reject = el("button", "danger small", "拒绝");
+        accept.setAttribute("aria-label", "接受 " + item.name);
+        reject.setAttribute("aria-label", "拒绝 " + item.name);
+        const stateObj = { card, name, meta, countdown, actions, accept, reject, deciding: false, item };
+        accept.addEventListener("click", () => decide(item.id, true, stateObj));
+        reject.addEventListener("click", () => decide(item.id, false, stateObj));
+        actions.append(accept, reject);
+        card.append(name, meta, countdown, actions);
+        entry = stateObj;
+        incomingNodes.set(item.id, entry);
+        box.appendChild(card);
+      }
+      entry.item = item;
+      entry.name.textContent = item.name;
+      entry.meta.textContent = fmtSize(item.size) + " · 来自 " + item.peer + " · " + fmtTime(item.createdAtMs);
+      entry.accept.disabled = entry.deciding;
+      entry.reject.disabled = entry.deciding;
+    }
+    for (const [id, entry] of [...incomingNodes.entries()]) {
+      if (!seen.has(id)) { entry.card.remove(); incomingNodes.delete(id); }
+    }
+    const placeholder = box.querySelector(".empty");
+    const autoMode = !lastSettings || lastSettings.autoAccept !== "off";
+    if (!list.length) {
+      const text = autoMode
+        ? "当前为自动接收：对方发来的文件会直接保存到共享目录。"
+        : "暂无待接收文件";
+      if (placeholder) placeholder.textContent = text;
+      else box.appendChild(el("div", "empty", text));
+    } else if (placeholder) {
+      placeholder.remove();
+    }
+    updateCountdowns();
+  }
+  function updateCountdowns() {
+    const now = Date.now();
+    for (const entry of incomingNodes.values()) {
+      const age = Math.max(0, (now - (entry.item.createdAtMs || now)) / 1000);
+      const left = Math.max(0, Math.round(60 - age));
+      entry.countdown.textContent = entry.deciding
+        ? "正在提交决定…"
+        : (left > 0 ? ("发送端最多等待约 " + left + " 秒") : "等待超时，如仍显示请拒绝");
+    }
+  }
+  async function decide(id, accept, entry) {
+    entry.deciding = true;
+    entry.accept.disabled = true;
+    entry.reject.disabled = true;
+    updateCountdowns();
+    try {
+      await postJson("/api/accept", { id, accept });
+      setStatus("receive-status", accept ? "已接受，正在接收…" : "已拒绝", accept ? "ok" : "");
+      entry.card.remove();
+      incomingNodes.delete(id);
+      await refresh(true);
+    } catch (error) {
+      const message = safeError(error);
+      if (message.indexOf("不存在") >= 0) {
+        // 文件已被处理或发送端已取消：静默刷新列表，不把过期卡片报成错误。
+        entry.card.remove();
+        incomingNodes.delete(id);
+        await refresh(true);
+        return;
+      }
+      entry.deciding = false;
+      entry.accept.disabled = false;
+      entry.reject.disabled = false;
+      updateCountdowns();
+      setStatus("receive-status", "提交失败：" + message, "error");
+    }
+  }
+
+  // ---------- 历史 ----------
+  function historySignature(entries) {
+    return entries.map((item) => [item.id, item.direction, item.name, item.status, item.error || "", item.size, item.atMs].join("|")).join("\n");
+  }
+  function renderHistory(entries) {
+    const sig = historySignature(entries || []);
+    if (sig === histSignature) return;
+    histSignature = sig;
+    const box = $("history");
+    box.textContent = "";
+    if (!entries || !entries.length) {
+      box.appendChild(el("div", "empty", "暂无记录"));
+      return;
+    }
+    const table = el("table");
+    const head = el("tr");
+    for (const name of ["时间", "方向", "文件", "大小", "对端", "结果", "操作"]) head.appendChild(el("th", "", name));
+    table.appendChild(head);
+    for (const item of entries) {
+      const row = el("tr");
+      row.appendChild(el("td", "", fmtTime(item.atMs)));
+      row.appendChild(el("td", "", item.direction === "send" ? "发送" : "接收"));
+      const name = el("td", "name", item.name);
+      name.title = item.path || "";
+      row.appendChild(name);
+      row.appendChild(el("td", "", fmtSize(item.size)));
+      row.appendChild(el("td", "", item.peer));
+      const result = el("td", item.status === "completed" ? "oktext" : "fail", item.status === "completed" ? "成功" : (item.error || "失败"));
+      result.title = item.error || "";
+      row.appendChild(result);
+      const ops = el("td");
+      if (item.direction === "receive" && item.status === "completed") {
+        const open = el("button", "secondary small", "打开目录");
+        open.addEventListener("click", () => openDownloadDir(item.path));
+        ops.appendChild(open);
+      } else if (item.direction === "send") {
+        const again = el("button", "secondary small", "再发");
+        again.title = "填入该对端地址并重新选择文件";
+        again.addEventListener("click", () => {
+          const ip = String(item.peer || "").split(":")[0];
+          if (ip) {
+            $("peer-select").value = "manual";
+            $("peer-ip").value = ip;
+            rememberPeer();
+            showTab("transfer");
+            $("file").focus();
+            setStatus("send-status", "已填入对端 " + item.peer + "，请选择要重新发送的文件。", "");
+          }
+        });
+        ops.appendChild(again);
+      }
+      row.appendChild(ops);
+      table.appendChild(row);
+    }
+    box.appendChild(table);
+  }
+  async function loadHistory() {
+    const size = Number($("hist-page-size").value) || 20;
+    const direction = $("hist-direction").value;
+    const status = $("hist-status").value;
+    const query = "?offset=" + encodeURIComponent(histOffset) + "&limit=" + encodeURIComponent(size)
+      + (direction ? "&direction=" + encodeURIComponent(direction) : "")
+      + (status ? "&status=" + encodeURIComponent(status) : "");
+    const data = await getJson("/api/history" + query);
+    histTotal = data.total || 0;
+    const entries = data.history || [];
+    histNext = data.nextOffset;
+    if (histOffset > 0 && histOffset >= histTotal && histTotal > 0) {
+      histOffset = Math.max(0, Math.floor((histTotal - 1) / size) * size);
+      return loadHistory();
+    }
+    renderHistory(entries);
+    const page = Math.floor(histOffset / size) + 1;
+    const pages = Math.max(1, Math.ceil(histTotal / size));
+    $("hist-page-info").textContent = "第 " + page + " / " + pages + " 页 · 共 " + histTotal + " 条";
+    $("hist-prev").disabled = histOffset <= 0;
+    $("hist-next").disabled = histNext === null || histNext === undefined;
+  }
+
+  // ---------- 发送队列 ----------
+  function findSendTask(name, peer) {
+    const tasks = lastState.tasks || [];
+    for (let i = tasks.length - 1; i >= 0; i--) {
+      const task = tasks[i];
+      if (task.kind === "send" && task.name === name && task.peer === peer && task.status === "running") return task;
+    }
+    return null;
+  }
+  function renderQueue() {
+    const box = $("queue");
+    box.textContent = "";
+    if (!queue.length) {
+      box.appendChild(el("div", "empty", "队列为空：选择或拖入文件后开始发送。"));
+      $("send-queue-badge").textContent = "队列空闲";
+      $("send-queue-badge").className = "badge";
+      return;
+    }
+    let active = 0, done = 0, failed = 0;
+    for (const job of queue) {
+      if (job.status === "uploading" || job.status === "sending" || job.status === "pending") active++;
+      if (job.status === "done") done++;
+      if (job.status === "failed" || job.status === "cancelled") failed++;
+      const card = el("div", "item");
+      const titleRow = el("div", "row tight");
+      titleRow.appendChild(el("div", "name", job.name));
+      titleRow.appendChild(el("span", "badge" + (job.status === "done" ? " on" : (job.status === "failed" ? " warn" : "")), jobStatusText(job.status)));
+      card.appendChild(titleRow);
+      const pct = job.size > 0 ? Math.max(0, Math.min(100, Math.round((job.loaded / job.size) * 100))) : (job.status === "done" ? 100 : 0);
+      const meta = el("div", "meta");
+      meta.textContent = fmtSize(job.loaded) + " / " + fmtSize(job.size || 0) + " · " + pct + "%"
+        + (job.speed > 0 && (job.status === "uploading" || job.status === "sending") ? (" · " + fmtSize(job.speed) + "/s · 剩余 " + fmtDuration((job.size - job.loaded) / job.speed)) : "")
+        + (job.error ? (" · " + job.error) : "");
+      card.appendChild(meta);
+      const bar = el("div", "progress");
+      const fill = el("i");
+      fill.style.width = pct + "%";
+      bar.appendChild(fill);
+      card.appendChild(bar);
+      const actions = el("div", "actions");
+      if (job.status === "uploading" || job.status === "sending") {
+        const cancel = el("button", "danger small", "取消");
+        cancel.disabled = job.cancelling;
+        cancel.addEventListener("click", () => cancelJob(job));
+        actions.appendChild(cancel);
+      }
+      if (job.status === "failed" || job.status === "cancelled") {
+        const retry = el("button", "secondary small", "重试");
+        retry.addEventListener("click", () => retryJob(job));
+        actions.appendChild(retry);
+        const remove = el("button", "secondary small", "移除");
+        remove.addEventListener("click", () => removeJob(job));
+        actions.appendChild(remove);
+      }
+      if (actions.childNodes.length) card.appendChild(actions);
+      box.appendChild(card);
+    }
+    $("send-queue-badge").textContent = "进行 " + active + " · 完成 " + done + " · 失败 " + failed;
+    $("send-queue-badge").className = "badge" + (active ? " on" : (failed ? " warn" : ""));
+  }
+  function jobStatusText(status) {
+    return ({ pending: "等待中", uploading: "上传到本机", sending: "发送到对端", done: "已完成", failed: "失败", cancelled: "已取消" })[status] || status;
+  }
+  function addFiles(files) {
+    let added = 0;
+    for (const file of files || []) {
+      if (!file) continue;
+      queue.push({
+        key: "job-" + (++jobSeq), file, name: file.name, size: file.size,
+        loaded: 0, speed: 0, status: "pending", error: "", taskId: null,
+        cancelling: false, xhr: null, lastTick: 0, lastLoaded: 0
+      });
+      added++;
+    }
+    if (added) {
+      setStatus("send-status", "已加入 " + added + " 个文件，开始发送…", "");
+      renderQueue();
+      startNextJob();
+    } else {
+      setStatus("send-status", "请先选择文件。", "error");
+    }
+  }
+  function startNextJob() {
+    if (activeJob) return;
+    const job = queue.find((item) => item.status === "pending");
+    if (!job) { renderQueue(); return; }
+    activeJob = job;
+    const peer = peerValues();
+    const peerIp = peer.ip;
+    const peerPort = peer.port;
+    if (!peerIp) { failJob(job, "未填写对端虚拟 IP"); return; }
+    if (!peerPort || peerPort < 1 || peerPort > 65535) { failJob(job, "对端端口非法"); return; }
+    job.status = "uploading";
+    job.error = "";
+    job.loaded = 0;
+    job.speed = 0;
+    job.lastTick = Date.now();
+    job.lastLoaded = 0;
+    job.cancelling = false;
+    renderQueue();
+    setStatus("send-status", "正在上传 " + job.name + " 到本机…", "");
+    const xhr = new XMLHttpRequest();
+    job.xhr = xhr;
+    const query = "?peerIp=" + encodeURIComponent(peerIp)
+      + "&peerPort=" + encodeURIComponent(peerPort)
+      + "&name=" + encodeURIComponent(job.name);
+    xhr.open("POST", "/api/send" + query);
+    xhr.setRequestHeader("X-MobiHop-Token", token);
+    xhr.upload.onprogress = (event) => {
+      if (!event.lengthComputable || job.cancelRequested) return;
+      const now = Date.now();
+      job.loaded = event.loaded;
+      job.size = event.total;
+      if (now > job.lastTick) {
+        const delta = event.loaded - job.lastLoaded;
+        if (delta > 0) job.speed = delta / ((now - job.lastTick) / 1000);
+        job.lastTick = now;
+        job.lastLoaded = event.loaded;
+      }
+      renderQueue();
+    };
+    xhr.upload.onload = () => {
+      if (job.status === "uploading") {
+        job.status = "sending";
+        job.speed = 0;
+        job.lastTick = Date.now();
+        job.lastLoaded = job.size;
+        renderQueue();
+        setStatus("send-status", job.name + " 已上传到本机，正在发送到对端…", "");
+      }
+    };
+    xhr.onload = async () => {
+      let payload = {};
+      try { payload = JSON.parse(xhr.responseText || "{}"); } catch (_) {}
+      if (xhr.status >= 200 && xhr.status < 300 && payload.ok) {
+        job.status = "done";
+        job.loaded = job.size;
+        job.taskId = payload.taskId || job.taskId;
+        setStatus("send-status", "发送完成：" + job.name + "（接收端已校验 SHA-256）。", "ok");
+      } else if (job.cancelling) {
+        job.status = "cancelled";
+        job.error = "已取消";
+        setStatus("send-status", "已取消发送：" + job.name, "");
+      } else {
+        job.status = "failed";
+        job.error = payload.error || ("发送失败 HTTP " + xhr.status);
+        setStatus("send-status", "发送失败：" + job.name + " · " + job.error, "error");
+      }
+      finishActiveJob();
+    };
+    xhr.onerror = () => {
+      if (job.cancelling) {
+        job.status = "cancelled";
+        job.error = "已取消";
+        setStatus("send-status", "已取消发送：" + job.name, "");
+      } else if (job.status !== "failed") {
+        job.status = "failed";
+        job.error = "无法连接本地面板或连接中断";
+        setStatus("send-status", "发送失败：" + job.name + " · " + job.error, "error");
+      }
+      finishActiveJob();
+    };
+    xhr.onabort = () => {
+      if (job.cancelling) {
+        job.status = "cancelled";
+        job.error = "已取消";
+      } else if (job.status === "uploading" || job.status === "sending") {
+        job.status = "failed";
+        job.error = "上传被中断";
+      }
+      finishActiveJob();
+    };
+    xhr.send(job.file);
+  }
+  function finishActiveJob() {
+    if (activeJob) { activeJob.xhr = null; activeJob = null; }
+    renderQueue();
+    void refresh(true);
+    window.setTimeout(startNextJob, 50);
+  }
+  function failJob(job, message) {
+    job.status = "failed";
+    job.error = message;
+    setStatus("send-status", "发送失败：" + job.name + " · " + message, "error");
+    finishActiveJob();
+  }
+  async function cancelJob(job) {
+    if (job.cancelling || job.status === "done" || job.status === "pending") return;
+    job.cancelling = true;
+    renderQueue();
+    setStatus("send-status", "正在取消 " + job.name + "…", "");
+    const peerInfo = peerValues();
+    const peer = peerInfo.ip + ":" + String(peerInfo.port);
+    let task = findSendTask(job.name, peer);
+    if (!task) {
+      try {
+        const tasks = (await getJson("/api/tasks")).tasks || [];
+        lastState.tasks = tasks;
+        for (let i = tasks.length - 1; i >= 0; i--) {
+          const candidate = tasks[i];
+          if (candidate.kind === "send" && candidate.name === job.name && candidate.status === "running") { task = candidate; break; }
+        }
+      } catch (_) { /* fall back to abort */ }
+    }
+    if (task && task.id) {
+      job.taskId = task.id;
+      try { await postJson("/api/tasks/cancel", { id: task.id }); } catch (_) {}
+    } else if (job.xhr) {
+      try { job.xhr.abort(); } catch (_) {}
+    } else {
+      job.status = "cancelled";
+      job.error = "已取消";
+      finishActiveJob();
+    }
+  }
+  function retryJob(job) {
+    job.status = "pending";
+    job.error = "";
+    job.loaded = 0;
+    job.speed = 0;
+    job.cancelling = false;
+    renderQueue();
+    startNextJob();
+  }
+  function removeJob(job) {
+    const index = queue.indexOf(job);
+    if (index >= 0) queue.splice(index, 1);
+    renderQueue();
+  }
+  function updateActiveFromState() {
+    if (!activeJob || activeJob.status !== "sending") return;
+    const peerInfo = peerValues();
+    const peer = peerInfo.ip + ":" + String(peerInfo.port);
+    const task = findSendTask(activeJob.name, peer);
+    if (!task) return;
+    activeJob.taskId = task.id;
+    const now = Date.now();
+    const loaded = Number(task.transferred) || 0;
+    const size = Number(task.size) || activeJob.size;
+    if (now > activeJob.lastTick) {
+      const delta = loaded - activeJob.lastLoaded;
+      if (delta > 0) activeJob.speed = delta / ((now - activeJob.lastTick) / 1000);
+      activeJob.lastTick = now;
+      activeJob.lastLoaded = loaded;
+    }
+    activeJob.loaded = Math.max(0, Math.min(size, loaded));
+    if (size > 0) activeJob.size = size;
+    renderQueue();
+  }
+
+// ---------- 双栏文件浏览（类 FTP：目录树 + 拖拽 + 右键菜单） ----------
+  function setBrowseStatus(text, kind) {
+    const node = $("browse-status");
+    node.textContent = text || "";
+    node.className = "status browse-status" + (kind ? " " + kind : "");
+  }
+  function setPaneStatus(side, text, kind) {
+    const node = side === "local" ? $("localStatus") : $("remoteStatus");
+    node.textContent = text || "";
+    node.className = "pane-status" + (kind ? " " + kind : "");
+  }
+  function setConn(text, kind) {
+    const node = $("conn-badge");
+    node.textContent = text;
+    node.className = "badge" + (kind ? " " + kind : "");
+  }
+  async function browseApi(path, body) {
+    return body ? postJson(path, body) : getJson(path);
+  }
+  function joinPath(base, name) { return base ? base + "/" + name : name; }
+  function sortEntries(list) {
+    return [...list].sort((a, b) => {
+      if (!!a.isDir !== !!b.isDir) return a.isDir ? -1 : 1;
+      return String(a.name || "").localeCompare(String(b.name || ""), undefined, { numeric: true, sensitivity: "base" });
+    });
+  }
+  function treeKey(root, path) { return root + "\u0000" + (path || ""); }
+  function currentRoot(side) { return side === "local" ? browseState.localRoot : browseState.remoteRoot; }
+  function currentPath(side) { return side === "local" ? browseState.localPath : browseState.remotePath; }
+  function expandAncestors(side, root, path) {
+    const st = browseState.tree[side];
+    if (!st) return;
+    st.expanded.add(treeKey(root, ""));
+    let acc = "";
+    for (const part of String(path || "").split("/").filter(Boolean)) {
+      acc = acc ? acc + "/" + part : part;
+      st.expanded.add(treeKey(root, acc));
+    }
+  }
+  function cacheTreeDirs(side, root, path, entries) {
+    const st = browseState.tree[side];
+    if (!st) return;
+    const dirs = (entries || []).filter((entry) => entry.isDir).map((entry) => entry.name);
+    st.children.set(treeKey(root, path), dirs);
+  }
+  async function fetchTreeChildren(side, root, path, force) {
+    const st = browseState.tree[side];
+    const key = treeKey(root, path);
+    if (!force && st.children.has(key)) return st.children.get(key);
+    let entries = [];
+    if (side === "local") {
+      const data = await getJson("/api/browse/local?root=" + encodeURIComponent(root) + "&path=" + encodeURIComponent(path || "") + "&offset=0&limit=500");
+      entries = data.entries || [];
+    } else if (browseState.connected) {
+      const peer = peerValues();
+      const data = await postJson("/api/browse/remote", { peerIp: peer.ip, peerPort: peer.port, root, path: path || "", offset: 0, limit: 500 });
+      entries = data.entries || [];
+    }
+    cacheTreeDirs(side, root, path, entries);
+    return st.children.get(key) || [];
+  }
+  async function toggleTreeNode(side, root, path) {
+    const st = browseState.tree[side];
+    const key = treeKey(root, path);
+    if (st.expanded.has(key)) st.expanded.delete(key);
+    else {
+      st.expanded.add(key);
+      try { await fetchTreeChildren(side, root, path, false); }
+      catch (error) { setPaneStatus(side, "展开目录失败：" + safeError(error), "err"); }
+    }
+    renderTree(side);
+  }
+  function renderTree(side) {
+    const box = side === "local" ? $("localTree") : $("remoteTree");
+    const st = browseState.tree[side];
+    if (!st.loading) st.loading = new Set();
+    box.textContent = "";
+    const roots = side === "local" ? browseState.localRoots : browseState.remoteRoots;
+    if (!roots.length) {
+      box.appendChild(el("div", "empty", side === "local" ? "暂无授权目录" : (browseState.connected ? "对端未开放目录" : "未连接")));
+      return;
+    }
+    const curRoot = currentRoot(side);
+    const curPath = currentPath(side);
+    const build = (rootId, path, depth, parentBox) => {
+      const key = treeKey(rootId, path);
+      const expanded = st.expanded.has(key);
+      const active = rootId === curRoot && (path || "") === (curPath || "");
+      const row = el("div", "tree-node" + (active ? " active" : ""));
+      const toggle = el("button", "tree-toggle", expanded ? "▾" : "▸");
+      toggle.type = "button"; toggle.setAttribute("aria-label", expanded ? "折叠目录" : "展开目录");
+      toggle.addEventListener("click", (event) => { event.stopPropagation(); void toggleTreeNode(side, rootId, path); });
+      const label = el("button", "tree-label" + (path ? "" : " tree-root-icon"), path ? path.split("/").pop() : rootName(side, rootId));
+      label.type = "button"; label.title = (rootName(side, rootId) + (path ? " / " + path : ""));
+      label.addEventListener("click", () => navigateSide(side, rootId, path));
+      row.append(toggle, label);
+      parentBox.appendChild(row);
+      if (expanded) {
+        const holder = el("div", "tree-children");
+        parentBox.appendChild(holder);
+        const kids = st.children.get(key);
+        if (!kids) {
+          if (!st.loading.has(key)) {
+            st.loading.add(key);
+            fetchTreeChildren(side, rootId, path, false)
+              .catch(() => {})
+              .finally(() => { st.loading.delete(key); renderTree(side); });
+          }
+        } else {
+          for (const name of kids) build(rootId, joinPath(path, name), depth + 1, holder);
+        }
+      }
+    };
+    for (const root of roots) build(root.id, "", 0, box);
+  }
+  function navigateSide(side, root, path) {
+    if (side === "local") {
+      browseState.localRoot = root;
+      if ($("localRoot").value !== root) $("localRoot").value = root;
+      browseState.localPath = path || "";
+      void loadLocal(path || "", true);
+    } else {
+      if (!browseState.connected) return;
+      browseState.remoteRoot = root;
+      if ($("remoteRoot").value !== root) $("remoteRoot").value = root;
+      browseState.remotePath = path || "";
+      void loadRemote(path || "", true);
+    }
+  }
+  function renderBreadcrumb(target, side, root, path, onNavigate) {
+    const nav = $(target);
+    nav.textContent = "";
+    const rootBtn = el("button", "crumb", rootName(side, root));
+    rootBtn.type = "button";
+    rootBtn.disabled = !path;
+    rootBtn.addEventListener("click", () => onNavigate(""));
+    nav.appendChild(rootBtn);
+    let acc = "";
+    for (const part of String(path || "").split("/").filter(Boolean)) {
+      acc = acc ? acc + "/" + part : part;
+      const sep = el("span", "crumb-sep", "/");
+      const current = acc === path;
+      const button = el("button", "crumb", part);
+      button.type = "button";
+      button.disabled = current;
+      button.setAttribute("aria-current", current ? "location" : "false");
+      const next = acc;
+      button.addEventListener("click", () => onNavigate(next));
+      nav.append(sep, button);
+    }
+  }
+  function onRowDragStart(event, side, entry) {
+    const root = currentRoot(side);
+    const path = joinPath(currentPath(side), entry.name);
+    const payload = { side, root, path, name: entry.name, isDir: !!entry.isDir };
+    event.dataTransfer.effectAllowed = "copy";
+    try { event.dataTransfer.setData("application/x-mhft", JSON.stringify(payload)); } catch (_) {}
+    try { event.dataTransfer.setData("text/plain", entry.name); } catch (_) {}
+  }
+  function handleDropOnPane(event, targetSide, targetPath) {
+    event.preventDefault();
+    const zone = targetSide === "local" ? $("localDrop") : $("remoteDrop");
+    zone.classList.remove("drop-hot");
+    const raw = event.dataTransfer ? event.dataTransfer.getData("application/x-mhft") : "";
+    const files = event.dataTransfer ? event.dataTransfer.files : null;
+    if (targetSide === "local" && files && files.length && !raw) {
+      void importLocalFiles(files, browseState.localRoot, targetPath);
+      return;
+    }
+    if (!raw) return;
+    let src;
+    try { src = JSON.parse(raw); } catch (_) { return; }
+    if (src.side === targetSide) return;
+    if (!browseState.connected) { setBrowseStatus("请先连接对端再拖拽传输。", "err"); return; }
+    if (src.side === "local") {
+      const dest = { root: browseState.remoteRoot, path: targetPath === undefined ? browseState.remotePath : targetPath };
+      void transferPush(src, dest);
+    } else {
+      const dest = { root: browseState.localRoot, path: targetPath === undefined ? browseState.localPath : targetPath };
+      void transferPull(src, dest);
+    }
+  }
+  function wireDropZone(side) {
+    const zone = side === "local" ? $("localDrop") : $("remoteDrop");
+    zone.addEventListener("dragover", (event) => {
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+      zone.classList.add("drop-hot");
+    });
+    zone.addEventListener("dragleave", (event) => {
+      if (!zone.contains(event.relatedTarget)) zone.classList.remove("drop-hot");
+    });
+    zone.addEventListener("drop", (event) => handleDropOnPane(event, side, currentPath(side)));
+  }
+  function renderPane(side) {
+    const listEl = side === "local" ? $("localList") : $("remoteList");
+    const moreEl = side === "local" ? $("localMore") : $("remoteMore");
+    const entries = side === "local" ? browseState.localEntries : browseState.remoteEntries;
+    const next = side === "local" ? browseState.localNext : browseState.remoteNext;
+    const root = currentRoot(side);
+    const path = currentPath(side);
+    const rootInfo = rootById(side, root);
+    listEl.textContent = "";
+    if (!entries.length) {
+      const tr = el("tr");
+      const td = el("td");
+      td.colSpan = 4;
+      let msg;
+      if (side === "remote") {
+        if (!browseState.connected) msg = "填写对端虚拟 IP 和端口后点击“连接并浏览”";
+        else if (rootInfo && !rootInfo.read && !rootInfo.write) msg = "对端未授权读取该目录";
+        else msg = "该目录为空或没有可显示的条目。可从左栏拖入文件/文件夹。";
+      } else if (rootInfo && (rootInfo.write || rootInfo.rootwrite)) {
+        msg = "当前目录为空。可从系统拖入文件、点「添加文件」或「新建文件夹」。";
+      } else if (rootInfo && !rootInfo.write) {
+        msg = "当前目录为空（只读）。可在“同步与设置 → 磁盘与权限”中开启写入。";
+      } else {
+        msg = "当前目录为空。";
+      }
+      td.appendChild(el("div", "empty", msg));
+      tr.appendChild(td);
+      listEl.appendChild(tr);
+    } else {
+      const sorted = sortEntries(entries);
+      for (const entry of sorted) {
+        const tr = el("tr", entry.isDir ? "dir" : "");
+        tr.draggable = true;
+        tr.addEventListener("dragstart", (event) => onRowDragStart(event, side, entry));
+        if (entry.isDir) {
+          tr.tabIndex = 0;
+          tr.setAttribute("role", "button");
+          tr.setAttribute("aria-label", "进入目录 " + entry.name);
+          tr.addEventListener("dragover", (event) => {
+            event.preventDefault(); event.stopPropagation();
+            if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+            tr.style.background = "#23324d";
+          });
+          tr.addEventListener("dragleave", () => { tr.style.background = ""; });
+          tr.addEventListener("drop", (event) => {
+            event.stopPropagation();
+            tr.style.background = "";
+            handleDropOnPane(event, side, joinPath(path, entry.name));
+          });
+        }
+        const nameTd = el("td");
+        const nameBox = el("div", "file-name");
+        nameBox.appendChild(el("span", "icon", entry.isDir ? "▸" : "·"));
+        nameBox.appendChild(el("span", "", entry.name));
+        nameTd.appendChild(nameBox);
+        tr.appendChild(nameTd);
+        tr.appendChild(el("td", "col-size", entry.isDir ? "—" : fmtSize(entry.size || 0)));
+        tr.appendChild(el("td", "col-time", entry.isDir ? "" : fmtTime(entry.modifiedMs === 0 ? 0 : entry.modifiedMs)));
+        const actionTd = el("td", "col-act");
+        const otherRoot = side === "local" ? rootById("remote", browseState.remoteRoot) : rootById("local", browseState.localRoot);
+        const canTransfer = browseState.connected && !browseState.busy && !!(otherRoot && otherRoot.write);
+        const button = el("button", "secondary small", side === "local" ? "推送 →" : "← 拉取");
+        button.type = "button";
+        button.disabled = !canTransfer;
+        button.title = !browseState.connected ? "请先连接对端" : ((otherRoot && otherRoot.write) ? "传输到另一栏当前目录" : "另一栏当前目录未授权写入");
+        button.setAttribute("aria-label", (side === "local" ? "推送 " : "拉取 ") + entry.name);
+        button.addEventListener("click", (event) => {
+          event.stopPropagation();
+          if (side === "local") {
+            void transferPush({ side: "local", root, path: joinPath(path, entry.name), name: entry.name, isDir: !!entry.isDir }, { root: browseState.remoteRoot, path: browseState.remotePath });
+          } else {
+            void transferPull({ side: "remote", root, path: joinPath(path, entry.name), name: entry.name, isDir: !!entry.isDir }, { root: browseState.localRoot, path: browseState.localPath });
+          }
+        });
+        actionTd.appendChild(button);
+        tr.appendChild(actionTd);
+        tr.addEventListener("contextmenu", (event) => {
+          event.preventDefault();
+          showRowContextMenu(event.clientX, event.clientY, side, { root, path: joinPath(path, entry.name), name: entry.name, isDir: !!entry.isDir }, rootInfo);
+        });
+        if (entry.isDir) {
+          const open = () => navigateSide(side, root, joinPath(path, entry.name));
+          tr.addEventListener("click", open);
+          tr.addEventListener("keydown", (event) => {
+            if (event.key === "Enter" || event.key === " ") { event.preventDefault(); open(); }
+          });
+        }
+        listEl.appendChild(tr);
+      }
+    }
+    if (next !== null && next !== undefined) {
+      moreEl.classList.remove("hidden");
+      moreEl.textContent = "加载更多（已显示 " + entries.length + " 项）";
+    } else {
+      moreEl.classList.add("hidden");
+    }
+    const crumbTarget = side === "local" ? "localCrumb" : "remoteCrumb";
+    renderBreadcrumb(crumbTarget, side, root, path, (targetPath) => navigateSide(side, root, targetPath));
+  }
+  function setBrowseBusy(flag) {
+    browseState.busy = flag;
+    document.querySelectorAll("#tab-browse button").forEach((button) => {
+      if (button.id === "localRefresh" || button.id === "localMore" || button.id === "localMkdir" || button.id === "localAdd" || button.id === "localOpenDir") { button.disabled = flag; return; }
+      if (button.id === "remoteRefresh" || button.id === "remoteMore" || button.id === "remoteMkdir") { button.disabled = flag || !browseState.connected; return; }
+      if (button.classList.contains("crumb") || button.classList.contains("tree-toggle") || button.classList.contains("tree-label")) return;
+      if (button.classList.contains("cancel-task")) { button.disabled = flag; return; }
+      if (button.closest(".panefoot")) return;
+      button.disabled = flag || !browseState.connected;
+    });
+  }
+  async function loadLocal(path, replace) {
+    const root = browseState.localRoot || "share";
+    const reqId = ++browseState.localReqId;
+    if (!browseState.busy) setPaneStatus("local", "读取中…");
+    try {
+      const offset = replace || !browseState.localEntries.length ? 0 : browseState.localEntries.length;
+      const data = await browseApi("/api/browse/local?root=" + encodeURIComponent(root) + "&path=" + encodeURIComponent(path || "") + "&offset=" + offset + "&limit=" + PAGE);
+      if (reqId !== browseState.localReqId) return;
+      if (replace || offset === 0) {
+        browseState.localEntries = data.entries || [];
+        browseState.localPath = data.path || "";
+        cacheTreeDirs("local", root, browseState.localPath, browseState.localEntries);
+        expandAncestors("local", root, browseState.localPath);
+      } else {
+        browseState.localEntries = browseState.localEntries.concat(data.entries || []);
+      }
+      browseState.localNext = data.nextOffset;
+      renderPane("local");
+      renderTree("local");
+      setPaneStatus("local", "当前：" + rootName("local", root) + (browseState.localPath ? " / " + browseState.localPath : ""));
+    } catch (error) {
+      setPaneStatus("local", "本机目录读取失败：" + safeError(error), "err");
+    }
+  }
+  async function loadRemote(path, replace) {
+    if (!browseState.connected) return false;
+    const peer = peerValues();
+    if (!peer.ip || !peer.port || peer.port < 1 || peer.port > 65535) { setPaneStatus("remote", "请先填写对端虚拟 IP 和有效端口并连接", "err"); return false; }
+    const root = browseState.remoteRoot || "share";
+    const reqId = ++browseState.remoteReqId;
+    setPaneStatus("remote", "读取中…");
+    if (!browseState.busy) setBrowseBusy(true);
+    try {
+      const offset = replace || !browseState.remoteEntries.length ? 0 : browseState.remoteEntries.length;
+      const data = await browseApi("/api/browse/remote", { peerIp: peer.ip, peerPort: peer.port, root, path: path || "", offset, limit: PAGE });
+      if (reqId !== browseState.remoteReqId) return false;
+      if (replace || offset === 0) {
+        browseState.remoteEntries = data.entries || [];
+        browseState.remotePath = data.path || "";
+        cacheTreeDirs("remote", root, browseState.remotePath, browseState.remoteEntries);
+        expandAncestors("remote", root, browseState.remotePath);
+      } else {
+        browseState.remoteEntries = browseState.remoteEntries.concat(data.entries || []);
+      }
+      browseState.remoteNext = data.nextOffset;
+      renderPane("remote");
+      renderTree("remote");
+      setPaneStatus("remote", "当前：" + rootName("remote", root) + (browseState.remotePath ? " / " + browseState.remotePath : ""));
+      return true;
+    } catch (error) {
+      if (browseState.remoteEntries.length && replace) {
+        browseState.remoteEntries = []; browseState.remoteNext = null; renderPane("remote");
+      }
+      setPaneStatus("remote", "对端目录读取失败：" + safeError(error), "err");
+      return false;
+    } finally {
+      setBrowseBusy(false);
+    }
+  }
+  async function loadRemoteRoots() {
+    const peer = peerValues();
+    try {
+      const data = await postJson("/api/browse/roots", { peerIp: peer.ip, peerPort: peer.port });
+      browseState.remoteRoots = data.roots || [];
+      if (!browseState.remoteRoots.length) {
+        browseState.remoteRoot = "";
+        fillRootSelect("remote");
+        renderTree("remote");
+        setPaneStatus("remote", "对端未开放任何目录，请在对方“同步与设置 → 磁盘与权限”中添加授权目录。", "err");
+        return false;
+      }
+      if (!browseState.remoteRoots.some((root) => root.id === browseState.remoteRoot)) {
+        const share = browseState.remoteRoots.find((root) => root.id === "share");
+        browseState.remoteRoot = (share || browseState.remoteRoots[0]).id;
+      }
+      browseState.tree.remote = { expanded: new Set(), children: new Map() };
+      fillRootSelect("remote");
+      renderTree("remote");
+      return true;
+    } catch (error) {
+      browseState.remoteRoots = [];
+      browseState.remoteRoot = "";
+      fillRootSelect("remote");
+      renderTree("remote");
+      setPaneStatus("remote", "读取对端目录失败：" + safeError(error), "err");
+      return false;
+    }
+  }
+  async function connect() {
+    if (browseState.connecting) return;
+    const peer = peerValues();
+    if (!peer.ip || !peer.port || peer.port < 1 || peer.port > 65535) {
+      setBrowseStatus("请填写对端虚拟 IP 和有效端口（1–65535）再连接", "err");
+      setPaneStatus("remote", "缺少连接信息", "err");
+      return;
+    }
+    browseState.connecting = true;
+    $("connect").disabled = true;
+    rememberPeer();
+    browseState.connected = true;
+    browseState.remoteRoot = "share";
+    browseState.remotePath = "";
+    browseState.remoteEntries = [];
+    browseState.remoteNext = null;
+    renderPane("remote");
+    setConn("正在连接…");
+    const rootsOk = await loadRemoteRoots();
+    const ok = rootsOk ? await loadRemote("", true) : false;
+    browseState.connecting = false;
+    $("connect").disabled = false;
+    if (!ok) {
+      browseState.connected = false;
+      setConn("未连接");
+      fillRootSelect("remote");
+      renderTree("remote");
+      setBrowseBusy(false);
+      return;
+    }
+    setConn("已连接 · " + peer.ip + ":" + peer.port, "ok");
+    setBrowseStatus("已连接；左右栏可选择两端授权目录，拖动文件/文件夹到另一栏即可传输，右键可选择目标目录。", "ok");
+    setBrowseBusy(false);
+  }
+  function maybeAutoConnect() {
+    if (browseState.connected || browseState.connecting || browseState.autoConnectAttempted) return;
+    const peer = peerValues();
+    if (peer.ip && peer.port >= 1 && peer.port <= 65535) {
+      browseState.autoConnectAttempted = true;
+      void connect();
+    }
+  }
+  async function findActiveTask(kind, name, peerText) {
+    try {
+      const data = await browseApi("/api/tasks");
+      const tasks = data.tasks || [];
+      for (let i = tasks.length - 1; i >= 0; i--) {
+        const task = tasks[i];
+        if (task.kind === kind && task.name === name && task.peer === peerText && task.status === "running") return task;
+      }
+    } catch (_) { /* ignore polling failure */ }
+    return null;
+  }
+  function showTaskProgress(side, task, name) {
+    const bar = side === "local" ? $("localProgress") : $("remoteProgress");
+    bar.style.display = "block";
+    const size = Number(task && task.size) || 0;
+    const done = Number(task && task.transferred) || 0;
+    const pct = size > 0 ? Math.max(0, Math.min(100, Math.round(done * 100 / size))) : 0;
+    bar.firstElementChild.style.width = pct + "%";
+    setPaneStatus(side, "正在" + (side === "local" ? "推送 " : "拉取 ") + name + " " + pct + "%（" + fmtSize(done) + " / " + fmtSize(size) + "）");
+  }
+  function hideTaskProgress(side) {
+    const bar = side === "local" ? $("localProgress") : $("remoteProgress");
+    bar.style.display = "none";
+    bar.firstElementChild.style.width = "0%";
+  }
+  async function runBrowseTask(side, kind, name, peerText, requestFn, reload) {
+    if (browseState.busy) return null;
+    hideTaskProgress(side);
+    setBrowseBusy(true);
+    setPaneStatus(side, "正在" + (side === "local" ? "推送 " : "拉取 ") + name + "…");
+    const cancelButton = el("button", "danger small cancel-task", "取消");
+    cancelButton.type = "button";
+    const foot = side === "local" ? $("localStatus").parentElement : $("remoteStatus").parentElement;
+    foot.insertBefore(cancelButton, foot.firstChild);
+    let finished = false;
+    let pollTimer = null;
+    let taskId = null;
+    const stopPolling = () => { if (pollTimer) { window.clearTimeout(pollTimer); pollTimer = null; } };
+    const poll = async () => {
+      if (finished) return;
+      const task = await findActiveTask(kind, name, peerText);
+      if (task) { taskId = task.id; showTaskProgress(side, task, name); }
+      pollTimer = window.setTimeout(poll, 500);
+    };
+    pollTimer = window.setTimeout(poll, 300);
+    cancelButton.addEventListener("click", async () => {
+      cancelButton.disabled = true;
+      setPaneStatus(side, "正在取消 " + name + "…");
+      let id = taskId;
+      if (!id) {
+        const task = await findActiveTask(kind, name, peerText);
+        if (task) id = task.id;
+      }
+      if (id) {
+        try { await browseApi("/api/tasks/cancel", { id }); } catch (error) { setPaneStatus(side, "取消失败：" + safeError(error), "err"); cancelButton.disabled = false; }
+      } else {
+        setPaneStatus(side, "任务尚未登记，请稍后再试一次。", "err");
+        cancelButton.disabled = false;
+      }
+    });
+    try {
+      const result = await requestFn();
+      finished = true;
+      stopPolling();
+      hideTaskProgress(side);
+      const count = result && result.remote && result.remote.count ? result.remote.count : (result && result.result && result.result.count ? result.result.count : 1);
+      const suffix = count > 1 ? "（" + count + " 个文件）" : "";
+      setPaneStatus(side, (side === "local" ? "已推送 " : "已拉取 ") + name + suffix + (side === "local" ? " 到对端" : " 到本机"), "ok");
+      setBrowseStatus((side === "local" ? "推送完成：" : "拉取完成：") + name + suffix + "，SHA-256 已校验。", "ok");
+      await reload();
+      return result;
+    } catch (error) {
+      finished = true;
+      stopPolling();
+      hideTaskProgress(side);
+      const detail = safeError(error);
+      const cancelled = detail.indexOf("取消") >= 0 || detail.indexOf("cancel") >= 0;
+      setPaneStatus(side, (cancelled ? "已取消：" : (side === "local" ? "推送失败：" : "拉取失败：")) + (cancelled ? name : detail), cancelled ? "" : "err");
+      setBrowseStatus((cancelled ? "已取消：" : (side === "local" ? "推送失败：" : "拉取失败：")) + (cancelled ? name : detail), cancelled ? "" : "err");
+      return null;
+    } finally {
+      stopPolling();
+      cancelButton.remove();
+      setBrowseBusy(false);
+    }
+  }
+  async function reloadSide(side, root, path) {
+    if (side === "local") {
+      browseState.tree.local.children.delete(treeKey(root, path));
+      if (root === browseState.localRoot && (path || "") === (browseState.localPath || "")) await loadLocal(browseState.localPath, true);
+      else {
+        try { await fetchTreeChildren("local", root, path, true); } catch (_) {}
+        renderTree("local");
+      }
+    } else if (browseState.connected) {
+      browseState.tree.remote.children.delete(treeKey(root, path));
+      if (root === browseState.remoteRoot && (path || "") === (browseState.remotePath || "")) await loadRemote(browseState.remotePath, true);
+      else {
+        try { await fetchTreeChildren("remote", root, path, true); } catch (_) {}
+        renderTree("remote");
+      }
+    }
+  }
+  async function transferPush(src, dest) {
+    const peer = peerValues();
+    const peerText = peer.ip + ":" + peer.port;
+    const result = await runBrowseTask("local", "browse-push", src.name, peerText,
+      () => browseApi("/api/browse/push", { peerIp: peer.ip, peerPort: peer.port, localRoot: src.root, path: src.path, root: dest.root, dir: dest.path }),
+      async () => { await reloadSide("remote", dest.root, dest.path); });
+    if (result) await reloadSide("remote", dest.root, dest.path);
+  }
+  async function transferPull(src, dest) {
+    const peer = peerValues();
+    const peerText = peer.ip + ":" + peer.port;
+    const result = await runBrowseTask("remote", "browse-pull", src.name, peerText,
+      () => browseApi("/api/browse/pull", { peerIp: peer.ip, peerPort: peer.port, root: src.root, path: src.path, localRoot: dest.root, dir: dest.path }),
+      async () => { await reloadSide("local", dest.root, dest.path); });
+    if (result) await reloadSide("local", dest.root, dest.path);
+  }
+  // 上传到本机当前目录（或拖入/选择的本机目录）；同名按冲突策略自动保留副本。
+  async function importLocalFiles(files, root, path) {
+    const list = [...(files || [])];
+    if (!list.length) return;
+    const targetRoot = root || browseState.localRoot || "share";
+    const targetPath = path === undefined ? (browseState.localPath || "") : path;
+    const rootInfo = rootById("local", targetRoot);
+    if (rootInfo && !rootInfo.write) {
+      setBrowseStatus("当前目录是只读的，无法添加文件。请在“同步与设置 → 磁盘与权限”开启写入。", "err");
+      return;
+    }
+    const button = $("localAdd");
+    button.disabled = true;
+    setPaneStatus("local", "正在放入 " + list.length + " 个文件…");
+    let ok = 0;
+    let lastError = "";
+    for (const file of list) {
+      try {
+        const query = "?root=" + encodeURIComponent(targetRoot) + "&path=" + encodeURIComponent(targetPath) + "&name=" + encodeURIComponent(file.name);
+        const response = await fetch("/api/share/import" + query, {
+          method: "POST",
+          headers: { "content-type": "application/octet-stream", "X-MobiHop-Token": token },
+          body: file
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(payload.error || ("HTTP " + response.status));
+        ok += 1;
+      } catch (error) {
+        lastError = file.name + "：" + safeError(error);
+      }
+    }
+    button.disabled = false;
+    await reloadSide("local", targetRoot, targetPath);
+    if (lastError) setBrowseStatus("已放入 " + ok + " 个文件，最后失败：" + lastError, "err");
+    else setBrowseStatus("已把 " + ok + " 个文件放入本机当前目录，可直接拖到对端或右键发送。", "ok");
+    $("localFileInput").value = "";
+  }
+  // ---------- 行内操作：新建目录 / 重命名 / 删除 / 右键菜单 ----------
+  function closeContextMenu() { $("ctxMenu").classList.add("hidden"); }
+  function showRowContextMenu(x, y, side, entry, rootInfo) {
+    const menu = $("ctxMenu");
+    menu.textContent = "";
+    const addItem = (label, action, danger) => {
+      const button = el("button", danger ? "danger" : "", label);
+      button.type = "button";
+      button.addEventListener("click", (event) => { event.stopPropagation(); closeContextMenu(); action(); });
+      menu.appendChild(button);
+    };
+    if (side === "local") {
+      addItem("推送到对端当前目录", () => void transferPush({ side, ...entry }, { root: browseState.remoteRoot, path: browseState.remotePath }));
+      addItem("发送到对端目录…", () => openPicker("remote", entry));
+    } else {
+      addItem("拉取到本机当前目录", () => void transferPull({ side, ...entry }, { root: browseState.localRoot, path: browseState.localPath }));
+      addItem("拉取到本机目录…", () => openPicker("local", entry));
+    }
+    const rowRoot = entry.root ? rootInfo : null;
+    if (rowRoot && rowRoot.write) {
+      addItem("重命名…", () => void renameEntry(side, entry));
+    }
+    if (rowRoot && rowRoot.delete) {
+      addItem("删除（移入回收站）", () => void deleteEntry(side, entry), true);
+    }
+    menu.classList.remove("hidden");
+    const rect = menu.getBoundingClientRect();
+    menu.style.left = Math.min(x, window.innerWidth - rect.width - 8) + "px";
+    menu.style.top = Math.min(y, window.innerHeight - rect.height - 8) + "px";
+  }
+  document.addEventListener("click", closeContextMenu);
+  document.addEventListener("keydown", (event) => { if (event.key === "Escape") closeContextMenu(); });
+  window.addEventListener("blur", closeContextMenu);
+  async function mkdirSide(side) {
+    const root = currentRoot(side);
+    const path = currentPath(side);
+    const name = (prompt("新建文件夹名称：") || "").trim();
+    if (!name) return;
+    if (/[\\/]/.test(name) || name === "." || name === "..") { setBrowseStatus("文件夹名称不能包含斜杠。", "err"); return; }
+    try {
+      if (side === "local") {
+        await postJson("/api/fs/mkdir", { root, path: joinPath(path, name) });
+        await reloadSide("local", root, path);
+      } else {
+        const peer = peerValues();
+        await postJson("/api/browse/mkdir", { peerIp: peer.ip, peerPort: peer.port, root, path: joinPath(path, name) });
+        await reloadSide("remote", root, path);
+      }
+      setBrowseStatus("已新建文件夹：" + name, "ok");
+    } catch (error) { setBrowseStatus("新建文件夹失败：" + safeError(error), "err"); }
+  }
+  async function renameEntry(side, entry) {
+    const name = (prompt("新名称（可在前面加目录，如“归档/新名字”）：", entry.name) || "").trim();
+    if (!name || name === entry.name) return;
+    const parent = entry.path.indexOf("/") >= 0 ? entry.path.slice(0, entry.path.lastIndexOf("/")) : "";
+    const to = joinPath(parent, name);
+    try {
+      if (side === "local") {
+        await postJson("/api/fs/rename", { root: entry.root, from: entry.path, to });
+        await reloadSide("local", entry.root, parent);
+      } else {
+        const peer = peerValues();
+        await postJson("/api/browse/rename", { peerIp: peer.ip, peerPort: peer.port, root: entry.root, from: entry.path, to });
+        await reloadSide("remote", entry.root, parent);
+      }
+      setBrowseStatus("已重命名：" + entry.name + " → " + name, "ok");
+    } catch (error) { setBrowseStatus("重命名失败：" + safeError(error), "err"); }
+  }
+  async function deleteEntry(side, entry) {
+    if (!confirm("确定删除「" + entry.name + "」？\n文件会移入 MobiHop 回收站（数据目录下的 .mhft-trash），可手动恢复。")) return;
+    const parent = entry.path.indexOf("/") >= 0 ? entry.path.slice(0, entry.path.lastIndexOf("/")) : "";
+    try {
+      if (side === "local") {
+        await postJson("/api/fs/delete", { root: entry.root, path: entry.path });
+        await reloadSide("local", entry.root, parent);
+      } else {
+        const peer = peerValues();
+        await postJson("/api/browse/delete", { peerIp: peer.ip, peerPort: peer.port, root: entry.root, path: entry.path });
+        await reloadSide("remote", entry.root, parent);
+      }
+      setBrowseStatus("已删除：" + entry.name + "（已移入回收站）", "ok");
+    } catch (error) { setBrowseStatus("删除失败：" + safeError(error), "err"); }
+  }
+  // ---------- 目标目录选择器（右键“发送到/拉取到…”） ----------
+  const pickerState = { kind: "remote", entry: null, root: "", path: "", dirs: [], roots: [] };
+  function openPicker(kind, entry) {
+    if (!browseState.connected) { setBrowseStatus("请先连接对端。", "err"); return; }
+    pickerState.kind = kind;
+    pickerState.entry = entry;
+    pickerState.roots = kind === "remote" ? browseState.remoteRoots : browseState.localRoots;
+    if (!pickerState.roots.length) { setBrowseStatus(kind === "remote" ? "对端没有可用目录。" : "本机没有授权目录。", "err"); return; }
+    const preferred = kind === "remote" ? browseState.remoteRoot : browseState.localRoot;
+    const root = pickerState.roots.some((r) => r.id === preferred) ? preferred : pickerState.roots[0].id;
+    pickerState.root = root;
+    pickerState.path = "";
+    $("pickerTitle").textContent = kind === "remote" ? "选择对端接收目录：" + entry.name : "选择本机接收目录：" + entry.name;
+    $("pickerStatus").textContent = "";
+    $("pickerMask").classList.remove("hidden");
+    renderPickerRoots();
+    void loadPickerDir(root, "");
+  }
+  function closePicker() {
+    $("pickerMask").classList.add("hidden");
+    pickerState.entry = null;
+  }
+  function renderPickerRoots() {
+    const box = $("pickerRoots");
+    box.textContent = "";
+    for (const root of pickerState.roots) {
+      const btn = el("button", "secondary small", (root.name || root.path) + (root.id === pickerState.root ? " ✓" : ""));
+      btn.type = "button";
+      btn.textContent = (root.name || root.path) + " · " + root.path + (root.write ? "（可写）" : "（只读）");
+      if (root.id === pickerState.root) btn.classList.add("active");
+      btn.addEventListener("click", () => void loadPickerDir(root.id, ""));
+      box.appendChild(btn);
+    }
+  }
+  async function loadPickerDir(root, path) {
+    pickerState.root = root;
+    pickerState.path = path || "";
+    renderPickerRoots();
+    setStatus("pickerStatus", "读取中…");
+    try {
+      let entries = [];
+      if (pickerState.kind === "remote") {
+        const peer = peerValues();
+        const data = await postJson("/api/browse/remote", { peerIp: peer.ip, peerPort: peer.port, root, path: pickerState.path, offset: 0, limit: 500 });
+        entries = data.entries || [];
+      } else {
+        const data = await getJson("/api/browse/local?root=" + encodeURIComponent(root) + "&path=" + encodeURIComponent(pickerState.path) + "&offset=0&limit=500");
+        entries = data.entries || [];
+      }
+      pickerState.dirs = sortEntries(entries).filter((entry) => entry.isDir);
+      const rootInfo = pickerState.roots.find((r) => r.id === root);
+      if (rootInfo && !rootInfo.write) $("pickerStatus").textContent = "当前目录只读，无法作为接收目录。";
+      else $("pickerStatus").textContent = "当前目录：" + (rootInfo ? rootInfo.name : root) + (pickerState.path ? " / " + pickerState.path : "");
+      renderPickerDir();
+    } catch (error) {
+      pickerState.dirs = [];
+      $("pickerStatus").textContent = "读取失败：" + safeError(error);
+    }
+  }
+  function renderPickerDir() {
+    const list = $("pickerList");
+    list.textContent = "";
+    const crumb = $("pickerCrumb");
+    crumb.textContent = "";
+    const rootInfo = pickerState.roots.find((r) => r.id === pickerState.root);
+    const rootBtn = el("button", "crumb", rootInfo ? (rootInfo.name || rootInfo.path) : pickerState.root);
+    rootBtn.type = "button"; rootBtn.disabled = !pickerState.path;
+    rootBtn.addEventListener("click", () => void loadPickerDir(pickerState.root, ""));
+    crumb.appendChild(rootBtn);
+    let acc = "";
+    for (const part of pickerState.path.split("/").filter(Boolean)) {
+      acc = acc ? acc + "/" + part : part;
+      const sep = el("span", "crumb-sep", "/"); crumb.appendChild(sep);
+      const btn = el("button", "crumb", part); btn.type = "button";
+      btn.disabled = acc === pickerState.path;
+      const next = acc;
+      btn.addEventListener("click", () => void loadPickerDir(pickerState.root, next));
+      crumb.appendChild(btn);
+    }
+    if (!pickerState.dirs.length) {
+      list.appendChild(el("div", "empty", "当前目录下没有子文件夹，可直接点击下方按钮传到当前目录。"));
+    } else {
+      for (const entry of pickerState.dirs) {
+        const row = el("div", "picker-row");
+        row.appendChild(el("span", "", "▸"));
+        row.appendChild(el("span", "", entry.name));
+        row.addEventListener("click", () => void loadPickerDir(pickerState.root, joinPath(pickerState.path, entry.name)));
+        list.appendChild(row);
+      }
+    }
+  }
+  $("pickerCancel").addEventListener("click", closePicker);
+  $("pickerMask").addEventListener("click", (event) => { if (event.target === $("pickerMask")) closePicker(); });
+  $("pickerConfirm").addEventListener("click", async () => {
+    const entry = pickerState.entry;
+    if (!entry) return;
+    const rootInfo = pickerState.roots.find((r) => r.id === pickerState.root);
+    if (!rootInfo || !rootInfo.write) { $("pickerStatus").textContent = "当前目录只读，请选择可写目录。"; return; }
+    const dest = { root: pickerState.root, path: pickerState.path };
+    const kind = pickerState.kind;
+    closePicker();
+    if (kind === "remote") await transferPush({ side: "local", ...entry }, dest);
+    else await transferPull({ side: "remote", ...entry }, dest);
+  });
+  // ---------- 打开目录 ----------
+  async function openDownloadDir(targetPath) {
+    let root = browseState.localRoot || "share";
+    let rel = "";
+    if (targetPath) {
+      const shareRoot = browseState.localRoots.find((item) => item.id === "share");
+      const rootInfo = rootById("local", root);
+      const basePath = (rootInfo && rootInfo.path) || (shareRoot && shareRoot.path) || "";
+      const rootNorm = String(basePath).replace(/\\/g, "/").replace(/\/+$/, "");
+      const normalized = String(targetPath).replace(/\\/g, "/");
+      if (rootNorm && normalized.startsWith(rootNorm + "/")) {
+        const inside = normalized.slice(rootNorm.length + 1);
+        const index = inside.lastIndexOf("/");
+        rel = index > 0 ? inside.slice(0, index) : "";
+      } else if (!rootNorm) {
+        rel = "";
+      }
+    } else {
+      rel = browseState.localPath || "";
+    }
+    try {
+      await postJson("/api/open-dir", { root, dir: rel });
+      setStatus("receive-status", "已打开目录。", "ok");
+      setStatus("browse-status", "已在系统文件管理器中打开当前本机目录。", "ok");
+    } catch (error) {
+      setStatus("receive-status", "无法打开目录：" + safeError(error), "error");
+    }
+  }
+  // ---------- 浏览区事件绑定 ----------
+  wireDropZone("local");
+  wireDropZone("remote");
+  $("localRoot").addEventListener("change", () => {
+    browseState.localRoot = $("localRoot").value || "share";
+    browseState.localPath = "";
+    void loadLocal("", true);
+  });
+  $("remoteRoot").addEventListener("change", () => {
+    if (!browseState.connected) return;
+    browseState.remoteRoot = $("remoteRoot").value || "share";
+    browseState.remotePath = "";
+    void loadRemote("", true);
+  });
+  $("localMkdir").addEventListener("click", () => void mkdirSide("local"));
+  $("remoteMkdir").addEventListener("click", () => void mkdirSide("remote"));
+  $("disk-select").addEventListener("change", () => { if ($("disk-select").value) $("root-path-input").value = $("disk-select").value; });
+  $("btn-add-root").addEventListener("click", () => void addRoot());
+  $("btn-save-access").addEventListener("click", () => void saveSettings());
+  // ---------- 状态刷新（串行 setTimeout，避免并发） ----------
+  async function refresh(forceHistory) {
+    if (refreshing) return;
+    refreshing = true;
+    try {
+      const state = await getJson("/api/state?historyLimit=1");
+      lastState = state;
+      $("self-ip").textContent = state.selfIp || "未配置";
+      $("download-dir").textContent = state.downloadDir || "—";
+      $("download-dir").title = state.downloadDir || "";
+      $("listen-state").textContent = state.listening ? "接收中" : "未监听";
+      $("listen-state").className = "v";
+      $("bind-state").textContent = state.bind || "—";
+      if (state.listening && state.bind) {
+        $("bind-state").title = state.bind;
+      }
+      $("incoming-count").textContent = (state.incoming || []).length + " 个";
+      renderPeers(state.peers || []);
+      renderIncoming(state.incoming || []);
+      maybeAutoConnect();
+      const sync = state.syncStatus || {};
+      if (sync.lastError) {
+        $("sync-overview").textContent = "失败：" + sync.lastError;
+        setStatus("sync-live", "同步失败：" + sync.lastError + "（发送 " + (sync.lastSent || 0) + " / 跳过 " + (sync.lastSkipped || 0) + " / 失败 " + (sync.lastFailed || 0) + "）", "error");
+      } else if (sync.lastRunMs) {
+        const summary = "发送 " + (sync.lastSent || 0) + " / 跳过 " + (sync.lastSkipped || 0) + " / 失败 " + (sync.lastFailed || 0);
+        $("sync-overview").textContent = "最近 " + new Date(sync.lastRunMs).toLocaleTimeString() + " · " + summary;
+        setStatus("sync-live", "最近同步 " + new Date(sync.lastRunMs).toLocaleTimeString() + "：" + summary + "；只新增/修改，不传播删除。", sync.lastFailed ? "error" : "ok");
+      } else {
+        $("sync-overview").textContent = "尚未运行";
+      }
+      const m = state.metrics || {};
+      $("metrics-overview").textContent = "成功 " + (m.transfersOk || 0) + " · 失败 " + (m.transfersFailed || 0) + " · 重试 " + (m.retries || 0);
+      $("metrics-overview").title = "发送 " + fmtSize(m.bytesSent || 0) + " / 接收 " + fmtSize(m.bytesReceived || 0) + " / 进行中任务 " + (m.activeTasks || 0);
+      updateActiveFromState();
+      if (!settingsLoaded) await loadSettings();
+      if (forceHistory || !$("tab-history").classList.contains("hidden")) await loadHistory();
+    } catch (error) {
+      setStatus("browse-status", "面板连接失败：" + safeError(error) + "；请确认后台服务仍在运行。", "error");
+    } finally {
+      refreshing = false;
+      if (refreshTimer) window.clearTimeout(refreshTimer);
+      refreshTimer = window.setTimeout(() => { refreshTimer = null; void refresh(false); }, 2000);
+      updateCountdowns();
+    }
+  }
+
+  // ---------- 事件 ----------
+  $("auto-accept").addEventListener("change", syncHint);
+  $("btn-save-settings").addEventListener("click", () => { void saveSettings(); });
+  $("btn-sync-now").addEventListener("click", async () => {
+    const button = $("btn-sync-now");
+    button.disabled = true;
+    try {
+      await postJson("/api/sync/run", {});
+      setStatus("settings-status", "已触发立即同步。", "ok");
+      await refresh(true);
+    } catch (error) {
+      setStatus("settings-status", "无法立即同步：" + safeError(error), "error");
+    } finally {
+      button.disabled = false;
+    }
+  });
+  $("btn-stop-daemon").addEventListener("click", async () => {
+    if (!window.confirm("停止后台服务后将不再监听接收，直到下次重新打开面板。确定停止？")) return;
+    try {
+      await postJson("/api/daemon/stop", {});
+      setStatus("settings-status", "后台服务正在停止；可关闭本页，稍后从插件入口重新打开。", "");
+    } catch (error) {
+      setStatus("settings-status", "停止失败：" + safeError(error), "error");
+    }
+  });
+  $("btn-refresh-all").addEventListener("click", async () => {
+    const tasks = [refresh(true), loadLocal(browseState.localPath, true)];
+    if (browseState.connected) tasks.push(loadRemote(browseState.remotePath, true));
+    await Promise.allSettled(tasks);
+  });
+  $("btn-open-dir").addEventListener("click", () => { void openDownloadDir(""); });
+  $("localAdd").addEventListener("click", () => $("localFileInput").click());
+  $("localOpenDir").addEventListener("click", () => { void openDownloadDir(""); });
+  $("localFileInput").addEventListener("change", () => { void importLocalFiles($("localFileInput").files); });
+  $("btn-add-files").addEventListener("click", () => {
+    addFiles($("file").files);
+    $("file").value = "";
+  });
+  $("file").addEventListener("change", () => {
+    if ($("file").files.length) addFiles($("file").files);
+    $("file").value = "";
+  });
+  const dropzone = $("dropzone");
+  dropzone.addEventListener("click", () => $("file").click());
+  dropzone.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") { event.preventDefault(); $("file").click(); }
+  });
+  dropzone.addEventListener("dragover", (event) => { event.preventDefault(); dropzone.classList.add("hot"); });
+  dropzone.addEventListener("dragleave", () => dropzone.classList.remove("hot"));
+  dropzone.addEventListener("drop", (event) => {
+    event.preventDefault();
+    dropzone.classList.remove("hot");
+    addFiles(event.dataTransfer && event.dataTransfer.files);
+  });
+  $("btn-send-clear").addEventListener("click", () => {
+    for (let i = queue.length - 1; i >= 0; i--) {
+      if (queue[i].status === "done") queue.splice(i, 1);
+    }
+    renderQueue();
+  });
+  $("hist-direction").addEventListener("change", () => { histOffset = 0; histSignature = ""; void loadHistory(); });
+  $("hist-status").addEventListener("change", () => { histOffset = 0; histSignature = ""; void loadHistory(); });
+  $("hist-page-size").addEventListener("change", () => { histOffset = 0; histSignature = ""; void loadHistory(); });
+  $("hist-prev").addEventListener("click", () => {
+    const size = Number($("hist-page-size").value) || 20;
+    histOffset = Math.max(0, histOffset - size);
+    histSignature = "";
+    void loadHistory();
+  });
+  $("hist-next").addEventListener("click", () => {
+    const size = Number($("hist-page-size").value) || 20;
+    if (histNext === null || histNext === undefined) return;
+    histOffset = histNext;
+    histSignature = "";
+    void loadHistory();
+  });
+  $("connect").addEventListener("click", () => { void connect(); });
+  $("localRefresh").addEventListener("click", () => { void loadLocal(browseState.localPath, true); });
+  $("localMore").addEventListener("click", () => { void loadLocal(browseState.localPath, false); });
+  $("remoteRefresh").addEventListener("click", () => { if (browseState.connected) void loadRemote(browseState.remotePath, true); });
+  $("remoteMore").addEventListener("click", () => { if (browseState.connected) void loadRemote(browseState.remotePath, false); });
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) void refresh(false); });
+  window.setInterval(updateCountdowns, 1000);
+
+  setConn("未连接");
+  showTab("browse");
+  renderPane("remote");
+  void loadLocal("", true);
+  void refresh(true);
+})();
+</script>
+</body>
+</html>

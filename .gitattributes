@@ -1,0 +1,4 @@
+# Keep these text files LF so they behave the same on Windows, Linux, and macOS.
+edge/cf-worker-relay/** text eol=lf
+*.sh text eol=lf
+*.py text eol=lf

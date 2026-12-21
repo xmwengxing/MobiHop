@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- 嵌入式 mhop-rpc 仅监听回环地址 127.0.0.1，允许 app 与 WebView 访问明文 loopback HTTP。 -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <!-- 允许远程 WebUI 临时子域隧道 rh-*.localhost 加载 -->
+        <domain includeSubdomains="true">localhost</domain>
+    </domain-config>
+</network-security-config>

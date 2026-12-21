@@ -1,0 +1,24 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "MobiHop",
+  "version": "0.3.0-beta.1",
+  "identifier": "dev.mobihop.desktop",
+  "build": {
+    "frontendDist": "../../ui/dist"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [],
+    "security": {
+      "csp": "default-src 'self'; connect-src 'self' http://127.0.0.1:19900 ws://127.0.0.1:19900; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "deb", "appimage"],
+    "icon": ["icons/icon.png"],
+    "resources": [],
+    "shortDescription": "MobiHop 异地组网控制台",
+    "longDescription": "MobiHop 异地组网：系统托盘常驻 + 按需 WebView 控制台"
+  }
+}

@@ -1,0 +1,36 @@
+# MobiHop 云控制台 Caddy 配置（迭代 5）
+#
+# TLS 终结 + HSTS + 反向代理到 mobihop-control。
+# 用环境变量注入域名与管理员邮箱（不写死在文件里）。
+#
+# 安全头：
+# - Strict-Transport-Security：HSTS（max-age 1 年，含子域），强制 HTTPS；
+# - X-Content-Type-Options / X-Frame-Options / Referrer-Policy：基础加固；
+# - 管理 API 的鉴权由后端会话 Cookie + CSRF + RBAC 强制，Caddy 不代替鉴权。
+
+{$MOBIHOP_DOMAIN} {
+    encode zstd gzip
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        -Server
+    }
+
+    # 所有请求反代到控制面；WebSocket（如有）也由 Caddy 自动升级。
+    reverse_proxy mobihop-control:8181 {
+        header_up Host {host}
+        header_up X-Real-IP {remote_host}
+        # X-Forwarded-For 不采信用于限速（客户端可伪造）；后端按 ConnectInfo + 用户名限速。
+    }
+
+    log {
+        output stdout
+        format console
+    }
+}
+
+# Caddy v2 自动在 :80 处理 ACME HTTP-01 挑战并将普通 HTTP 永久重定向至 HTTPS；
+# 切勿在 :80 手工拦截 `/.well-known/acme-challenge/*` 返回空 200，否则会导致证书签发/续期失败。

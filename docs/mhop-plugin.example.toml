@@ -1,0 +1,69 @@
+# MobiHop Plugin Manifest 示例
+# 文件名：mhop-plugin.toml
+# Schema：docs/mhop-plugin.schema.json
+
+manifest_version = 1
+
+id = "com.example.lan-broadcast"
+name = "LAN Broadcast Bridge"
+version = "0.1.0"
+description = "Bridge LAN UDP broadcasts (Minecraft, Steam, mDNS) across the MobiHop mesh."
+author = "example-dev"
+license = "MIT"
+homepage = "https://example.com/lan-broadcast"
+repository = "https://github.com/example/lan-broadcast"
+
+min_mobihop_version = "0.1.0"
+supported_os = ["windows", "linux", "macos"]
+
+plugin_type = "network-connector"
+runtime = "wasm-component"
+entrypoint = "plugin.wasm"
+
+# 顶层字段必须写在任何 [table] 之前，否则 TOML 会把它归到上一个表。
+update_url = "https://example.com/updates/lan-broadcast"
+
+[ui]
+index = "ui/index.html"
+title = "LAN Broadcast"
+icon = "📡"
+# 界面打开方式：缺省 embedded（页内面板）；standalone 独立窗；both 独立窗优先、失败回退面板。
+window = "embedded"
+
+[config]
+schema_version = 1
+
+[[config.items]]
+key = "mode"
+type = "enum"
+options = ["fast", "safe"]
+default = "fast"
+title = "转发模式"
+description = "fast 优先吞吐，safe 优先保守参数。"
+
+[[config.items]]
+key = "announce"
+type = "boolean"
+default = true
+
+[permissions]
+network_read = true
+network_send = true
+network_udp_hook_ports = [25565, 27015, 5353]
+gossip_meta_keys = ["game_room_name"]
+packet_subtypes = [16]
+events_subscribe = ["peer.up", "peer.down"]
+# Agent Host 能力（默认关闭，按需申请）
+# agent_process = true          # host-sessions create（argv 数组，不拼 shell）
+# agent_session_control = true # host-sessions 查询 / 附着 / 中断 / 终止（仅自己创建的会话）
+# agent_pty = true             # host-terminal write / resize / read
+# agent_web_proxy = true       # host-webproxy start / list / stop（仅自己开的反代）
+
+[dependencies]
+# "com.example.core-utils" = ">=0.2.0"
+
+[signature]
+algorithm = "ed25519"
+public_key = ""
+signature = ""
+hash = ""

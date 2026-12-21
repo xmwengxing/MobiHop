@@ -1,0 +1,29 @@
+# MobiHop Remote Desktop 插件独立工作区 cargo-deny 门禁配置（与主仓库 deny.toml 策略一致）
+# 严格禁止 GPL / AGPL / LGPL / MPL / SSPL 传染性依赖，不随包分发任何受限编解码器二进制。
+
+[licenses]
+allow = [
+    "MIT",
+    "AGPL-3.0-only",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "0BSD",
+    "CC0-1.0",
+    "Zlib",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.93
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[advisories]
+maximum-db-staleness = "P30D"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

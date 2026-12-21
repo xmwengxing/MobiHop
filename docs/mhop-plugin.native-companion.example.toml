@@ -1,0 +1,17 @@
+# Native Companion 示例：entrypoint 是包内可执行文件，由 Core 以独立进程启动。
+# 通信协议为 stdin/stdout 逐行 JSON-RPC；环境变量被清空，只注入 MHOP_* 标识。
+
+manifest_version = 1
+id = "com.example.native-companion"
+name = "Native Companion"
+version = "0.1.0"
+description = "Run a local OS integration as an isolated companion process."
+author = "example-dev"
+license = "MIT"
+supported_os = ["windows", "linux", "macos"]
+plugin_type = "application-adapter"
+runtime = "native-companion"
+entrypoint = "bin/native-driver"
+
+[permissions]
+native_rpc = true

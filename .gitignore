@@ -1,0 +1,99 @@
+# Node 依赖
+node_modules/
+
+# Rust 构建产物
+/target/
+**/*.rs.bk
+
+# 调试符号 / 二进制
+*.pdb
+*.exe
+*.dll
+*.so
+*.dylib
+
+# 官方 Wintun 二进制由构建阶段验证并随 Windows 安装包交付，不入库
+vendor/wintun.dll
+wintun.dll
+
+# IDE / 编辑器
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# 操作系统
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# 日志 / 临时 / 本地配置
+*.log
+/tmp/
+.env
+*.local.toml
+config.local.*
+
+# 测试与覆盖率产物
+/coverage/
+*.profraw
+proptest-regressions/
+# DSH 图像生成工作区产物（不入库）
+dsh-image-gen/
+
+
+# 桌面端独立 workspace 的构建目录
+crates/mhop-desktop/target/
+
+# 独立构建目录
+
+
+
+# 本地打包/SBOM 产物（由 tools/gen-sbom.sh 与 mobihop-bundle 生成）
+dist/
+.cf-stage/
+.wrangler/
+
+
+# Python 字节码缓存
+__pycache__/
+*.pyc
+
+
+# Windows OpenSSH 遗留的空设备文件
+NUL
+
+
+# opencode 本地项目配置（含本机绝对路径）
+opencode.json
+
+
+# 本地设备配置与凭据不入库。
+.local/
+
+# 第三方仓库研究副本（只读参考，不参与构建，不入库）
+/research/
+
+
+# 防止节点密钥/锁文件被误提交（daemon 在 CWD 运行时会产生）
+identity.key
+tunnel.key
+node.lock
+
+# dsh-codegraph 本地索引（工具产物，不入库）
+.codegraph/
+
+# Android 构建产物（android/ 工程本身入库，Gradle/JDK 产物与交叉编译的 .so 不入库）
+/android/.gradle/
+/android/.kotlin/
+/android/build/
+/android/app/build/
+/android/core-api/build/
+/android/core-native/build/
+/android/local.properties
+/android/keystore.properties
+/android/app/src/main/jniLibs/
+*.jks
+*.keystore
+*.apk

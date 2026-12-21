@@ -1,0 +1,7 @@
+{
+  "_comment": "构建期官方默认盲中继端点的占位配置。真实主机名通过构建环境变量 MHOP_OFFICIAL_EDGE_HOST 注入；验签公钥用于验证官方优选清单签名，签名私钥不入库。",
+  "url": "wss://relay.example.com",
+  "host": "relay.example.com",
+  "pubkey": "455441066718ea3e1ad2f640ccdf67e1e25bc426b36c31c04ca1701304ccab81",
+  "manifestKvNamespaceId": "00000000000000000000000000000000"
+}

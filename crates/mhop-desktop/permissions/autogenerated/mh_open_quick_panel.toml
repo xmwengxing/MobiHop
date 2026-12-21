@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-mh-open-quick-panel"
+description = "Enables the mh_open_quick_panel command without any pre-configured scope."
+commands.allow = ["mh_open_quick_panel"]
+
+[[permission]]
+identifier = "deny-mh-open-quick-panel"
+description = "Denies the mh_open_quick_panel command without any pre-configured scope."
+commands.deny = ["mh_open_quick_panel"]

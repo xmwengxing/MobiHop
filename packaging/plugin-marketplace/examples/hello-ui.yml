@@ -1,0 +1,23 @@
+# Example community entry: npm-backed declarative plugin.
+# Copy to data/plugins/<slug>.yml and replace every field; see CONTRIBUTING.md.
+id: com.example.hello-ui
+slug: hello-ui
+name:
+  en: Hello UI
+  zh-CN: Hello UI 示例
+description:
+  en: Minimal declarative UI extension used as a YAML template for community submissions.
+  zh-CN: 最小声明式 UI 扩展示例，用作社区提交模板。
+version: 1.0.0
+category: developer-tools
+runtime: declarative
+platforms: [windows, linux, macos, android]
+tags: [example, ui, declarative]
+license: MIT
+publisher: Example Publisher
+homepage: https://example.com/hello-ui
+repository: https://example.com/hello-ui
+official: false
+source:
+  npm:
+    package: "@mobihop/example-plugin-hello-ui"

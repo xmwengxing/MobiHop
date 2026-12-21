@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-mh-open-full-console"
+description = "Enables the mh_open_full_console command without any pre-configured scope."
+commands.allow = ["mh_open_full_console"]
+
+[[permission]]
+identifier = "deny-mh-open-full-console"
+description = "Denies the mh_open_full_console command without any pre-configured scope."
+commands.deny = ["mh_open_full_console"]

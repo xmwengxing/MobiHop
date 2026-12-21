@@ -1,0 +1,4 @@
+#!/bin/sh
+# 升级前：DSM 要求存在 preupgrade/postupgrade（否则报 error 261）。
+# 升级流程会先调用旧版 postuninst（不删配置），这里无需额外动作。
+exit 0

@@ -1,0 +1,7 @@
+#!/bin/sh
+# 卸载/升级（旧版）后：只清运行态 PID 文件；配置与数据在 $SYNOPKG_PKGVAR，不在此删除
+# （升级流程也会先跑旧版 postuninst，绝不能动 node.toml / data）。
+set -u
+PKG_VAR="${SYNOPKG_PKGVAR:-/var/packages/mobihop/var}"
+rm -f "$PKG_VAR/mobihop.pid"
+exit 0

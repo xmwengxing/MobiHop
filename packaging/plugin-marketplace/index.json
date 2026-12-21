@@ -1,0 +1,108 @@
+{
+  "schemaVersion": 2,
+  "name": "MobiHop Plugins",
+  "plugins": [
+    {
+      "id": "com.mobihop.file-transfer",
+      "name": "File Transfer",
+      "version": "0.6.2",
+      "description": "Official MobiHop file transfer plugin with P2P send/receive, background receive, folder sync, dual-pane disk browsing, SHA-256 verification, and resumable transfers.",
+      "publisher": "MobiHop",
+      "homepage": "https://github.com/xmwengxing/MobiHop",
+      "permissions": [],
+      "packageUrl": "",
+      "packageSha256": "",
+      "minMobihopVersion": "",
+      "category": "file-transfer",
+      "runtime": "native-companion",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "tags": [
+        "file-transfer",
+        "ftp",
+        "sync",
+        "p2p"
+      ],
+      "descriptionI18n": {
+        "en": "Official MobiHop file transfer plugin with P2P send/receive, background receive, folder sync, dual-pane disk browsing, SHA-256 verification, and resumable transfers.",
+        "zh-CN": "MobiHop 官方文件传输插件，支持设备间发送/接收、后台接收、文件夹同步、双栏磁盘浏览、SHA-256 校验与断点续传。"
+      },
+      "official": true,
+      "signatureKeyId": "8304D000B4C801E9",
+      "npm": {
+        "package": "@mobihop/plugin-file-transfer"
+      }
+    },
+    {
+      "id": "com.mobihop.relay-deploy",
+      "name": "Relay Deploy",
+      "version": "0.1.0",
+      "description": "Official relay deployment plugin for Cloudflare blind relays, self-hosted VPS commands, and preferred edge IP probing.",
+      "publisher": "MobiHop",
+      "homepage": "https://github.com/xmwengxing/MobiHop",
+      "permissions": [],
+      "packageUrl": "",
+      "packageSha256": "",
+      "minMobihopVersion": "",
+      "category": "networking",
+      "runtime": "native-companion",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "tags": [
+        "relay",
+        "cloudflare",
+        "deploy",
+        "networking"
+      ],
+      "descriptionI18n": {
+        "en": "Official relay deployment plugin for Cloudflare blind relays, self-hosted VPS commands, and preferred edge IP probing.",
+        "zh-CN": "MobiHop 官方中继部署插件，支持 Cloudflare 盲中继一键部署、自建 VPS 命令生成、边缘优选 IP 探测与压测。"
+      },
+      "official": true,
+      "signatureKeyId": "8304D000B4C801E9",
+      "npm": {
+        "package": "@mobihop/plugin-relay-deploy"
+      }
+    },
+    {
+      "id": "com.mobihop.remote-desktop",
+      "name": "Remote Desktop",
+      "version": "0.11.69",
+      "description": "Official low-latency remote desktop plugin over the MobiHop mesh, with adaptive bitrate, audio, clipboard, and multi-monitor support.",
+      "publisher": "MobiHop",
+      "homepage": "https://github.com/xmwengxing/MobiHop",
+      "permissions": [],
+      "packageUrl": "",
+      "packageSha256": "",
+      "minMobihopVersion": "",
+      "category": "remote-access",
+      "runtime": "native-companion",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "tags": [
+        "remote-desktop",
+        "rdp",
+        "screen",
+        "streaming"
+      ],
+      "descriptionI18n": {
+        "en": "Official low-latency remote desktop plugin over the MobiHop mesh, with adaptive bitrate, audio, clipboard, and multi-monitor support.",
+        "zh-CN": "MobiHop 官方远程桌面插件，基于加密网格提供低延迟画面、自适应码率、音频、剪贴板与多显示器支持。"
+      },
+      "official": true,
+      "signatureKeyId": "8304D000B4C801E9",
+      "npm": {
+        "package": "@mobihop/plugin-remote-desktop"
+      }
+    }
+  ]
+}

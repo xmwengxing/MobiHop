@@ -1,0 +1,43 @@
+name: Validate marketplace PR
+
+on:
+  pull_request:
+    paths:
+      - 'data/plugins/**'
+      - 'schema/**'
+      - 'scripts/**'
+      - 'index.json'
+      - 'README*.md'
+      - '.github/workflows/validate-pr.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validate-pr-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Offline YAML/schema validation
+        run: node scripts/validate-plugins.mjs --offline
+      - name: Generated files are up to date (no hand edits)
+        run: node scripts/build-registry.mjs --check
+      - name: Reject non-YAML changes in plugin submissions
+        if: github.event_name == 'pull_request'
+        run: |
+          changed=$(git diff --name-only "${{ github.event.pull_request.base.sha }}" HEAD)
+          echo "$changed"
+          if echo "$changed" | grep -Ev '^(data/plugins/[a-z0-9-]+\.yml|index\.json|README(\.zh-CN)?\.md)$' >/dev/null; then
+            echo "Plugin submissions may only change data/plugins/<slug>.yml and generated index/README files." >&2
+            exit 1
+          fi
+      - name: Authoritative manifest + signature-key validation
+        run: npx --yes @mobihop/cli@latest plugin market-validate data/plugins --offline --json

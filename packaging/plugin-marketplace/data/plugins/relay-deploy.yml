@@ -1,0 +1,22 @@
+id: com.mobihop.relay-deploy
+slug: relay-deploy
+name:
+  en: Relay Deploy
+  zh-CN: 中继部署
+description:
+  en: Official relay deployment plugin for Cloudflare blind relays, self-hosted VPS commands, and preferred edge IP probing.
+  zh-CN: MobiHop 官方中继部署插件，支持 Cloudflare 盲中继一键部署、自建 VPS 命令生成、边缘优选 IP 探测与压测。
+version: 0.1.0
+category: networking
+runtime: native-companion
+platforms: [windows, linux, macos]
+tags: [relay, cloudflare, deploy, networking]
+license: AGPL-3.0-only
+publisher: MobiHop
+homepage: https://github.com/xmwengxing/MobiHop
+repository: https://github.com/xmwengxing/MobiHop
+official: true
+signatureKeyId: "8304D000B4C801E9"
+source:
+  npm:
+    package: "@mobihop/plugin-relay-deploy"

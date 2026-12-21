@@ -1,0 +1,93 @@
+[features]
+default = ["agent"]
+# 跨设备远程会话控制端代理（仅依赖 mobihop-agent 帧传输，不含本机 PTY/Harness 宿主）。
+remote-client = ["dep:mobihop-agent"]
+# Harmony H1 / Phase D：远端 Agent 调用与被调用方端点。
+# 关掉（`--no-default-features`）可裁掉 agent/host 依赖，供 NAS 等最小部署使用。
+agent = ["remote-client", "dep:mobihop-host", "dep:mhop-plugin-runtime", "mhop-rpc/agent"]
+# Android 移动端（通过 --no-default-features --features android 启用）：保留远程会话控制端，裁剪本机宿主。
+android = ["remote-client"]
+# 启用后节点会自动加载 `<data_dir>/plugins` 下的已启用插件，并把 Core 事件
+# （peer/path/service）交给 Wasm 宿主投递。默认不引入 Wasmtime。
+plugin-wasm = [
+    "agent",
+    "dep:mhop-plugin",
+    "dep:mhop-plugin-host",
+    "mhop-plugin-host/plugin-wasm",
+    # Phase 7：插件 Host Function 走真实 Agent Host 运行时（会话 / PTY / 反代）。
+    "mhop-plugin-host/host-bridge",
+]
+
+[package]
+name = "mobihop-node"
+description = "MobiHop 守护进程核心：配置、生命周期、Path Manager 与本地 RPC"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+mobihop-proto.workspace = true
+mobihop-crypto.workspace = true
+mobihop-transport.workspace = true
+mobihop-routing.workspace = true
+# Harmony H1：远端 Agent 端点（被调用方执行受限工具 + 回包）。
+# 正向依赖（agent crate 不依赖 node）⇒ 不构成环。
+mobihop-agent = { workspace = true, optional = true }
+mobihop-host = { workspace = true, optional = true }
+mhop-plugin-runtime = { workspace = true, optional = true }
+mhop-rpc.workspace = true
+# 仅在 plugin-wasm feature 下引入；默认 Core 不依赖插件宿主/Wasmtime。
+mhop-plugin = { workspace = true, optional = true }
+mhop-plugin-host = { path = "../mhop-plugin-host", optional = true }
+hickory-proto.workspace = true
+async-trait = "0.1"
+mobihop-dataplane.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+base64.workspace = true
+rustls = { workspace = true, features = ["std", "ring"] }
+serde.workspace = true
+rmp-serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+toml_edit.workspace = true
+ipnet = { workspace = true, features = ["serde"] }
+bytes.workspace = true
+blake3.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+# 安装期占位符替换（`config-ensure`）需要 CSPRNG。
+rand.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+wat = "1"
+# AUD-CTL-05 / ISS-P1-07 本地测试服务：自签证书生成（rcgen）与本地 TLS 服务器
+# （tokio-rustls，与 transport 同版本）。仅测试期依赖，不进生产依赖树。
+rcgen = "0.13"
+tokio-rustls = { workspace = true, features = ["tls12"] }
+# P4.1 遗留：节点 ↔ 自建中继经 WSS 的端到端测试需要**真实**中继实现（仅测试期依赖）。
+# mobihop-relay 不依赖 mobihop-node ⇒ 不构成环。
+mobihop-relay = { path = "../mobihop-relay" }
+
+[target."cfg(windows)".dependencies]
+windows-service = "0.7"
+# 原子覆盖配置：MoveFileExW(MOVEFILE_REPLACE_EXISTING)，避免 remove + rename 的空窗。
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_WindowsProgramming",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

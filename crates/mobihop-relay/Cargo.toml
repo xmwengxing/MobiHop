@@ -1,0 +1,27 @@
+[package]
+name = "mobihop-relay"
+description = "MobiHop 专用中继服务器（无 TUN，仅转发）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+# 依赖方向严格单向：relay -> proto/crypto/transport/routing，绝不反向依赖 node/dataplane。
+# 中继按设计不持有 TUN、不启动数据面流水线、不引入任何新的外部 crate。
+mobihop-proto.workspace = true
+mobihop-crypto.workspace = true
+mobihop-transport.workspace = true
+mobihop-routing.workspace = true
+tokio.workspace = true
+bytes.workspace = true
+serde.workspace = true
+rmp-serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+# P2.10：专用中继此前**从未初始化 tracing**（所有 tracing::info! 静默丢弃）——
+# 排障时看不到任何中继侧日志。只加 subscriber，不引入新外部 crate（workspace 已有）。
+tracing-subscriber.workspace = true
+blake3.workspace = true

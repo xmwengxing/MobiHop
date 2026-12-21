@@ -1,0 +1,22 @@
+id: com.mobihop.file-transfer
+slug: file-transfer
+name:
+  en: File Transfer
+  zh-CN: 文件传输
+description:
+  en: Official MobiHop file transfer plugin with P2P send/receive, background receive, folder sync, dual-pane disk browsing, SHA-256 verification, and resumable transfers.
+  zh-CN: MobiHop 官方文件传输插件，支持设备间发送/接收、后台接收、文件夹同步、双栏磁盘浏览、SHA-256 校验与断点续传。
+version: 0.6.2
+category: file-transfer
+runtime: native-companion
+platforms: [windows, linux, macos]
+tags: [file-transfer, ftp, sync, p2p]
+license: AGPL-3.0-only
+publisher: MobiHop
+homepage: https://github.com/xmwengxing/MobiHop
+repository: https://github.com/xmwengxing/MobiHop
+official: true
+signatureKeyId: "8304D000B4C801E9"
+source:
+  npm:
+    package: "@mobihop/plugin-file-transfer"

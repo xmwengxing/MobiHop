@@ -1,0 +1,188 @@
+//! Linux 系统音频采集（按需调用宿主机 `parec` / PulseAudio 或 PipeWire-Pulse 监视器，零 GPL 静态链接）。
+
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use tokio::sync::mpsc;
+
+use crate::audio::{
+    decode_stereo_ima_adpcm, encode_stereo_ima_adpcm, is_silent_pcm16, AUDIO_FRAME_SAMPLES,
+    AUDIO_SAMPLE_RATE,
+};
+
+/// 启动 Linux `parec` 后台采集线程，每 20 ms 产出一条 IMA-ADPCM 编码包。
+pub fn spawn_loopback_capture(
+    stop: Arc<AtomicBool>,
+    tx: mpsc::Sender<Vec<u8>>,
+) -> Result<std::thread::JoinHandle<()>, String> {
+    // 探测默认输出设备的 monitor 源
+    let mut child = Command::new("parec")
+        .args([
+            "--format=s16le",
+            &format!("--rate={AUDIO_SAMPLE_RATE}"),
+            "--channels=2",
+            "--latency-msec=20",
+            "--device=@DEFAULT_MONITOR@",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("parec unavailable on this Linux host: {e}"))?;
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "parec stdout unavailable".to_string())?;
+
+    std::thread::Builder::new()
+        .name("mrd-linux-audio".into())
+        .spawn(move || {
+            let byte_len = AUDIO_FRAME_SAMPLES * 2 * 2; // 960 frames * 2ch * 2B
+            let mut raw = vec![0u8; byte_len];
+            let mut pcm = vec![0i16; AUDIO_FRAME_SAMPLES * 2];
+            while !stop.load(Ordering::Relaxed) {
+                if stdout.read_exact(&mut raw).is_err() {
+                    break;
+                }
+                for (dst, chunk) in pcm.iter_mut().zip(raw.as_chunks::<2>().0) {
+                    *dst = i16::from_le_bytes(*chunk);
+                }
+                if !is_silent_pcm16(&pcm) {
+                    let pkt = encode_stereo_ima_adpcm(&pcm);
+                    let _ = tx.try_send(pkt);
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        })
+        .map_err(|e| format!("spawn linux audio thread failed: {e}"))
+}
+
+/// 启动远程麦克风播放线程（Phase 3，Linux）：接收主控端上行的 20 ms IMA-ADPCM 语音帧，
+/// 解码为 48 kHz 立体声 PCM16 后喂给系统播放管线（`pw-cat` → `pacat` → `aplay` 依次回退）。
+///
+/// 搭配 PipeWire/PulseAudio 的虚拟 null-sink + loopback，可把远端语音桥接为被控端
+/// 虚拟麦克风输入（无需内核驱动）。`stop` 置位后线程退出并回收子进程。
+pub fn spawn_mic_player(
+    stop: Arc<AtomicBool>,
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+) -> Result<(std::thread::JoinHandle<()>, &'static str), String> {
+    // 探测可用的播放命令（只检查可执行文件是否存在，不启动进程）
+    let which = |name: &str| -> bool {
+        if let Ok(path_var) = std::env::var("PATH") {
+            for dir in path_var.split(':') {
+                if dir.is_empty() {
+                    continue;
+                }
+                if std::path::Path::new(dir).join(name).exists() {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    let (cmd, args, label): (&str, Vec<String>, &'static str) = if which("pw-cat") {
+        (
+            "pw-cat",
+            vec![
+                "--playback".into(),
+                "--raw".into(),
+                format!("--rate={AUDIO_SAMPLE_RATE}"),
+                "--channels=2".into(),
+                "--format=s16".into(),
+            ],
+            "pw-cat",
+        )
+    } else if which("pacat") {
+        (
+            "pacat",
+            vec![
+                "--playback".into(),
+                "--raw".into(),
+                format!("--rate={}", AUDIO_SAMPLE_RATE),
+                "--channels=2".into(),
+                "--format=s16le".into(),
+                "--latency-msec=20".into(),
+            ],
+            "pacat",
+        )
+    } else if which("aplay") {
+        (
+            "aplay",
+            vec![
+                "-t".into(),
+                "raw".into(),
+                "-f".into(),
+                "S16_LE".into(),
+                "-r".into(),
+                AUDIO_SAMPLE_RATE.to_string(),
+                "-c".into(),
+                "2".into(),
+            ],
+            "aplay",
+        )
+    } else {
+        return Err(
+            "no audio playback backend found (need pw-cat, pacat, or aplay) on this Linux host"
+                .into(),
+        );
+    };
+
+    let handle = std::thread::Builder::new()
+        .name("mrd-linux-mic-play".into())
+        .spawn(move || {
+            let mut child = match Command::new(cmd)
+                .args(&args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(_) => return,
+            };
+            let mut stdin = match child.stdin.take() {
+                Some(s) => s,
+                None => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+            };
+            use std::io::Write as _;
+            let mut pcm_buf = vec![0i16; AUDIO_FRAME_SAMPLES * 2];
+            loop {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                    Ok(pkt) => {
+                        if let Ok(samples) = decode_stereo_ima_adpcm(&pkt) {
+                            pcm_buf.clear();
+                            pcm_buf.extend_from_slice(&samples);
+                            // 丢弃过长帧，只播放标准 20ms 帧（960 samples/ch）
+                            if pcm_buf.len() > AUDIO_FRAME_SAMPLES * 2 {
+                                pcm_buf.truncate(AUDIO_FRAME_SAMPLES * 2);
+                            }
+                            let mut bytes = Vec::with_capacity(pcm_buf.len() * 2);
+                            for s in &pcm_buf {
+                                bytes.extend_from_slice(&s.to_le_bytes());
+                            }
+                            if stdin.write_all(&bytes).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            drop(stdin);
+            let _ = child.kill();
+            let _ = child.wait();
+        })
+        .map_err(|e| format!("spawn linux mic player thread failed: {e}"))?;
+    Ok((handle, label))
+}

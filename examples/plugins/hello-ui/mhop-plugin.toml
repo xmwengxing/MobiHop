@@ -1,0 +1,16 @@
+manifest_version = 1
+id = "com.example.hello-ui"
+name = "Hello UI"
+version = "1.0.0"
+description = "Phase 6 示例：在沙箱 iframe 中读取本机连接状态。"
+author = "MobiHop"
+plugin_type = "ui-extension"
+runtime = "wasm-component"
+entrypoint = "plugin.wasm"
+
+[ui]
+index = "ui/index.html"
+title = "Hello UI"
+
+[permissions]
+network_read = true

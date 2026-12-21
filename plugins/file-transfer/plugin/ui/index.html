@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<link rel="icon" href="data:," />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>文件传输 · MobiHop</title>
+<style>
+:root { color-scheme: dark; --bg:#070c16; --line:#1e3a5f; --text:#e2e8f0; --muted:#94a3b8; --cyan:#22d3ee; --amber:#fbbf24; --red:#fb7185; }
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body { margin:0; background: radial-gradient(900px 420px at 12% -8%, rgba(34,211,238,.14), transparent 60%), linear-gradient(145deg,#050810,#0a1120 55%,#070b14); color:var(--text); font:14px/1.65 "Segoe UI","Microsoft YaHei",system-ui,sans-serif; display:flex; align-items:center; justify-content:center; }
+main { width:100%; max-width:560px; padding:24px; text-align:center; }
+.spinner { width:34px; height:34px; margin:0 auto 16px; border:3px solid rgba(148,163,184,.25); border-top-color:var(--cyan); border-radius:50%; animation:spin .9s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+h1 { margin:0 0 6px; font-size:20px; color:#f8fafc; }
+#loading-text { margin:0; color:var(--muted); font-size:13px; word-break:break-word; }
+.error-box { margin-top:8px; border:1px solid rgba(251,113,133,.4); border-radius:12px; padding:16px; background:rgba(127,29,29,.16); text-align:left; }
+.error-box p { margin:0 0 8px; color:#fecdd3; white-space:pre-wrap; word-break:break-word; }
+.hint { color:#fcd34d; font-size:12px; margin:6px 0 10px; word-break:break-word; }
+.url { color:#bae6fd; font:12px/1.5 ui-monospace,"Cascadia Code",monospace; word-break:break-all; user-select:all; margin:8px 0; }
+button { border:1px solid rgba(34,211,238,.55); border-radius:8px; padding:8px 16px; background:rgba(8,145,178,.24); color:#cffafe; cursor:pointer; font:inherit; }
+button:hover:not(:disabled) { background:rgba(8,145,178,.4); }
+button:disabled { opacity:.45; cursor:not-allowed; }
+.hidden { display:none !important; }
+</style>
+</head>
+<body>
+<main>
+  <div id="loading" role="status" aria-live="polite">
+    <div class="spinner" aria-hidden="true"></div>
+    <h1>文件传输</h1>
+    <p id="loading-text">正在打开文件传输面板…</p>
+  </div>
+  <div id="error-box" class="error-box hidden" role="alert">
+    <p id="error-text"></p>
+    <p id="error-hint" class="hint"></p>
+    <p id="error-url" class="url hidden"></p>
+    <button id="btn-retry" type="button">重试</button>
+  </div>
+</main>
+<script src="./app.js"></script>
+</body>
+</html>

@@ -1,0 +1,105 @@
+name: Docker node image
+
+# 多架构容器镜像（linux/amd64、linux/arm64、linux/arm/v7）。
+# - 由 release.yml 通过 workflow_call 在打 tag / 演练时调用；也可在 Actions 页手动触发。
+# - 正式版（版本号不含 `-`）推送 `<version>` 与 `:latest`；
+#   预发布版（如 0.3.0-rc.1）只推送 `<version>`，绝不覆盖 `:latest`。
+# - workflow_dispatch 时 push=false 只构建不推送（验证 Dockerfile）。
+# - 离线 docker load 归档（不依赖 GHCR 拉取）用本地 `bash tools/build-docker.sh` 生成。
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: '版本号（例如 0.3.0 或 0.3.0-rc.1）'
+        required: true
+        type: string
+      push:
+        description: '推送到 GHCR'
+        required: false
+        type: boolean
+        default: true
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号（留空读取 Cargo.toml）'
+        required: false
+        type: string
+        default: ''
+      push:
+        description: '推送到 GHCR'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: docker-node-${{ github.repository }}-${{ inputs.version || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  docker:
+    name: buildx multi-arch
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # 运行时镜像层的 apt-get 需要在 arm64/armv7 平台下执行（QEMU）；
+      # Rust 交叉编译本身在 amd64 构建机平台完成（见 deploy/Dockerfile.node）。
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64,arm
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Resolve version and image tags
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          version='${{ inputs.version }}'
+          if [ -z "$version" ]; then
+            version=$(grep -m1 '^version = ' Cargo.toml | sed 's/.*"\(.*\)".*/\1/' | tr -d '\r')
+          fi
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "invalid version: $version" >&2
+            exit 1
+          fi
+          repo="ghcr.io/${GITHUB_REPOSITORY_OWNER}/mobihop-node"
+          tags="${repo}:${version}"
+          if [ "${version#*-}" != "$version" ]; then
+            echo "pre-release version $version: :latest will NOT be updated"
+            echo "::notice::Pre-release $version is published without updating :latest"
+          else
+            tags="${tags}"$'\n'"${repo}:latest"
+            echo "stable version $version: includes :latest tag"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          {
+            echo "tags<<EOF"
+            printf '%s\n' "$tags"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Login to GHCR
+        if: ${{ inputs.push == true }}
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile.node
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          push: ${{ inputs.push == true }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.title=MobiHop Node
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

@@ -1,0 +1,102 @@
+package mhop:plugin@1.0.0;
+
+/// First permission-gated host surface.
+///
+/// Status return values are deliberately small and stable for the skeleton:
+///   0  = success
+///  -1  = permission denied
+///  -2  = host backend unavailable/error
+///  -3  = invalid argument
+///  -4  = capability not implemented in this build (explicitly unsupported)
+///
+/// `-4` exists so that a capability which this build does not implement can be
+/// told apart from a transient backend failure. The host must never answer a
+/// missing capability with a fake success; the capability set the platform
+/// actually implements is declared by `HostCapability` / `HOST_CAPABILITIES`
+/// in the `mhop-plugin-host` crate.
+///
+/// This interface exposes the permission-gated network/events/agent/workspace
+/// boundary. It never exposes Core handles, keys, or dataplane state; real
+/// backends are injected by the Core through the host services trait.
+interface host {
+    /// Diagnostics only; no permission is required, and the host may drop it.
+    log: func(level: string, message: string);
+
+    /// Wall-clock milliseconds from the host. No permission is required.
+    get-time: func() -> u64;
+
+    /// Requires `network.udp.hook` and a port in the Manifest whitelist.
+    register-udp-hook: func(port: u16) -> s32;
+
+    /// Requires `gossip.meta.write` and a key in the Manifest whitelist.
+    update-node-meta: func(key: string, value: string) -> s32;
+
+    /// Requires the topic to be listed under `events.subscribe`.
+    subscribe-event: func(topic: string) -> s32;
+
+    /// Requires the same topic grant as `subscribe-event`.
+    unsubscribe-event: func(topic: string) -> s32;
+
+    /// Requires `network.send` and a subtype in `permissions.packet_subtypes`.
+    /// The payload is capped by the host before it reaches the dataplane.
+    send-peer-packet: func(peer-id: string, sub-type: u16, payload: list<u8>) -> s32;
+
+    /// Requires `agent.read`; returns a JSON array of tool descriptors.
+    list-agent-tools: func(agent-id: string) -> result<string, s32>;
+
+    /// Requires `workspace.files.read` and a path in the Manifest allowlist.
+    read-workspace-file: func(path: string) -> result<list<u8>, s32>;
+
+    /// Requires `workspace.files.write` and a path in the Manifest allowlist.
+    write-workspace-file: func(path: string, data: list<u8>) -> s32;
+
+    /// Requires `workspace.git` and a path in the workspace allowlist.
+    git-status: func(repo-path: string) -> result<string, s32>;
+
+    /// Phase 7: managed Agent Host sessions (provider / argv / workspace / lease).
+    ///
+    /// `method` is one of `create|list|get|attach|detach|interrupt|terminate|remove|
+    /// claim|observe|request-control|grant-control`; `args-json` is a JSON object.
+    /// `create` additionally requires `agent.process`; the rest require
+    /// `agent.session.control`. Returns the JSON result on success. The host only
+    /// exposes sessions created by this plugin instance; other plugins' sessions are
+    /// reported as not found.
+    ///
+    /// Lease methods take `{sessionId, holder}` (`grant-control` also takes `to`):
+    /// `claim` grants the single writer, `observe` joins read-only, `request-control`
+    /// registers a transfer request, `grant-control` transfers from the current
+    /// controller. Ownership is still enforced by `plugin_id`.
+    host-sessions: func(method: string, args-json: string) -> result<string, s32>;
+
+    /// Phase 7: raw terminal I/O on a session owned by this plugin.
+    ///
+    /// `method` is one of `write|resize`; requires `agent.pty`. Bytes are
+    /// base64-encoded in `args-json` exactly like the WebSocket `input` frame,
+    /// so binary terminal traffic never depends on string encoding.
+    host-terminal: func(method: string, args-json: string) -> result<string, s32>;
+
+    /// Phase 7: dynamic loopback web proxy for a local HTTP service.
+    ///
+    /// `method` is one of `start|list|get|stop`; requires `agent.web_proxy`.
+    /// The capability prefix is returned to the plugin; other plugins cannot
+    /// list or stop this plugin's proxies.
+    host-webproxy: func(method: string, args-json: string) -> result<string, s32>;
+}
+
+/// Minimal Phase 4 Component contract.
+world plugin {
+    import host;
+
+    /// Liveness/no-op hook; the host may use it for a smoke call.
+    export ping: func();
+
+    /// Pure smoke-test function used to verify typed Component calls.
+    export add: func(a: s32, b: s32) -> s32;
+
+    /// Called before the host drops the instance. It must be cheap and must not
+    /// assume that any network or filesystem capability is available.
+    export shutdown: func();
+
+    /// Delivered only to plugins that currently subscribe to `topic`.
+    export on-event: func(topic: string, payload: string);
+}

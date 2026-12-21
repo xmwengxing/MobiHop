@@ -1,0 +1,21 @@
+# 生成可被 `mobihop plugin install <PATH>` 直接消费的目录包。
+$ErrorActionPreference = "Stop"
+
+$root = Split-Path -Parent $PSScriptRoot
+$plugin = Join-Path $root "plugin"
+$stage = Join-Path $root "dist\package"
+$exe = Join-Path $plugin "bin\mobihop-relay-deploy.exe"
+
+if (-not (Test-Path -LiteralPath $exe)) { throw "missing staged companion; run scripts/build-companion.ps1 first" }
+if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+New-Item -ItemType Directory -Force -Path $stage | Out-Null
+Copy-Item -LiteralPath (Join-Path $plugin "mhop-plugin.toml") -Destination $stage
+Copy-Item -LiteralPath (Join-Path $plugin "ui") -Destination $stage -Recurse
+New-Item -ItemType Directory -Force -Path (Join-Path $stage "bin") | Out-Null
+Copy-Item -LiteralPath $exe -Destination (Join-Path $stage "bin\mobihop-relay-deploy.exe")
+
+Get-ChildItem -LiteralPath $stage -Recurse -File | ForEach-Object {
+    $rel = $_.FullName.Substring($stage.Length + 1)
+    Write-Host ("{0}  {1:N0} bytes" -f $rel, $_.Length)
+}
+Write-Host "install with: mobihop.exe plugin install `"$stage`" --data-dir <node-data-dir>"

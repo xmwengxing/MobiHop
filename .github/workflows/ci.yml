@@ -1,0 +1,430 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # ------------------------------------------------------------------
+  # 主 workspace（Ubuntu + Windows）：fmt / clippy / test
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # ubuntu runner 的预装镜像占掉大部分盘；主 workspace 全量测试链接期峰值很高。
+      # 清掉 CI 用不到的预装工具链，避免 ld 写满文件系统（signal 7 Bus error）。
+      - name: Free disk space
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
+      # ui/dist 不入库：crates/mhop-rpc/build.rs 在编译期内嵌前端产物，缺了会失败。
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Build web UI (embedded into node/rpc)
+        working-directory: ui
+        run: npm ci && npm run build
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install --profile minimal --component rustfmt --component clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: workspace-${{ runner.os }}
+          workspaces: '. -> target'
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace
+
+  # ------------------------------------------------------------------
+  # plugin-wasm 特性：默认 workspace 测试不引入 Wasmtime，固定独立作业覆盖。
+  plugin-wasm:
+    name: feature plugin-wasm
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Build embedded web UI
+        working-directory: ui
+        run: npm ci && npm run build && node scripts/write-src-hash.mjs --check
+      - name: Install Rust toolchain
+        run: rustup toolchain install --profile minimal --component clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: plugin-wasm
+          workspaces: '. -> target'
+      - name: Clippy (plugin-wasm)
+        run: cargo clippy -p mobihop-cli --features plugin-wasm --all-targets -- -D warnings
+      - name: Test mhop-plugin-host (plugin-wasm,host-bridge)
+        run: cargo test -p mhop-plugin-host --features plugin-wasm,host-bridge
+      - name: Test mobihop-node plugin_events (plugin-wasm)
+        run: cargo test -p mobihop-node --features plugin-wasm --lib plugin_events
+
+  # ------------------------------------------------------------------
+  # 前端单测 + 真实浏览器主题/触控审计（与 tools/gate.ps1 对齐）。
+  ui:
+    name: web ui
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Install deps
+        working-directory: ui
+        run: npm ci
+      - name: Build web UI
+        working-directory: ui
+        run: npm run build
+      - name: Unit tests
+        working-directory: ui
+        run: |
+          npm run test:api-client
+          npm run test:sha256
+          npm run test:remote-agent
+          npm run test:sha256:cross
+          npm run test:seeds
+          npm run test:views
+          npm run test:plugin-center
+          npm run test:plugin-sdk
+          npm run test:theme
+          npm run test:i18n
+          npm run test:live-sync
+      - name: Official edge IP generator tests
+        run: node --test scripts/build-official-edge-ips.test.mjs
+      - name: Resolve Chrome binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          chrome=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || true)
+          if [ -z "$chrome" ] && [ -x /opt/google/chrome/chrome ]; then chrome=/opt/google/chrome/chrome; fi
+          if [ -z "$chrome" ]; then echo "Chrome/Chromium not found on runner" >&2; exit 1; fi
+          echo "CHROME_PATH=$chrome" >> "$GITHUB_ENV"
+      - name: Theme & accessibility audit (headless Chrome)
+        working-directory: ui
+        run: npm run audit:theme-a11y
+
+  # ------------------------------------------------------------------
+  # MCP 一致性：需要先编译 mobihop-cli（会内嵌 ui/dist），独立 job 避免拖慢纯前端单测。
+  mcp:
+    name: mcp conformance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Build embedded web UI and install UI deps
+        working-directory: ui
+        run: npm ci && npm run build
+      - name: Install Rust toolchain
+        run: rustup toolchain install --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: mcp-cli
+          workspaces: '. -> target'
+      - name: Build mobihop CLI
+        run: cargo build -j 2 -p mobihop-cli
+      - name: Run MCP client conformance
+        working-directory: ui
+        run: npm run test:mcp
+
+  # ------------------------------------------------------------------
+  # 官方文档：双语镜像、链接/锚点/截图登记与 Manifest schema。
+  docs:
+    name: docs and schemas
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify bilingual guide mirror and plugin schema
+        shell: bash
+        run: |
+          set -euo pipefail
+          node - <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const walk = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+            const full = path.join(dir, entry.name);
+            return entry.isDirectory() ? walk(full) : [path.relative(dir, full).split(path.sep).join('/')];
+          }).sort();
+          const zh = walk('docs/guide/zh');
+          const en = walk('docs/guide/en');
+          if (JSON.stringify(zh) !== JSON.stringify(en)) {
+            console.error('docs/guide/zh and docs/guide/en are not 1:1 mirrors');
+            console.error('only zh:', zh.filter((f) => !en.includes(f)));
+            console.error('only en:', en.filter((f) => !zh.includes(f)));
+            process.exit(1);
+          }
+          const md = zh.filter((f) => f.endsWith('.md'));
+          if (md.length === 0) throw new Error('no markdown files in docs/guide/zh');
+          const schema = 'docs/mhop-plugin.schema.json';
+          if (!fs.existsSync(schema) || fs.statSync(schema).size === 0) throw new Error('missing or empty ' + schema);
+          JSON.parse(fs.readFileSync(schema, 'utf8'));
+          console.log(`bilingual guide mirror OK: ${zh.length} files per locale (${md.length} markdown), plugin schema valid`);
+          NODE
+      - name: Check docs links, screenshots, credentials and navigation
+        run: node scripts/check-docs.mjs
+      - name: Verify docs screenshot manifest
+        run: node ui/scripts/capture-docs-screenshots.mjs --verify
+
+  # ------------------------------------------------------------------
+  # 三个官方内置插件 companion（独立 workspace），按 OS 矩阵覆盖平台差异。
+  plugins:
+    name: plugin ${{ matrix.plugin }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            plugin: relay-deploy
+            dir: plugins/relay-deploy/companion
+          - os: windows-latest
+            plugin: relay-deploy
+            dir: plugins/relay-deploy/companion
+          - os: ubuntu-latest
+            plugin: file-transfer
+            dir: plugins/file-transfer/companion
+          - os: windows-latest
+            plugin: file-transfer
+            dir: plugins/file-transfer/companion
+          - os: ubuntu-latest
+            plugin: remote-desktop
+            dir: plugins/remote-desktop
+          - os: windows-latest
+            plugin: remote-desktop
+            dir: plugins/remote-desktop
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        run: rustup toolchain install --profile minimal --component clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: plugin-${{ matrix.plugin }}-${{ runner.os }}
+          workspaces: '${{ matrix.dir }} -> target'
+      - name: Clippy (${{ matrix.plugin }} companion)
+        working-directory: ${{ matrix.dir }}
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test (${{ matrix.plugin }} companion)
+        working-directory: ${{ matrix.dir }}
+        run: cargo test
+
+  # ------------------------------------------------------------------
+  # packaging/npm 结构与干跑（不会真实发布到 npm registry）。
+  npm-package:
+    name: npm cli package dry-run
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Validate npm package manifests
+        run: node packaging/npm/scripts/prepare-npm-packages.mjs --check
+      - name: Install Rust toolchain
+        run: rustup toolchain install --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: npm-package
+          workspaces: '. -> target'
+      - name: Build embedded web UI and CLI binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd ui && npm ci && npm run build)
+          cargo build -j 2 -p mobihop-cli
+      - name: Assemble host package and smoke install
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/npm-binaries
+          cp target/debug/mobihop dist/npm-binaries/mobihop-linux-x64
+          version=$(node -p "require('./ui/package.json').version")
+          node packaging/npm/scripts/prepare-npm-packages.mjs \
+            --version "$version" --binaries-dir dist/npm-binaries --out dist/npm-packages --allow-partial
+          node packaging/npm/scripts/smoke-npm-install.mjs --binary target/debug/mobihop
+          for dir in dist/npm-packages/cli-linux-x64 dist/npm-packages/mobihop; do
+            echo "== npm publish --dry-run ($dir) =="
+            (cd "$dir" && npm publish --dry-run --access public)
+          done
+
+  # ------------------------------------------------------------------
+  # 边缘 Worker（Cloudflare Relay）：独立 package。
+  edge:
+    name: edge cf-worker-relay
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: edge/cf-worker-relay/package-lock.json
+      - name: Install deps
+        working-directory: edge/cf-worker-relay
+        run: npm ci
+      - name: Typecheck
+        working-directory: edge/cf-worker-relay
+        run: npm run typecheck
+      - name: Test
+        working-directory: edge/cf-worker-relay
+        run: npm test
+
+  # ------------------------------------------------------------------
+  # 桌面端独立 workspace：Linux + Windows 双平台。
+  desktop:
+    name: desktop (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Build web UI (tauri frontendDist)
+        working-directory: ui
+        run: npm ci && npm run build
+      - name: Install Tauri system deps (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf build-essential curl wget file libxdo-dev libssl-dev pkg-config
+      - name: Install Rust toolchain (desktop)
+        run: rustup toolchain install --profile minimal --component rustfmt --component clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop-${{ runner.os }}
+          workspaces: 'crates/mhop-desktop -> target'
+      - name: Format (desktop)
+        working-directory: crates/mhop-desktop
+        run: cargo fmt -p mhop-desktop -- --check
+      - name: Clippy (desktop)
+        working-directory: crates/mhop-desktop
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test (desktop)
+        working-directory: crates/mhop-desktop
+        run: cargo test
+
+  # ------------------------------------------------------------------
+  # Android：Rust 宿主 clippy + aarch64 交叉 check + Gradle 单测/lint。
+  android:
+    name: android (mhop-android + gradle)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Install Android NDK 27 and SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --install "platforms;android-34" "build-tools;34.0.0" "ndk;27.2.12479018" >/dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Build embedded web UI
+        working-directory: ui
+        run: npm ci && npm run build
+      - name: Install Rust toolchain and Android target
+        run: |
+          rustup toolchain install --profile minimal --component clippy
+          rustup target add aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+          workspaces: '. -> target'
+      - name: Export Android linker environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          ndk_bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "$ndk_bin/aarch64-linux-android26-clang"
+          echo "CC_aarch64_linux_android=$ndk_bin/aarch64-linux-android26-clang" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$ndk_bin/llvm-ar" >> "$GITHUB_ENV"
+          echo "RANLIB_aarch64_linux_android=$ndk_bin/llvm-ranlib" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$ndk_bin/aarch64-linux-android26-clang" >> "$GITHUB_ENV"
+      - name: Clippy (mhop-android host)
+        run: cargo clippy -j 2 -p mhop-android --all-targets -- -D warnings
+      - name: Check mobihop-node for aarch64-linux-android
+        run: cargo check -j 2 -p mobihop-node --target aarch64-linux-android --no-default-features --features android
+      - name: Clippy (mhop-android aarch64-linux-android)
+        run: cargo clippy -j 2 -p mhop-android --target aarch64-linux-android -- -D warnings
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Gradle unit tests and lint
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon :core-native:testDebugUnitTest :core-api:test :app:testDebugUnitTest :app:lintDebug
+
+  deny:
+    name: supply-chain deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        run: rustup toolchain install --profile minimal
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - name: cargo deny
+        run: cargo deny --locked check licenses bans advisories sources
+      - name: cargo deny (desktop)
+        working-directory: crates/mhop-desktop
+        run: cargo deny --locked check licenses bans advisories sources

@@ -1,0 +1,51 @@
+name: Publish marketplace registry
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'data/plugins/**'
+      - 'index.json'
+      - 'README*.md'
+      - '.github/workflows/publish-registry.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: publish-registry
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Validate and verify generated files
+        run: |
+          node scripts/validate-plugins.mjs --offline
+          node scripts/build-registry.mjs --check
+      - name: Assemble static site
+        run: |
+          mkdir -p _site
+          cp index.json README.md README.zh-CN.md _site/
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

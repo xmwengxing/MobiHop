@@ -1,0 +1,25 @@
+# Example community entry: static bundle hosted on GitHub Releases / Pages.
+# The packageSha256 must be the SHA-256 of the published bundle JSON bytes, not the plugin directory.
+id: com.example.event-counter
+slug: event-counter
+name:
+  en: Event Counter
+  zh-CN: 事件计数器
+description:
+  en: Example static-bundle plugin that counts mesh events and exposes a small dashboard.
+  zh-CN: 静态 bundle 插件示例，统计网格事件并展示小型仪表盘。
+version: 0.1.0
+category: media
+runtime: wasm-component
+platforms: [windows, linux, macos]
+tags: [example, events, wasm]
+license: MIT
+publisher: Example Publisher
+homepage: https://example.com/event-counter
+repository: https://example.com/event-counter
+official: false
+signatureKeyId: "0123456789ABCDEF"
+source:
+  bundle:
+    url: https://example.com/releases/event-counter-0.1.0.bundle.json
+    sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"

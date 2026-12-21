@@ -1,0 +1,51 @@
+/**
+ * MobiHop 插件 UI 主题令牌（回退值）。
+ *
+ * 插件把本文件与 `index.ts` 一起拷进包内引入（`<link rel="stylesheet" href="./theme.css">`）。
+ * 所有令牌在 `:root` 上给出**回退值**，插件可整体覆盖；`applyMhopTheme(root, theme)` 会在
+ * 根元素上写 `data-mhop-theme="light|dark"`，暗色令牌由 `[data-mhop-theme="dark"]` 提供。
+ *
+ * 约定：插件 UI 只消费 `--mhop-*` 令牌，不直接取宿主 CSS 变量（宿主题随时可能改名）。
+ */
+
+:root {
+  color-scheme: light;
+
+  /* 颜色 */
+  --mhop-color-bg: #f5f7fa;
+  --mhop-color-text: #1c2430;
+  --mhop-color-muted: #64748b;
+  --mhop-color-accent: #2563eb;
+  --mhop-color-border: #d7dee8;
+
+  /* 形状与字体 */
+  --mhop-radius: 10px;
+  --mhop-font-sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue",
+    Arial, "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+
+  /* 补充令牌（可选使用） */
+  --mhop-color-surface: #ffffff;
+  --mhop-color-on-accent: #ffffff;
+}
+
+/* 显式暗色：applyMhopTheme(..., 'dark') 或 auto 命中系统暗色时写入。 */
+[data-mhop-theme="dark"] {
+  color-scheme: dark;
+
+  --mhop-color-bg: #10161f;
+  --mhop-color-text: #e6edf5;
+  --mhop-color-muted: #93a1b3;
+  --mhop-color-accent: #4f8ef7;
+  --mhop-color-border: #2a3646;
+
+  --mhop-color-surface: #17202b;
+  --mhop-color-on-accent: #0b1220;
+}
+
+/* 便捷基础样式：仅作用于插件自己的文档，不泄漏到宿主。 */
+body {
+  margin: 0;
+  background: var(--mhop-color-bg);
+  color: var(--mhop-color-text);
+  font-family: var(--mhop-font-sans);
+}

@@ -1,0 +1,167 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mobihop-proto",
+    "crates/mobihop-crypto",
+    "crates/mobihop-transport",
+    "crates/mobihop-routing",
+    "crates/mobihop-dataplane",
+    "crates/mobihop-node",
+    "crates/mobihop-cli",
+    "crates/mobihop-relay",
+    "crates/mobihop-control",
+    "crates/mhop-rpc",
+    "crates/mobihop-bundle",
+    # MEP：插件 Manifest / 本地 Registry / 生命周期（Phase 2）
+    "crates/mhop-plugin",
+    # MEP：Wasm Component 宿主骨架（Phase 4；默认不启用 Wasmtime）
+    "crates/mhop-plugin-host",
+    # MEP：Declarative / External MCP/A2A / Native Companion（Phase 5）
+    "crates/mhop-plugin-runtime",
+    # Phase 3：中继部署 / 边缘优选共享契约（Core 与官方内置插件 Companion 共用）
+    "crates/mhop-relay-contract",
+    # Harmony H1：AI 智能体 跨设备协同引擎（依赖链末端，不引入反向依赖）
+    "crates/mobihop-agent",
+    # Phase G1：Agent Host 公共能力（进程 / PTY / Session / 控制租约 / Web 反代）
+    "crates/mobihop-host",
+    # Android 移动端原生桥（cdylib；纯逻辑部分在宿主机上跑单测）
+    "crates/mhop-android",
+]
+
+[workspace.package]
+version = "0.3.0-beta.1"
+edition = "2021"
+rust-version = "1.99"
+license = "AGPL-3.0-only"
+repository = "https://github.com/xmwengxing/MobiHop"
+authors = ["xmwengxing"]
+
+[workspace.dependencies]
+# 内部 crate（依赖方向：proto <- crypto <- transport <- routing <- dataplane <- node <- cli）
+mobihop-proto = { path = "crates/mobihop-proto" }
+mobihop-crypto = { path = "crates/mobihop-crypto" }
+# Phase E：CLI 的 update 子命令复用安装包 crate 的清单/回滚实现。
+mobihop-bundle = { path = "crates/mobihop-bundle" }
+mobihop-transport = { path = "crates/mobihop-transport" }
+mobihop-routing = { path = "crates/mobihop-routing" }
+mobihop-dataplane = { path = "crates/mobihop-dataplane" }
+# 被 `workspace = true` 引用时无法在成员里关掉 default features（Cargo 会忽略并告警），
+# 故在源头声明：成员要 `agent` 需显式开启（`mobihop-cli` 的 default 已开启）。
+mobihop-node = { path = "crates/mobihop-node", default-features = false }
+# 与 node 同理：`mhop-rpc` 的 `agent` feature（注册 /api/v1/agent/* 与本地 /api/v1/host/*）
+# 默认关闭，由成员的 `agent` feature 显式打开（`mobihop-cli` / `mobihop-node` 的 default 已开；
+# `mhop-android` 为保持现状显式启用；最小构建不打开 ⇒ 端点不注册、统一 503「未编入」）。
+mhop-rpc = { path = "crates/mhop-rpc", default-features = false }
+mhop-plugin = { path = "crates/mhop-plugin" }
+mhop-plugin-runtime = { path = "crates/mhop-plugin-runtime" }
+# Phase 3：中继部署 / 边缘优选共享契约（Core 与官方内置插件 Companion 共用）
+mhop-relay-contract = { path = "crates/mhop-relay-contract" }
+# Harmony H1：AI 智能体协同引擎（依赖链末端）
+mobihop-agent = { path = "crates/mobihop-agent" }
+# Phase G1：Agent Host 公共能力（不反向依赖 node / rpc）
+mobihop-host = { path = "crates/mobihop-host" }
+
+# 异步与缓冲
+tokio = { version = "1", features = ["full"] }
+bytes = "1"
+socket2 = "0.5"
+# P1.10b：Linux `recvmmsg` 用官方绑定，不手写 ABI（P1.10 原型 `EINVAL` 的教训）。
+libc = "0.2"
+
+# 序列化与错误（控制面用 MessagePack；bincode 已停维护 RUSTSEC-2025-0141，见 ADR-0005）
+serde = { version = "1", features = ["derive"] }
+# D7：大块随机字节（ML-KEM 公钥/密文）用 MessagePack bin 编码，避免被展开成整数数组（2× 膨胀）。
+serde_bytes = "0.11"
+rmp-serde = "1"
+toml = "0.8"
+toml_edit = "0.22"
+semver = "1"
+thiserror = "2"
+anyhow = "1"
+
+# 日志
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# 加密与身份（仅用已审计库，洁净室）
+# 3.0 / 3.0 起改用 curve25519-dalek 5（RUSTSEC-2026-0620 只修在 >= 5.1.0）。
+ed25519-dalek = { version = "3", features = ["rand_core"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
+# 数据面 AEAD：P1.6 起用 ring 的 ChaCha20-Poly1305（P1.6 实测比 RustCrypto 快 3.0–8.2×，
+# 且 ring 已由 rustls provider 在依赖树中，不新增 crate）；chacha20poly1305 仅作为
+# snow 的内部依赖保留在 lockfile 中，不再被本项目直接使用。
+ring = "0.17"
+# 0.10 起直接依赖 curve25519-dalek 5（RUSTSEC-2026-0626 修在 >= 0.10.2，且不再拉 x25519-dalek 2.x）。
+snow = "0.10"
+# D7：FIPS 203 ML-KEM-768（RustCrypto，Apache-2.0 OR MIT），与 X25519 组成混合握手。
+ml-kem = { version = "0.3", features = ["zeroize"] }
+blake3 = "1"
+sha2 = "0.10"
+rand = "0.8"
+
+# 路由与无锁表
+arc-swap = "1"
+petgraph = "0.6"
+ipnet = "2"
+hickory-proto = "0.26"
+
+# 用户态协议栈（M5 子网代理 NAT44，仅用 wire 层做包头解析/校验和，0BSD）。
+# 刻意不启用 medium-*/socket-*/iface：那些会拉入完整协议栈并需要配套 feature；
+# 本阶段只需 wire 层，保持依赖最小、许可证链最短。
+smoltcp = { version = "0.12", default-features = false, features = ["std", "proto-ipv4", "proto-ipv6"] }
+
+# 虚拟网卡（仅 TUN 模式；wintun-runtime 动态加载独立发布的官方 API DLL，见 ADR-0021）
+tappers = { version = "0.4", features = ["tokio", "wintun-runtime"] }
+
+# CLI
+clap = { version = "4", features = ["derive"] }
+
+# M7 自托管控制面（axum REST；存储用 trait 抽象，SQL 后端可选）
+axum = { version = "0.8", features = ["ws"] }
+serde_json = "1"
+# Phase 5：External MCP/A2A 只使用 rustls-no-provider + ring，不引入 aws-lc。
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "multipart", "rustls-no-provider"] }
+
+# M8 本地控制 API（axum + WebSocket + 静态资源内嵌）
+# P4.1：0.29 与 Cargo.lock 保持一致（axum 0.8 ws 已锁定该版本）；TLS 由 P4.1 WSS 传输显式选用 rustls+ring。
+tokio-tungstenite = "0.29"
+futures-util = "0.3"
+# Phase G1：Web 反代 / 终端 WS 的 HTTP 转发与升级（版本与 axum 0.8 依赖树一致）。
+hyper = "1"
+http-body-util = "0.1"
+# Phase G1：Session Token / PTY 帧的紧凑编码（已在依赖树中，不新增 crate 族）。
+base64 = "0.22"
+# Phase G1：跨平台 PTY（Windows ConPTY / Unix pty 统一接口，ROADMAP §7.2 指定）。
+portable-pty = "0.9"
+# P4.1 WSS：rustls + ring（ADR-0010；不启用 rustls 默认 provider，调用方显式 builder_with_provider）。
+# 默认特性必须关闭：否则 rustls 会默认拉 aws-lc-rs（crate 数 +11、原生 C 构建），与选型不符。
+rustls = { version = "0.23", default-features = false }
+tokio-rustls = { version = "0.26", default-features = false }
+# CF 边缘等公共 WSS 端点使用操作系统证书校验器（Windows CryptoAPI / Linux 系统根证书）。
+# 平台验证器能读取 Windows LocalMachine 根证书；仅读 CurrentUser 的 native-certs 会漏掉它们。
+rustls-platform-verifier = "0.7"
+
+# 测试
+proptest = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.android-release]
+inherits = "release"
+opt-level = "s"
+strip = true
+
+# G0：test/dev 只保留行号表，不生成完整局部变量调试信息。
+# 实测同一 `mobihop-node --test e2e_two_node` 冷构建：3m36s / 45.0 MB exe / 2.3 GB target
+# → 2m18s / 40.7 MB / 1.35 GB（-36% 编译时间、-41% target）。
+# 代价：调试时看不到局部变量；需要完整调试信息时单次设
+# `CARGO_PROFILE_DEV_DEBUG=full`（会触发该 profile 重编）。
+[profile.dev]
+debug = "line-tables-only"
+
+# 本地补丁：修正 tappers 0.4.2 的 Windows TUN 初始化，关闭网卡时保留共享 Wintun 驱动。
+# 详见 vendor/tappers/PATCHES.md 与 ADR-0006 / ADR-0021。
+[patch.crates-io]
+tappers = { path = "vendor/tappers" }

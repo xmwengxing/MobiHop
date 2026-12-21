@@ -1,0 +1,16 @@
+# Docker 构建上下文过滤：仓库里体积大或含本机密钥/环境状态的目录不进上下文。
+.git
+.gitignore
+.local
+target
+**/target
+dist
+ui/node_modules
+ui/dist
+plugins/**/target
+plugins/**/dist
+android/.gradle
+android/**/build
+*.log
+.DS_Store
+Thumbs.db

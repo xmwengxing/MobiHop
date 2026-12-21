@@ -1,0 +1,13 @@
+# MobiHop 容器节点默认配置（镜像内首次启动时复制到 /etc/mobihop/node.toml）
+# 默认**未入网**：启动后打开 http://<宿主机IP>:19900/ 在 Web 控制台创建或加入网络。
+# 控制 API Token 首次启动生成在 /var/lib/mobihop/mhop-rpc.token。
+network_name = ""
+psk = ""
+listen = "0.0.0.0:52018"
+virtual_ipv4 = "10.77.0.1/24"
+interface_name = "mobihop0"
+data_dir = "/var/lib/mobihop"
+mtu = 1380
+
+# 本地控制 API / 内置 Web 控制台；所有请求需要 Authorization: Bearer <token>。
+local_api_listen = "0.0.0.0:19900"

@@ -1,0 +1,990 @@
+//! Phase R-2（ADR-0025）：节点侧跨设备远程智能体装配。
+//!
+//! 两侧实现统一收口在本模块：
+//! 1. [`NodeHarnessHost`]（被控端）：实现 [`mobihop_agent::remote::RemoteHarnessHost`]，
+//!    为 `0x07` 的 `harnesses/list` / `sessions/create` / `sessions/action` 提供零信任后端；
+//! 2. [`NodeRemoteHostBackend`]（控制端）：实现 [`mhop_rpc::host_mesh::RemoteHostBackend`]，
+//!    供本机 `/api/v1/host/remote/*` 发现对端、建会话并桥接远程终端 WebSocket。
+
+use std::net::IpAddr;
+#[cfg(feature = "agent")]
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use mhop_rpc::host_mesh::{
+    RemoteGatewayTarget, RemoteHostBackend, RemotePeerHarnesses, RemotePeerView,
+    RemoteWebOpenResolved,
+};
+use mhop_rpc::server::NodeView;
+#[cfg(feature = "agent")]
+use mobihop_agent::remote::{
+    RemoteCreatedSession, RemoteHarnessDirectory, RemoteHarnessHost, RemoteHarnessSummary,
+    RemoteSessionActionParams, RemoteSessionCreateParams, RemoteSessionSummary,
+    RemoteWebOpenParams, RemoteWebOpened,
+};
+#[cfg(not(feature = "agent"))]
+use mobihop_agent::remote::{
+    RemoteCreatedSession, RemoteSessionActionParams, RemoteSessionCreateParams,
+    RemoteSessionSummary, RemoteWebOpenParams,
+};
+use mobihop_agent::transport::DataPlaneTransport;
+#[cfg(feature = "agent")]
+use mobihop_host::{
+    DisconnectPolicy, HarnessKind, HarnessView, HostRuntime, InteractionMode, ProcessSpec,
+    SessionSpec, SessionState, SessionView, ShareScope, StdinMode, WebAccessMode,
+    DEFAULT_TUI_MAX_RUNTIME_MS,
+};
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 被控端跨设备 Harness / 会话宿主。
+#[cfg(feature = "agent")]
+pub struct NodeHarnessHost {
+    runtime: Arc<HostRuntime>,
+    mesh_gateway_port: Arc<AtomicU16>,
+}
+
+#[cfg(feature = "agent")]
+impl NodeHarnessHost {
+    pub fn new(runtime: Arc<HostRuntime>, mesh_gateway_port: Arc<AtomicU16>) -> Self {
+        Self {
+            runtime,
+            mesh_gateway_port,
+        }
+    }
+
+    fn active_gateway_port(&self) -> Option<u16> {
+        let port = self.mesh_gateway_port.load(Ordering::Relaxed);
+        (port != 0).then_some(port)
+    }
+}
+
+#[cfg(feature = "agent")]
+impl RemoteHarnessHost for NodeHarnessHost {
+    fn list_shared(&self) -> RemoteHarnessDirectory {
+        let allowed = self.runtime.config().allowed_providers.as_slice();
+        let harnesses = self
+            .runtime
+            .harnesses()
+            .list_shared(allowed)
+            .into_iter()
+            .map(harness_view_to_summary)
+            .collect();
+        RemoteHarnessDirectory {
+            harnesses,
+            mesh_gateway_port: self.active_gateway_port(),
+        }
+    }
+
+    fn create_session(
+        &self,
+        caller_node_id: &str,
+        params: &RemoteSessionCreateParams,
+    ) -> Result<RemoteCreatedSession, String> {
+        let allowed = self.runtime.config().allowed_providers.as_slice();
+        let harness = self
+            .runtime
+            .harnesses()
+            .get(&params.harness_id, allowed)
+            .ok_or_else(|| format!("未找到目标智能体 `{}`", params.harness_id))?;
+        if !harness.enabled || !harness.allowed {
+            return Err(format!("智能体 `{}` 未启用或不在白名单内", harness.id));
+        }
+        if harness.share_scope != ShareScope::MeshShared {
+            return Err(format!(
+                "智能体 `{}` 仅限本机使用（未开启组网共享）",
+                harness.id
+            ));
+        }
+
+        let mode = params.mode.trim().to_ascii_lowercase();
+        if mode != "tui" && mode != "web" {
+            return Err(format!(
+                "不支持的会话模式 `{}`（可选 tui / web）",
+                params.mode
+            ));
+        }
+
+        let (interaction, raw_argv) = match mode.as_str() {
+            "tui" => {
+                if !harness.capabilities.tui || harness.tui_argv.is_empty() {
+                    return Err(format!("智能体 `{}` 不支持 TUI 终端模式", harness.label));
+                }
+                (InteractionMode::Interactive, harness.tui_argv.clone())
+            }
+            "web" => {
+                if harness.kind == HarnessKind::ExternalWeb {
+                    return Err(format!(
+                        "外部 WebUI `{}` 无需创建新进程，请直接通过 Web 入口连接",
+                        harness.label
+                    ));
+                }
+                if !harness.capabilities.native_web_ui || harness.web_argv.is_empty() {
+                    return Err(format!("智能体 `{}` 不支持托管 WebUI 模式", harness.label));
+                }
+                (InteractionMode::Headless, harness.web_argv.clone())
+            }
+            _ => unreachable!(),
+        };
+
+        // 结合用户态目录解析首参数并补齐 PATH/用户目录，避免 Windows 服务账户下因 PATH 缺失拉不起用户安装的 CLI。
+        let argv = mobihop_host::harness::resolve_harness_argv(
+            &raw_argv,
+            &harness.id,
+            self.runtime.config(),
+        );
+        let resolved_bin = argv.first().map(std::path::Path::new);
+        let session_env =
+            mobihop_host::harness::enriched_session_env(self.runtime.config(), resolved_bin);
+
+        let workspace = params
+            .workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| harness.default_workspace.clone());
+
+        // ADR-0025（D4）：远程 TUI 会话默认断线保活（SafeDetached + 12 小时上限）。
+        let max_runtime_ms = params
+            .max_runtime_ms
+            .or(self.runtime.config().max_session_runtime_ms)
+            .or(Some(DEFAULT_TUI_MAX_RUNTIME_MS));
+
+        let spec = SessionSpec {
+            provider: harness.id.clone(),
+            install_dir: None,
+            workspace: workspace.as_deref().map(Into::into),
+            interaction,
+            command: ProcessSpec {
+                argv,
+                cwd: workspace.as_deref().map(Into::into),
+                env: session_env,
+                stdin_mode: if interaction == InteractionMode::Interactive {
+                    StdinMode::Piped
+                } else {
+                    StdinMode::Null
+                },
+            },
+            cols: params.cols,
+            rows: params.rows,
+            disconnect_policy: DisconnectPolicy::SafeDetached,
+            max_runtime_ms,
+        };
+
+        self.runtime
+            .validate_session(&spec)
+            .map_err(|e| e.to_string())?;
+        let view = self
+            .runtime
+            .sessions()
+            .create(&spec)
+            .map_err(|e| e.to_string())?;
+
+        // 发起设备默认立即成为控制者，省去手工「申请控制」。
+        let _ = self
+            .runtime
+            .leases()
+            .claim(&view.id, caller_node_id, now_ms());
+
+        Ok(RemoteCreatedSession {
+            session: session_view_to_summary(view),
+            mesh_gateway_port: self.active_gateway_port(),
+            proxy_id: None,
+            launch_path: None,
+        })
+    }
+
+    fn session_action(
+        &self,
+        caller_node_id: &str,
+        params: &RemoteSessionActionParams,
+    ) -> Result<RemoteSessionSummary, String> {
+        let holder = params
+            .holder
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(caller_node_id);
+        let now = now_ms();
+        let id = params.session_id.as_str();
+        let view = match params.action.as_str() {
+            "claim" => {
+                self.runtime
+                    .leases()
+                    .claim(id, holder, now)
+                    .map_err(|e| e.to_string())?;
+                let mut current = self.runtime.sessions().get(id).map_err(|e| e.to_string())?;
+                if current.state == SessionState::Suspended {
+                    current = self
+                        .runtime
+                        .sessions()
+                        .resume(id)
+                        .map_err(|e| e.to_string())?;
+                }
+                current
+            }
+            "observe" => {
+                self.runtime
+                    .leases()
+                    .observe(id, holder, now)
+                    .map_err(|e| e.to_string())?;
+                self.runtime.sessions().get(id).map_err(|e| e.to_string())?
+            }
+            "request-control" => {
+                self.runtime
+                    .leases()
+                    .request_control(id, holder, now)
+                    .map_err(|e| e.to_string())?;
+                self.runtime.sessions().get(id).map_err(|e| e.to_string())?
+            }
+            "grant-control" => {
+                let to = params
+                    .to
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "grant-control 缺少目标持有者 to".to_string())?;
+                self.runtime
+                    .leases()
+                    .grant_control(id, holder, to, now)
+                    .map_err(|e| e.to_string())?;
+                self.runtime.sessions().get(id).map_err(|e| e.to_string())?
+            }
+            "interrupt" => {
+                self.runtime
+                    .leases()
+                    .authorize_input(id, holder, now)
+                    .map_err(|e| e.to_string())?;
+                let sessions = self.runtime.sessions_handle();
+                let owned_id = id.to_string();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = sessions.interrupt(&owned_id).await;
+                    });
+                }
+                self.runtime.sessions().get(id).map_err(|e| e.to_string())?
+            }
+            "terminate" => {
+                let view = self
+                    .runtime
+                    .sessions()
+                    .terminate(id)
+                    .map_err(|e| e.to_string())?;
+                self.runtime.forget_session(id);
+                view
+            }
+            other => return Err(format!("不支持的远程会话动作 `{other}`")),
+        };
+        Ok(session_view_to_summary(view))
+    }
+
+    fn open_web(
+        &self,
+        _caller_node_id: &str,
+        params: &RemoteWebOpenParams,
+    ) -> Result<RemoteWebOpened, String> {
+        let allowed = self.runtime.config().allowed_providers.as_slice();
+        let harness = self
+            .runtime
+            .harnesses()
+            .get(&params.harness_id, allowed)
+            .ok_or_else(|| format!("未找到目标智能体 `{}`", params.harness_id))?;
+        if !harness.enabled || !harness.allowed {
+            return Err(format!("智能体 `{}` 未启用或不在白名单内", harness.id));
+        }
+        if harness.share_scope != ShareScope::MeshShared {
+            return Err(format!(
+                "智能体 `{}` 仅限本机使用（未开启组网共享）",
+                harness.id
+            ));
+        }
+        if !harness.capabilities.native_web_ui {
+            return Err(format!("智能体 `{}` 不支持 WebUI 模式", harness.label));
+        }
+
+        let cookie_isolated = harness
+            .web_profile
+            .as_ref()
+            .map(|p| p.requires_cookie_isolation)
+            .unwrap_or(true);
+
+        // 1) 外部 WebUI：MeshDirect 直接返回直连端口；Tunnel 在本机登记回环反代。
+        if let Some(ext) = &harness.external_web {
+            let launch_path = params
+                .launch_path
+                .clone()
+                .or_else(|| ext.launch_path.clone())
+                .unwrap_or_else(|| "/".into());
+            if ext.access_mode == WebAccessMode::MeshDirect {
+                let direct_port = parse_url_port(&ext.url)
+                    .ok_or_else(|| format!("外部 WebUI `{}` 缺少有效端口", harness.label))?;
+                return Ok(RemoteWebOpened {
+                    access_mode: "mesh_direct".into(),
+                    session_id: format!("extweb:{}", harness.id),
+                    proxy_id: None,
+                    mesh_gateway_port: self.active_gateway_port(),
+                    direct_port: Some(direct_port),
+                    launch_path,
+                    cookie_isolated: false,
+                });
+            }
+            let gw_port = self.active_gateway_port().ok_or_else(|| {
+                "本节点 Mesh Session 网关未启动，无法建立 WebUI 安全隧道".to_string()
+            })?;
+            let owner_id = format!("extweb:{}", harness.id);
+            let proxy = ensure_loopback_proxy(&self.runtime, &ext.url, &harness.label, &owner_id)?;
+            return Ok(RemoteWebOpened {
+                access_mode: "tunnel".into(),
+                session_id: owner_id,
+                proxy_id: Some(proxy.id),
+                mesh_gateway_port: Some(gw_port),
+                direct_port: None,
+                launch_path,
+                cookie_isolated,
+            });
+        }
+
+        // 2) 托管 WebUI（如 OpenCode Web / DeepSeek Harness）：必须具备 Mesh Session 网关。
+        let gw_port = self
+            .active_gateway_port()
+            .ok_or_else(|| "本节点 Mesh Session 网关未启动，无法建立 WebUI 安全隧道".to_string())?;
+
+        // 若显式给了目标回环端口（已手动运行），直接附着并登记反代。
+        if let Some(port) = params.target_port {
+            let allowed_ports = harness
+                .web_profile
+                .as_ref()
+                .map(|p| p.default_ports.clone())
+                .unwrap_or_default();
+            if !allowed_ports.is_empty() && !allowed_ports.contains(&port) {
+                return Err(format!(
+                    "端口 {port} 不在 `{}` 允许的默认回环端口列表内",
+                    harness.label
+                ));
+            }
+            let target = format!("http://127.0.0.1:{port}");
+            let owner_id = format!("extweb:{}:{port}", harness.id);
+            let proxy = ensure_loopback_proxy(&self.runtime, &target, &harness.label, &owner_id)?;
+            return Ok(RemoteWebOpened {
+                access_mode: "tunnel".into(),
+                session_id: owner_id,
+                proxy_id: Some(proxy.id),
+                mesh_gateway_port: Some(gw_port),
+                direct_port: None,
+                launch_path: params.launch_path.clone().unwrap_or_else(|| "/".into()),
+                cookie_isolated,
+            });
+        }
+
+        if harness.web_argv.is_empty() {
+            return Err(format!("智能体 `{}` 未配置 WebUI 启动命令", harness.label));
+        }
+        let argv = mobihop_host::harness::resolve_harness_argv(
+            &harness.web_argv,
+            &harness.id,
+            self.runtime.config(),
+        );
+        let resolved_bin = argv.first().map(std::path::Path::new);
+        let session_env =
+            mobihop_host::harness::enriched_session_env(self.runtime.config(), resolved_bin);
+        let workspace = params
+            .workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| harness.default_workspace.clone());
+
+        let spec = SessionSpec {
+            provider: harness.id.clone(),
+            install_dir: None,
+            workspace: workspace.as_deref().map(Into::into),
+            interaction: InteractionMode::Headless,
+            command: ProcessSpec {
+                argv,
+                cwd: workspace.as_deref().map(Into::into),
+                env: session_env,
+                stdin_mode: StdinMode::Null,
+            },
+            cols: None,
+            rows: None,
+            disconnect_policy: DisconnectPolicy::SafeDetached,
+            max_runtime_ms: self
+                .runtime
+                .config()
+                .max_session_runtime_ms
+                .or(Some(DEFAULT_TUI_MAX_RUNTIME_MS)),
+        };
+        self.runtime
+            .validate_session(&spec)
+            .map_err(|e| e.to_string())?;
+        let view = self
+            .runtime
+            .sessions()
+            .create(&spec)
+            .map_err(|e| e.to_string())?;
+
+        let fallback_ports = harness
+            .web_profile
+            .as_ref()
+            .map(|p| p.default_ports.clone())
+            .unwrap_or_default();
+        let captured = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(
+                mobihop_host::web_capture::wait_for_web_launch(
+                    self.runtime.sessions(),
+                    &view.id,
+                    &fallback_ports,
+                    mobihop_host::web_capture::DEFAULT_WEB_LAUNCH_TIMEOUT,
+                ),
+            )
+        })
+        .ok_or_else(|| {
+            format!(
+                "已启动 `{}`（会话 {}），但在 {}s 内未捕获到本机回环 WebUI 地址",
+                harness.label,
+                view.id,
+                mobihop_host::web_capture::DEFAULT_WEB_LAUNCH_TIMEOUT.as_secs()
+            )
+        })?;
+
+        let proxy = ensure_loopback_proxy(
+            &self.runtime,
+            &captured.target_origin,
+            &harness.label,
+            &view.id,
+        )?;
+        Ok(RemoteWebOpened {
+            access_mode: "tunnel".into(),
+            session_id: view.id,
+            proxy_id: Some(proxy.id),
+            mesh_gateway_port: Some(gw_port),
+            direct_port: None,
+            launch_path: params.launch_path.clone().unwrap_or(captured.launch_path),
+            cookie_isolated,
+        })
+    }
+}
+
+#[cfg(feature = "agent")]
+fn ensure_loopback_proxy(
+    runtime: &HostRuntime,
+    target: &str,
+    label: &str,
+    owner_session_id: &str,
+) -> Result<mobihop_host::WebProxyView, String> {
+    if let Some(existing) = runtime
+        .webproxies()
+        .list()
+        .into_iter()
+        .find(|p| p.owner_session_id.as_deref() == Some(owner_session_id))
+    {
+        return Ok(existing);
+    }
+    let spec = mobihop_host::WebProxySpec {
+        target: target.to_string(),
+        label: Some(label.to_string()),
+    };
+    tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(
+            runtime
+                .webproxies()
+                .start_with_owner(&spec, Some(owner_session_id)),
+        )
+    })
+    .map_err(|e| format!("启动本机回环反代失败: {e}"))
+}
+
+#[cfg(feature = "agent")]
+fn harness_view_to_summary(h: HarnessView) -> RemoteHarnessSummary {
+    let kind = match h.kind {
+        HarnessKind::Builtin => "builtin",
+        HarnessKind::CustomCli => "custom_cli",
+        HarnessKind::ExternalWeb => "external_web",
+    };
+    let (web_access_mode, web_port, launch_path) = match &h.external_web {
+        Some(web) => {
+            let mode = match web.access_mode {
+                WebAccessMode::Tunnel => "tunnel",
+                WebAccessMode::MeshDirect => "mesh_direct",
+            };
+            let port = parse_url_port(&web.url);
+            (Some(mode.to_string()), port, web.launch_path.clone())
+        }
+        None => {
+            let mode = h.capabilities.native_web_ui.then(|| "tunnel".to_string());
+            let port = h
+                .web_profile
+                .as_ref()
+                .and_then(|p| p.default_ports.first().copied());
+            (mode, port, None)
+        }
+    };
+    let (installed, version, detected_web_ports) = match h.scan {
+        Some(scan) => (Some(scan.installed), scan.version, scan.detected_web_ports),
+        None => (None, None, Vec::new()),
+    };
+    RemoteHarnessSummary {
+        id: h.id,
+        label: h.label,
+        kind: kind.into(),
+        tui: h.capabilities.tui && !h.tui_argv.is_empty(),
+        web_ui: h.capabilities.native_web_ui,
+        web_access_mode,
+        web_port,
+        launch_path,
+        default_workspace: h.default_workspace,
+        installed,
+        version,
+        detected_web_ports,
+        note: h.note,
+    }
+}
+
+#[cfg(feature = "agent")]
+fn parse_url_port(raw: &str) -> Option<u16> {
+    let trimmed = raw.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let port_str = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        after_bracket.split_once("]:").map(|(_, p)| p)
+    } else {
+        host_port.rsplit_once(':').map(|(_, p)| p)
+    };
+    match port_str {
+        Some(p) => p.parse::<u16>().ok(),
+        None => match scheme.to_ascii_lowercase().as_str() {
+            "http" => Some(80),
+            "https" => Some(443),
+            _ => None,
+        },
+    }
+}
+
+#[cfg(feature = "agent")]
+fn session_view_to_summary(view: SessionView) -> RemoteSessionSummary {
+    RemoteSessionSummary {
+        id: view.id,
+        provider: view.provider,
+        state: view.state.as_str().to_string(),
+        interaction: match view.interaction {
+            InteractionMode::Interactive => "interactive".into(),
+            InteractionMode::Headless => "headless".into(),
+        },
+        workspace: view.workspace,
+        created_at_ms: view.created_at_ms,
+        attachable: view.state.is_active(),
+    }
+}
+
+/// 控制端跨设备远程智能体后端（走 `0x07` + Mesh 虚拟 IP）。
+pub struct NodeRemoteHostBackend {
+    transport: DataPlaneTransport,
+    view: Arc<dyn NodeView>,
+    self_id: String,
+}
+
+impl NodeRemoteHostBackend {
+    pub fn new(transport: DataPlaneTransport, view: Arc<dyn NodeView>, self_id: String) -> Self {
+        Self {
+            transport,
+            view,
+            self_id,
+        }
+    }
+
+    async fn resolve_peer(&self, peer: &str) -> Result<ResolvedPeer, String> {
+        let key = peer.trim();
+        let descriptors = self.view.descriptors().await;
+        for desc in descriptors {
+            let node_id = desc.node_id.to_string();
+            if node_id == self.self_id {
+                continue;
+            }
+            let alias = desc
+                .agent_capabilities
+                .as_ref()
+                .map(|c| c.node_alias.clone())
+                .or_else(|| desc.alias.clone());
+            let matched = node_id.eq_ignore_ascii_case(key)
+                || alias
+                    .as_deref()
+                    .is_some_and(|a| a.eq_ignore_ascii_case(key));
+            if matched {
+                return Ok(ResolvedPeer {
+                    node_id,
+                    alias,
+                    virtual_ipv4: desc.virtual_ipv4.map(|ip| ip.to_string()),
+                });
+            }
+        }
+        Err(format!(
+            "未找到在线对端设备 `{peer}`（设备可能离线或未同网）"
+        ))
+    }
+}
+
+struct ResolvedPeer {
+    node_id: String,
+    alias: Option<String>,
+    virtual_ipv4: Option<String>,
+}
+
+#[async_trait]
+impl RemoteHostBackend for NodeRemoteHostBackend {
+    async fn list_peers(&self) -> Vec<RemotePeerView> {
+        let descriptors = self.view.descriptors().await;
+        let mut peers = Vec::new();
+        for desc in descriptors {
+            let node_id = desc.node_id.to_string();
+            if node_id == self.self_id {
+                continue;
+            }
+            let alias = desc
+                .agent_capabilities
+                .as_ref()
+                .map(|c| c.node_alias.clone())
+                .or_else(|| desc.alias.clone());
+            let virtual_ipv4 = desc.virtual_ipv4.map(|ip| ip.to_string());
+            let next = self.view.next_hop_effective(desc.node_id).await;
+            let online = next.is_some() && self.view.is_peer_online(desc.node_id).await;
+            let relayed = self.view.is_relayed_link(desc.node_id).await;
+            let rtt_ms = self.view.measured_rtt(desc.node_id).await;
+            let path_tier = if !online {
+                "offline".to_string()
+            } else if relayed || next.is_some_and(|n| self.view.is_relay_node(n)) {
+                "relay".to_string()
+            } else if next == Some(desc.node_id) {
+                "direct".to_string()
+            } else {
+                "peer-relay".to_string()
+            };
+
+            let (mesh_gateway_port, harnesses, sessions, error) = if online {
+                let (harnesses_res, sessions_res) = tokio::join!(
+                    self.transport
+                        .list_remote_harnesses_async(&node_id, &self.self_id),
+                    self.transport
+                        .list_remote_sessions_async(&node_id, &self.self_id),
+                );
+                let (port, list, err) = match harnesses_res {
+                    Ok(dir) => (dir.mesh_gateway_port, dir.harnesses, None),
+                    Err(err) => (None, Vec::new(), Some(err)),
+                };
+                (port, list, sessions_res.unwrap_or_default(), err)
+            } else {
+                (None, Vec::new(), Vec::new(), Some("设备当前离线".into()))
+            };
+
+            peers.push(RemotePeerView {
+                node_id,
+                alias,
+                virtual_ipv4,
+                online,
+                path_tier: Some(path_tier),
+                rtt_ms,
+                mesh_gateway_port,
+                harnesses,
+                sessions,
+                error,
+            });
+        }
+        peers
+    }
+
+    async fn peer_harnesses(&self, peer: &str) -> Result<RemotePeerHarnesses, String> {
+        let resolved = self.resolve_peer(peer).await?;
+        let directory = self
+            .transport
+            .list_remote_harnesses_async(&resolved.node_id, &self.self_id)
+            .await?;
+        Ok(RemotePeerHarnesses {
+            node_id: resolved.node_id,
+            alias: resolved.alias,
+            virtual_ipv4: resolved.virtual_ipv4,
+            directory,
+        })
+    }
+
+    async fn create_remote_session(
+        &self,
+        peer: &str,
+        params: RemoteSessionCreateParams,
+    ) -> Result<RemoteCreatedSession, String> {
+        let resolved = self.resolve_peer(peer).await?;
+        self.transport
+            .create_remote_session_async(
+                &resolved.node_id,
+                &self.self_id,
+                &params,
+                Some("web-console"),
+            )
+            .await
+    }
+
+    async fn act_remote_session(
+        &self,
+        peer: &str,
+        params: RemoteSessionActionParams,
+    ) -> Result<RemoteSessionSummary, String> {
+        let resolved = self.resolve_peer(peer).await?;
+        self.transport
+            .act_remote_session_async(
+                &resolved.node_id,
+                &self.self_id,
+                &params,
+                Some("web-console"),
+            )
+            .await
+    }
+
+    async fn connect_target(
+        &self,
+        peer: &str,
+        session_id: &str,
+        permissions: &[String],
+    ) -> Result<RemoteGatewayTarget, String> {
+        let resolved = self.resolve_peer(peer).await?;
+        let ip_str = resolved.virtual_ipv4.as_deref().ok_or_else(|| {
+            format!("对端设备 `{peer}` 未宣告 Mesh 虚拟 IP，无法建立 Mesh Session 通道")
+        })?;
+        let virtual_ip: IpAddr = ip_str
+            .parse()
+            .map_err(|e| format!("对端虚拟 IP `{ip_str}` 无效: {e}"))?;
+        let dir = self
+            .transport
+            .list_remote_harnesses_async(&resolved.node_id, &self.self_id)
+            .await?;
+        let mesh_gateway_port = dir.mesh_gateway_port.ok_or_else(|| {
+            format!("对端设备 `{peer}` 的 Mesh Session 网关未启动（可能运行在无 TUN 模式）")
+        })?;
+        let issued = self
+            .transport
+            .request_remote_token_async(
+                &resolved.node_id,
+                &self.self_id,
+                session_id,
+                permissions,
+                Some("web-console"),
+            )
+            .await?;
+        Ok(RemoteGatewayTarget {
+            node_id: resolved.node_id,
+            alias: resolved.alias,
+            virtual_ip,
+            mesh_gateway_port,
+            session_token: issued.token,
+        })
+    }
+
+    async fn open_remote_web(
+        &self,
+        peer: &str,
+        params: RemoteWebOpenParams,
+    ) -> Result<RemoteWebOpenResolved, String> {
+        let resolved = self.resolve_peer(peer).await?;
+        let ip_str = resolved
+            .virtual_ipv4
+            .as_deref()
+            .ok_or_else(|| format!("对端设备 `{peer}` 未宣告 Mesh 虚拟 IP，无法访问远程 WebUI"))?;
+        let virtual_ip: IpAddr = ip_str
+            .parse()
+            .map_err(|e| format!("对端虚拟 IP `{ip_str}` 无效: {e}"))?;
+        let opened = self
+            .transport
+            .open_remote_web_async(
+                &resolved.node_id,
+                &self.self_id,
+                &params,
+                Some("web-console"),
+            )
+            .await?;
+
+        if opened.access_mode == "mesh_direct" {
+            let direct_port = opened
+                .direct_port
+                .ok_or_else(|| "对端未返回直连端口".to_string())?;
+            let host_part = match virtual_ip {
+                IpAddr::V4(v4) => format!("{v4}:{direct_port}"),
+                IpAddr::V6(v6) => format!("[{v6}]:{direct_port}"),
+            };
+            let url = format!("http://{host_part}{}", opened.launch_path);
+            return Ok(RemoteWebOpenResolved::MeshDirect {
+                node_id: resolved.node_id,
+                alias: resolved.alias,
+                harness_id: params.harness_id,
+                url,
+                direct_port,
+            });
+        }
+
+        let proxy_id = opened
+            .proxy_id
+            .ok_or_else(|| "对端未返回反代 ID".to_string())?;
+        let mesh_gateway_port = opened
+            .mesh_gateway_port
+            .ok_or_else(|| "对端 Mesh Session 网关端口缺失".to_string())?;
+        let issued = self
+            .transport
+            .request_remote_token_async(
+                &resolved.node_id,
+                &self.self_id,
+                &opened.session_id,
+                &["web_proxy".to_string()],
+                Some("web-console"),
+            )
+            .await?;
+        Ok(RemoteWebOpenResolved::Tunnel {
+            node_id: resolved.node_id,
+            alias: resolved.alias,
+            harness_id: params.harness_id,
+            session_id: opened.session_id,
+            proxy_id,
+            virtual_ip,
+            mesh_gateway_port,
+            session_token: issued.token,
+            expires_at_ms: now_ms() + issued.expires_in_ms,
+            launch_path: opened.launch_path,
+            cookie_isolated: opened.cookie_isolated,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "agent")]
+    #[tokio::test]
+    async fn node_harness_host_rejects_local_only_and_creates_shared_session() {
+        let dir = mobihop_host::test_support::TempDir::new("node-harness-host");
+        let runtime = Arc::new(
+            HostRuntime::new(mobihop_host::HostConfig::new("default", dir.path())).unwrap(),
+        );
+        let port = Arc::new(AtomicU16::new(43210));
+        let host = NodeHarnessHost::new(runtime.clone(), port);
+
+        // 默认所有内置 Harness 均为 LocalOnly ⇒ 列表为空，远端创建被拒。
+        assert!(host.list_shared().harnesses.is_empty());
+        assert_eq!(host.list_shared().mesh_gateway_port, Some(43210));
+        let err = host
+            .create_session(
+                "0102030405060708",
+                &RemoteSessionCreateParams {
+                    harness_id: "shell".into(),
+                    mode: "tui".into(),
+                    workspace: None,
+                    cols: Some(80),
+                    rows: Some(24),
+                    max_runtime_ms: None,
+                },
+            )
+            .unwrap_err();
+        assert!(err.contains("未开启组网共享"), "{err}");
+
+        // 显式开启 shell 共享后，可见并可创建会话。
+        runtime
+            .harnesses()
+            .update(
+                "shell",
+                mobihop_host::HarnessUpdateInput {
+                    share_scope: Some(ShareScope::MeshShared),
+                    ..Default::default()
+                },
+                runtime.config().workspace_roots.as_slice(),
+            )
+            .unwrap();
+        let dir_view = host.list_shared();
+        assert_eq!(dir_view.harnesses.len(), 1);
+        assert_eq!(dir_view.harnesses[0].id, "shell");
+
+        let created = host
+            .create_session(
+                "0102030405060708",
+                &RemoteSessionCreateParams {
+                    harness_id: "shell".into(),
+                    mode: "tui".into(),
+                    workspace: None,
+                    cols: Some(80),
+                    rows: Some(24),
+                    max_runtime_ms: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(created.mesh_gateway_port, Some(43210));
+        assert!(created.session.attachable);
+
+        let terminated = host
+            .session_action(
+                "0102030405060708",
+                &RemoteSessionActionParams {
+                    session_id: created.session.id,
+                    action: "terminate".into(),
+                    holder: None,
+                    to: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(terminated.state, "terminated");
+    }
+
+    #[tokio::test]
+    async fn remote_host_backend_errors_gracefully_for_unknown_or_offline_peer() {
+        let config: crate::Config = toml::from_str(
+            "network_name='fixture'\npsk='fixture'\nlisten='127.0.0.1:0'\nvirtual_ipv4='10.77.0.1/24'\n",
+        )
+        .unwrap();
+        let tunnel = mobihop_crypto::identity::TunnelKey::generate();
+        let (router, _) = mobihop_routing::router::Router::new(
+            mobihop_crypto::identity::IdentityKey::generate(),
+            mobihop_crypto::identity::TunnelKey::from_bytes(tunnel.to_bytes()),
+        )
+        .unwrap();
+        let node_id = router.self_id();
+        let (tun_tx, _tun_rx) = tokio::sync::mpsc::channel(1);
+        let sessions = mobihop_dataplane::SessionManager::spawn(
+            router.clone(),
+            tunnel,
+            [0u8; 32],
+            [0u8; 32],
+            tun_tx,
+        );
+        let state = std::sync::Arc::new(crate::rpc::RpcState {
+            router,
+            sessions: sessions.clone(),
+            config: config.clone(),
+            interface: "mhop-test".into(),
+            node_id,
+            started: std::time::Instant::now(),
+            paths: std::sync::Arc::new(std::sync::Mutex::new(crate::path::PathManager::new(
+                config.path_config(),
+            ))),
+            control: None,
+            task_health: crate::TaskHealth::default(),
+            live_network_name: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            self_check: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            path_tier_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            relay_name_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            edge_room: None,
+            monitor: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            stun: crate::punch_runtime::new_stun_status_handle(),
+            wss_configured: std::sync::Arc::new(|| false),
+        });
+        let (_tx, rx) = tokio::sync::mpsc::channel(4);
+        let frame_router = mobihop_agent::transport::FrameRouter::new(rx);
+        let transport = DataPlaneTransport::with_router(sessions, frame_router, node_id);
+        let backend = NodeRemoteHostBackend::new(transport, state, node_id.to_string());
+        assert!(backend.list_peers().await.is_empty());
+        let err = backend.peer_harnesses("missing-peer").await.unwrap_err();
+        assert!(err.contains("未找到在线对端设备"), "{err}");
+    }
+}

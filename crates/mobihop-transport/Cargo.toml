@@ -1,0 +1,50 @@
+[package]
+name = "mobihop-transport"
+description = "MobiHop 统一传输层抽象与 NAT 穿透"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+arc-swap = { workspace = true }
+mobihop-proto.workspace = true
+mobihop-crypto.workspace = true
+tokio.workspace = true
+bytes.workspace = true
+socket2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+rand.workspace = true
+# P4.1：WSS 传输（TLS 仅伪装层；见 ADR-0010）。
+tokio-tungstenite.workspace = true
+futures-util = { workspace = true, features = ["sink"] }
+rustls = { workspace = true, features = ["std", "tls12", "ring"] }
+tokio-rustls = { workspace = true, features = ["tls12"] }
+# 公共 WSS（Cloudflare 边缘）按操作系统证书校验，不再依赖全局 insecure 开关。
+rustls-platform-verifier.workspace = true
+# 证书/公钥 SHA-256 指纹 pinning（复用 workspace 既有 sha2 0.10，不新增依赖）。
+sha2.workspace = true
+
+# P1.10b：Linux 批量收包（`recvmmsg`）用官方 libc 绑定；其它平台不引入。
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+bytes.workspace = true
+tokio = { workspace = true, features = ["full"] }
+
+[[bench]]
+name = "transport"
+harness = false
+
+[[bench]]
+name = "demux"
+harness = false
+
+[[bench]]
+name = "demux_compare"
+harness = false

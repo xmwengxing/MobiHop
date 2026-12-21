@@ -1,0 +1,48 @@
+[package]
+name = "mobihop-dataplane"
+description = "MobiHop TUN 接入与零拷贝包转发引擎"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+mobihop-proto.workspace = true
+mobihop-crypto.workspace = true
+mobihop-routing.workspace = true
+mobihop-transport.workspace = true
+bytes.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+ipnet = { workspace = true, features = ["serde"] }
+smoltcp.workspace = true
+# Harmony H1：Agent RPC 载荷用 JSON（JSON-RPC 2.0 形状）。
+serde_json.workspace = true
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+tappers = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+serde.workspace = true
+sha2 = { workspace = true }
+
+# P1.10c：TUN `readv` 可行性探针（example）用官方 libc 绑定。
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[features]
+default = ["tappers"]
+tappers = ["dep:tappers"]
+
+[dev-dependencies]
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+tempfile = "3"
+bytes.workspace = true
+tokio = { workspace = true, features = ["full"] }
+
+[[bench]]
+name = "dataplane"
+harness = false

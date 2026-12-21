@@ -1,0 +1,16 @@
+# MobiHop 节点配置（群晖 DSM 版）
+# 首次安装保持**未入网**：network_name / psk 留空，节点只提供本地控制 API。
+# 打开 Web 控制台（http://<NAS-IP>:19900/）创建或加入网络后，控制面会写回这两项并重启节点。
+network_name = ""
+psk = ""
+listen = "0.0.0.0:52018"
+virtual_ipv4 = "10.77.0.1/24"
+interface_name = "mobihop0"
+# 数据目录（身份/密钥、mhop-rpc.token、mobihop.pid、mobihop.log）
+data_dir = "@PREFIX@/data"
+# DSM 下帧上限 1384（AEAD 标签开销），NAS 场景建议 1380。
+mtu = 1380
+
+# 本地控制 API（Web 控制台）。DSM 版默认监听所有接口，方便从局域网浏览器访问；
+# 所有请求都需要 Bearer Token（首次启动生成在 <data_dir>/mhop-rpc.token）。
+local_api_listen = "0.0.0.0:19900"

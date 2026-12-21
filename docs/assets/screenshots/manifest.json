@@ -1,0 +1,901 @@
+{
+  "schema": 1,
+  "generator": "ui/scripts/capture-docs-screenshots.mjs",
+  "mode": "mock",
+  "locales": [
+    {
+      "code": "zh-CN",
+      "dir": "zh"
+    },
+    {
+      "code": "en-US",
+      "dir": "en"
+    }
+  ],
+  "viewports": {
+    "desktop": {
+      "width": 1440,
+      "height": 960
+    },
+    "mobile": {
+      "width": 390,
+      "height": 1200
+    },
+    "quickConsole": {
+      "width": 460,
+      "height": 760
+    }
+  },
+  "shots": [
+    {
+      "id": "01-overview-topology",
+      "locale": "zh-CN",
+      "localeDir": "zh",
+      "file": "zh/01-overview-topology.webp",
+      "section": "overview",
+      "route": "/#overview",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 78484
+    },
+    {
+      "id": "02-overview-topology-light",
+      "locale": "zh-CN",
+      "localeDir": "zh",
+      "file": "zh/02-overview-topology-light.webp",
+      "section": "overview",
+      "route": "/#overview",
+      "theme": "light",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 83650
+    },
+    {
+      "id": "03-overview-devices",
+      "locale": "zh-CN",
+      "localeDir": "zh",
+      "file": "zh/03-overview-devices.webp",
+      "section": "overview",
+      "route": "/#overview-list",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 85610
+    },
+    {
+      "id": "04-network-profiles",
+      "locale": "zh-CN",
+      "localeDir": "zh",
+      "file": "zh/04-network-profiles.webp",
+      "section": "network",
+      "route": "/#network-profiles",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 43686
+    },
+    {
+      "id": "05-network-invites",
+      "locale": "zh-CN",
+      "localeDir": "zh",
+      "file": "zh/05-network-invites.webp",
+      "section": "network",
+      "route": "/#network-invites",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 49138
+    },
+    {
+      "id": "06-optimize-doctor",
+      "locale": "zh-CN",
+      "localeDir": "zh",
+      "file": "zh/06-optimize-doctor.webp",
+      "section": "optimize",
+      "route": "/#optimize-doctor",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 42118
+    },
+    {
+      "id": "07-optimize-profiles",
+      "locale": "zh-CN",
+      "localeDir": "zh",
+      "file": "zh/07-optimize-profiles.webp",
+      "section": "optimize",
+      "route": "/#optimize-profiles",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 88694
+    },
+    {
+      "id": "08-optimize-stun",
+      "locale": "zh-CN",
+      "localeDir": "zh",
+      "file": "zh/08-optimize-stun.webp",
+      "section": "optimize",
+      "route": "/#optimize-stun",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 32048
+    },
+    {
+      "id": "09-routing-table",
+      "locale": "zh-CN",
+      "localeDir": "zh",
+      "file": "zh/09-routing-table.webp",
+      "section": "routing",
+      "route": "/#routing-table",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 57122
+    },
+    {
+      "id": "10-routing-exit",
+      "locale": "zh-CN",
+      "localeDir": "zh",
+      "file": "zh/10-routing-exit.webp",
+      "section": "routing",
+      "route": "/#routing-exit",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 53058
+    },
+    {
+      "id": "11-routing-transport",
+      "locale": "zh-CN",
+      "localeDir": "zh",
+      "file": "zh/11-routing-transport.webp",
+      "section": "routing",
+      "route": "/#routing-transport",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 60978
+    },
+    {
+      "id": "12-agents-tools",
+      "locale": "zh-CN",
+      "localeDir": "zh",
+      "file": "zh/12-agents-tools.webp",
+      "section": "agents",
+      "route": "/#agents-tools",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 69734
+    },
+    {
+      "id": "13-agents-mcp",
+      "locale": "zh-CN",
+      "localeDir": "zh",
+      "file": "zh/13-agents-mcp.webp",
+      "section": "agents",
+      "route": "/#agents-mcp",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 53480
+    },
+    {
+      "id": "14-agents-tasks",
+      "locale": "zh-CN",
+      "localeDir": "zh",
+      "file": "zh/14-agents-tasks.webp",
+      "section": "agents",
+      "route": "/#agents-tasks",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 44320
+    },
+    {
+      "id": "15-remote-workspace",
+      "locale": "zh-CN",
+      "localeDir": "zh",
+      "file": "zh/15-remote-workspace.webp",
+      "section": "remote",
+      "route": "/#remote-workspace",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 53326
+    },
+    {
+      "id": "16-plugins-installed",
+      "locale": "zh-CN",
+      "localeDir": "zh",
+      "file": "zh/16-plugins-installed.webp",
+      "section": "plugins",
+      "route": "/#plugins",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 28594
+    },
+    {
+      "id": "17-plugins-market",
+      "locale": "zh-CN",
+      "localeDir": "zh",
+      "file": "zh/17-plugins-market.webp",
+      "section": "plugins",
+      "route": "/#plugins",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": "available",
+      "bytes": 62374
+    },
+    {
+      "id": "18-plugins-trust",
+      "locale": "zh-CN",
+      "localeDir": "zh",
+      "file": "zh/18-plugins-trust.webp",
+      "section": "plugins",
+      "route": "/#plugins",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": "trust",
+      "bytes": 39158
+    },
+    {
+      "id": "19-security-access",
+      "locale": "zh-CN",
+      "localeDir": "zh",
+      "file": "zh/19-security-access.webp",
+      "section": "security",
+      "route": "/#security-access",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 35926
+    },
+    {
+      "id": "20-diagnostics-events",
+      "locale": "zh-CN",
+      "localeDir": "zh",
+      "file": "zh/20-diagnostics-events.webp",
+      "section": "diagnostics",
+      "route": "/#diagnostics-events",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 45648
+    },
+    {
+      "id": "21-diagnostics-bundle",
+      "locale": "zh-CN",
+      "localeDir": "zh",
+      "file": "zh/21-diagnostics-bundle.webp",
+      "section": "diagnostics",
+      "route": "/#diagnostics-bundle",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 35830
+    },
+    {
+      "id": "22-service-process",
+      "locale": "zh-CN",
+      "localeDir": "zh",
+      "file": "zh/22-service-process.webp",
+      "section": "service",
+      "route": "/#service-process",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 40464
+    },
+    {
+      "id": "23-settings-wol",
+      "locale": "zh-CN",
+      "localeDir": "zh",
+      "file": "zh/23-settings-wol.webp",
+      "section": "settings",
+      "route": "/#settings-wol",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 69630
+    },
+    {
+      "id": "24-compat",
+      "locale": "zh-CN",
+      "localeDir": "zh",
+      "file": "zh/24-compat.webp",
+      "section": "compat",
+      "route": "/#compat",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 77894
+    },
+    {
+      "id": "25-overview-mobile",
+      "locale": "zh-CN",
+      "localeDir": "zh",
+      "file": "zh/25-overview-mobile.webp",
+      "section": "overview",
+      "route": "/#overview",
+      "theme": "dark",
+      "viewport": {
+        "width": 390,
+        "height": 1200
+      },
+      "action": null,
+      "bytes": 39820
+    },
+    {
+      "id": "26-gui-overview",
+      "locale": "zh-CN",
+      "localeDir": "zh",
+      "file": "zh/26-gui-overview.webp",
+      "section": "gui",
+      "route": "/gui.html#overview",
+      "theme": "dark",
+      "viewport": {
+        "width": 460,
+        "height": 760
+      },
+      "action": null,
+      "bytes": 28074
+    },
+    {
+      "id": "27-gui-network",
+      "locale": "zh-CN",
+      "localeDir": "zh",
+      "file": "zh/27-gui-network.webp",
+      "section": "gui",
+      "route": "/gui.html#network",
+      "theme": "dark",
+      "viewport": {
+        "width": 460,
+        "height": 760
+      },
+      "action": null,
+      "bytes": 28664
+    },
+    {
+      "id": "28-gui-plugins",
+      "locale": "zh-CN",
+      "localeDir": "zh",
+      "file": "zh/28-gui-plugins.webp",
+      "section": "gui",
+      "route": "/gui.html#plugins",
+      "theme": "dark",
+      "viewport": {
+        "width": 460,
+        "height": 760
+      },
+      "action": null,
+      "bytes": 24122
+    },
+    {
+      "id": "29-settings-access",
+      "locale": "zh-CN",
+      "localeDir": "zh",
+      "file": "zh/29-settings-access.webp",
+      "section": "settings",
+      "route": "/#settings-access",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 39718
+    },
+    {
+      "id": "01-overview-topology",
+      "locale": "en-US",
+      "localeDir": "en",
+      "file": "en/01-overview-topology.webp",
+      "section": "overview",
+      "route": "/#overview",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 82682
+    },
+    {
+      "id": "02-overview-topology-light",
+      "locale": "en-US",
+      "localeDir": "en",
+      "file": "en/02-overview-topology-light.webp",
+      "section": "overview",
+      "route": "/#overview",
+      "theme": "light",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 87298
+    },
+    {
+      "id": "03-overview-devices",
+      "locale": "en-US",
+      "localeDir": "en",
+      "file": "en/03-overview-devices.webp",
+      "section": "overview",
+      "route": "/#overview-list",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 87558
+    },
+    {
+      "id": "04-network-profiles",
+      "locale": "en-US",
+      "localeDir": "en",
+      "file": "en/04-network-profiles.webp",
+      "section": "network",
+      "route": "/#network-profiles",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 46714
+    },
+    {
+      "id": "05-network-invites",
+      "locale": "en-US",
+      "localeDir": "en",
+      "file": "en/05-network-invites.webp",
+      "section": "network",
+      "route": "/#network-invites",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 53346
+    },
+    {
+      "id": "06-optimize-doctor",
+      "locale": "en-US",
+      "localeDir": "en",
+      "file": "en/06-optimize-doctor.webp",
+      "section": "optimize",
+      "route": "/#optimize-doctor",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 45830
+    },
+    {
+      "id": "07-optimize-profiles",
+      "locale": "en-US",
+      "localeDir": "en",
+      "file": "en/07-optimize-profiles.webp",
+      "section": "optimize",
+      "route": "/#optimize-profiles",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 87090
+    },
+    {
+      "id": "08-optimize-stun",
+      "locale": "en-US",
+      "localeDir": "en",
+      "file": "en/08-optimize-stun.webp",
+      "section": "optimize",
+      "route": "/#optimize-stun",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 33280
+    },
+    {
+      "id": "09-routing-table",
+      "locale": "en-US",
+      "localeDir": "en",
+      "file": "en/09-routing-table.webp",
+      "section": "routing",
+      "route": "/#routing-table",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 65310
+    },
+    {
+      "id": "10-routing-exit",
+      "locale": "en-US",
+      "localeDir": "en",
+      "file": "en/10-routing-exit.webp",
+      "section": "routing",
+      "route": "/#routing-exit",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 60100
+    },
+    {
+      "id": "11-routing-transport",
+      "locale": "en-US",
+      "localeDir": "en",
+      "file": "en/11-routing-transport.webp",
+      "section": "routing",
+      "route": "/#routing-transport",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 68272
+    },
+    {
+      "id": "12-agents-tools",
+      "locale": "en-US",
+      "localeDir": "en",
+      "file": "en/12-agents-tools.webp",
+      "section": "agents",
+      "route": "/#agents-tools",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 73668
+    },
+    {
+      "id": "13-agents-mcp",
+      "locale": "en-US",
+      "localeDir": "en",
+      "file": "en/13-agents-mcp.webp",
+      "section": "agents",
+      "route": "/#agents-mcp",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 55858
+    },
+    {
+      "id": "14-agents-tasks",
+      "locale": "en-US",
+      "localeDir": "en",
+      "file": "en/14-agents-tasks.webp",
+      "section": "agents",
+      "route": "/#agents-tasks",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 46844
+    },
+    {
+      "id": "15-remote-workspace",
+      "locale": "en-US",
+      "localeDir": "en",
+      "file": "en/15-remote-workspace.webp",
+      "section": "remote",
+      "route": "/#remote-workspace",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 53506
+    },
+    {
+      "id": "16-plugins-installed",
+      "locale": "en-US",
+      "localeDir": "en",
+      "file": "en/16-plugins-installed.webp",
+      "section": "plugins",
+      "route": "/#plugins",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 32714
+    },
+    {
+      "id": "17-plugins-market",
+      "locale": "en-US",
+      "localeDir": "en",
+      "file": "en/17-plugins-market.webp",
+      "section": "plugins",
+      "route": "/#plugins",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": "available",
+      "bytes": 70012
+    },
+    {
+      "id": "18-plugins-trust",
+      "locale": "en-US",
+      "localeDir": "en",
+      "file": "en/18-plugins-trust.webp",
+      "section": "plugins",
+      "route": "/#plugins",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": "trust",
+      "bytes": 45152
+    },
+    {
+      "id": "19-security-access",
+      "locale": "en-US",
+      "localeDir": "en",
+      "file": "en/19-security-access.webp",
+      "section": "security",
+      "route": "/#security-access",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 40234
+    },
+    {
+      "id": "20-diagnostics-events",
+      "locale": "en-US",
+      "localeDir": "en",
+      "file": "en/20-diagnostics-events.webp",
+      "section": "diagnostics",
+      "route": "/#diagnostics-events",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 50038
+    },
+    {
+      "id": "21-diagnostics-bundle",
+      "locale": "en-US",
+      "localeDir": "en",
+      "file": "en/21-diagnostics-bundle.webp",
+      "section": "diagnostics",
+      "route": "/#diagnostics-bundle",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 42288
+    },
+    {
+      "id": "22-service-process",
+      "locale": "en-US",
+      "localeDir": "en",
+      "file": "en/22-service-process.webp",
+      "section": "service",
+      "route": "/#service-process",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 45630
+    },
+    {
+      "id": "23-settings-wol",
+      "locale": "en-US",
+      "localeDir": "en",
+      "file": "en/23-settings-wol.webp",
+      "section": "settings",
+      "route": "/#settings-wol",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 77732
+    },
+    {
+      "id": "24-compat",
+      "locale": "en-US",
+      "localeDir": "en",
+      "file": "en/24-compat.webp",
+      "section": "compat",
+      "route": "/#compat",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 87246
+    },
+    {
+      "id": "25-overview-mobile",
+      "locale": "en-US",
+      "localeDir": "en",
+      "file": "en/25-overview-mobile.webp",
+      "section": "overview",
+      "route": "/#overview",
+      "theme": "dark",
+      "viewport": {
+        "width": 390,
+        "height": 1200
+      },
+      "action": null,
+      "bytes": 37876
+    },
+    {
+      "id": "26-gui-overview",
+      "locale": "en-US",
+      "localeDir": "en",
+      "file": "en/26-gui-overview.webp",
+      "section": "gui",
+      "route": "/gui.html#overview",
+      "theme": "dark",
+      "viewport": {
+        "width": 460,
+        "height": 760
+      },
+      "action": null,
+      "bytes": 27358
+    },
+    {
+      "id": "27-gui-network",
+      "locale": "en-US",
+      "localeDir": "en",
+      "file": "en/27-gui-network.webp",
+      "section": "gui",
+      "route": "/gui.html#network",
+      "theme": "dark",
+      "viewport": {
+        "width": 460,
+        "height": 760
+      },
+      "action": null,
+      "bytes": 27186
+    },
+    {
+      "id": "28-gui-plugins",
+      "locale": "en-US",
+      "localeDir": "en",
+      "file": "en/28-gui-plugins.webp",
+      "section": "gui",
+      "route": "/gui.html#plugins",
+      "theme": "dark",
+      "viewport": {
+        "width": 460,
+        "height": 760
+      },
+      "action": null,
+      "bytes": 25184
+    },
+    {
+      "id": "29-settings-access",
+      "locale": "en-US",
+      "localeDir": "en",
+      "file": "en/29-settings-access.webp",
+      "section": "settings",
+      "route": "/#settings-access",
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      },
+      "action": null,
+      "bytes": 46336
+    }
+  ]
+}

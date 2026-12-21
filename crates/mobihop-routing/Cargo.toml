@@ -1,0 +1,33 @@
+[package]
+name = "mobihop-routing"
+description = "MobiHop Gossip 拓扑同步与 Dijkstra 多跳路由"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+mobihop-proto.workspace = true
+mobihop-crypto.workspace = true
+mobihop-transport.workspace = true
+petgraph.workspace = true
+ipnet = { workspace = true, features = ["serde"] }
+arc-swap.workspace = true
+blake3.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rmp-serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+bytes.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "routing"
+harness = false

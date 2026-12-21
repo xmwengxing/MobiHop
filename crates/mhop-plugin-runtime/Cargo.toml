@@ -1,0 +1,25 @@
+[package]
+name = "mhop-plugin-runtime"
+description = "Feature-independent phase-5 runtimes for MobiHop plugins: declarative, external MCP/A2A, native companion"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+mhop-plugin.workspace = true
+mobihop-agent.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+futures-util.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+axum = { workspace = true }

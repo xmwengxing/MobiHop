@@ -1,0 +1,62 @@
+{
+  "name": "mobi-hop-ui",
+  "private": true,
+  "version": "0.3.0-beta.1",
+  "description": "MobiHop 嵌入式 Web 控制台前端（React 19 + TS + Vite + Tailwind v4）",
+  "author": "xmwengxing",
+  "license": "AGPL-3.0-only",
+  "homepage": "https://github.com/xmwengxing/MobiHop#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xmwengxing/MobiHop.git"
+  },
+  "bugs": {
+    "url": "https://github.com/xmwengxing/MobiHop/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build && node scripts/write-src-hash.mjs",
+    "preview": "vite preview",
+    "typecheck": "tsc -b --force",
+    "test:api-client": "node --test scripts/api-client.test.mjs",
+    "test:seeds": "node --experimental-strip-types src/api/seeds.test.ts",
+    "test:live-sync": "node --experimental-strip-types src/api/liveSync.test.ts",
+    "test:plugin-sdk": "node --experimental-strip-types --test src/plugin-sdk/index.test.ts",
+    "test:views": "node --experimental-strip-types --test scripts/view-contract.test.mjs",
+    "test:theme": "node --experimental-strip-types --test src/theme/theme.test.ts",
+    "test:i18n": "node --experimental-strip-types --test scripts/i18n-check.test.mjs",
+    "audit:theme-a11y": "node scripts/theme-a11y-audit.mjs",
+    "test:browser": "node --experimental-strip-types scripts/interaction-check.mjs",
+    "test:plugin-center": "node --test scripts/plugin-center.test.mjs",
+    "test:sha256": "node --experimental-strip-types src/api/sha256.test.ts",
+    "test:remote-agent": "node --experimental-strip-types --test src/api/remoteAgent.test.ts scripts/remote-agent-transport.test.mjs",
+    "test:mcp": "node scripts/mcp-conformance.mjs",
+    "test:sha256:cross": "node --experimental-strip-types scripts/sha256-crosscheck.mjs"
+  },
+  "dependencies": {
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^5.5.0",
+    "lucide-react": "^0.469.0",
+    "qrcode.react": "^4.2.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@tailwindcss/vite": "^4.0.0",
+    "@types/node": "^26.6.6",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "tailwindcss": "^4.0.0",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.5"
+  }
+}

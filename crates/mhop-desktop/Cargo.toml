@@ -1,0 +1,94 @@
+# MobiHop 桌面端（Tauri v2）—— **独立 workspace**。
+#
+# 为什么独立：Tauri 的 Linux 专属依赖链（gtk / webkit2gtk → cssparser / selectors /
+# target-lexicon …）携带 **MPL-2.0 / BSL-1.0**，不在 MobiHop 主项目的严格许可证
+# 白名单内（MIT / Apache-2.0 / BSD-2/3 / ISC / 0BSD / CC0-1.0 / Zlib / Unicode-3.0）。
+#
+# 这与 M7 处理 sqlx 的裁决一致：**不为主项目放宽白名单**，而是把可选桌面端隔离到
+# 独立构建树 —— 主项目（守护进程 / 控制面 / 节点）继续执行严格依赖策略：
+#
+#   cd crates/mhop-desktop && cargo deny check licenses bans advisories
+#
+# 桌面端自身的检查在本目录执行。
+# （如实披露 MPL-2.0 / BSL-1.0 的来源与影响）。
+#
+# 注意：本 crate 依赖 `../mhop-rpc`（主 workspace 的成员）。跨 workspace 的 path 依赖
+# 是合法的：cargo 只把它当作 path source 使用，不影响主 workspace 的成员与检查。
+
+[workspace]
+members = ["."]
+
+[workspace.package]
+version = "0.3.0-beta.1"
+edition = "2021"
+rust-version = "1.82"
+license = "AGPL-3.0-only"
+repository = "https://github.com/xmwengxing/MobiHop"
+authors = ["MobiHop"]
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
+tokio-tungstenite = "0.24"
+futures-util = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+mhop-rpc = { path = "../mhop-rpc" }
+
+[package]
+name = "mhop-desktop"
+description = "MobiHop 桌面端（系统托盘 + 按需 WebView 控制台）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+name = "mhop_desktop_lib"
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-clipboard-manager = "2"
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+mhop-rpc.workspace = true
+
+# Windows 提权：桌面端保持普通权限，只在需要前台节点或改系统服务时
+# 通过 ShellExecuteEx(runas)启动独立的高权限进程。
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Registry",
+  "Win32_System_Threading",
+  "Win32_System_Variant",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_PropertiesSystem",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[features]
+default = []
+custom-protocol = ["tauri/custom-protocol"]
+
+# G0：与主 workspace 一致，debug 只保留行号表，降低桌面端
+# target/debug 体积与链接时间。需要完整局部变量时单次设 CARGO_PROFILE_DEV_DEBUG=full。
+[profile.dev]
+debug = "line-tables-only"

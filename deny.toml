@@ -1,0 +1,42 @@
+# cargo-deny 供应链检查。许可证白名单严格执行；bans/sources 目前为 warn。
+# 本机 crates.io 走 rsproxy 镜像（用户级 ~/.cargo/config.toml），CI 用默认 crates.io。
+
+[licenses]
+allow = [
+    "MIT",
+    "AGPL-3.0-only",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "0BSD",
+    "CC0-1.0",
+    "Zlib",
+    "Unicode-3.0",
+    # CA 根证书**数据**的许可证（Mozilla 维护的根存储，随 webpki-root-certs 下发）。
+    # 来源：rustls-platform-verifier ← reqwest 0.13；只覆盖证书数据本身，不含代码，
+    # 属于宽松许可（允许再分发，仅要求保留许可与免责声明），不是 copyleft。
+    "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.93
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+
+[advisories]
+# 当前无豁免项：全部 advisory 都必须真实修复，不靠 ignore 放行。
+# 历史条目：rmcp 传递引入的 chrono（RUSTSEC-2026-0543）在移除 rmcp 后已消失，
+# 对应 ignore 随之删除（cargo-deny 对「未命中的 ignore」只发 warn，容易掩盖回归）。
+
+# 允许 advisory 数据库在一定时间内不更新（离线/受限网络环境的常规做法）。
+# cargo-deny 在拉取 advisory-db 失败时会回退到本地缓存；只要缓存本身未过期，
+# 结论依然有效。设为 30 天：既覆盖「网络受限的 CI/内网构建机」，
+# 也不会让数据库长期陈旧到失去意义。
+# 注：本地缓存超过该期限且无法联网时，cargo-deny 会报错而非静默放行（fail-closed）。
+maximum-db-staleness = "P30D"
+
+[sources]
+unknown-registry = "warn"
+unknown-git = "warn"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

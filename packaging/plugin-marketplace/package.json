@@ -1,0 +1,18 @@
+{
+  "name": "mobihop-plugin-marketplace",
+  "private": true,
+  "version": "1.0.0",
+  "description": "YAML-only plugin marketplace template for MobiHop (ready to split into its own repository)",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "validate": "node scripts/validate-plugins.mjs",
+    "validate:remote": "node scripts/validate-plugins.mjs --remote",
+    "build": "node scripts/build-registry.mjs",
+    "check": "node scripts/build-registry.mjs --check",
+    "health": "node scripts/check-health.mjs",
+    "health:remote": "node scripts/check-health.mjs --remote --strict"
+  }
+}

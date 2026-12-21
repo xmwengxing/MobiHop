@@ -1,0 +1,23 @@
+#!/bin/sh
+# 安装/升级后：准备数据目录与默认配置（已有 node.toml 时保留，覆盖升级不丢配置）。
+set -u
+PKG_NAME=mobihop
+PKG_DEST="${SYNOPKG_PKGDEST:-/var/packages/$PKG_NAME/target}"
+PKG_VAR="${SYNOPKG_PKGVAR:-/var/packages/$PKG_NAME/var}"
+
+mkdir -p "$PKG_VAR/data"
+chmod 0755 "$PKG_DEST/bin/mobihop" 2>/dev/null || true
+
+if [ ! -f "$PKG_VAR/node.toml" ]; then
+    if [ -f "$PKG_DEST/conf/node.toml.default" ]; then
+        cp "$PKG_DEST/conf/node.toml.default" "$PKG_VAR/node.toml"
+        chmod 0600 "$PKG_VAR/node.toml"
+        echo "MobiHop: 已写入默认配置 $PKG_VAR/node.toml（未入网；启动后打开 Web 控制台创建/加入网络）"
+    else
+        echo "MobiHop: 缺少默认配置模板 $PKG_DEST/conf/node.toml.default" >&2
+        exit 1
+    fi
+else
+    echo "MobiHop: 保留既有配置 $PKG_VAR/node.toml"
+fi
+exit 0

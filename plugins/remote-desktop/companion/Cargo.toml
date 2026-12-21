@@ -1,0 +1,79 @@
+[package]
+name = "mobihop-rd-companion"
+version = "0.11.69"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "MobiHop 远程桌面 native companion (v0.11.69 / RD21: mesh-trusted direct control, watch-only sessions, inbound registry, host power actions, settings hot-update guard, on top of RD18 adaptive ladder / YUV444 / gamepad injection)"
+publish = false
+
+[lib]
+name = "mrd_companion"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mobihop-rd-host"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+bytes = "1"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rcgen = "0.13"
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+zeroize = "1"
+
+[target."cfg(windows)".dependencies]
+windows-core = "0.101.0"
+windows-numerics = "0.101.0"
+windows = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_Variant",
+    "Win32_System_Ole",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Power",
+    "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Memory",
+    "Win32_System_StationsAndDesktops",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Stage D：macOS 后端只经由 dlopen 使用系统框架（CoreGraphics / CoreFoundation / VideoToolbox），
+# libc 提供 dlopen/dlsym 与 ObjC 运行时的符号声明。
+libc = "0.2"

@@ -1,0 +1,37 @@
+MobiHop @VERSION@ 群晖 DSM 7.x 安装包（@ARCH@）
+====================================================
+
+内容：
+  bin/mobihop             CLI-only 最小构建的 mobihop 二进制（@ARCH@，glibc ≤ 2.28）
+  conf/node.toml.default  默认配置模板（未入网、Web 控制台监听 0.0.0.0:19900、mtu 1380）
+  install.sh              安装脚本（需 root）
+  uninstall.sh            卸载脚本（需 root；默认保留配置与数据）
+  LICENSE                 许可证
+
+为什么不是 .spk 套件：
+  DSM 7 要求第三方套件以非 root 的套件账号运行（conf/privilege run-as: package），
+  未签名套件若声明 root 会被 synopkg 拒绝（DSM 7.2.2 报 319）；MobiHop 需要 root
+  创建 TUN、配置路由与 iptables，因此本包通过 SSH 以 root 安装，并注册
+  /usr/local/etc/rc.d/mobihop.sh，DSM 开机自动启动。
+
+安装（SSH 登录 NAS 后）：
+  tar xzf MobiHop-@VERSION@-dsm-@ARCH@.tar.gz
+  cd MobiHop-@VERSION@-dsm-@ARCH@
+  sudo sh install.sh
+
+安装后：
+  Web 控制台    http://<NAS-IP>:19900/   （默认未入网：先在控制台创建或加入网络）
+  控制 API Token /volume1/mobihop/data/mhop-rpc.token
+  配置文件       /volume1/mobihop/node.toml
+  服务控制       sudo sh /usr/local/etc/rc.d/mobihop.sh {status|stop|restart}
+  命令行         mobihop status（/usr/local/bin/mobihop 符号链接）
+
+升级：解压新版安装包后再次执行 sudo sh install.sh（保留 node.toml 与 data/）。
+卸载：sudo sh uninstall.sh（保留配置与数据）；要一并删除用 sudo sh uninstall.sh --purge。
+
+注意：
+  - rc.d 脚本没有崩溃自动重启（DSM 开机启动一次；进程异常退出后需手工 start）。
+  - DSM 上 Tailscale 只通 TCP 时，跨机数据面需走 WSS（[[ws_listen]] + seed.ws），
+    详见仓库 部署说明 §4.1b。
+  - x86_64 包已构建但未在 x86_64 DSM 实机验证；arm64 需要 64 位用户态（armv8 平台位
+    数需实机确认）；armv7 安装包已通过安装、启停、升级与卸载流程验证。

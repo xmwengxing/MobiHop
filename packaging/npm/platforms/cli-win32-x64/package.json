@@ -1,0 +1,31 @@
+{
+  "name": "@mobihop/cli-win32-x64",
+  "version": "0.3.0-beta.1",
+  "description": "Precompiled Windows x64 binary for @mobihop/cli (includes official signed wintun.dll)",
+  "author": "xmwengxing",
+  "license": "AGPL-3.0-only",
+  "homepage": "https://github.com/xmwengxing/MobiHop#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xmwengxing/MobiHop.git",
+    "directory": "packaging/npm/platforms/cli-win32-x64"
+  },
+  "bugs": {
+    "url": "https://github.com/xmwengxing/MobiHop/issues"
+  },
+  "os": ["win32"],
+  "cpu": ["x64"],
+  "files": [
+    "bin/mobihop.exe",
+    "bin/wintun.dll",
+    "WINTUN-LICENSE.txt",
+    "WINTUN-NOTICE.txt",
+    "WINTUN-SBOM.cdx.json",
+    "checksums.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

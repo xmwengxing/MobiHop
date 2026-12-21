@@ -1,0 +1,348 @@
+package com.mobihop.android
+
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.net.VpnService
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Dashboard
+import androidx.compose.material.icons.outlined.Devices
+import androidx.compose.material.icons.outlined.FolderCopy
+import androidx.compose.material.icons.outlined.HealthAndSafety
+import androidx.compose.material.icons.outlined.Computer
+import androidx.compose.material.icons.outlined.OpenInBrowser
+import androidx.compose.material.icons.outlined.Timeline
+import androidx.compose.material3.CenterAlignedTopAppBar
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.mobihop.android.remotedesktop.session.RemoteDesktopActivity
+import com.mobihop.android.ui.NodeController
+import com.mobihop.android.ui.components.CreateNetworkDialog
+import com.mobihop.android.ui.components.JoinNetworkDialog
+import com.mobihop.android.ui.components.QrScannerDialog
+import com.mobihop.android.ui.screens.ActivityScreen
+import com.mobihop.android.ui.screens.DoctorScreen
+import com.mobihop.android.ui.screens.FullConsoleScreen
+import com.mobihop.android.ui.screens.OverviewScreen
+import com.mobihop.android.ui.screens.PeersScreen
+import com.mobihop.android.ui.screens.ProfilesScreen
+import com.mobihop.android.ui.theme.MobiHopTheme
+import kotlinx.coroutines.launch
+
+private enum class MainTab(val label: String, val icon: ImageVector) {
+    Overview("概览", Icons.Outlined.Dashboard),
+    Peers("对端", Icons.Outlined.Devices),
+    Profiles("档案", Icons.Outlined.FolderCopy),
+    Activity("动态", Icons.Outlined.Timeline),
+    Doctor("体检", Icons.Outlined.HealthAndSafety),
+}
+
+class MainActivity : ComponentActivity() {
+    private val controller: NodeController by viewModels()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        handleJoinIntent(intent)
+        setContent {
+            MobiHopTheme {
+                MobiHopApp(controller)
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleJoinIntent(intent)
+    }
+
+    private fun handleJoinIntent(intent: Intent?) {
+        val data = intent?.dataString ?: return
+        controller.setPendingDeepLink(data)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun MobiHopApp(controller: NodeController) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val state by controller.uiState.collectAsStateWithLifecycle()
+
+    var currentTab by remember { mutableStateOf(MainTab.Overview) }
+    var showCreateDialog by remember { mutableStateOf(false) }
+    var showJoinDialog by remember { mutableStateOf(false) }
+    var joinInitialLink by remember { mutableStateOf("") }
+    var showQrScanner by remember { mutableStateOf(false) }
+    var showFullConsole by remember { mutableStateOf(false) }
+
+    val vpnPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            controller.startTunAfterVpnPermission()
+        }
+    }
+
+    val batteryLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) {
+        controller.refreshBatteryOptimizationState()
+    }
+
+    val requestBatteryOptimization = {
+        val pkgUri = Uri.parse("package:${context.packageName}")
+        val directIntent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, pkgUri)
+        val launched = runCatching {
+            batteryLauncher.launch(directIntent)
+            true
+        }.getOrDefault(false)
+        if (!launched) {
+            runCatching {
+                batteryLauncher.launch(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            }
+        }
+        Unit
+    }
+
+    val notificationLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { _ -> }
+
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    LaunchedEffect(state.endpoint?.handle) {
+        if (state.endpoint != null && state.doctor == null) {
+            controller.loadLatestDoctor()
+        }
+    }
+
+    LaunchedEffect(state.pendingDeepLink) {
+        val deep = state.pendingDeepLink
+        if (!deep.isNullOrBlank()) {
+            joinInitialLink = deep
+            showJoinDialog = true
+            controller.clearPendingDeepLink()
+        }
+    }
+
+    val triggerStart = {
+        val prepareIntent = VpnService.prepare(context)
+        if (prepareIntent != null) {
+            vpnPermissionLauncher.launch(prepareIntent)
+        } else {
+            controller.startTunAfterVpnPermission()
+        }
+    }
+
+    val endpoint = state.endpoint
+    if (showFullConsole && endpoint != null) {
+        FullConsoleScreen(
+            baseUrl = endpoint.baseUrl,
+            token = endpoint.token,
+            disallowedPackages = state.disallowedPackages,
+            onToggleDisallowedPackage = { controller.toggleDisallowedPackage(it) },
+            onClose = {
+                showFullConsole = false
+                controller.refreshNow()
+            },
+        )
+        return
+    }
+
+    Scaffold(
+        topBar = {
+            CenterAlignedTopAppBar(
+                title = { Text("MobiHop", fontWeight = FontWeight.SemiBold) },
+                actions = {
+                    IconButton(onClick = { context.startActivity(Intent(context, RemoteDesktopActivity::class.java)) }) {
+                        Icon(Icons.Outlined.Computer, contentDescription = "远程桌面")
+                    }
+                    if (state.endpoint != null) {
+                        IconButton(onClick = { showFullConsole = true }) {
+                            Icon(Icons.Outlined.OpenInBrowser, contentDescription = "打开完整控制台")
+                        }
+                    }
+                },
+            )
+        },
+        bottomBar = {
+            NavigationBar {
+                MainTab.entries.forEach { tab ->
+                    NavigationBarItem(
+                        selected = currentTab == tab,
+                        onClick = { currentTab = tab },
+                        icon = { Icon(tab.icon, contentDescription = tab.label) },
+                        label = { Text(tab.label, maxLines = 1) },
+                    )
+                }
+            }
+        },
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+        ) {
+            when (currentTab) {
+                MainTab.Overview -> OverviewScreen(
+                    state = state,
+                    lastCreatedSpec = state.lastCreatedSpec,
+                    onStartNode = triggerStart,
+                    onStopNode = { controller.stopTun() },
+                    onOpenCreate = { showCreateDialog = true },
+                    onOpenJoin = {
+                        joinInitialLink = ""
+                        showJoinDialog = true
+                    },
+                    onOpenFullConsole = { showFullConsole = true },
+                    onClearMessages = { controller.clearActionMessages() },
+                    onCopiedNotice = { msg -> controller.showBanner(msg) },
+                    onRequestBatteryOptimization = requestBatteryOptimization,
+                )
+
+                MainTab.Peers -> PeersScreen(state = state)
+
+                MainTab.Profiles -> ProfilesScreen(
+                    state = state,
+                    onActivateProfile = { controller.activateProfile(it) },
+                    onDeleteProfile = { controller.deleteProfile(it) },
+                    onOpenCreate = { showCreateDialog = true },
+                    onOpenJoin = {
+                        joinInitialLink = ""
+                        showJoinDialog = true
+                    },
+                )
+
+                MainTab.Activity -> ActivityScreen(
+                    state = state,
+                    onOpenFullConsole = { showFullConsole = true },
+                )
+
+                MainTab.Doctor -> DoctorScreen(
+                    state = state,
+                    onRunDoctor = { controller.runDoctor() },
+                    onExportDiagnostics = {
+                        scope.launch {
+                            controller.exportDiagnosticsFile()
+                                .onSuccess { file ->
+                                    runCatching {
+                                        val uri = FileProvider.getUriForFile(
+                                            context,
+                                            "${context.packageName}.fileprovider",
+                                            file,
+                                        )
+                                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                            type = "application/x-tar"
+                                            putExtra(Intent.EXTRA_STREAM, uri)
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        }
+                                        context.startActivity(Intent.createChooser(shareIntent, "分享 MobiHop 诊断包"))
+                                    }.onFailure { err ->
+                                        controller.showError("分享诊断包失败：${err.message ?: "无法启动分享"}")
+                                    }
+                                }
+                                .onFailure { err ->
+                                    controller.showError(err.message ?: "导出诊断包失败")
+                                }
+                        }
+                    },
+                    onRequestBatteryOptimization = requestBatteryOptimization,
+                )
+            }
+        }
+    }
+
+    if (showCreateDialog) {
+        CreateNetworkDialog(
+            suggestedVirtualIpv4 = state.catalog?.suggestedVirtualIpv4,
+            busy = state.busyAction,
+            serverError = state.actionError,
+            onClearServerError = { controller.clearActionMessages() },
+            onDismiss = {
+                controller.clearActionMessages()
+                showCreateDialog = false
+            },
+            onConfirm = { spec ->
+                controller.createNetwork(spec) {
+                    showCreateDialog = false
+                }
+            },
+        )
+    }
+
+    if (showJoinDialog) {
+        JoinNetworkDialog(
+            initialLink = joinInitialLink,
+            busy = state.busyAction,
+            serverError = state.actionError,
+            onClearServerError = { controller.clearActionMessages() },
+            onDismiss = {
+                controller.clearActionMessages()
+                showJoinDialog = false
+            },
+            onOpenScanner = { showQrScanner = true },
+            onConfirm = { link, overrideCidr ->
+                controller.joinNetwork(link, overrideCidr) {
+                    showJoinDialog = false
+                }
+            },
+        )
+    }
+
+    if (showQrScanner) {
+        QrScannerDialog(
+            onDismiss = { showQrScanner = false },
+            onScanned = { uri ->
+                joinInitialLink = uri
+                showQrScanner = false
+                showJoinDialog = true
+            },
+        )
+    }
+}

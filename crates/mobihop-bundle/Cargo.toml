@@ -1,0 +1,26 @@
+[package]
+name = "mobihop-bundle"
+description = "MobiHop 安装包（NSIS / deb / AppImage）与 SBOM 生成"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "mobihop-bundle"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# Phase E：升级清单签名（复用节点身份 Ed25519）与产物 sha256 校验。
+mobihop-crypto.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+# 验证生成的 node.toml 是合法 TOML（Windows 反斜杠路径的转义回归）。
+toml = { workspace = true }

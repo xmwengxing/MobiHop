@@ -1,0 +1,20 @@
+# 依赖与构建缓存
+node_modules/
+.vite/
+*.tsbuildinfo
+
+# 开发期临时产物
+*.log
+.preview.*
+.dev.log
+.chrome-profile*/
+.chrome-debug*/
+.chrome-profile
+.chrome-debug
+screenshots/
+screenshots-mock/
+
+# 说明：`dist/` **必须提交进仓库** —— Rust 侧 `mhop-rpc` 通过
+# `rust-embed`（`#[folder = "$CARGO_MANIFEST_DIR/../../ui/dist"]`）内嵌前端产物。
+# 若 dist 缺失，CI / 其他机器构建 `mhopd` 时控制台会缺失。
+# 因此这里**不**忽略 dist/。

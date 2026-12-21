@@ -1,0 +1,58 @@
+[features]
+default = ["agent"]
+# Harmony H1：MCP 桥接子命令（`mobihop mcp-bridge`）。
+# 关掉后不编入 `mobihop-agent`（含 axum），NAS 等最小部署只需组网。
+agent = ["mobihop-node/agent", "dep:mobihop-agent", "mhop-rpc/agent"]
+# 启用 Core → 插件事件投递；默认构建不引入 Wasmtime。
+plugin-wasm = ["mobihop-node/plugin-wasm"]
+
+[package]
+name = "mobihop-cli"
+description = "MobiHop 命令行入口"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "mobihop"
+path = "src/main.rs"
+
+[dependencies]
+# 工作区依赖已声明 `default-features = false`（Cargo 不允许在成员里关），
+# 本 crate 的 `agent` feature（默认开启）负责把 node 的 `agent` 打开。
+mobihop-node.workspace = true
+# Phase B：diag export 复用 mhop-rpc 的脱敏与 ustar 打包（工作区已有依赖）。
+mhop-rpc.workspace = true
+# Windows 便携版显式预取 wintun.dll；安装及节点首启不调用。
+mobihop-dataplane.workspace = true
+mhop-plugin.workspace = true
+# Harmony H1：AI 智能体协同引擎（CLI 的 mcp-bridge 子命令）
+mobihop-agent = { workspace = true, optional = true }
+# Phase 5：声明式 / External MCP/A2A / Native Companion
+mhop-plugin-runtime.workspace = true
+mobihop-proto.workspace = true
+# Phase E：升级清单/回滚实现（bundle）与发布密钥验签（crypto）。
+mobihop-bundle.workspace = true
+mobihop-crypto.workspace = true
+# D-1/D-6：`plugin keygen` 与 `plugin pack --key`（ed25519，minisign 兼容记录）。
+ed25519-dalek.workspace = true
+base64.workspace = true
+rand.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
+# Harmony H1：mcp-bridge 子命令的 JSON-RPC 载荷。
+serde_json.workspace = true
+# P3.1 join URI：载荷序列化 + 读取既有 node.toml（均为工作区已有依赖，非新增）。
+serde.workspace = true
+toml.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+tempfile = "3"
+sha2.workspace = true
+semver.workspace = true
+

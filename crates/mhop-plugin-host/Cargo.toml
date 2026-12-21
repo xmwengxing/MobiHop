@@ -1,0 +1,50 @@
+[package]
+name = "mhop-plugin-host"
+description = "Feature-gated Wasmtime Component host skeleton for MobiHop plugins"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+# The runtime is deliberately opt-in: normal Core/CLI builds must not pull in
+# Wasmtime or any JIT/executable-memory dependency.
+plugin-wasm = ["dep:wasmtime", "dep:wasmtime-wasi"]
+# Phase 7: exposes `MobiHopHostServices`, the bridge from the plugin Host
+# Functions (`host-sessions` / `host-terminal` / `host-webproxy`) to the real
+# `mobihop-host` runtime. Opt-in so plugin-only builds stay dependency-light.
+host-bridge = ["dep:mobihop-host", "dep:tokio"]
+
+[dependencies]
+mhop-plugin.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+url = "2"
+thiserror.workspace = true
+tracing.workspace = true
+mobihop-host = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = [
+    "rt",
+    "time",
+    "process",
+    "sync",
+    "io-util",
+] }
+wasmtime = { version = "49.0.5", optional = true, default-features = false, features = [
+    "cranelift",
+    "component-model",
+    "runtime",
+    "std",
+] }
+# 生成的 Rust 模板用 std，组件会导入 WASI p2（clock/random/stdio/filesystem）。
+# 只注册 p2、不预打开任何目录/网络，guest 仍拿不到宿主文件与 socket。
+wasmtime-wasi = { version = "49.0.5", optional = true, default-features = false, features = ["p2"] }
+
+[dev-dependencies]
+tempfile = "3"
+toml.workspace = true
+wat = "1"

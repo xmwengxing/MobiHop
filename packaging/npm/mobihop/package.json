@@ -1,0 +1,51 @@
+{
+  "name": "@mobihop/cli",
+  "version": "0.3.0-beta.1",
+  "description": "MobiHop cross-platform mesh networking CLI (precompiled platform binaries, no postinstall scripts)",
+  "keywords": [
+    "mobihop",
+    "mesh",
+    "vpn",
+    "networking",
+    "p2p",
+    "noise",
+    "post-quantum",
+    "mcp",
+    "cli"
+  ],
+  "author": "xmwengxing",
+  "license": "AGPL-3.0-only",
+  "homepage": "https://github.com/xmwengxing/MobiHop#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xmwengxing/MobiHop.git",
+    "directory": "packaging/npm/mobihop"
+  },
+  "bugs": {
+    "url": "https://github.com/xmwengxing/MobiHop/issues"
+  },
+  "type": "module",
+  "bin": {
+    "mobihop": "bin/mobihop.js"
+  },
+  "files": [
+    "bin/mobihop.js",
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "optionalDependencies": {
+    "@mobihop/cli-win32-x64": "0.3.0-beta.1",
+    "@mobihop/cli-linux-x64": "0.3.0-beta.1",
+    "@mobihop/cli-linux-arm64": "0.3.0-beta.1",
+    "@mobihop/cli-linux-armv7": "0.3.0-beta.1",
+    "@mobihop/cli-darwin-x64": "0.3.0-beta.1",
+    "@mobihop/cli-darwin-arm64": "0.3.0-beta.1"
+  }
+}

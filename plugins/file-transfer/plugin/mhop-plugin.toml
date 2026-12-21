@@ -1,0 +1,25 @@
+manifest_version = 1
+id = "com.mobihop.file-transfer"
+name = "文件传输"
+version = "0.6.2"
+description = "MobiHop 官方文件传输插件：在已入网设备间发送/接收文件，默认信任组网内已认证设备，支持后台接收、单向文件夹同步、类 FTP 双栏磁盘浏览（授权根/目录树/拖拽/右键发送/读写权限/冲突策略/回收站与审计）、SHA-256 校验与断点续传；声明支持“开机加载”，可在完整控制台插件卡片按需开启开机自动加载服务。"
+author = "MobiHop"
+license = "AGPL-3.0-only"
+plugin_type = "application-adapter"
+runtime = "native-companion"
+entrypoint = "bin/mobihop-transfer.exe"
+min_mobihop_version = "0.1.2"
+supported_os = ["windows"]
+boot_load = true
+
+[ui]
+index = "ui/index.html"
+title = "文件传输"
+window = "standalone"
+
+[permissions]
+native_rpc = true
+native_data_dir = true
+network_read = true
+device_read = true
+

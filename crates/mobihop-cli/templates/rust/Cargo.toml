@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "__CRATE__"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+# rlib 供 tests/mock_host.rs 链接；cdylib 产出 wasm 组件。
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wit-bindgen = "0.57"

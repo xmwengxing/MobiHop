@@ -1,0 +1,25 @@
+# MobiHop file-transfer companion workspace cargo-deny policy.
+# Keep aligned with the main repository deny.toml (no copyleft dependencies).
+
+[licenses]
+allow = [
+    "MIT",
+    "AGPL-3.0-only",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.93
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[advisories]
+maximum-db-staleness = "P30D"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

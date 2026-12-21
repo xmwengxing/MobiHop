@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MobiHop</string>
+    <string name="vpn_channel_name">MobiHop 虚拟组网服务</string>
+    <string name="vpn_channel_desc">维持 MobiHop 节点和虚拟网卡后台运行</string>
+    <string name="vpn_notif_title">MobiHop 组网中</string>
+    <string name="vpn_notif_idle">节点控制面就绪（数据面待机）</string>
+</resources>

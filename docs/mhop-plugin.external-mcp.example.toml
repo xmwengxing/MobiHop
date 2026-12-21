@@ -1,0 +1,20 @@
+# External MCP 服务示例：进程已经在运行，MobiHop 只负责工具发现/调用与桥接。
+# MCP 端点必须是 HTTP(S) JSON-RPC；A2A 可将 [external].protocol 改为 "a2a"。
+
+manifest_version = 1
+id = "com.example.external-mcp"
+name = "External MCP"
+version = "0.1.0"
+description = "Expose an existing MCP server's tools through the MobiHop bridge."
+author = "example-dev"
+license = "MIT"
+plugin_type = "agent-connector"
+runtime = "external-service"
+entrypoint = "https://example.com/mcp"
+
+[external]
+protocol = "mcp"
+
+[permissions]
+agent_read = true
+agent_task = true

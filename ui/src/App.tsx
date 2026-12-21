@@ -1,0 +1,235 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  Bot, ExternalLink, FileText, LayoutDashboard, ListChecks, Network, Puzzle,
+  Route, Server, Settings, ShieldCheck, Stethoscope, TerminalSquare,
+  type LucideIcon,
+} from 'lucide-react';
+import { AppHeader, BackendOfflineBanner, Modal, TokenDialog, WindowResizeHandles } from './components';
+import { ConsoleBrand } from './components/AppHeader';
+import { SurfaceLink } from './components/SurfaceLink';
+import { useBackendStatus } from './hooks/useBackendStatus';
+import { useCapabilities } from './hooks/useCapabilities';
+import { ConsoleDrafts } from './hooks/useUnsavedChanges';
+import { useWebSocket, type UseWebSocketResult } from './hooks/useWebSocket';
+import { useI18n, type MessageKey, type TranslateFn } from './i18n';
+import {
+  WEB_VIEWS,
+  findWebFeatures,
+  parseWebRoute,
+  readWebRoute,
+  webGroupKey,
+  webPageDescKey,
+  webPageInfo,
+  webPageLabelKey,
+  webTabLabelKey,
+  type WebRoute,
+  type WebViewId,
+} from './navigation';
+import { AgentMeshHubView } from './views/AgentMeshHubView';
+import { PluginCenterView } from './views/PluginCenterView';
+import { RemoteAgentView } from './views/RemoteAgentView';
+import { RoutingDoctorView } from './views/RoutingDoctorView';
+import { CompatMatrixView } from './views/webui/CompatMatrixView';
+import { DiagnosticsView } from './views/webui/DiagnosticsView';
+import { NodeSettingsView } from './views/webui/NodeSettingsView';
+import { OverviewView } from './views/webui/OverviewView';
+import { SecurityView } from './views/webui/SecurityView';
+import { ServiceView } from './views/webui/ServiceView';
+import { SettingsView } from './views/webui/SettingsView';
+
+const icons: Record<WebViewId, LucideIcon> = {
+  overview: LayoutDashboard, network: Network, optimize: Stethoscope, routing: Route,
+  diagnostics: FileText, security: ShieldCheck, service: Server, agents: Bot, remote: TerminalSquare,
+  plugins: Puzzle, settings: Settings, compat: ListChecks,
+};
+
+const groupOrder = [...new Set(WEB_VIEWS.map((entry) => webPageInfo(entry.id).groupId))];
+
+function WebNavigation({ route, compact = false, onSelect }: { route: WebRoute; compact?: boolean; onSelect?: () => void }) {
+  const { t } = useI18n();
+  return <nav className="console-nav" aria-label={t(compact ? 'common.header.compactNav' : 'common.header.mainNav')}>
+    {groupOrder.map((groupId) => <div key={groupId} className="console-nav-group">
+      <p>{t(webGroupKey(groupId))}</p>
+      {WEB_VIEWS.filter((entry) => webPageInfo(entry.id).groupId === groupId).map(({ id }) => {
+        const Icon = icons[id];
+        return <a key={id} href={`#${id}`} aria-current={route.view === id ? 'page' : undefined} onClick={onSelect}>
+          <Icon size={17} aria-hidden="true" />{t(webPageLabelKey(id))}
+        </a>;
+      })}
+    </div>)}
+  </nav>;
+}
+
+export default function App() {
+  const { t } = useI18n();
+  const [route, setRoute] = useState(readWebRoute);
+  const currentRoute = useRef(route);
+  const [drafts] = useState(() => new Set<symbol>());
+  const [pendingRoute, setPendingRoute] = useState<WebRoute | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [keyword, setKeyword] = useState('');
+  const [tokenOpen, setTokenOpen] = useState(false);
+  const socket = useWebSocket();
+  const backend = useBackendStatus();
+  const caps = useCapabilities();
+  const main = useRef<HTMLElement | null>(null);
+  const androidUnsupportedNotice = caps.data?.platform === 'android'
+    ? androidPlatformNotice(route, t)
+    : null;
+  const page = webPageInfo(route.view);
+  const pageLabel = t(webPageLabelKey(route.view));
+  const pageDesc = t(webPageDescKey(route.view));
+  const groupLabel = t(webGroupKey(page.groupId));
+  const searchResults = findWebFeatures(keyword, (key) => t(key as MessageKey));
+
+  function showSearch() {
+    setKeyword('');
+    setSearchOpen(true);
+  }
+
+  function selectRoute(next: WebRoute) {
+    currentRoute.current = next;
+    setRoute(next);
+    setMenuOpen(false);
+    setSearchOpen(false);
+    main.current?.scrollTo(0, 0);
+    window.requestAnimationFrame(() => {
+      const target = main.current?.querySelector<HTMLElement>('nav[data-console-subnav="true"] [aria-current="location"]') ?? main.current?.querySelector<HTMLElement>('h1');
+      target?.focus({ preventScroll: true });
+    });
+  }
+
+  useEffect(() => {
+    function guardNavigation(event: MouseEvent) {
+      if (!drafts.size || event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+      const link = event.target instanceof Element ? event.target.closest<HTMLAnchorElement>('a[href^="#"]') : null;
+      if (!link || link.target || link.hasAttribute('download')) return;
+      const next = parseWebRoute(link.hash);
+      if (next.view === currentRoute.current.view) return;
+      event.preventDefault();
+      setPendingRoute(next);
+    }
+    function onHashChange() {
+      const next = readWebRoute();
+      if (next.fragment === currentRoute.current.fragment) return;
+      if (next.view !== currentRoute.current.view && drafts.size) {
+        setMenuOpen(false);
+        setSearchOpen(false);
+        history.replaceState(null, '', `#${currentRoute.current.fragment}`);
+        setPendingRoute(next);
+        return;
+      }
+      selectRoute(next);
+    }
+    function onKeyDown(event: KeyboardEvent) {
+      if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'k' || document.querySelector('dialog[open]')) return;
+      event.preventDefault();
+      showSearch();
+    }
+    const narrow = window.matchMedia('(max-width: 879px)');
+    const onResize = () => { if (!narrow.matches) setMenuOpen(false); };
+    window.addEventListener('hashchange', onHashChange);
+    window.addEventListener('keydown', onKeyDown);
+    document.addEventListener('click', guardNavigation);
+    narrow.addEventListener('change', onResize);
+    return () => {
+      window.removeEventListener('hashchange', onHashChange);
+      window.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('click', guardNavigation);
+      narrow.removeEventListener('change', onResize);
+    };
+  }, [drafts]);
+
+  const openToken = () => setTokenOpen(true);
+  return <ConsoleDrafts.Provider value={drafts}>
+    <a href="#console-content" className="console-skip" onClick={(event) => { event.preventDefault(); main.current?.focus(); }}>{t('common.skipToContent')}</a>
+    <div className="console-web">
+      <WindowResizeHandles />
+      <aside className="console-rail">
+        <ConsoleBrand label={t('common.surface.webui')} />
+        <WebNavigation route={route} />
+        <SurfaceLink surface="gui" className="console-link"><ExternalLink size={15} aria-hidden="true" />{t('common.surface.openGui')}</SurfaceLink>
+      </aside>
+      <div className="console-workspace">
+        <AppHeader surface="webui" status={socket.status} breadcrumb={`${groupLabel} / ${pageLabel}`} onMenu={() => setMenuOpen(true)} onSearch={showSearch} />
+        <main className="console-work" id="console-content" tabIndex={-1} ref={main}>
+          <div className="console-content">
+            <BackendOfflineBanner status={backend} className="mb-4" onOpenToken={openToken} onOpenLogs={() => { location.hash = 'diagnostics-logs'; }} />
+            {androidUnsupportedNotice ? (
+              <div role="note" className="console-card mb-4 border-l-4 border-l-cyan-500 text-sm">
+                <p className="font-semibold">{t('common.android.noticeTitle')}</p>
+                <p className="mt-1 text-xs text-slate-400">{androidUnsupportedNotice}</p>
+              </div>
+            ) : null}
+            <header className="console-page-title">
+              <h1 tabIndex={-1}>{pageLabel}</h1>
+              <p>{pageDesc}</p>
+            </header>
+            {page.tabs.length > 0 ? <nav className="console-subnav" data-console-subnav="true" aria-label={t('common.header.subNav')}>
+              {page.tabs.map(([id, label]) => <a key={id} href={`#${route.view}-${id}`} aria-current={route.tab === id ? 'location' : undefined}>{t(webTabLabelKey(route.view, id) as MessageKey) || label}</a>)}
+            </nav> : null}
+            <WebPage route={route} socket={socket} onOpenToken={openToken} />
+          </div>
+        </main>
+      </div>
+    </div>
+    <Modal open={menuOpen} onClose={() => setMenuOpen(false)} title={t('common.header.allEntries')} size="sm">
+      <WebNavigation route={route} compact onSelect={() => setMenuOpen(false)} />
+      <SurfaceLink surface="gui" className="console-link mt-4"><ExternalLink size={15} aria-hidden="true" />{t('common.surface.openGui')}</SurfaceLink>
+    </Modal>
+    <Modal open={searchOpen} onClose={() => setSearchOpen(false)} title={t('common.header.search')}>
+      <input type="search" aria-label={t('common.header.searchLabel')} data-autofocus autoComplete="off" className="console-input w-full" placeholder={t('common.header.searchPlaceholder')} value={keyword} onChange={(event) => setKeyword(event.target.value)} />
+      <div className="console-search-results">
+        {searchResults.map(({ label, context, target }) => <a key={target} href={`#${target}`} onClick={() => setSearchOpen(false)}><strong>{label}</strong><span>{context} →</span></a>)}
+        {searchResults.length === 0 ? <p className="text-sm text-slate-400">{t('common.header.noSearchMatch')}</p> : null}
+      </div>
+    </Modal>
+    <Modal open={pendingRoute !== null} onClose={() => setPendingRoute(null)} title={t('common.unsaved.title')} size="sm" footer={<>
+      <button type="button" className="console-button" onClick={() => setPendingRoute(null)}>{t('common.unsaved.keepEditing')}</button>
+      <button type="button" className="console-button console-danger" onClick={() => {
+        if (!pendingRoute) return;
+        history.pushState(null, '', `#${pendingRoute.fragment}`);
+        selectRoute(pendingRoute);
+        setPendingRoute(null);
+      }}>{t('common.unsaved.discardAndLeave')}</button>
+    </>}>{t('common.unsaved.body')}</Modal>
+    <TokenDialog open={tokenOpen} onClose={() => setTokenOpen(false)} onSaved={() => { backend.retry(); socket.reconnect(); }} />
+  </ConsoleDrafts.Provider>;
+}
+
+function androidPlatformNotice(route: WebRoute, t: TranslateFn): string | null {
+  switch (route.view) {
+    case 'service':
+      return t('common.android.service');
+    case 'plugins':
+      return t('common.android.plugins');
+    case 'remote':
+      return t('common.android.remote');
+    case 'network':
+      if (route.tab === 'multi') {
+        return t('common.android.multi');
+      }
+      return null;
+    default:
+      return null;
+  }
+}
+
+function WebPage({ route, socket, onOpenToken }: { route: WebRoute; socket: UseWebSocketResult; onOpenToken: () => void }) {
+  const { view, tab } = route;
+  switch (view) {
+    case 'overview': return <OverviewView socket={socket} list={tab === 'list'} />;
+    case 'network': return <NodeSettingsView tab={tab} />;
+    case 'optimize': return <DiagnosticsView socket={socket} tab={tab ?? 'doctor'} />;
+    case 'routing': return <RoutingDoctorView tab={tab} />;
+    case 'diagnostics': return <DiagnosticsView socket={socket} tab={tab ?? 'events'} />;
+    case 'security': return <SecurityView tab={tab} />;
+    case 'service': return <ServiceView tab={tab} />;
+    case 'agents': return <AgentMeshHubView socket={socket} tab={tab} />;
+    case 'remote': return <RemoteAgentView tab={tab} />;
+    case 'plugins': return <PluginCenterView />;
+    case 'compat': return <CompatMatrixView />;
+    case 'settings': return <SettingsView onOpenToken={onOpenToken} tab={tab} />;
+  }
+}

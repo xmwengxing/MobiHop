@@ -1,0 +1,36 @@
+[package]
+name = "mobihop-agent"
+description = "MobiHop AI 智能体 跨设备协同引擎（Harmony H1）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+mobihop-proto.workspace = true
+mobihop-crypto.workspace = true
+# Harmony H1：真实跨网 Agent 传输走数据面（`0x07 AgentRpcStream` 帧）。
+# 正向依赖（dataplane 不依赖 agent），不构成环。
+mobihop-dataplane.workspace = true
+axum.workspace = true
+futures-util.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+bytes.workspace = true
+base64.workspace = true
+# Unix 超时回收按进程组 SIGKILL（`process_group(0)` 隔离 + `kill(-pgid)`），用官方绑定。
+libc.workspace = true
+sha2.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+# 端到端回归测试需要把 Agent 传输层接到真实的数据面会话上（两个节点 + 内存网络）。
+mobihop-routing.workspace = true
+mobihop-transport.workspace = true

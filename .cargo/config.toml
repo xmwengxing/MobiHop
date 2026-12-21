@@ -1,0 +1,11 @@
+# 本地构建缓存配置。
+#
+# 本 workspace 的 incremental 会话体积极大（`mobihop_node` 单会话约 1 GB，
+# 实测多日累积可达数十 GB，而 cargo 从不按体积回收。
+# 因此默认关闭；需要紧改热循环时临时开：
+#
+#     $env:CARGO_INCREMENTAL=1; cargo test -p mobihop-node <filter>
+#
+# CARGO_INCREMENTAL 环境变量优先级高于本配置，适合单次开启。
+[build]
+incremental = false

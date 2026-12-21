@@ -1,0 +1,3186 @@
+//! RD2 Viewer Companion：连接 Host + 本地 `127.0.0.1` HTTP/WebSocket 查看器服务。
+//!
+//! 安全边界（`安全边界说明` §4 T5/T6）：
+//! - 仅监听 `127.0.0.1:0`（随机端口）；
+//! - `GET /` 强 CSP（`connect-src 'self'; frame-ancestors 'none'`），一次性 `local_token` 注入内存 HTML，不进 URL；
+//! - `GET /ws` 严格校验 `Origin == http://127.0.0.1:<port>` + 首帧一次性 `local_token`（常量时间比较）；
+//! - 使用内置极简 RFC 6455 实现 + `ring::digest::SHA1_FOR_LEGACY_USE_ONLY`，无重型 WS 依赖。
+
+use std::net::SocketAddr;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use base64::Engine;
+use ring::digest::{digest, SHA1_FOR_LEGACY_USE_ONLY};
+use serde::Serialize;
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use zeroize::Zeroize;
+
+use crate::input::InputEvent;
+use crate::session::{
+    ct_eq_str, now_epoch_ms, parse_spki_pin, random_token_128, AuthMode, ControlMsg, Invite,
+};
+use crate::transport::{connect, connect_direct, PeerChannel, TransportMode, WireVideoFrame};
+
+const VIEWER_HTML: &str = include_str!("../assets/viewer.html");
+const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+/// RD14 / C2 查看器窗口打开模式：
+/// - `Native`：Windows 原生 D3D11/DXGI + Media Foundation 硬解窗口（直连 PeerChannel，不经本地 WS）；不可用时显式回退浏览器查看器并记录 `fallback_reason`。
+/// - `App`（默认）：拉起本机 Edge/Chrome 独立应用窗口（`--app=...`，无地址栏/标签页，体验像原生独立工具）；不可用时回退默认浏览器。
+/// - `Browser`：用系统默认浏览器标签页打开。
+/// - `None`：仅启动本地回环服务并返回 URL（极客前后端分离 / 桌面墙 / 自动化测试使用，不弹窗）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowLaunchMode {
+    Native,
+    App,
+    Browser,
+    None,
+}
+
+impl WindowLaunchMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "native" => Some(Self::Native),
+            "app" | "window" | "standalone" => Some(Self::App),
+            "browser" | "tab" => Some(Self::Browser),
+            "none" | "url" | "headless" => Some(Self::None),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::App => "app",
+            Self::Browser => "browser",
+            Self::None => "none",
+        }
+    }
+}
+
+/// 桌面墙缩略预览会话判定：仅观看 + 无窗口（`windowMode=none`）。
+/// 正式「观看」会话即使同样 watch_only，也会弹出原生/浏览器窗口，不在此列。
+pub fn is_preview_role(watch_only: bool, window_mode: WindowLaunchMode) -> bool {
+    watch_only && window_mode == WindowLaunchMode::None
+}
+
+/// 按指定模式拉起独立应用窗口或浏览器标签页；返回实际采用的模式名。
+pub fn launch_viewer_window(url: &str, mode: WindowLaunchMode) -> &'static str {
+    match mode {
+        WindowLaunchMode::Native => "fallback_browser",
+        WindowLaunchMode::None => "none",
+        WindowLaunchMode::App => {
+            if spawn_app_window(url) {
+                "app"
+            } else if spawn_default_browser(url) {
+                "browser"
+            } else {
+                "none"
+            }
+        }
+        WindowLaunchMode::Browser => {
+            if spawn_default_browser(url) {
+                "browser"
+            } else {
+                "none"
+            }
+        }
+    }
+}
+
+fn spawn_app_window(url: &str) -> bool {
+    let app_arg = format!("--app={url}");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::path::PathBuf;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        for env_key in ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"] {
+            if let Ok(base) = std::env::var(env_key) {
+                candidates
+                    .push(PathBuf::from(&base).join(r"Microsoft\Edge\Application\msedge.exe"));
+            }
+        }
+        for env_key in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+            if let Ok(base) = std::env::var(env_key) {
+                candidates.push(PathBuf::from(&base).join(r"Google\Chrome\Application\chrome.exe"));
+            }
+        }
+        for exe in candidates {
+            if exe.is_file()
+                && Command::new(&exe)
+                    .args([app_arg.as_str(), "--window-size=1360,820", "--new-window"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn()
+                    .is_ok()
+            {
+                return true;
+            }
+        }
+        for bin in ["msedge.exe", "chrome.exe"] {
+            if Command::new(bin)
+                .args([app_arg.as_str(), "--window-size=1360,820", "--new-window"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .is_ok()
+            {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for bin in [
+            "microsoft-edge",
+            "google-chrome",
+            "chromium",
+            "chromium-browser",
+        ] {
+            if Command::new(bin)
+                .args([app_arg.as_str(), "--window-size=1360,820", "--new-window"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .is_ok()
+            {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for exe in macos_app_browser_candidates(std::env::var("HOME").ok().as_deref()) {
+            if exe.is_file()
+                && Command::new(&exe)
+                    .args([app_arg.as_str(), "--window-size=1360,820", "--new-window"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .is_ok()
+            {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = app_arg;
+        false
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_app_browser_candidates(home: Option<&str>) -> Vec<std::path::PathBuf> {
+    use std::path::PathBuf;
+    const RELATIVE_BUNDLES: [&str; 4] = [
+        "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        "Google Chrome.app/Contents/MacOS/Google Chrome",
+        "Chromium.app/Contents/MacOS/Chromium",
+        "Brave Browser.app/Contents/MacOS/Brave Browser",
+    ];
+    let mut out = Vec::with_capacity(RELATIVE_BUNDLES.len() * 2);
+    for rel in RELATIVE_BUNDLES {
+        out.push(PathBuf::from("/Applications").join(rel));
+    }
+    if let Some(h) = home.filter(|s| !s.is_empty()) {
+        let user_apps = PathBuf::from(h).join("Applications");
+        for rel in RELATIVE_BUNDLES {
+            out.push(user_apps.join(rel));
+        }
+    }
+    out
+}
+
+fn spawn_default_browser(url: &str) -> bool {
+    #[cfg(windows)]
+    {
+        Command::new("explorer.exe")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("xdg-open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = url;
+        false
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ViewerStatusSnapshot {
+    pub session_id: String,
+    pub viewer_url: String,
+    pub remote_addr: String,
+    pub transport: String,
+    pub peer_fp: String,
+    pub launched_mode: String,
+    /// RD21：仅观看会话（被控端不授予控制权）。
+    pub watch_only: bool,
+    /// 桌面墙缩略预览会话：仅观看且 `windowMode=none`（后台低码率巡检，不弹窗）。
+    /// 面板据此把它与「我正在控制/观看」的正式会话区分开，避免预览会话被误判为已有会话。
+    pub preview: bool,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub permissions: Vec<String>,
+    pub frames_received: u64,
+    pub bytes_received: u64,
+    pub rtt_ms: Option<u64>,
+    /// RD18：浏览器实际渲染帧率（每秒上报一次）。
+    pub rendered_fps: Option<u32>,
+    pub connected: bool,
+    /// RD21.15：重组层累计丢弃帧数（分片不全整帧作废）——与 frames_received 一起定位丢失段。
+    pub dropped_reassembly: u64,
+    /// RD21.15：通道收到的数据报总数（与宿主发送数对账定位网络丢失）。
+    pub datagrams_received: u64,
+    /// C2：原生查看器不可用时的显式回退原因（浏览器模式或原生成功时为 None）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    /// C2：原生硬解 P95 耗时（毫秒）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode_p95_ms: Option<f64>,
+    /// C2：原生 DXGI Present 等待 P95 耗时（毫秒）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub present_wait_p95_ms: Option<f64>,
+}
+
+pub struct ViewerHandle {
+    /// RD21.15：通道数据报接收计数（快照上报用）。
+    datagrams_received: Arc<AtomicU64>,
+    pub session_id: String,
+    pub viewer_url: String,
+    pub local_addr: SocketAddr,
+    pub remote_addr: SocketAddr,
+    pub transport: TransportMode,
+    pub peer_fp: String,
+    pub launched_mode: String,
+    pub watch_only: bool,
+    pub preview: bool,
+    pub fallback_reason: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub permissions: Vec<String>,
+    /// RD21：控制流发送端克隆（电源工具经既有会话通道发 SystemAction 用）；测试桩为 None。
+    ctrl_tx: Option<tokio::sync::mpsc::Sender<ControlMsg>>,
+    stop: Arc<AtomicBool>,
+    stats: Arc<ViewerStats>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    #[cfg(windows)]
+    native: Option<Arc<crate::win::viewer::NativeViewerHandle>>,
+}
+
+/// 浏览器连接计数守卫：进入会话作用域 +1，析构 -1。
+struct BrowserGuard(Arc<ViewerStats>);
+
+impl BrowserGuard {
+    fn enter(stats: &Arc<ViewerStats>) -> Self {
+        stats.browsers.fetch_add(1, Ordering::SeqCst);
+        Self(stats.clone())
+    }
+}
+
+impl Drop for BrowserGuard {
+    fn drop(&mut self) {
+        self.0.browsers.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct ViewerStats {
+    frames_received: AtomicU64,
+    bytes_received: AtomicU64,
+    rtt_ms: Mutex<Option<u64>>,
+    /// RD18：浏览器回报的解码队列长度（`viewer_stats` 消息）。
+    decode_queue: Mutex<Option<u32>>,
+    /// RD18：浏览器回报的实际渲染帧率。
+    rendered_fps: Mutex<Option<u32>>,
+    /// RD18：浏览器因背压丢弃的帧数。
+    dropped_by_backpressure: AtomicU64,
+    /// RD21.15：重组层累计丢弃帧数（transport 回报的累计值镜像）。
+    dropped_reassembly: AtomicU64,
+    /// RD21.21：当前连接的浏览器数（窗口关掉即归零；重复连接时允许替换无浏览器会话）。
+    browsers: AtomicU32,
+    connected: AtomicBool,
+    /// RD21.14：宿主侧通道已断（泵退出时置位）。查看器会话以此判死：
+    /// 浏览器关窗后本地服务任务本身不会结束（它在等下一个连接），若只看任务是否
+    /// 结束，僵尸会话会永远挡住重连（真机症状：屏保回来后会话已关闭、永久正在连接）。
+    host_dead: AtomicBool,
+    decode_p95_ms: Mutex<Option<f64>>,
+    present_wait_p95_ms: Mutex<Option<f64>>,
+}
+
+impl ViewerHandle {
+    pub fn snapshot(&self) -> ViewerStatusSnapshot {
+        ViewerStatusSnapshot {
+            session_id: self.session_id.clone(),
+            viewer_url: self.viewer_url.clone(),
+            remote_addr: self.remote_addr.to_string(),
+            transport: self.transport.as_str().to_string(),
+            peer_fp: self.peer_fp.clone(),
+            launched_mode: self.launched_mode.clone(),
+            watch_only: self.watch_only,
+            preview: self.preview,
+            width: self.width,
+            height: self.height,
+            fps: self.fps,
+            permissions: self.permissions.clone(),
+            frames_received: self.stats.frames_received.load(Ordering::Relaxed),
+            bytes_received: self.stats.bytes_received.load(Ordering::Relaxed),
+            rtt_ms: *self.stats.rtt_ms.lock().unwrap(),
+            rendered_fps: *self.stats.rendered_fps.lock().unwrap(),
+            connected: self.stats.connected.load(Ordering::Relaxed),
+            dropped_reassembly: self.stats.dropped_reassembly.load(Ordering::Relaxed),
+            datagrams_received: self.datagrams_received.load(Ordering::Relaxed),
+            fallback_reason: self.fallback_reason.clone(),
+            decode_p95_ms: *self.stats.decode_p95_ms.lock().unwrap(),
+            present_wait_p95_ms: *self.stats.present_wait_p95_ms.lock().unwrap(),
+        }
+    }
+
+    /// 会话是否已经死透（原生窗口关闭、页面 sendBeacon /stop、对端断开都会走到这里）。
+    /// RD21.14：本地服务任务是常驻接收循环，浏览器断开后它不会结束、只是回去等下一个
+    /// 连接——只看 task.is_finished() 会让僵尸会话永远挡住重连。宿主通道断开标记
+    /// (host_dead) 才是会话死亡的可靠信号（泵退出时置位）；stop 标志为人工停止。
+    pub fn is_finished(&self) -> bool {
+        if self.stop.load(Ordering::SeqCst) || self.stats.host_dead.load(Ordering::SeqCst) {
+            return true;
+        }
+        match &self.task {
+            Some(task) => task.is_finished(),
+            // 没有任务句柄（测试桩）时以 stop/host_dead 标志为准（已在上方判定）。
+            None => false,
+        }
+    }
+
+    /// 当前连接的浏览器数（窗口关闭后归零；重复连接替换判定用，见 lib.rs）。
+    pub fn browser_count(&self) -> u32 {
+        self.stats.browsers.load(Ordering::Relaxed)
+    }
+
+    /// 仅测试用：模拟宿主通道断开（泵退出）。
+    #[cfg(test)]
+    pub fn simulate_host_loss(&self) {
+        self.stats.host_dead.store(true, Ordering::SeqCst);
+        self.stats.connected.store(false, Ordering::SeqCst);
+    }
+
+    /// RD21：经本会话控制通道请求被控端执行系统动作（重启/关机等）。
+    /// 是否放行由被控端裁决（控制权 + 电源开关），本工具只负责把请求送达并如实回执。
+    pub fn send_system_action(
+        &self,
+        action: crate::session::SystemActionKind,
+    ) -> Result<(), String> {
+        let tx = self
+            .ctrl_tx
+            .as_ref()
+            .ok_or_else(|| "viewer channel unavailable".to_string())?;
+        tx.try_send(ControlMsg::SystemAction { action })
+            .map_err(|e| format!("send system action failed: {e}"))
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.stats.connected.store(false, Ordering::SeqCst);
+        #[cfg(windows)]
+        if let Some(native) = self.native.take() {
+            native.notify_stop();
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+impl ViewerHandle {
+    /// 仅测试用：构造一个不连网、无后台任务的句柄，用于验证多会话池的准入规则。
+    pub fn fake(session_id: &str, remote_addr: &str) -> Self {
+        Self {
+            datagrams_received: Arc::new(AtomicU64::new(0)),
+            session_id: session_id.to_string(),
+            viewer_url: "http://127.0.0.1:0/".to_string(),
+            local_addr: "127.0.0.1:0".parse().expect("local addr"),
+            remote_addr: remote_addr.parse().expect("remote addr"),
+            transport: TransportMode::Quic,
+            peer_fp: "test-fp".to_string(),
+            launched_mode: "none".to_string(),
+            watch_only: false,
+            preview: false,
+            fallback_reason: None,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            permissions: vec!["view".to_string()],
+            ctrl_tx: None,
+            stop: Arc::new(AtomicBool::new(false)),
+            stats: Arc::new(ViewerStats {
+                frames_received: AtomicU64::new(0),
+                bytes_received: AtomicU64::new(0),
+                rtt_ms: Mutex::new(None),
+                decode_queue: Mutex::new(None),
+                rendered_fps: Mutex::new(None),
+                dropped_by_backpressure: AtomicU64::new(0),
+                dropped_reassembly: AtomicU64::new(0),
+                browsers: AtomicU32::new(0),
+                connected: AtomicBool::new(true),
+                host_dead: AtomicBool::new(false),
+                decode_p95_ms: Mutex::new(None),
+                present_wait_p95_ms: Mutex::new(None),
+            }),
+            task: None,
+            #[cfg(windows)]
+            native: None,
+        }
+    }
+}
+
+impl Drop for ViewerHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// 解析邀请串、连接 Host、完成 SPKI Pin + Token 认证，并启动本地 `127.0.0.1` 查看器服务（默认无头，供测试兼容）。
+fn build_viewer_caps(window_mode: WindowLaunchMode) -> crate::session::NegotiationCaps {
+    let caps = crate::session::NegotiationCaps::h264_baseline(3840, 2160, 120, 1);
+    #[cfg(windows)]
+    if window_mode == WindowLaunchMode::Native
+        && crate::win::mf_dec::probe_hevc_hardware_decode_verified()
+    {
+        return caps.with_verified_hevc(3840, 2160, 120);
+    }
+    #[cfg(not(windows))]
+    let _ = window_mode;
+    caps
+}
+
+pub async fn open_viewer(
+    invite_raw: &str,
+    transport_override: Option<TransportMode>,
+) -> Result<ViewerHandle, String> {
+    open_viewer_with_mode(invite_raw, transport_override, WindowLaunchMode::None, None).await
+}
+
+/// 解析邀请串并按指定窗口模式打开本地查看器。
+///
+/// `initial_preset`：主控端连接时选定的初始画质预设（规范档位名，如 `1080p60`）。
+/// 握手收到 Welcome 后立即向 Host 发 `UpdateStreamConfig`，不再沿用 Host 启动时的默认档位。
+pub async fn open_viewer_with_mode(
+    invite_raw: &str,
+    transport_override: Option<TransportMode>,
+    window_mode: WindowLaunchMode,
+    initial_preset: Option<&'static str>,
+) -> Result<ViewerHandle, String> {
+    #[cfg(windows)]
+    let status =
+        open_connect_status_window(window_mode, "远程协助", "正在解析协助码并连接对方远程桌面");
+    let mut host_label = "远程协助".to_string();
+    let result: Result<ViewerHandle, String> = async {
+        let invite = Invite::decode(invite_raw).map_err(|e| format!("invalid_invite: {e}"))?;
+        if invite.is_expired(now_epoch_ms()) {
+            return Err("token_expired: invite has expired".into());
+        }
+        let pin = parse_spki_pin(&invite.fp).ok_or_else(|| "invalid_invite: bad fp".to_string())?;
+        let mode = transport_override
+            .or_else(|| TransportMode::parse(&invite.transport))
+            .unwrap_or(TransportMode::Quic);
+        let remote_addr: SocketAddr = format!("{}:{}", invite.vip, invite.port)
+            .parse()
+            .map_err(|_| "invalid_invite: bad vip/port".to_string())?;
+        host_label = invite.vip.clone();
+
+        let channel = connect(mode, remote_addr, pin)
+            .await
+            .map_err(|e| format!("connect_failed: {e}"))?;
+
+        finish_viewer_handshake(
+            channel,
+            remote_addr,
+            mode,
+            invite.fp.clone(),
+            ControlMsg::Hello {
+                protocol: 1,
+                token: invite.token.clone(),
+                password: None,
+                username: None,
+                auth_mode: None,
+                watch_only: false,
+                viewer_name: "mobihop-viewer".into(),
+                capabilities: Some(build_viewer_caps(window_mode)),
+            },
+            window_mode,
+            initial_preset,
+        )
+        .await
+    }
+    .await;
+    #[cfg(windows)]
+    finish_connect_status_window(status, &host_label, &result);
+    result
+}
+
+/// RD14：按 MobiHop 虚拟 IP + 端口 + 设备访问密码直连同网设备（TLS 1.3 TOFU + 密码鉴权，绝不回显密码）。
+///
+/// RD20：直连也支持**被控端操作系统账号/密码**：`auth.mode = DeviceAccount` 时
+/// `username` 为被控端操作系统账号，口令仍走 `password` 字段（握手层只有一条凭据通道）。
+#[derive(Debug, Clone)]
+pub struct DirectAuth {
+    /// 凭据（设备访问密码，或被控端操作系统账号口令）。绝不回显、绝不落盘。
+    pub password: String,
+    /// RD20：被控端操作系统账号（仅 `DeviceAccount` 模式有意义）。
+    pub username: Option<String>,
+    /// 认证模式；`Legacy` = 不声明模式（与旧 Viewer 完全一致）。
+    pub mode: AuthMode,
+    /// RD21：仅观看会话（桌面墙单击进入）。`MeshTrusted` 模式下 `password` 可为空。
+    pub watch_only: bool,
+}
+
+impl Drop for DirectAuth {
+    /// 凭据只驻留内存：结构体销毁时立刻清零，绝不留在堆上等被复用。
+    fn drop(&mut self) {
+        self.password.zeroize();
+        if let Some(mut u) = self.username.take() {
+            u.zeroize();
+        }
+    }
+}
+
+pub async fn open_viewer_direct(
+    host: &str,
+    port: u16,
+    auth: &DirectAuth,
+    transport: TransportMode,
+    window_mode: WindowLaunchMode,
+    initial_preset: Option<&'static str>,
+) -> Result<ViewerHandle, String> {
+    let host_trimmed = host.trim();
+    if host_trimmed.is_empty() {
+        return Err("invalid_arguments: host is required".into());
+    }
+    let pw_trimmed = auth.password.trim();
+    // RD21：组网互信模式不带凭据（信任由被控端按源地址裁决），其余模式凭据必填。
+    if pw_trimmed.is_empty() && auth.mode != AuthMode::MeshTrusted {
+        return Err("invalid_arguments: password is required".into());
+    }
+    // RD20：设备账号模式必须带账号名（空账号一律拒绝，不去系统里试）。
+    let username = match auth.mode {
+        AuthMode::DeviceAccount => {
+            let u = auth.username.as_deref().unwrap_or("").trim();
+            if u.is_empty() {
+                return Err("invalid_arguments: username is required".into());
+            }
+            Some(u.to_string())
+        }
+        _ => None,
+    };
+    let addr_str = if host_trimmed.starts_with('[') {
+        format!("{host_trimmed}:{port}")
+    } else if host_trimmed.contains(':') {
+        format!("[{host_trimmed}]:{port}")
+    } else {
+        format!("{host_trimmed}:{port}")
+    };
+    let remote_addr: SocketAddr = addr_str
+        .parse()
+        .map_err(|_| "invalid_arguments: host must be a valid IPv4 or IPv6 address".to_string())?;
+
+    #[cfg(windows)]
+    let status = open_connect_status_window(
+        window_mode,
+        host_trimmed,
+        &format!("{}:{}", remote_addr.ip(), remote_addr.port()),
+    );
+    let result: Result<ViewerHandle, String> = async {
+        let (channel, peer_fp) = connect_direct(transport, remote_addr, None)
+            .await
+            .map_err(|e| format!("connect_failed: {e}"))?;
+
+        // 认证模式只在**非 Legacy** 时显式声明；Legacy 与旧 Viewer 完全一致（不带新字段）。
+        let auth_mode = match auth.mode {
+            AuthMode::Legacy => None,
+            AuthMode::AccessPassword => Some(AuthMode::AccessPassword.as_str().to_string()),
+            AuthMode::DeviceAccount => Some(AuthMode::DeviceAccount.as_str().to_string()),
+            AuthMode::MeshTrusted => Some(AuthMode::MeshTrusted.as_str().to_string()),
+        };
+        finish_viewer_handshake(
+            channel,
+            remote_addr,
+            transport,
+            peer_fp,
+            ControlMsg::Hello {
+                protocol: 1,
+                token: String::new(),
+                password: if pw_trimmed.is_empty() {
+                    None
+                } else {
+                    Some(pw_trimmed.to_string())
+                },
+                username,
+                auth_mode,
+                watch_only: auth.watch_only,
+                viewer_name: "mobihop-viewer".into(),
+                capabilities: Some(build_viewer_caps(window_mode)),
+            },
+            window_mode,
+            initial_preset,
+        )
+        .await
+    }
+    .await;
+    #[cfg(windows)]
+    finish_connect_status_window(status, host_trimmed, &result);
+    result
+}
+
+/// 点击「控制 / 观看 / 浏览器打开」后立即弹出的原生状态窗：先显示连接进度，失败或超时
+/// 时原地切换成错误提示（`windowMode=none` 的桌面墙预览不弹窗，由格子自身显示错误）。
+#[cfg(windows)]
+fn open_connect_status_window(
+    window_mode: WindowLaunchMode,
+    host_label: &str,
+    target: &str,
+) -> Option<crate::win::viewer_status::ViewerStatusWindow> {
+    if window_mode == WindowLaunchMode::None {
+        return None;
+    }
+    let title = format!("MobiHop 远程桌面 · {host_label}");
+    let heading = "正在连接远程桌面…";
+    let detail = format!(
+        "目标：{target}\n正在等待对方远程桌面握手并准备画面（通常 1–3 秒，最长约 15 秒）…\n如果对方未启动远程桌面插件或未开启本机被控，超时后这里会给出具体原因。"
+    );
+    crate::win::viewer_status::ViewerStatusWindow::open(&title, heading, &detail).ok()
+}
+
+#[cfg(windows)]
+fn finish_connect_status_window(
+    status: Option<crate::win::viewer_status::ViewerStatusWindow>,
+    host_label: &str,
+    result: &Result<ViewerHandle, String>,
+) {
+    let Some(status) = status else { return };
+    match result {
+        Ok(_) => status.close(),
+        Err(err) => {
+            let (heading, detail) = describe_viewer_connect_error(host_label, err);
+            status.show_error(&heading, &detail);
+        }
+    }
+}
+
+/// 把建连 / 握手错误翻译成「标题 + 排查建议 + 技术信息」，供原生状态窗显示。
+pub fn describe_viewer_connect_error(host: &str, raw: &str) -> (String, String) {
+    let text = raw.trim();
+    let (reason, hint) = if text.contains("timed out") || text.contains("timed_out") {
+        (
+            "连接超时",
+            "对方远程桌面插件可能未启动或异常、未开启「本机被控」，也可能是端口不一致或不在同一组网内。请确认对方设备在线、已打开远程桌面插件并开启本机被控后重试。",
+        )
+    } else if text.contains("handshake_timeout") {
+        (
+            "对方无响应",
+            "已连上对方端口，但没有收到远程桌面握手响应：对方插件进程可能异常或版本不兼容。请重启对方远程桌面插件后重试。",
+        )
+    } else if text.contains("mesh_trust_rejected") {
+        (
+            "对方限制了直控",
+            "对方未开启组网互信直连，或本机不在其信任集内。请回到远程桌面面板，在「设备」页填写访问密码或系统账号后连接。",
+        )
+    } else if text.contains("invalid_token") || text.contains("auth_locked_out") {
+        (
+            "认证失败",
+            "访问密码或系统账号不正确（连续失败会临时锁定 60 秒）。请核对凭据后重试。",
+        )
+    } else if text.contains("device_account_disabled") {
+        (
+            "对方未开启系统账号认证",
+            "请改用对方设备访问密码，或让对方在远程桌面插件设置中开启「系统账号认证」并重启被控。",
+        )
+    } else if text.contains("device_account_unavailable") {
+        (
+            "系统账号校验不可用",
+            "对方无法校验系统账号（权限不足或域不可达），请改用设备访问密码。",
+        )
+    } else if text.contains("session_busy") {
+        (
+            "对方正忙",
+            "对方正被另一个远程会话占用（单会话互斥），请等对方结束后重试。",
+        )
+    } else if text.contains("duplicate_viewer") {
+        (
+            "已有会话占用",
+            "该设备已有一个远程桌面会话（可能上次连接未正常释放），请稍候或在面板断开旧会话后重试。",
+        )
+    } else if text.contains("too_many_viewers") || text.contains("resource_budget") {
+        (
+            "会话数已达上限",
+            "本机同时打开的远程桌面会话过多，请先关闭不用的远程窗口后重试。",
+        )
+    } else if text.contains("token_expired") {
+        (
+            "协助码已失效",
+            "该一次性协助码已过期或已被使用，请让对方重新生成协助码。",
+        )
+    } else if text.contains("invalid_invite") {
+        (
+            "协助码无效",
+            "协助码格式不正确或不完整，请重新复制对方的协助码。",
+        )
+    } else if text.contains("connect_failed") {
+        (
+            "连接失败",
+            "无法与对方远程桌面建立连接：对方插件可能未启动、网络不可达或端口不一致。请确认对方已开启本机被控后重试。",
+        )
+    } else {
+        (
+            "连接失败",
+            "未能打开远程桌面会话，请确认对方设备在线且远程桌面插件已开启本机被控。",
+        )
+    };
+    (
+        format!("{reason} · {host}"),
+        format!("{hint}\n\n技术信息：{text}"),
+    )
+}
+
+async fn finish_viewer_handshake(
+    mut channel: PeerChannel,
+    remote_addr: SocketAddr,
+    mode: TransportMode,
+    peer_fp: String,
+    hello: ControlMsg,
+    window_mode: WindowLaunchMode,
+    initial_preset: Option<&'static str>,
+) -> Result<ViewerHandle, String> {
+    let watch_only = matches!(
+        &hello,
+        ControlMsg::Hello {
+            watch_only: true,
+            ..
+        }
+    );
+    let preview = is_preview_role(watch_only, window_mode);
+    channel
+        .ctrl_tx
+        .send(hello)
+        .await
+        .map_err(|_| "connect_failed: control stream closed".to_string())?;
+
+    let reply = tokio::time::timeout(Duration::from_secs(5), channel.ctrl_rx.recv())
+        .await
+        .map_err(|_| "handshake_timeout: host did not respond".to_string())?
+        .ok_or_else(|| "connect_failed: host closed before welcome".to_string())?;
+
+    let (session_id, codec, width, height, fps, permissions) = match reply {
+        ControlMsg::Welcome {
+            session_id,
+            codec,
+            width,
+            height,
+            fps,
+            permissions,
+            ..
+        } => (session_id, codec, width, height, fps, permissions),
+        ControlMsg::Reject { code, message } => return Err(format!("{code}: {message}")),
+        _ => return Err("protocol_error: unexpected handshake message".into()),
+    };
+    let negotiated_codec =
+        crate::video::VideoCodec::parse(&codec).unwrap_or(crate::video::VideoCodec::H264);
+
+    // 主控端「初始画质预设」：收到 Welcome 后立刻请求 Host 切到该档位（分辨率/帧率/码率），
+    // 而不是沿用 Host 启动默认值。Host 应用后会回 StreamConfigApplied 更新菜单勾选状态。
+    if let Some(name) = initial_preset {
+        if channel
+            .ctrl_tx
+            .send(ControlMsg::UpdateStreamConfig {
+                preset: Some(name.to_string()),
+                max_width: None,
+                max_height: None,
+                max_fps: None,
+                bitrate_bps: None,
+                abr_enabled: None,
+                encoder_preference: None,
+                pixel_format: None,
+            })
+            .await
+            .is_err()
+        {
+            crate::log_diag(&format!(
+                "[rd-viewer] failed to send initial preset {name}: control stream closed"
+            ));
+        }
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stats = Arc::new(ViewerStats {
+        frames_received: AtomicU64::new(0),
+        bytes_received: AtomicU64::new(0),
+        rtt_ms: Mutex::new(None),
+        decode_queue: Mutex::new(None),
+        rendered_fps: Mutex::new(None),
+        dropped_by_backpressure: AtomicU64::new(0),
+        dropped_reassembly: AtomicU64::new(0),
+        browsers: AtomicU32::new(0),
+        connected: AtomicBool::new(true),
+        host_dead: AtomicBool::new(false),
+        decode_p95_ms: Mutex::new(None),
+        present_wait_p95_ms: Mutex::new(None),
+    });
+
+    // C2：请求原生窗口模式时优先走 Windows D3D11/DXGI + MF 硬解直通路径，不启动本地 WS（禁止双重控制）。
+    // 不可用时记录明确回退原因，再降级到本地 HTTP/WS WebCodecs 查看器。
+    let mut fallback_reason: Option<String> = None;
+    if window_mode == WindowLaunchMode::Native {
+        match try_start_native_viewer(
+            remote_addr,
+            negotiated_codec,
+            width,
+            height,
+            &permissions,
+            &channel,
+            stop.clone(),
+            stats.clone(),
+            initial_preset,
+        ) {
+            Ok(started) => {
+                let handle_ctrl_tx = channel.ctrl_tx.clone();
+                let datagrams_received = channel.datagrams_received.clone();
+                #[cfg(windows)]
+                let (native_handle, task) = {
+                    let (native_handle, metrics) = started;
+                    let native_for_task = native_handle.clone();
+                    let stop_t = stop.clone();
+                    let stats_t = stats.clone();
+                    let task = tokio::spawn(async move {
+                        run_native_session(channel, native_for_task, metrics, stop_t, stats_t)
+                            .await;
+                    });
+                    (Some(native_handle), Some(task))
+                };
+                #[cfg(not(windows))]
+                let task: Option<tokio::task::JoinHandle<()>> = {
+                    #[allow(clippy::let_unit_value)]
+                    let _ = started;
+                    None
+                };
+                return Ok(ViewerHandle {
+                    datagrams_received,
+                    session_id,
+                    viewer_url: String::new(),
+                    local_addr: "127.0.0.1:0".parse().expect("zero addr"),
+                    remote_addr,
+                    transport: mode,
+                    peer_fp,
+                    launched_mode: "native".to_string(),
+                    watch_only,
+                    preview,
+                    fallback_reason: None,
+                    width,
+                    height,
+                    fps,
+                    permissions,
+                    ctrl_tx: Some(handle_ctrl_tx),
+                    stop,
+                    stats,
+                    task,
+                    #[cfg(windows)]
+                    native: native_handle,
+                });
+            }
+            Err(reason) => {
+                fallback_reason = Some(reason);
+            }
+        }
+    }
+
+    // 启动仅回环的本地 HTTP/WS 查看器服务
+    let http_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("bind_viewer_http: {e}"))?;
+    let local_addr = http_listener
+        .local_addr()
+        .map_err(|e| format!("viewer local_addr: {e}"))?;
+    let viewer_url = format!("http://127.0.0.1:{}/", local_addr.port());
+    let expected_origin = format!("http://127.0.0.1:{}", local_addr.port());
+    let local_token = random_token_128();
+
+    let welcome_json = json!({
+        "type": "welcome",
+        "session_id": session_id,
+        "codec": negotiated_codec.as_str(),
+        "width": width,
+        "height": height,
+        "fps": fps,
+        "permissions": permissions,
+        "transport": mode.as_str(),
+        "preset": initial_preset,
+    })
+    .to_string();
+
+    let handle_ctrl_tx = channel.ctrl_tx.clone();
+    let datagrams_received = channel.datagrams_received.clone();
+    let task = {
+        let stop = stop.clone();
+        let stats = stats.clone();
+        tokio::spawn(async move {
+            run_local_server(
+                http_listener,
+                expected_origin,
+                local_token,
+                welcome_json,
+                channel,
+                stop,
+                stats,
+            )
+            .await;
+        })
+    };
+
+    let launched_mode = launch_viewer_window(&viewer_url, window_mode).to_string();
+
+    Ok(ViewerHandle {
+        datagrams_received,
+        session_id,
+        viewer_url,
+        local_addr,
+        remote_addr,
+        transport: mode,
+        peer_fp,
+        launched_mode,
+        watch_only,
+        preview,
+        fallback_reason,
+        width,
+        height,
+        fps,
+        permissions,
+        ctrl_tx: Some(handle_ctrl_tx),
+        stop,
+        stats,
+        task: Some(task),
+        #[cfg(windows)]
+        native: None,
+    })
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn try_start_native_viewer(
+    remote_addr: SocketAddr,
+    codec: crate::video::VideoCodec,
+    width: u32,
+    height: u32,
+    permissions: &[String],
+    channel: &PeerChannel,
+    stop: Arc<AtomicBool>,
+    stats: Arc<ViewerStats>,
+    initial_preset: Option<&'static str>,
+) -> Result<
+    (
+        Arc<crate::win::viewer::NativeViewerHandle>,
+        Arc<crate::win::viewer::NativeViewerMetrics>,
+    ),
+    String,
+> {
+    if std::env::var_os("MRD_DISABLE_NATIVE_VIEWER").is_some() {
+        return Err("disabled_by_env".into());
+    }
+    let allow_control = permissions.iter().any(|p| p == "control");
+    let metrics = Arc::new(crate::win::viewer::NativeViewerMetrics {
+        rendered_fps: Mutex::new(None),
+        decode_queue: Mutex::new(None),
+        dropped_by_backpressure: AtomicU64::new(0),
+        decode_p95_ms: Mutex::new(None),
+        present_wait_p95_ms: Mutex::new(None),
+        rtt_ms: Mutex::new(None),
+        allow_control: AtomicBool::new(allow_control),
+        active_windows: AtomicU32::new(0),
+        displays: Mutex::new(Vec::new()),
+        active_display: Mutex::new(None),
+        preset: Mutex::new(initial_preset.map(str::to_string)),
+        resolution_mode: Mutex::new(None),
+        pixel_format: Mutex::new(None),
+        target_fps: Mutex::new(None),
+        bitrate_bps: Mutex::new(None),
+        transport: Mutex::new(None),
+        clipboard: Mutex::new((String::new(), 0)),
+        file_list: Mutex::new((String::new(), Vec::new(), 0)),
+        upload_ack: Mutex::new(None),
+        action_hint: Mutex::new(String::new()),
+        audio_state_text: Mutex::new(String::new()),
+        mic_state_text: Mutex::new(String::new()),
+    });
+    let host_dead = Arc::new(AtomicBool::new(false));
+    let handle =
+        crate::win::viewer::launch_native_viewer(crate::win::viewer::NativeViewerLaunch {
+            title: format!("MobiHop 远程桌面 · {}", remote_addr.ip()),
+            codec,
+            width,
+            height,
+            ctrl_tx: channel.ctrl_tx.clone(),
+            stop,
+            host_dead,
+            metrics: metrics.clone(),
+        })?;
+    let _ = stats;
+    Ok((Arc::new(handle), metrics))
+}
+
+#[cfg(not(windows))]
+#[allow(clippy::too_many_arguments)]
+fn try_start_native_viewer(
+    _remote_addr: SocketAddr,
+    _codec: crate::video::VideoCodec,
+    _width: u32,
+    _height: u32,
+    _permissions: &[String],
+    _channel: &PeerChannel,
+    _stop: Arc<AtomicBool>,
+    _stats: Arc<ViewerStats>,
+    _initial_preset: Option<&'static str>,
+) -> Result<(), String> {
+    Err("unsupported_platform_non_windows".into())
+}
+
+/// 原生面板下载/截图与远端文件剪贴板的本地落盘目录：
+/// 优先当前交互用户 `%USERPROFILE%\Downloads\MobiHop`，服务重拉起若继承 `systemprofile`
+/// 则改落 `%PUBLIC%\Downloads\MobiHop`，确保本地资源管理器可直接 `Ctrl+V` 粘贴。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn download_dir() -> Option<std::path::PathBuf> {
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let lower = profile.to_string_lossy().to_ascii_lowercase();
+        if !lower.contains("systemprofile") {
+            return Some(
+                std::path::PathBuf::from(profile)
+                    .join("Downloads")
+                    .join("MobiHop"),
+            );
+        }
+    }
+    if let Some(public_dir) = std::env::var_os("PUBLIC") {
+        return Some(
+            std::path::PathBuf::from(public_dir)
+                .join("Downloads")
+                .join("MobiHop"),
+        );
+    }
+    Some(std::env::temp_dir().join("MobiHop-Downloads"))
+}
+
+#[cfg(windows)]
+async fn run_native_session(
+    channel: PeerChannel,
+    native: Arc<crate::win::viewer::NativeViewerHandle>,
+    metrics: Arc<crate::win::viewer::NativeViewerMetrics>,
+    stop: Arc<AtomicBool>,
+    stats: Arc<ViewerStats>,
+) {
+    let _window_guard = BrowserGuard::enter(&stats);
+    let ctrl_tx = channel.ctrl_tx;
+    let mut ctrl_rx = channel.ctrl_rx;
+    let mut video_rx = channel.video_rx;
+    let mut lost_rx = channel.lost_rx;
+
+    let mut audio_tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>> = None;
+    let mut ping_seq = 1u64;
+    let mut ping_tick = tokio::time::interval(Duration::from_secs(2));
+    let mut stop_poll = tokio::time::interval(Duration::from_millis(100));
+    let mut clip_poll = tokio::time::interval(Duration::from_millis(600));
+    clip_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut clip_deduper = crate::clipboard::ClipboardDeduper::new();
+    let mut file_clip_deduper = crate::clipboard::FileClipboardDeduper::new();
+    if let Ok(initial) = crate::clipboard::read_system_text() {
+        if !initial.is_empty() {
+            let _ = clip_deduper.check_and_mark(&initial);
+        }
+    }
+    if let Ok(initial_files) = crate::clipboard::read_system_files() {
+        let _ = file_clip_deduper.check_and_mark(&initial_files);
+    }
+    // 原生查看器建连后默认自动开启远端音频下行（与浏览器查看器一致，修复原生无声）。
+    let _ = ctrl_tx.try_send(ControlMsg::AudioControl {
+        enabled: true,
+        mute_host: false,
+    });
+    let mut last_delivered_id: Option<u32> = None;
+    let mut awaiting_keyframe = true;
+    let started = tokio::time::Instant::now();
+    let mut last_pong = started;
+
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        tokio::select! {
+            _ = stop_poll.tick() => {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+            _ = clip_poll.tick() => {
+                if let Ok(text) = crate::clipboard::read_system_text() {
+                    if !text.is_empty() {
+                        if let Ok(Some(sha256)) = clip_deduper.check_and_mark(&text) {
+                            let _ = ctrl_tx.try_send(ControlMsg::ClipboardSync { text, sha256 });
+                        }
+                    }
+                }
+                if metrics.allow_control.load(Ordering::Relaxed) {
+                    if let Ok(clip_files) = crate::clipboard::read_system_files() {
+                        if let Some(eligible) = file_clip_deduper.check_and_mark(&clip_files) {
+                            let tx_up = ctrl_tx.clone();
+                            let stop_up = stop.clone();
+                            let metrics_up = metrics.clone();
+                            tokio::spawn(async move {
+                                use base64::Engine;
+                                use sha2::Digest;
+                                for (idx, path) in eligible.into_iter().enumerate() {
+                                    if stop_up.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    let name = path
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| "file".into());
+                                    let Ok(data) = std::fs::read(&path) else {
+                                        continue;
+                                    };
+                                    let tid = format!(
+                                        "clipup-{}-{idx}",
+                                        std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .map(|d| d.as_millis())
+                                            .unwrap_or(0)
+                                    );
+                                    *metrics_up.action_hint.lock().unwrap() =
+                                        format!("正在同步剪贴板文件到远端：{name} …");
+                                    if tx_up
+                                        .send(ControlMsg::FileUploadBegin {
+                                            transfer_id: tid.clone(),
+                                            name: name.clone(),
+                                            total_bytes: data.len() as u64,
+                                            resume: false,
+                                        })
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                    let mut pos = 0usize;
+                                    while pos < data.len() {
+                                        if stop_up.load(Ordering::Relaxed) {
+                                            return;
+                                        }
+                                        let end = (pos + 48 * 1024).min(data.len());
+                                        let b64 = base64::engine::general_purpose::STANDARD
+                                            .encode(&data[pos..end]);
+                                        if tx_up
+                                            .send(ControlMsg::FileUploadChunk {
+                                                transfer_id: tid.clone(),
+                                                offset: pos as u64,
+                                                data_b64: b64,
+                                            })
+                                            .await
+                                            .is_err()
+                                        {
+                                            return;
+                                        }
+                                        pos = end;
+                                    }
+                                    let digest = sha2::Sha256::digest(&data);
+                                    let hex: String =
+                                        digest.iter().map(|b| format!("{b:02x}")).collect();
+                                    let _ = tx_up
+                                        .send(ControlMsg::FileUploadFinish {
+                                            transfer_id: tid,
+                                            sha256: Some(hex),
+                                        })
+                                        .await;
+                                    *metrics_up.action_hint.lock().unwrap() =
+                                        format!("已同步剪贴板文件到远端：{name}（远端可直接 Ctrl+V）");
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+            v = video_rx.recv() => {
+                let Some(frame) = v else { break; };
+                let stale = !frame.keyframe
+                    && last_delivered_id.is_some_and(|last| {
+                        let d = last.wrapping_sub(frame.frame_id);
+                        d != 0 && d < 0x8000_0000
+                    });
+                if stale {
+                    continue;
+                }
+                let mut gap_detected = false;
+                if let Some(last) = last_delivered_id {
+                    let d = frame.frame_id.wrapping_sub(last);
+                    if d > 1 && d < 0x8000_0000 {
+                        stats
+                            .dropped_reassembly
+                            .fetch_add(d as u64 - 1, Ordering::Relaxed);
+                        gap_detected = true;
+                    }
+                }
+                if last_delivered_id.is_none_or(|last| {
+                    let d = frame.frame_id.wrapping_sub(last);
+                    d != 0 && d < 0x8000_0000
+                }) {
+                    last_delivered_id = Some(frame.frame_id);
+                }
+                if gap_detected && !frame.keyframe {
+                    // 参考链已断：阻断后续孤立 P 帧，避免 DXVA 静默错误隐藏造成残影。
+                    awaiting_keyframe = true;
+                    let _ = ctrl_tx.try_send(ControlMsg::RequestKeyframe);
+                    continue;
+                }
+                if awaiting_keyframe {
+                    if !frame.keyframe {
+                        continue;
+                    }
+                    awaiting_keyframe = false;
+                }
+                stats.frames_received.fetch_add(1, Ordering::Relaxed);
+                stats.bytes_received.fetch_add(frame.data.len() as u64, Ordering::Relaxed);
+                native.push_frame(frame);
+            }
+            c = ctrl_rx.recv() => {
+                let Some(msg) = c else { break; };
+                match msg {
+                    ControlMsg::Pong { sent_ms, .. } => {
+                        last_pong = tokio::time::Instant::now();
+                        let rtt = now_epoch_ms().saturating_sub(sent_ms);
+                        *stats.rtt_ms.lock().unwrap() = Some(rtt);
+                        *metrics.rtt_ms.lock().unwrap() = Some(rtt);
+                    }
+                    ControlMsg::PermissionsUpdated { permissions } => {
+                        let allow = permissions.iter().any(|p| p == "control");
+                        metrics.allow_control.store(allow, Ordering::SeqCst);
+                    }
+                    ControlMsg::DisplaysList {
+                        displays,
+                        active_display,
+                    } => {
+                        // 供原生窗口自定义标题栏「控制中心」菜单渲染切屏项。
+                        *metrics.displays.lock().unwrap() = displays
+                            .iter()
+                            .map(|d| (d.index, d.width, d.height))
+                            .collect();
+                        *metrics.active_display.lock().unwrap() = Some(active_display);
+                    }
+                    ControlMsg::StreamConfigApplied {
+                        max_width,
+                        max_height,
+                        fps,
+                        bitrate_bps,
+                        pixel_format,
+                        transport,
+                        ..
+                    } => {
+                        // 供控制中心勾选当前预设、HUD 显示格式/码率/通道；
+                        // 预设名由生效分辨率+帧率反推（与网页版 syncPresetButtons 同口径）。
+                        let res = if max_height > 1440 {
+                            "4k"
+                        } else if max_height > 1080 {
+                            "2k"
+                        } else if max_height > 720 {
+                            "1080p"
+                        } else {
+                            "720p"
+                        };
+                        let _ = (max_width,);
+                        *metrics.preset.lock().unwrap() =
+                            Some(format!("{res}{fps}"));
+                        *metrics.pixel_format.lock().unwrap() =
+                            if pixel_format.is_empty() {
+                                None
+                            } else {
+                                Some(pixel_format)
+                            };
+                        *metrics.target_fps.lock().unwrap() = Some(fps);
+                        *metrics.bitrate_bps.lock().unwrap() = Some(bitrate_bps);
+                        *metrics.transport.lock().unwrap() =
+                            if transport.is_empty() { None } else { Some(transport) };
+                    }
+                    ControlMsg::ClipboardSync { text, sha256 } => {
+                        // 远端剪贴板变化时直接写入本机系统剪贴板并记录哈希防回环，
+                        // 同时更新面板编辑框。
+                        if !text.is_empty() {
+                            let h = if sha256.is_empty() {
+                                crate::clipboard::text_sha256(&text)
+                            } else {
+                                sha256
+                            };
+                            clip_deduper.mark_remote(h);
+                            let _ = crate::clipboard::write_system_text(&text);
+                        }
+                        let mut slot = metrics.clipboard.lock().unwrap();
+                        slot.0 = text;
+                        slot.1 = slot.1.wrapping_add(1);
+                    }
+                    ControlMsg::FileListResponse { dir, entries } => {
+                        let mut slot = metrics.file_list.lock().unwrap();
+                        slot.0 = dir;
+                        slot.1 = entries.into_iter().map(|e| (e.name, e.size)).collect();
+                        slot.2 = slot.2.wrapping_add(1);
+                    }
+                    ControlMsg::FileTransferAck {
+                        transfer_id,
+                        accepted_offset,
+                    } => {
+                        *metrics.upload_ack.lock().unwrap() =
+                            Some((transfer_id, accepted_offset));
+                    }
+                    ControlMsg::FileTransferDone {
+                        ok,
+                        saved_name,
+                        message,
+                        ..
+                    } => {
+                        *metrics.action_hint.lock().unwrap() = if ok {
+                            format!("上传完成：{}", saved_name.unwrap_or_default())
+                        } else {
+                            format!("上传失败：{message}")
+                        };
+                    }
+                    ControlMsg::FileDownloadChunk {
+                        name,
+                        offset,
+                        data_b64,
+                        eof,
+                        ..
+                    } => {
+                        // 下载落盘到 %USERPROFILE%\Downloads\MobiHop\<name>
+                        // （按 offset 定位写，乱序/续传都安全；文件名已在 Host 侧校验）。
+                        if !data_b64.is_empty() {
+                            let bytes = base64::engine::general_purpose::STANDARD
+                                .decode(data_b64.as_bytes())
+                                .unwrap_or_default();
+                            if !bytes.is_empty() {
+                                if let Some(dir) = download_dir() {
+                                    let _ = std::fs::create_dir_all(&dir);
+                                    let path = dir.join(&name);
+                                    use std::io::{Seek, SeekFrom, Write};
+                                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                                        .create(true)
+                                        .write(true)
+                                        .truncate(offset == 0)
+                                        .open(&path)
+                                    {
+                                        let _ = f.seek(SeekFrom::Start(offset));
+                                        let _ = f.write_all(&bytes);
+                                    }
+                                }
+                            }
+                        }
+                        if eof {
+                            if let Some(dir) = download_dir() {
+                                let path = dir.join(&name);
+                                if path.is_file() {
+                                    file_clip_deduper.mark_remote(std::slice::from_ref(&path));
+                                    if let Err(e) = crate::clipboard::write_system_files(&[path]) {
+                                        crate::log_diag(&format!(
+                                            "[rd-clip-file] viewer write_system_files failed: {e}"
+                                        ));
+                                    } else {
+                                        crate::log_diag(&format!(
+                                            "[rd-clip-file] viewer staged to clipboard: {name}"
+                                        ));
+                                    }
+                                }
+                            }
+                            *metrics.action_hint.lock().unwrap() =
+                                format!("已同步远端文件：{name}（可直接 Ctrl+V 粘贴）");
+                        }
+                    }
+                    ControlMsg::AudioState {
+                        enabled,
+                        mute_host,
+                        sample_rate,
+                        message,
+                        ..
+                    } => {
+                        *metrics.audio_state_text.lock().unwrap() = format!(
+                            "{} · {} Hz · 被控端{} · {}",
+                            if enabled { "运行中" } else { "已停止" },
+                            sample_rate,
+                            if mute_host { "静音" } else { "未静音" },
+                            message
+                        );
+                    }
+                    ControlMsg::MicState {
+                        enabled, message, ..
+                    } => {
+                        *metrics.mic_state_text.lock().unwrap() = format!(
+                            "{} · {}",
+                            if enabled { "上行中" } else { "未开启" },
+                            message
+                        );
+                    }
+                    ControlMsg::AudioFrame { data_b64, .. } => {
+                        if let Ok(bytes) = base64::engine::general_purpose::STANDARD
+                            .decode(data_b64.as_bytes())
+                        {
+                            if audio_tx.is_none() {
+                                let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(16);
+                                if crate::win::audio::spawn_audio_player(stop.clone(), rx).is_ok() {
+                                    audio_tx = Some(tx);
+                                }
+                            }
+                            if let Some(tx) = &audio_tx {
+                                let _ = tx.try_send(bytes);
+                            }
+                        }
+                    }
+                    ControlMsg::CursorShape {
+                        visible,
+                        shape_hash,
+                        width,
+                        height,
+                        hotspot_x,
+                        hotspot_y,
+                        rgba_b64,
+                    } => {
+                        let rgba = rgba_b64.and_then(|b64| {
+                            base64::engine::general_purpose::STANDARD
+                                .decode(b64.as_bytes())
+                                .ok()
+                        });
+                        native.push_cursor_shape(crate::video::CursorShapeUpdate {
+                            visible,
+                            shape_hash,
+                            width,
+                            height,
+                            hotspot_x,
+                            hotspot_y,
+                            rgba,
+                        });
+                    }
+                    ControlMsg::Stop { .. } => break,
+                    _ => {}
+                }
+            }
+            Some(n) = lost_rx.recv() => {
+                stats.dropped_reassembly.store(n, Ordering::SeqCst);
+                let _ = ctrl_tx.try_send(ControlMsg::RequestKeyframe);
+            }
+            _ = ping_tick.tick() => {
+                // 把原生渲染线程的实时统计同步回 ViewerStats，并回报给 Host ABR
+                *stats.rendered_fps.lock().unwrap() = *metrics.rendered_fps.lock().unwrap();
+                *stats.decode_queue.lock().unwrap() = *metrics.decode_queue.lock().unwrap();
+                *stats.decode_p95_ms.lock().unwrap() = *metrics.decode_p95_ms.lock().unwrap();
+                *stats.present_wait_p95_ms.lock().unwrap() = *metrics.present_wait_p95_ms.lock().unwrap();
+                stats.dropped_by_backpressure.store(
+                    metrics.dropped_by_backpressure.load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
+                if last_pong.elapsed() >= Duration::from_secs(30) {
+                    break;
+                }
+                if last_delivered_id.is_none() && started.elapsed() >= Duration::from_secs(2) {
+                    let _ = ctrl_tx.try_send(ControlMsg::RequestKeyframe);
+                }
+                let _ = ctrl_tx.try_send(ControlMsg::Ping {
+                    seq: ping_seq,
+                    sent_ms: now_epoch_ms(),
+                });
+                ping_seq += 1;
+                let _ = ctrl_tx.try_send(ControlMsg::ViewerStats {
+                    rtt_ms: *stats.rtt_ms.lock().unwrap(),
+                    decode_queue: *stats.decode_queue.lock().unwrap(),
+                    dropped_frames: Some(stats.dropped_reassembly.load(Ordering::Relaxed)),
+                });
+            }
+        }
+    }
+
+    let _ = release_inputs(&ctrl_tx).await;
+    stop.store(true, Ordering::SeqCst);
+    stats.connected.store(false, Ordering::SeqCst);
+    stats.host_dead.store(true, Ordering::SeqCst);
+    native.notify_stop();
+}
+
+async fn run_local_server(
+    listener: TcpListener,
+    expected_origin: String,
+    mut local_token: String,
+    welcome_json: String,
+    channel: crate::transport::PeerChannel,
+    stop: Arc<AtomicBool>,
+    stats: Arc<ViewerStats>,
+) {
+    // 后台保持消耗 video_rx 直到浏览器连上，同时定期 Ping 测 RTT。
+    let (ws_video_tx, mut ws_video_rx) = tokio::sync::mpsc::channel::<WireVideoFrame>(32);
+    let (ws_stat_tx, mut ws_stat_rx) = tokio::sync::mpsc::channel::<String>(8);
+
+    let ctrl_tx_bg = channel.ctrl_tx.clone();
+    let stop_bg = stop.clone();
+    let stats_bg = stats.clone();
+    let mut ctrl_rx = channel.ctrl_rx;
+    let mut video_rx = channel.video_rx;
+    let mut lost_rx = channel.lost_rx;
+
+    let pump = tokio::spawn(async move {
+        let mut ping_seq = 1u64;
+        let mut ping_tick = tokio::time::interval(Duration::from_secs(2));
+        let mut last_delivered_id: Option<u32> = None;
+        let started = tokio::time::Instant::now();
+        let mut last_pong = started;
+        loop {
+            if stop_bg.load(Ordering::Relaxed) {
+                break;
+            }
+            tokio::select! {
+                v = video_rx.recv() => {
+                    let Some(frame) = v else { break; };
+                    // RD21.15：重组宽限窗后帧可乱序到达；过期 P 帧（序号不新于已交付）
+                    // 直接丢弃，避免打乱解码器参考链。关键帧例外（解码器靠它复位）。
+                    let stale = !frame.keyframe
+                        && last_delivered_id.is_some_and(|last| {
+                            let d = last.wrapping_sub(frame.frame_id);
+                            d != 0 && d < 0x8000_0000
+                        });
+                    if stale {
+                        continue;
+                    }
+                    // RD21.16：可靠流模式下帧序缺口 = 发送端丢帧（写超时弃帧），
+                    // 计入丢弃计数喂 ABR 并请求关键帧恢复参考链。
+                    if let Some(last) = last_delivered_id {
+                        let d = frame.frame_id.wrapping_sub(last);
+                        if d > 1 && d < 0x8000_0000 {
+                            stats_bg
+                                .dropped_reassembly
+                                .fetch_add(d as u64 - 1, Ordering::Relaxed);
+                            let _ = ctrl_tx_bg.try_send(ControlMsg::RequestKeyframe);
+                        }
+                    }
+                    if last_delivered_id.is_none_or(|last| {
+                        let d = frame.frame_id.wrapping_sub(last);
+                        d != 0 && d < 0x8000_0000
+                    }) {
+                        last_delivered_id = Some(frame.frame_id);
+                    }
+                    stats_bg.frames_received.fetch_add(1, Ordering::Relaxed);
+                    stats_bg.bytes_received.fetch_add(frame.data.len() as u64, Ordering::Relaxed);
+                    if ws_video_tx.try_send(frame).is_err() {
+                        // RD18：本地 WebSocket 这一跳丢帧会断掉浏览器的 H.264 参考链，
+                        // 以前是**完全静默**的；现在立刻向 Host 请求关键帧。
+                        let _ = ctrl_tx_bg.try_send(ControlMsg::RequestKeyframe);
+                    }
+                }
+                c = ctrl_rx.recv() => {
+                    let Some(msg) = c else { break; };
+                    match msg {
+                        ControlMsg::Pong { sent_ms, .. } => {
+                            last_pong = tokio::time::Instant::now();
+                            let rtt = now_epoch_ms().saturating_sub(sent_ms);
+                            *stats_bg.rtt_ms.lock().unwrap() = Some(rtt);
+                            let _ = ws_stat_tx.try_send(
+                                json!({
+                                    "type": "stats",
+                                    "rtt_ms": rtt,
+                                    "frames_received": stats_bg.frames_received.load(Ordering::Relaxed),
+                                    "bytes_received": stats_bg.bytes_received.load(Ordering::Relaxed),
+                                })
+                                .to_string(),
+                            );
+                        }
+                        ControlMsg::PermissionsUpdated { permissions } => {
+                            let _ = ws_stat_tx.try_send(
+                                json!({"type":"permissions","permissions":permissions}).to_string(),
+                            );
+                        }
+                        ControlMsg::DisplaysList {
+                            displays,
+                            active_display,
+                        } => {
+                            let _ = ws_stat_tx.try_send(
+                                json!({
+                                    "type": "displays",
+                                    "displays": displays,
+                                    "active_display": active_display,
+                                })
+                                .to_string(),
+                            );
+                        }
+                        ControlMsg::StreamConfigApplied {
+                            display,
+                            max_width,
+                            max_height,
+                            fps,
+                            bitrate_bps,
+                            abr_enabled,
+                            encoder_preference,
+                            pixel_format,
+                            transport,
+                        } => {
+                            let _ = ws_stat_tx.try_send(
+                                json!({
+                                    "type": "stream_config",
+                                    "display": display,
+                                    "max_width": max_width,
+                                    "max_height": max_height,
+                                    "fps": fps,
+                                    "bitrate_bps": bitrate_bps,
+                                    "abr_enabled": abr_enabled,
+                                    "encoder_preference": encoder_preference,
+                                    "pixel_format": pixel_format,
+                                    "transport": transport,
+                                })
+                                .to_string(),
+                            );
+                        }
+                        ControlMsg::ActionResult {
+                            action,
+                            ok,
+                            message,
+                        } => {
+                            let _ = ws_stat_tx.try_send(
+                                json!({
+                                    "type": "action_result",
+                                    "action": action,
+                                    "ok": ok,
+                                    "message": message,
+                                })
+                                .to_string(),
+                            );
+                        }
+                        ControlMsg::ClipboardSync { text, sha256 } => {
+                            let _ = ws_stat_tx.try_send(
+                                json!({
+                                    "type": "clipboard_sync",
+                                    "text": text,
+                                    "sha256": sha256,
+                                })
+                                .to_string(),
+                            );
+                        }
+                        ControlMsg::FileListResponse { dir, entries } => {
+                            let _ = ws_stat_tx.try_send(
+                                json!({
+                                    "type": "file_list",
+                                    "dir": dir,
+                                    "entries": entries,
+                                })
+                                .to_string(),
+                            );
+                        }
+                        ControlMsg::FileTransferAck {
+                            transfer_id,
+                            accepted_offset,
+                        } => {
+                            let _ = ws_stat_tx.try_send(
+                                json!({
+                                    "type": "file_ack",
+                                    "transfer_id": transfer_id,
+                                    "accepted_offset": accepted_offset,
+                                })
+                                .to_string(),
+                            );
+                        }
+                        ControlMsg::FileTransferDone {
+                            transfer_id,
+                            ok,
+                            saved_name,
+                            sha256,
+                            message,
+                        } => {
+                            let _ = ws_stat_tx.try_send(
+                                json!({
+                                    "type": "file_done",
+                                    "transfer_id": transfer_id,
+                                    "ok": ok,
+                                    "saved_name": saved_name,
+                                    "sha256": sha256,
+                                    "message": message,
+                                })
+                                .to_string(),
+                            );
+                        }
+                        ControlMsg::FileDownloadChunk {
+                            transfer_id,
+                            name,
+                            offset,
+                            total_bytes,
+                            data_b64,
+                            eof,
+                            sha256,
+                        } => {
+                            let _ = ws_stat_tx
+                                .send(
+                                    json!({
+                                        "type": "file_download_chunk",
+                                        "transfer_id": transfer_id,
+                                        "name": name,
+                                        "offset": offset,
+                                        "total_bytes": total_bytes,
+                                        "data_b64": data_b64,
+                                        "eof": eof,
+                                        "sha256": sha256,
+                                    })
+                                    .to_string(),
+                                )
+                                .await;
+                        }
+                        ControlMsg::CursorShape {
+                            visible,
+                            shape_hash,
+                            width,
+                            height,
+                            hotspot_x,
+                            hotspot_y,
+                            rgba_b64,
+                        } => {
+                            let _ = ws_stat_tx.try_send(
+                                json!({
+                                    "type": "cursor_shape",
+                                    "visible": visible,
+                                    "shape_hash": shape_hash.to_string(),
+                                    "width": width,
+                                    "height": height,
+                                    "hotspot_x": hotspot_x,
+                                    "hotspot_y": hotspot_y,
+                                    "rgba_b64": rgba_b64,
+                                })
+                                .to_string(),
+                            );
+                        }
+                        ControlMsg::AudioState {
+                            enabled,
+                            mute_host,
+                            sample_rate,
+                            channels,
+                            available,
+                            message,
+                        } => {
+                            let _ = ws_stat_tx.try_send(
+                                json!({
+                                    "type": "audio_state",
+                                    "enabled": enabled,
+                                    "mute_host": mute_host,
+                                    "sample_rate": sample_rate,
+                                    "channels": channels,
+                                    "available": available,
+                                    "message": message,
+                                })
+                                .to_string(),
+                            );
+                        }
+                        ControlMsg::AudioFrame {
+                            seq,
+                            sample_rate,
+                            channels,
+                            data_b64,
+                        } => {
+                            let _ = ws_stat_tx.try_send(
+                                json!({
+                                    "type": "audio_frame",
+                                    "seq": seq,
+                                    "sample_rate": sample_rate,
+                                    "channels": channels,
+                                    "data_b64": data_b64,
+                                })
+                                .to_string(),
+                            );
+                        }
+                        ControlMsg::MicState {
+                            enabled,
+                            available,
+                            sample_rate,
+                            channels,
+                            message,
+                        } => {
+                            let _ = ws_stat_tx.try_send(
+                                json!({
+                                    "type": "mic_state",
+                                    "enabled": enabled,
+                                    "available": available,
+                                    "sample_rate": sample_rate,
+                                    "channels": channels,
+                                    "message": message,
+                                })
+                                .to_string(),
+                            );
+                        }
+                        ControlMsg::PrivacyState {
+                            privacy_screen,
+                            privacy_mode,
+                            lock_local_input,
+                            supported,
+                            message,
+                        } => {
+                            let _ = ws_stat_tx.try_send(
+                                json!({
+                                    "type": "privacy_state",
+                                    "privacy_screen": privacy_screen,
+                                    "privacy_mode": privacy_mode.as_str(),
+                                    "lock_local_input": lock_local_input,
+                                    "supported": supported,
+                                    "message": message,
+                                })
+                                .to_string(),
+                            );
+                        }
+                        ControlMsg::HostCapabilities { capabilities } => {
+                            let _ = ws_stat_tx.try_send(
+                                json!({
+                                    "type": "host_capabilities",
+                                    "capabilities": capabilities,
+                                })
+                                .to_string(),
+                            );
+                        }
+                        ControlMsg::Stop { .. } => break,
+                        _ => {}
+                    }
+                }
+                Some(n) = lost_rx.recv() => {
+                    stats_bg.dropped_reassembly.store(n, Ordering::SeqCst);
+                    let _ = ctrl_tx_bg.try_send(ControlMsg::RequestKeyframe);
+                }
+                _ = ping_tick.tick() => {
+                    if last_pong.elapsed() >= Duration::from_secs(30) { break; }
+                    if last_delivered_id.is_none() && started.elapsed() >= Duration::from_secs(2) {
+                        let _ = ctrl_tx_bg.try_send(ControlMsg::RequestKeyframe);
+                    }
+                    let _ = ctrl_tx_bg.try_send(ControlMsg::Ping { seq: ping_seq, sent_ms: now_epoch_ms() });
+                    ping_seq += 1;
+                    // RD18：把 RTT 与浏览器解码状态回报给 Host，自适应控制器据此降档。
+                    // 旧 Host 不认识这条消息也无所谓（serde 忽略未知 tag 的行为由对端决定）。
+                    let _ = ctrl_tx_bg.try_send(ControlMsg::ViewerStats {
+                        rtt_ms: *stats_bg.rtt_ms.lock().unwrap(),
+                        decode_queue: *stats_bg.decode_queue.lock().unwrap(),
+                        // RD21.15：回报重组层累计丢弃（链路丢包的真实信号，ABR 据此降档）；
+                        // 旧实现报浏览器背压数，宿主 ABR 对真实丢包全盲。
+                        dropped_frames: Some(
+                            stats_bg.dropped_reassembly.load(Ordering::Relaxed),
+                        ),
+                    });
+                }
+            }
+        }
+        stats_bg.connected.store(false, Ordering::SeqCst);
+        // RD21.14：泵退出 = 宿主通道已断，会话判死（见 ViewerHandle::is_finished）。
+        stats_bg.host_dead.store(true, Ordering::SeqCst);
+    });
+
+    while !stop.load(Ordering::Relaxed) && !stats.host_dead.load(Ordering::Relaxed) {
+        let accepted = tokio::select! {
+            res = listener.accept() => res,
+            _ = tokio::time::sleep(Duration::from_millis(200)) => continue,
+        };
+        let Ok((stream, _)) = accepted else { continue };
+        let _ = stream.set_nodelay(true);
+        let req = match read_http_request(stream).await {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        match req.path.as_str() {
+            "/" => {
+                // 版本/阶段由构建时注入，避免 viewer.html 再出现硬编码的过期角标。
+                let csp = page_csp(req.query.as_deref());
+                let html = VIEWER_HTML
+                    .replace("__MRD_LOCAL_TOKEN__", &local_token)
+                    .replace("__MRD_VERSION__", env!("CARGO_PKG_VERSION"))
+                    .replace("__MRD_PHASE__", crate::PHASE);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\n\
+                     Content-Type: text/html; charset=utf-8\r\n\
+                     Content-Length: {}\r\n\
+                     Cache-Control: no-store\r\n\
+                     Content-Security-Policy: {}\r\n\
+                     X-Content-Type-Options: nosniff\r\n\
+                     Connection: close\r\n\r\n{}",
+                    html.len(),
+                    csp,
+                    html
+                );
+                let mut s = req.stream;
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+            "/ws" => {
+                // 严格 Origin 校验，防御同机恶意网页（T6）；桌面墙 sandbox 缩略页
+                // （opaque origin）仅对 preview=1 的只读预览会话放行 Origin: null。
+                let origin_ok =
+                    ws_origin_allowed(req.header("origin"), &expected_origin, req.query.as_deref());
+                let Some(ws_key) = req.header("sec-websocket-key").map(str::to_string) else {
+                    let mut s = req.stream;
+                    let _ = s
+                        .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                        .await;
+                    continue;
+                };
+                if !origin_ok {
+                    let mut s = req.stream;
+                    let _ = s
+                        .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                        .await;
+                    continue;
+                }
+                let mut stream = req.stream;
+                if ws_handshake(&mut stream, &ws_key).await.is_err() {
+                    continue;
+                }
+                // 首条消息必须是携带一次性 local_token 的 auth 帧
+                let authed =
+                    match tokio::time::timeout(Duration::from_secs(5), ws_read_frame(&mut stream))
+                        .await
+                    {
+                        Ok(Ok(WsFrame::Text(txt))) => serde_json::from_str::<Value>(&txt)
+                            .ok()
+                            .and_then(|v| {
+                                if v.get("type")?.as_str()? == "auth" {
+                                    Some(ct_eq_str(v.get("token")?.as_str()?, &local_token))
+                                } else {
+                                    Some(false)
+                                }
+                            })
+                            .unwrap_or(false),
+                        _ => false,
+                    };
+                if !authed {
+                    let _ = ws_write_frame(
+                        &mut stream,
+                        0x8,
+                        b"", // close
+                    )
+                    .await;
+                    continue;
+                }
+                local_token.zeroize();
+                // RD21.21：浏览器计数守卫（窗口关闭归零后重复连接可替换本会话而非报错）。
+                let _browser_guard = BrowserGuard::enter(&stats);
+
+                let _ = ws_write_frame(&mut stream, 0x1, welcome_json.as_bytes()).await;
+                let (mut r, mut w) = stream.into_split();
+                let ctrl_tx_ws = channel.ctrl_tx.clone();
+                let stop_ws = stop.clone();
+                let stats_ws = stats.clone();
+
+                // 浏览器 -> Host（输入 / 关键帧请求 / 停止）
+                let read_task = tokio::spawn(async move {
+                    while let Ok(frame) = ws_read_frame(&mut r).await {
+                        match frame {
+                            WsFrame::Text(txt) => {
+                                let Ok(v) = serde_json::from_str::<Value>(&txt) else {
+                                    continue;
+                                };
+                                match v.get("type").and_then(Value::as_str) {
+                                    Some("request_keyframe") => {
+                                        let _ = ctrl_tx_ws.try_send(ControlMsg::RequestKeyframe);
+                                    }
+                                    Some("viewer_stats") => {
+                                        // RD18：浏览器回报解码队列与背压丢帧（见 viewer.html 背压逻辑）。
+                                        if let Some(q) =
+                                            v.get("decode_queue").and_then(Value::as_u64)
+                                        {
+                                            *stats_ws.decode_queue.lock().unwrap() =
+                                                Some(q.min(u32::MAX as u64) as u32);
+                                        }
+                                        if let Some(d) = v.get("dropped").and_then(Value::as_u64) {
+                                            stats_ws
+                                                .dropped_by_backpressure
+                                                .store(d, Ordering::Relaxed);
+                                        }
+                                        if let Some(f) = v.get("rendered_fps") {
+                                            *stats_ws.rendered_fps.lock().unwrap() =
+                                                f.as_u64().map(|n| n.min(u32::MAX as u64) as u32);
+                                        }
+                                    }
+                                    Some("release_all") => {
+                                        if !release_inputs(&ctrl_tx_ws).await {
+                                            stop_ws.store(true, Ordering::SeqCst);
+                                            break;
+                                        }
+                                    }
+                                    Some("stop") => {
+                                        stop_ws.store(true, Ordering::SeqCst);
+                                        break;
+                                    }
+                                    Some("switch_display") => {
+                                        if let Some(index) = v.get("index").and_then(Value::as_u64)
+                                        {
+                                            let _ =
+                                                ctrl_tx_ws.try_send(ControlMsg::SwitchDisplay {
+                                                    index: index as u32,
+                                                });
+                                        }
+                                    }
+                                    Some("update_stream_config") => {
+                                        let _ =
+                                            ctrl_tx_ws.try_send(ControlMsg::UpdateStreamConfig {
+                                                preset: v
+                                                    .get("preset")
+                                                    .and_then(Value::as_str)
+                                                    .map(str::to_string),
+                                                max_width: v
+                                                    .get("max_width")
+                                                    .and_then(Value::as_u64)
+                                                    .map(|n| n as u32),
+                                                max_height: v
+                                                    .get("max_height")
+                                                    .and_then(Value::as_u64)
+                                                    .map(|n| n as u32),
+                                                max_fps: v
+                                                    .get("max_fps")
+                                                    .and_then(Value::as_u64)
+                                                    .map(|n| n as u32),
+                                                bitrate_bps: v
+                                                    .get("bitrate_bps")
+                                                    .and_then(Value::as_u64)
+                                                    .map(|n| n as u32),
+                                                abr_enabled: v
+                                                    .get("abr_enabled")
+                                                    .and_then(Value::as_bool),
+                                                encoder_preference: v
+                                                    .get("encoder_preference")
+                                                    .and_then(Value::as_str)
+                                                    .map(str::to_string),
+                                                pixel_format: v
+                                                    .get("pixel_format")
+                                                    .and_then(Value::as_str)
+                                                    .map(str::to_string),
+                                            });
+                                    }
+                                    Some("system_action") => {
+                                        if let Some(action) = v
+                                            .get("action")
+                                            .and_then(Value::as_str)
+                                            .and_then(crate::session::SystemActionKind::parse)
+                                        {
+                                            let _ = ctrl_tx_ws
+                                                .try_send(ControlMsg::SystemAction { action });
+                                        }
+                                    }
+                                    Some("clipboard_request") => {
+                                        let _ = ctrl_tx_ws.try_send(ControlMsg::ClipboardRequest);
+                                    }
+                                    Some("clipboard_sync") => {
+                                        if let Some(text) = v.get("text").and_then(Value::as_str) {
+                                            let sha256 = v
+                                                .get("sha256")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("")
+                                                .to_string();
+                                            let _ =
+                                                ctrl_tx_ws.try_send(ControlMsg::ClipboardSync {
+                                                    text: text.to_string(),
+                                                    sha256,
+                                                });
+                                        }
+                                    }
+                                    Some("file_list_request") => {
+                                        let _ = ctrl_tx_ws.try_send(ControlMsg::FileListRequest);
+                                    }
+                                    Some("file_upload_begin") => {
+                                        if let (Some(tid), Some(name), Some(total)) = (
+                                            v.get("transfer_id").and_then(Value::as_str),
+                                            v.get("name").and_then(Value::as_str),
+                                            v.get("total_bytes").and_then(Value::as_u64),
+                                        ) {
+                                            let resume = v
+                                                .get("resume")
+                                                .and_then(Value::as_bool)
+                                                .unwrap_or(false);
+                                            let _ = ctrl_tx_ws
+                                                .send(ControlMsg::FileUploadBegin {
+                                                    transfer_id: tid.to_string(),
+                                                    name: name.to_string(),
+                                                    total_bytes: total,
+                                                    resume,
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                    Some("file_upload_chunk") => {
+                                        if let (Some(tid), Some(offset), Some(data_b64)) = (
+                                            v.get("transfer_id").and_then(Value::as_str),
+                                            v.get("offset").and_then(Value::as_u64),
+                                            v.get("data_b64").and_then(Value::as_str),
+                                        ) {
+                                            let _ = ctrl_tx_ws
+                                                .send(ControlMsg::FileUploadChunk {
+                                                    transfer_id: tid.to_string(),
+                                                    offset,
+                                                    data_b64: data_b64.to_string(),
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                    Some("file_upload_finish") => {
+                                        if let Some(tid) =
+                                            v.get("transfer_id").and_then(Value::as_str)
+                                        {
+                                            let sha256 = v
+                                                .get("sha256")
+                                                .and_then(Value::as_str)
+                                                .map(str::to_string);
+                                            let _ = ctrl_tx_ws
+                                                .send(ControlMsg::FileUploadFinish {
+                                                    transfer_id: tid.to_string(),
+                                                    sha256,
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                    Some("file_transfer_cancel") => {
+                                        if let Some(tid) =
+                                            v.get("transfer_id").and_then(Value::as_str)
+                                        {
+                                            let _ = ctrl_tx_ws.try_send(
+                                                ControlMsg::FileTransferCancel {
+                                                    transfer_id: tid.to_string(),
+                                                },
+                                            );
+                                        }
+                                    }
+                                    Some("file_download_request") => {
+                                        if let (Some(tid), Some(name)) = (
+                                            v.get("transfer_id").and_then(Value::as_str),
+                                            v.get("name").and_then(Value::as_str),
+                                        ) {
+                                            let _ = ctrl_tx_ws
+                                                .send(ControlMsg::FileDownloadRequest {
+                                                    transfer_id: tid.to_string(),
+                                                    name: name.to_string(),
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                    Some("audio_control") => {
+                                        let enabled = v
+                                            .get("enabled")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(false);
+                                        let mute_host = v
+                                            .get("mute_host")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(false);
+                                        let _ = ctrl_tx_ws.try_send(ControlMsg::AudioControl {
+                                            enabled,
+                                            mute_host,
+                                        });
+                                    }
+                                    Some("mic_control") => {
+                                        let enabled = v
+                                            .get("enabled")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(false);
+                                        let _ =
+                                            ctrl_tx_ws.try_send(ControlMsg::MicControl { enabled });
+                                    }
+                                    Some("mic_frame") => {
+                                        let seq = v.get("seq").and_then(Value::as_u64).unwrap_or(0)
+                                            as u32;
+                                        let sample_rate = v
+                                            .get("sample_rate")
+                                            .and_then(Value::as_u64)
+                                            .unwrap_or(crate::audio::AUDIO_SAMPLE_RATE as u64)
+                                            as u32;
+                                        let channels = v
+                                            .get("channels")
+                                            .and_then(Value::as_u64)
+                                            .unwrap_or(crate::audio::AUDIO_CHANNELS as u64)
+                                            as u8;
+                                        if let Some(data_b64) =
+                                            v.get("data_b64").and_then(Value::as_str)
+                                        {
+                                            if data_b64.len() <= 8192 {
+                                                let _ = ctrl_tx_ws.try_send(ControlMsg::MicFrame {
+                                                    seq,
+                                                    sample_rate,
+                                                    channels,
+                                                    data_b64: data_b64.to_string(),
+                                                });
+                                            }
+                                        }
+                                    }
+                                    Some("privacy_control") => {
+                                        let privacy_screen = v
+                                            .get("privacy_screen")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(false);
+                                        let privacy_mode = v
+                                            .get("privacy_mode")
+                                            .and_then(Value::as_str)
+                                            .and_then(crate::privacy::PrivacyScreenMode::parse_str);
+                                        let lock_local_input = v
+                                            .get("lock_local_input")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(false);
+                                        let _ = ctrl_tx_ws.try_send(ControlMsg::PrivacyControl {
+                                            privacy_screen,
+                                            privacy_mode,
+                                            lock_local_input,
+                                        });
+                                    }
+                                    Some("probe_capabilities") => {
+                                        let _ = ctrl_tx_ws.try_send(ControlMsg::ProbeCapabilities);
+                                    }
+                                    Some("gamepad_input") => {
+                                        if let Some(raw_st) = v.get("state") {
+                                            if let Ok(state) = serde_json::from_value::<
+                                                crate::peripherals::GamepadState,
+                                            >(
+                                                raw_st.clone()
+                                            ) {
+                                                let _ =
+                                                    ctrl_tx_ws.try_send(ControlMsg::GamepadInput {
+                                                        state: sanitize_gamepad_state(state),
+                                                    });
+                                            }
+                                        }
+                                    }
+                                    Some("input") => {
+                                        if let Some(raw_ev) = v.get("events") {
+                                            if let Ok(events) =
+                                                serde_json::from_value::<Vec<InputEvent>>(
+                                                    raw_ev.clone(),
+                                                )
+                                            {
+                                                send_input_with_backpressure(
+                                                    &ctrl_tx_ws,
+                                                    ControlMsg::Input { events },
+                                                )
+                                                .await;
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            WsFrame::Close => break,
+                            _ => {}
+                        }
+                    }
+                    stop_ws.store(true, Ordering::SeqCst);
+                });
+
+                // Host -> 浏览器（视频二进制帧 + 统计文本帧）
+                loop {
+                    if stop.load(Ordering::Relaxed) || !stats.connected.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    tokio::select! {
+                        Some(frame) = ws_video_rx.recv() => {
+                            let mut buf = Vec::with_capacity(13 + frame.data.len());
+                            buf.push(u8::from(frame.keyframe));
+                            buf.extend_from_slice(&frame.frame_id.to_be_bytes());
+                            buf.extend_from_slice(&frame.pts_us.to_be_bytes());
+                            buf.extend_from_slice(&frame.data);
+                            if ws_write_frame(&mut w, 0x2, &buf).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(stat) = ws_stat_rx.recv() => {
+                            if ws_write_frame(&mut w, 0x1, stat.as_bytes()).await.is_err() {
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                    }
+                }
+                read_task.abort();
+                let _ = read_task.await;
+                break;
+            }
+            // 页面关闭（原生窗口 / 浏览器标签页都一样）时用 sendBeacon 通知本机停止会话。
+            // 只监听 127.0.0.1、只接受 POST、令牌常量时间比对：别的本机网页拿不到令牌就关不掉会话。
+            "/stop" => {
+                let token_ok = req.method.eq_ignore_ascii_case("POST")
+                    && req
+                        .query
+                        .as_deref()
+                        .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("token=")))
+                        .is_some_and(|t| ct_eq_str(t, &local_token));
+                let mut s = req.stream;
+                let resp: &[u8] = if token_ok {
+                    stop.store(true, Ordering::SeqCst);
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+                } else {
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+                };
+                let _ = s.write_all(resp).await;
+            }
+            _ => {
+                let mut s = req.stream;
+                let _ = s
+                    .write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        }
+    }
+
+    local_token.zeroize();
+    pump.abort();
+    let _ = pump.await;
+    let _ = release_inputs(&channel.ctrl_tx).await;
+    let _ = tokio::time::timeout(
+        Duration::from_millis(250),
+        channel.ctrl_tx.send(ControlMsg::Stop {
+            reason: "viewer_stopped".into(),
+        }),
+    )
+    .await;
+    stats.connected.store(false, Ordering::SeqCst);
+}
+
+async fn release_inputs(tx: &tokio::sync::mpsc::Sender<ControlMsg>) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::from_millis(250), tx.send(ControlMsg::ReleaseAll)).await,
+        Ok(Ok(()))
+    )
+}
+
+/// 浏览器输入消息入队：控制通道被高频鼠标移动占满时不能静默丢弃点击/按键。
+/// 纯绝对移动在通道满时直接丢弃（下一帧会覆盖位置；若排队，过期坐标稍后被回放会让远端光标
+/// 在多个旧位置之间乱跳），其余输入事件最多等 1s 确保送达。
+async fn send_input_with_backpressure(tx: &tokio::sync::mpsc::Sender<ControlMsg>, msg: ControlMsg) {
+    let is_abs_move = matches!(
+        &msg,
+        ControlMsg::Input { events }
+            if events.len() == 1 && matches!(events[0], InputEvent::MouseMove { .. })
+    );
+    match tx.try_send(msg) {
+        Ok(()) => {}
+        Err(tokio::sync::mpsc::error::TrySendError::Full(msg)) if !is_abs_move => {
+            let _ = tokio::time::timeout(Duration::from_millis(1000), tx.send(msg)).await;
+        }
+        Err(_) => {}
+    }
+}
+
+struct HttpReq {
+    method: String,
+    /// 请求目标里 `?` 之后的原始查询串（目前只有 `/stop` 用它带一次性本地令牌）。
+    query: Option<String>,
+    path: String,
+    headers: Vec<(String, String)>,
+    stream: TcpStream,
+}
+
+impl HttpReq {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+async fn read_http_request(stream: TcpStream) -> Result<HttpReq, String> {
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let n = tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut line))
+        .await
+        .map_err(|_| "http timeout")?
+        .map_err(|e| e.to_string())?;
+    if n == 0 {
+        return Err("eof".into());
+    }
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_string();
+    let target = parts.next().unwrap_or("/");
+    let (raw_path, query) = match target.split_once('?') {
+        Some((p, q)) => (p, Some(q.to_string())),
+        None => (target, None),
+    };
+    let path = raw_path.to_string();
+    let mut headers = Vec::new();
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .await
+            .map_err(|e| e.to_string())?;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            headers.push((k.trim().to_string(), v.trim().to_string()));
+        }
+        if headers.len() > 64 {
+            return Err("too many headers".into());
+        }
+    }
+    Ok(HttpReq {
+        method,
+        query,
+        path,
+        headers,
+        stream: reader.into_inner(),
+    })
+}
+
+async fn ws_handshake(stream: &mut TcpStream, key: &str) -> Result<(), String> {
+    let mut input = String::with_capacity(key.len() + WS_GUID.len());
+    input.push_str(key.trim());
+    input.push_str(WS_GUID);
+    let hash = digest(&SHA1_FOR_LEGACY_USE_ONLY, input.as_bytes());
+    let accept = BASE64_STD.encode(hash.as_ref());
+    let resp = format!(
+        "HTTP/1.1 101 Switching Protocols\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    stream
+        .write_all(resp.as_bytes())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+enum WsFrame {
+    Text(String),
+    #[allow(dead_code)]
+    Binary(Vec<u8>),
+    Close,
+    Other,
+}
+
+async fn ws_read_frame<R: tokio::io::AsyncRead + Unpin>(r: &mut R) -> Result<WsFrame, String> {
+    let mut hdr = [0u8; 2];
+    r.read_exact(&mut hdr).await.map_err(|e| e.to_string())?;
+    let opcode = hdr[0] & 0x0f;
+    let masked = hdr[1] & 0x80 != 0;
+    let mut len = (hdr[1] & 0x7f) as usize;
+    if len == 126 {
+        let mut ext = [0u8; 2];
+        r.read_exact(&mut ext).await.map_err(|e| e.to_string())?;
+        len = u16::from_be_bytes(ext) as usize;
+    } else if len == 127 {
+        let mut ext = [0u8; 8];
+        r.read_exact(&mut ext).await.map_err(|e| e.to_string())?;
+        len = u64::from_be_bytes(ext) as usize;
+    }
+    if len > 256 * 1024 {
+        return Err("ws frame too large".into());
+    }
+    let mut mask = [0u8; 4];
+    if masked {
+        r.read_exact(&mut mask).await.map_err(|e| e.to_string())?;
+    }
+    let mut data = vec![0u8; len];
+    r.read_exact(&mut data).await.map_err(|e| e.to_string())?;
+    if masked {
+        for (i, b) in data.iter_mut().enumerate() {
+            *b ^= mask[i % 4];
+        }
+    }
+    match opcode {
+        0x1 => Ok(WsFrame::Text(String::from_utf8_lossy(&data).into_owned())),
+        0x2 => Ok(WsFrame::Binary(data)),
+        0x8 => Ok(WsFrame::Close),
+        _ => Ok(WsFrame::Other),
+    }
+}
+
+async fn ws_write_frame<W: tokio::io::AsyncWrite + Unpin>(
+    w: &mut W,
+    opcode: u8,
+    payload: &[u8],
+) -> Result<(), String> {
+    let mut frame = Vec::with_capacity(10 + payload.len());
+    frame.push(0x80 | (opcode & 0x0f));
+    if payload.len() < 126 {
+        frame.push(payload.len() as u8);
+    } else if payload.len() <= u16::MAX as usize {
+        frame.push(126);
+        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    } else {
+        frame.push(127);
+        frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    }
+    frame.extend_from_slice(payload);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        w.write_all(&frame).await?;
+        w.flush().await
+    })
+    .await
+    .map_err(|_| "viewer write timeout".to_string())?
+    .map_err(|e| e.to_string())
+}
+
+/// 手柄帧的输入清洗：浏览器能把任意整数塞进 `Gamepad API` 之外的字段，
+/// 这里把越界值夹回协议范围，避免把畸形数值直接透传到系统级注入器。
+fn sanitize_gamepad_state(
+    mut s: crate::peripherals::GamepadState,
+) -> crate::peripherals::GamepadState {
+    // 标准布局只用低 17 位；高位保留会被后端当成未知按键。
+    // `lt` / `rt` 是 `u8`，JSON 侧越界值在反序列化阶段就已被拒绝，这里无需再夹。
+    s.buttons &= 0x1_FFFF;
+    s
+}
+
+/// 查看器页面 CSP。
+///
+/// - 普通打开（原生窗口 / `--app=` / 标签页）：`frame-ancestors 'none'`，不允许被任何页面内嵌。
+/// - 桌面墙缩略格子（`?embed=1`）：不设 `frame-ancestors`。插件面板本身跑在宿主
+///   `sandbox="allow-scripts"` 的 iframe 里（opaque origin），任何来源白名单都会把
+///   中间那层祖先判成「不匹配」而整块拦掉。这里用三道边界替代：页面只监听回环地址、
+///   令牌只存在于本会话 URL 且在首次 WS 认证后即被消费、缩略页不发送输入也不显示 HUD。
+///   `connect-src` 必须显式放行 `ws://127.0.0.1:*`：沙箱 iframe 是 opaque origin，
+///   单写 `'self'` 在 opaque origin 下匹配不到自身，会把缩略页的 WebSocket 连接拦掉。
+const EMBED_FRAME: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:* ws://localhost:*; img-src 'self' data: blob:; media-src 'self' blob:";
+
+/// `/ws` 的 Origin 校验：普通查看器必须同源；桌面墙缩略页跑在 sandbox iframe 里
+/// （opaque origin），浏览器发送 `Origin: null`，仅在 WS 目标带 `preview=1` 时放行。
+/// 预览会话是只读（watchOnly），且仍须通过一次性 `local_token` 认证，不会接收输入。
+fn ws_origin_allowed(origin: Option<&str>, expected_origin: &str, query: Option<&str>) -> bool {
+    let origin = origin.unwrap_or("");
+    if origin.eq_ignore_ascii_case(expected_origin) {
+        return true;
+    }
+    let preview = query
+        .map(|q| q.split('&').any(|kv| kv == "preview=1"))
+        .unwrap_or(false);
+    preview && origin.eq_ignore_ascii_case("null")
+}
+
+fn page_csp(query: Option<&str>) -> &'static str {
+    const DENY_FRAME: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; frame-ancestors 'none'";
+    let embed = query
+        .map(|q| q.split('&').any(|kv| kv == "embed=1"))
+        .unwrap_or(false);
+    if embed {
+        EMBED_FRAME
+    } else {
+        DENY_FRAME
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn release_waits_for_capacity_but_not_forever() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(ControlMsg::RequestKeyframe).unwrap();
+        assert!(!release_inputs(&tx).await);
+        let (ok, _) = tokio::join!(release_inputs(&tx), rx.recv());
+        assert!(ok);
+        assert!(matches!(rx.recv().await, Some(ControlMsg::ReleaseAll)));
+    }
+    use crate::host::{start_host, HostBackends, HostOptions};
+    use crate::input::{InputBackend, InputEvent};
+    use crate::video::{
+        BgraFrame, CaptureError, EncodeError, EncodedFrame, Encoder, EncoderKind, FrameSource,
+        FrameStatus,
+    };
+
+    struct Src(BgraFrame, bool);
+    impl FrameSource for Src {
+        fn next_frame(&mut self, ms: u32) -> Result<FrameStatus, CaptureError> {
+            std::thread::sleep(Duration::from_millis(ms.min(10) as u64));
+            if !self.1 {
+                self.1 = true;
+                Ok(FrameStatus::Fresh)
+            } else {
+                Ok(FrameStatus::Unchanged)
+            }
+        }
+        fn frame(&self) -> &BgraFrame {
+            &self.0
+        }
+        fn has_frame(&self) -> bool {
+            self.1
+        }
+    }
+    struct Enc(u32);
+    impl Encoder for Enc {
+        fn kind(&self) -> EncoderKind {
+            EncoderKind::Software
+        }
+        fn name(&self) -> &str {
+            "test"
+        }
+        fn encode(&mut self, _: &[u8], pts: i64) -> Result<Vec<EncodedFrame>, EncodeError> {
+            let k = self.0 == 0;
+            self.0 += 1;
+            Ok(vec![EncodedFrame {
+                data: vec![0, 0, 0, 1, if k { 0x65 } else { 0x41 }, 9, 8, 7],
+                keyframe: k,
+                pts_100ns: pts,
+            }])
+        }
+        fn request_keyframe(&mut self) -> Result<(), EncodeError> {
+            self.0 = 0;
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<Vec<EncodedFrame>, EncodeError> {
+            Ok(vec![])
+        }
+    }
+    struct NoopInput;
+    impl InputBackend for NoopInput {
+        fn apply(&mut self, _: &InputEvent) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn viewer_rejects_cross_origin_ws_and_streams_over_valid_ws() {
+        let opts = HostOptions {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            width: 320,
+            height: 180,
+            fps: 30,
+            allow_control: false,
+            transport: TransportMode::Quic,
+            audit_path: None,
+            enable_consent_panel: false,
+            ..Default::default()
+        };
+        let mut host = start_host(
+            opts,
+            HostBackends {
+                make_source: Box::new(|| Ok(Box::new(Src(BgraFrame::new(320, 180), false)))),
+                make_encoder: Box::new(|_| Ok(Box::new(Enc(0)))),
+                input_backend: Box::new(NoopInput),
+                displays: vec![],
+                switch_display: None,
+                active_hdr: None,
+                live_displays: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut viewer = open_viewer(&host.invite_string, None).await.unwrap();
+        let port = viewer.local_addr.port();
+
+        // 1) 跨源 Origin 连接 /ws 必须返回 403 Forbidden
+        let mut evil = TcpStream::connect(viewer.local_addr).await.unwrap();
+        evil.write_all(
+            b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut resp = [0u8; 64];
+        let n = evil.read(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp[..n]).contains("403 Forbidden"));
+
+        // 2) GET / 获取 HTML 并提取一次性 local_token（检查强 CSP）
+        let mut http = TcpStream::connect(viewer.local_addr).await.unwrap();
+        http.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut html_resp = Vec::new();
+        http.read_to_end(&mut html_resp).await.unwrap();
+        let html_str = String::from_utf8_lossy(&html_resp);
+        assert!(html_str.contains("frame-ancestors 'none'"));
+        // 版本角标由构建时注入，页面上不允许残留占位符或过期版本号。
+        assert!(html_str.contains(concat!("v", env!("CARGO_PKG_VERSION"))));
+        assert!(!html_str.contains("__MRD_VERSION__"));
+        assert!(!html_str.contains("v0.5.0"));
+        let marker = "const LOCAL_TOKEN = \"";
+        let start = html_str.find(marker).unwrap() + marker.len();
+        let end = html_str[start..].find('"').unwrap() + start;
+        let local_token = &html_str[start..end];
+
+        // 2b) 桌面墙格子：embed=1 的页面去掉 frame-ancestors（插件面板是 sandbox opaque origin），
+        //     且必须带预览参数（1 fps / 480×270）供 iframe 内页面自行下发。
+        let mut embed_http = TcpStream::connect(viewer.local_addr).await.unwrap();
+        embed_http
+            .write_all(b"GET /?preview=1&embed=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut embed_resp = Vec::new();
+        embed_http.read_to_end(&mut embed_resp).await.unwrap();
+        let embed_str = String::from_utf8_lossy(&embed_resp);
+        assert!(embed_str.contains("Content-Security-Policy:"));
+        assert!(!embed_str.contains("frame-ancestors"));
+        assert!(embed_str.contains("PREVIEW_MODE"));
+        assert!(embed_str.contains("max_fps: 1"));
+        assert!(embed_str.contains("ws://127.0.0.1:*"));
+
+        // 3) 合法 Origin + 合法 local_token 建立 WS 并收到 welcome 与视频帧
+        let mut ws = TcpStream::connect(viewer.local_addr).await.unwrap();
+        let req = format!(
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        ws.write_all(req.as_bytes()).await.unwrap();
+        let mut hdr = vec![0u8; 256];
+        let n = ws.read(&mut hdr).await.unwrap();
+        assert!(String::from_utf8_lossy(&hdr[..n]).contains("101 Switching Protocols"));
+
+        // 发送客户端掩码 auth 帧
+        let auth = json!({"type":"auth","token":local_token}).to_string();
+        ws_write_client_text(&mut ws, &auth).await;
+
+        let first = tokio::time::timeout(Duration::from_secs(3), ws_read_frame(&mut ws))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(first, WsFrame::Text(t) if t.contains("\"type\":\"welcome\"")));
+
+        // 收到至少一帧二进制 H.264 视频
+        let mut got_video = false;
+        for _ in 0..8 {
+            if let Ok(Ok(WsFrame::Binary(b))) =
+                tokio::time::timeout(Duration::from_secs(2), ws_read_frame(&mut ws)).await
+            {
+                if b.len() > 13 {
+                    got_video = true;
+                    break;
+                }
+            }
+        }
+        assert!(got_video, "viewer WS must deliver H.264 video frames");
+
+        viewer.stop();
+        host.stop();
+    }
+
+    #[tokio::test]
+    async fn viewer_direct_connects_with_password_and_rejects_wrong_password() {
+        let opts = HostOptions {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            width: 320,
+            height: 180,
+            fps: 30,
+            allow_control: true,
+            transport: TransportMode::Quic,
+            audit_path: None,
+            enable_consent_panel: false,
+            access_password: Some("DirectPass#9".into()),
+            persistent: true,
+            ..Default::default()
+        };
+        let mut host = start_host(
+            opts,
+            HostBackends {
+                make_source: Box::new(|| Ok(Box::new(Src(BgraFrame::new(320, 180), false)))),
+                make_encoder: Box::new(|_| Ok(Box::new(Enc(0)))),
+                input_backend: Box::new(NoopInput),
+                displays: vec![],
+                switch_display: None,
+                active_hdr: None,
+                live_displays: false,
+            },
+        )
+        .await
+        .unwrap();
+        let port = host.listen_addr.port();
+
+        // 错误密码被拒且错误信息不回显密码
+        let err = match open_viewer_direct(
+            "127.0.0.1",
+            port,
+            &DirectAuth {
+                password: "WrongSecret#1".into(),
+                username: None,
+                mode: AuthMode::Legacy,
+                watch_only: false,
+            },
+            TransportMode::Quic,
+            WindowLaunchMode::None,
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("expected wrong password to fail"),
+            Err(e) => e,
+        };
+        assert!(err.starts_with("invalid_token:"));
+        assert!(!err.contains("WrongSecret#1"));
+
+        // 正确密码直连成功并返回对端证书指纹与本地 URL
+        let mut viewer = open_viewer_direct(
+            "127.0.0.1",
+            port,
+            &DirectAuth {
+                password: "DirectPass#9".into(),
+                username: None,
+                mode: AuthMode::Legacy,
+                watch_only: false,
+            },
+            TransportMode::Quic,
+            WindowLaunchMode::None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(viewer.peer_fp, host.spki_fp);
+        assert_eq!(viewer.launched_mode, "none");
+        assert!(!viewer.watch_only && !viewer.preview);
+        assert!(viewer.viewer_url.starts_with("http://127.0.0.1:"));
+        let snap = viewer.snapshot();
+        assert!(!snap.watch_only && !snap.preview);
+
+        viewer.stop();
+        host.stop();
+    }
+
+    /// 被控默认流参数可热更新（新连接 Welcome 读取最新值），且查看器握手后立即发送
+    /// 初始画质预设，Host 收到后切换 StreamSnapshot 到该档位。
+    #[tokio::test]
+    async fn viewer_initial_preset_and_host_default_stream_hot_update() {
+        let opts = HostOptions {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            width: 320,
+            height: 180,
+            fps: 30,
+            allow_control: true,
+            transport: TransportMode::Quic,
+            audit_path: None,
+            enable_consent_panel: false,
+            access_password: Some("PresetPass#9".into()),
+            persistent: true,
+            ..Default::default()
+        };
+        let mut host = start_host(
+            opts,
+            HostBackends {
+                make_source: Box::new(|| Ok(Box::new(Src(BgraFrame::new(320, 180), false)))),
+                make_encoder: Box::new(|_| Ok(Box::new(Enc(0)))),
+                input_backend: Box::new(NoopInput),
+                displays: vec![],
+                switch_display: None,
+                active_hdr: None,
+                live_displays: false,
+            },
+        )
+        .await
+        .unwrap();
+        let port = host.listen_addr.port();
+
+        // 热更新默认流参数：此后新连接的 Welcome 应按 1920x1080 协商。
+        host.update_default_stream(1920, 1080, 60, 20_000_000);
+
+        let mut viewer = open_viewer_direct(
+            "127.0.0.1",
+            port,
+            &DirectAuth {
+                password: "PresetPass#9".into(),
+                username: None,
+                mode: AuthMode::Legacy,
+                watch_only: false,
+            },
+            TransportMode::Quic,
+            WindowLaunchMode::None,
+            Some("720p30"),
+        )
+        .await
+        .unwrap();
+        assert_eq!((viewer.width, viewer.height, viewer.fps), (1920, 1080, 60));
+
+        // 握手后应立即发出初始画质预设 UpdateStreamConfig(preset=720p30)：
+        // Host 将其应用为 1280x720@30 并更新 StreamSnapshot。
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(s) = host.snapshot().stream {
+                if (s.max_width, s.max_height, s.fps) == (1280, 720, 30) {
+                    break;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "host did not apply viewer initial preset: {:?}",
+                host.snapshot().stream
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        viewer.stop();
+        host.stop();
+    }
+
+    #[test]
+    fn page_csp_denies_framing_except_for_embed_wall_tiles() {
+        assert!(page_csp(None).contains("frame-ancestors 'none'"));
+        assert!(page_csp(Some("preview=1")).contains("frame-ancestors 'none'"));
+        // 桌面墙的 iframe（embed=1）必须去掉 frame-ancestors：插件面板是 opaque origin 的 sandbox iframe。
+        let embed = page_csp(Some("preview=1&embed=1"));
+        assert!(!embed.contains("frame-ancestors"));
+        assert!(embed.contains("connect-src 'self'"));
+        // opaque origin 下 'self' 匹配不到自身，必须显式放行回环 WebSocket。
+        assert!(embed.contains("ws://127.0.0.1:*"));
+        assert!(embed.contains("ws://localhost:*"));
+    }
+
+    #[test]
+    fn ws_origin_allows_null_only_for_preview_sessions() {
+        let expected = "http://127.0.0.1:5000";
+        assert!(ws_origin_allowed(Some(expected), expected, None));
+        assert!(ws_origin_allowed(
+            Some(expected),
+            expected,
+            Some("preview=1")
+        ));
+        assert!(!ws_origin_allowed(Some("null"), expected, None));
+        assert!(!ws_origin_allowed(Some("null"), expected, Some("embed=1")));
+        assert!(ws_origin_allowed(
+            Some("null"),
+            expected,
+            Some("preview=1&embed=1")
+        ));
+        assert!(!ws_origin_allowed(
+            Some("http://evil.example"),
+            expected,
+            Some("preview=1")
+        ));
+    }
+
+    #[test]
+    fn connect_errors_are_translated_to_actionable_hints() {
+        let (h, d) = describe_viewer_connect_error(
+            "10.0.0.2",
+            "connect_failed: timed out after 8s (peer unreachable or RD host not running)",
+        );
+        assert!(h.contains("连接超时") && h.contains("10.0.0.2"), "{h}");
+        assert!(d.contains("插件") && d.contains("timed out"), "{d}");
+
+        let (h, d) =
+            describe_viewer_connect_error("10.0.0.2", "handshake_timeout: host did not respond");
+        assert!(h.contains("对方无响应"), "{h}");
+        assert!(d.contains("握手"), "{d}");
+
+        let (h, d) = describe_viewer_connect_error("10.0.0.2", "mesh_trust_rejected: not trusted");
+        assert!(h.contains("限制"), "{h}");
+        assert!(d.contains("访问密码"), "{d}");
+    }
+
+    #[test]
+    fn window_launch_mode_parses_variants() {
+        assert_eq!(
+            WindowLaunchMode::parse("native"),
+            Some(WindowLaunchMode::Native)
+        );
+        assert_eq!(WindowLaunchMode::Native.as_str(), "native");
+        assert_eq!(WindowLaunchMode::parse("app"), Some(WindowLaunchMode::App));
+        assert_eq!(
+            WindowLaunchMode::parse("browser"),
+            Some(WindowLaunchMode::Browser)
+        );
+        assert_eq!(
+            WindowLaunchMode::parse("none"),
+            Some(WindowLaunchMode::None)
+        );
+        assert_eq!(WindowLaunchMode::parse("invalid"), None);
+    }
+
+    #[test]
+    fn preview_role_requires_watch_only_and_headless_mode() {
+        // 桌面墙缩略图：仅观看 + windowMode=none。
+        assert!(is_preview_role(true, WindowLaunchMode::None));
+        // 正式「观看」会弹窗（native/app/browser），不是后台预览。
+        assert!(!is_preview_role(true, WindowLaunchMode::Native));
+        assert!(!is_preview_role(true, WindowLaunchMode::App));
+        assert!(!is_preview_role(true, WindowLaunchMode::Browser));
+        // 可控制会话即使无窗口也不是预览。
+        assert!(!is_preview_role(false, WindowLaunchMode::None));
+    }
+
+    #[tokio::test]
+    async fn native_mode_falls_back_explicitly_when_disabled_by_env() {
+        let opts = HostOptions {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            width: 320,
+            height: 180,
+            fps: 30,
+            allow_control: false,
+            transport: TransportMode::Quic,
+            audit_path: None,
+            enable_consent_panel: false,
+            access_password: Some("Fallback#9".into()),
+            persistent: true,
+            ..Default::default()
+        };
+        let mut host = start_host(
+            opts,
+            HostBackends {
+                make_source: Box::new(|| Ok(Box::new(Src(BgraFrame::new(320, 180), false)))),
+                make_encoder: Box::new(|_| Ok(Box::new(Enc(0)))),
+                input_backend: Box::new(NoopInput),
+                displays: vec![],
+                switch_display: None,
+                active_hdr: None,
+                live_displays: false,
+            },
+        )
+        .await
+        .unwrap();
+        let port = host.listen_addr.port();
+
+        std::env::set_var("MRD_DISABLE_NATIVE_VIEWER", "1");
+        let res = open_viewer_direct(
+            "127.0.0.1",
+            port,
+            &DirectAuth {
+                password: "Fallback#9".into(),
+                username: None,
+                mode: AuthMode::Legacy,
+                watch_only: true,
+            },
+            TransportMode::Quic,
+            WindowLaunchMode::Native,
+            None,
+        )
+        .await;
+        std::env::remove_var("MRD_DISABLE_NATIVE_VIEWER");
+
+        let mut viewer = res.unwrap();
+        assert_eq!(viewer.launched_mode, "fallback_browser");
+        assert!(viewer.viewer_url.starts_with("http://127.0.0.1:"));
+        #[cfg(windows)]
+        assert_eq!(viewer.fallback_reason.as_deref(), Some("disabled_by_env"));
+        #[cfg(not(windows))]
+        assert_eq!(
+            viewer.fallback_reason.as_deref(),
+            Some("unsupported_platform_non_windows")
+        );
+        let snap = viewer.snapshot();
+        assert_eq!(snap.launched_mode, "fallback_browser");
+        assert!(snap.watch_only);
+        // 正式观看回退到浏览器窗口，不是桌面墙后台预览。
+        assert!(!snap.preview);
+        assert!(snap.fallback_reason.is_some());
+
+        viewer.stop();
+        host.stop();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires a Windows desktop session with D3D11 GPU + MF H.264 HW codec"]
+    async fn native_viewer_session_consumes_peer_channel_without_local_ws_and_cleans_up() {
+        let opts = HostOptions {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            width: 640,
+            height: 360,
+            fps: 30,
+            allow_control: false,
+            transport: TransportMode::Quic,
+            audit_path: None,
+            enable_consent_panel: false,
+            access_password: Some("NativePass#9".into()),
+            persistent: true,
+            ..Default::default()
+        };
+        let mut host = start_host(
+            opts,
+            HostBackends {
+                make_source: Box::new(|| Ok(Box::new(Src(BgraFrame::new(640, 360), false)))),
+                make_encoder: Box::new(crate::win::mf::open_encoder),
+                input_backend: Box::new(NoopInput),
+                displays: vec![],
+                switch_display: None,
+                active_hdr: None,
+                live_displays: false,
+            },
+        )
+        .await
+        .unwrap();
+        let port = host.listen_addr.port();
+
+        let mut viewer = open_viewer_direct(
+            "127.0.0.1",
+            port,
+            &DirectAuth {
+                password: "NativePass#9".into(),
+                username: None,
+                mode: AuthMode::Legacy,
+                watch_only: true,
+            },
+            TransportMode::Quic,
+            WindowLaunchMode::Native,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(viewer.launched_mode, "native");
+        assert!(
+            viewer.viewer_url.is_empty(),
+            "native viewer must not open a duplicate local WS server"
+        );
+        assert!(viewer.fallback_reason.is_none());
+
+        // 等宿主通过 QUIC 推几帧并由原生查看器直接接收
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let snap = viewer.snapshot();
+        assert!(snap.connected);
+        assert!(
+            snap.frames_received > 0,
+            "native viewer must receive frames directly from PeerChannel"
+        );
+        assert_eq!(viewer.browser_count(), 1);
+
+        viewer.stop();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(viewer.is_finished());
+        host.stop();
+    }
+
+    #[test]
+    fn macos_app_browser_candidates_include_system_and_user_paths() {
+        let paths = macos_app_browser_candidates(Some("/Users/alice"));
+        assert!(paths
+            .iter()
+            .any(|p| p.ends_with("Microsoft Edge.app/Contents/MacOS/Microsoft Edge")));
+        assert!(paths
+            .iter()
+            .any(|p| p.ends_with("Google Chrome.app/Contents/MacOS/Google Chrome")));
+        assert!(paths.iter().any(|p| p.starts_with("/Users/alice")));
+        assert_eq!(macos_app_browser_candidates(None).len(), 4);
+    }
+
+    async fn ws_write_client_text(s: &mut TcpStream, text: &str) {
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        let bytes = text.as_bytes();
+        let mut out = Vec::new();
+        out.push(0x81);
+        assert!(bytes.len() < 126);
+        out.push(0x80 | bytes.len() as u8);
+        out.extend_from_slice(&mask);
+        for (i, b) in bytes.iter().enumerate() {
+            out.push(b ^ mask[i % 4]);
+        }
+        s.write_all(&out).await.unwrap();
+    }
+}

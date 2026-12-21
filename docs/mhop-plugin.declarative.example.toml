@@ -1,0 +1,22 @@
+# Declarative 运行时示例：不携带可执行代码，只声明本机 TCP/UDP 映射。
+# 运行时只绑定 127.0.0.1；必须授予 network.service.register + network.connect。
+
+manifest_version = 1
+id = "com.example.declarative-web"
+name = "Declarative Web"
+version = "0.1.0"
+description = "Expose a local web service through a declarative TCP mapping."
+author = "example-dev"
+license = "MIT"
+plugin_type = "network-connector"
+runtime = "declarative"
+
+[permissions]
+network_service_register = true
+network_connect = true
+
+[declarative]
+services = [
+  { name = "web", description = "Local web UI", protocol = "tcp", listen_port = 18080, target_host = "127.0.0.1", target_port = 8080 },
+  { name = "mdns", description = "Local discovery", protocol = "udp", listen_port = 18081, target_host = "127.0.0.1", target_port = 5353 }
+]

@@ -1,0 +1,24 @@
+manifest_version = 1
+id = "com.mobihop.relay-deploy"
+name = "中继部署"
+version = "0.1.0"
+description = "MobiHop 官方中继部署插件：Cloudflare 盲中继一键部署/账号管理/回滚/删除、VPS 自建命令生成与解析、88 源边缘优选 IP 探测与多流压测。部署与测速经异步作业执行，不触发宿主 5 秒超时；写入本机配置须经宿主二次确认并走 Core 唯一写路径。"
+author = "MobiHop"
+license = "AGPL-3.0-only"
+plugin_type = "application-adapter"
+runtime = "native-companion"
+entrypoint = "bin/mobihop-relay-deploy.exe"
+min_mobihop_version = "0.2.0"
+supported_os = ["windows"]
+
+[ui]
+index = "ui/index.html"
+title = "中继部署"
+window = "both"
+
+[permissions]
+native_rpc = true
+native_data_dir = true
+relay_apply = true
+network_read = true
+device_read = true

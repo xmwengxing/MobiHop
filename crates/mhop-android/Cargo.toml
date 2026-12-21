@@ -1,0 +1,41 @@
+[package]
+name = "mhop-android"
+description = "MobiHop Android 移动端薄 JNI 桥：托管 mobihop-node 与 mhop-rpc 控制 API"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+name = "mhop_android"
+# cdylib 供 Android 加载；rlib 让本 crate 能在宿主机上跑完整单测与生命周期验证。
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ipnet = { workspace = true, features = ["serde"] }
+jni = "0.21"
+# 主 workspace 关掉了 mhop-rpc 的默认 feature；Android 保持既有路由面（本地 /host/* 与
+# /agent/* 的 503 语义不变），因此显式启用 `agent`（远端 /host/remote/* 不依赖它）。
+mhop-rpc = { workspace = true, features = ["agent"] }
+mobihop-dataplane = { path = "../mobihop-dataplane", default-features = false }
+mobihop-node = { path = "../mobihop-node", default-features = false, features = ["android"] }
+mobihop-transport.workspace = true
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { workspace = true, features = ["ring", "std"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+reqwest = { workspace = true, default-features = false, features = ["json"] }
+tempfile = "3"
+
+# attach_tun_rejects_negative_fd_and_closes_fd_on_unknown_handle 用 libc::close 验证 fd 所有权。
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true

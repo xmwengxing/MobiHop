@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-mh-set-locale"
+description = "Enables the mh_set_locale command without any pre-configured scope."
+commands.allow = ["mh_set_locale"]
+
+[[permission]]
+identifier = "deny-mh-set-locale"
+description = "Denies the mh_set_locale command without any pre-configured scope."
+commands.deny = ["mh_set_locale"]

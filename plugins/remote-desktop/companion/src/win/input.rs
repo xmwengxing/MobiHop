@@ -1,0 +1,964 @@
+//! Windows `SendInput` 注入后端（运行时动态加载 `user32.dll`，不静态链接）。
+
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use windows::core::{s, w, PCSTR};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+use crate::input::{dom_code_to_vk, DisplayGeometry, InputBackend, InputEvent, MouseButton};
+use crate::video::DisplayInfo;
+
+const INPUT_MOUSE: u32 = 0;
+const INPUT_KEYBOARD: u32 = 1;
+
+const MOUSEEVENTF_MOVE: u32 = 0x0001;
+const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
+const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
+const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008;
+const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
+const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020;
+const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
+const MOUSEEVENTF_XDOWN: u32 = 0x0080;
+const MOUSEEVENTF_XUP: u32 = 0x0100;
+const MOUSEEVENTF_WHEEL: u32 = 0x0800;
+const MOUSEEVENTF_HWHEEL: u32 = 0x1000;
+const MOUSEEVENTF_VIRTUALDESK: u32 = 0x4000;
+const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
+
+const XBUTTON1: u32 = 0x0001;
+const XBUTTON2: u32 = 0x0002;
+
+const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
+const KEYEVENTF_KEYUP: u32 = 0x0002;
+
+/// 构造一次绝对坐标鼠标移动输入（虚拟桌面坐标，0..65535）。
+///
+/// 必须走 `SendInput` 而不是 `SetCursorPos`：后者只改光标位置，不产生完整的鼠标输入事件，
+/// Win11 任务栏（XAML/pointer）等依赖真实输入事件的控件收不到悬停/进入反馈。
+fn absolute_move_input(ax: i32, ay: i32) -> WinInput {
+    WinInput {
+        r#type: INPUT_MOUSE,
+        u: InputUnion {
+            mi: MouseInput {
+                dx: ax,
+                dy: ay,
+                mouse_data: 0,
+                dw_flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                time: 0,
+                dw_extra_info: 0,
+            },
+        },
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MouseInput {
+    dx: i32,
+    dy: i32,
+    mouse_data: u32,
+    dw_flags: u32,
+    time: u32,
+    dw_extra_info: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KeybdInput {
+    w_vk: u16,
+    w_scan: u16,
+    dw_flags: u32,
+    time: u32,
+    dw_extra_info: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HardwareInput {
+    u_msg: u32,
+    w_param_l: u16,
+    w_param_h: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+union InputUnion {
+    mi: MouseInput,
+    ki: KeybdInput,
+    hi: HardwareInput,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WinInput {
+    r#type: u32,
+    u: InputUnion,
+}
+
+type SendInputFn = unsafe extern "system" fn(u32, *const WinInput, i32) -> u32;
+type SetCursorPosFn = unsafe extern "system" fn(i32, i32) -> i32;
+type GetCursorPosFn = unsafe extern "system" fn(*mut WinPoint) -> i32;
+type GetSystemMetricsFn = unsafe extern "system" fn(i32) -> i32;
+type MapVirtualKeyFn = unsafe extern "system" fn(u32, u32) -> u32;
+type LockWorkStationFn = unsafe extern "system" fn() -> i32;
+type OpenInputDesktopFn = unsafe extern "system" fn(u32, i32, u32) -> usize;
+type SetThreadDesktopFn = unsafe extern "system" fn(usize) -> i32;
+type CloseDesktopFn = unsafe extern "system" fn(usize) -> i32;
+type SetThreadDpiCtxFn = unsafe extern "system" fn(isize) -> isize;
+type MonitorEnumProc = unsafe extern "system" fn(isize, isize, *const WinRect, isize) -> i32;
+type EnumDisplayMonitorsFn =
+    unsafe extern "system" fn(isize, *const WinRect, MonitorEnumProc, isize) -> i32;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WinPoint {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WinRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+struct User32InputApi {
+    send_input: SendInputFn,
+    set_cursor_pos: Option<SetCursorPosFn>,
+    get_cursor_pos: Option<GetCursorPosFn>,
+    get_system_metrics: Option<GetSystemMetricsFn>,
+    map_virtual_key: Option<MapVirtualKeyFn>,
+    lock_workstation: Option<LockWorkStationFn>,
+    open_input_desktop: Option<OpenInputDesktopFn>,
+    set_thread_desktop: Option<SetThreadDesktopFn>,
+    close_desktop: Option<CloseDesktopFn>,
+    set_thread_dpi_ctx: Option<SetThreadDpiCtxFn>,
+    enum_display_monitors: Option<EnumDisplayMonitorsFn>,
+}
+
+thread_local! {
+    /// 本线程当前附着的输入桌面句柄（0 表示尚未附着）。
+    /// 锁屏/屏保/UAC/息屏唤醒后会切换桌面，旧句柄失效，失败时需重附着并关闭旧句柄。
+    static THREAD_DESKTOP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// 上次校验「线程桌面仍是当前输入桌面」的时刻（低频自检，避免每个输入事件都查）。
+    static LAST_DESKTOP_CHECK: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// 强制重新附着当前线程到最新活跃输入桌面（释放旧桌面句柄，防止锁屏/UAC/息屏后输入永久失效）。
+///
+/// 只在当前输入桌面是 `Default` 时附着：锁屏 / UAC / 屏保期间输入桌面是 Winlogon 等安全桌面，
+/// 此时若把工作线程切到安全桌面，解锁后 `SendInput` 会「成功」投递到非活跃桌面（返回值非 0），
+/// 不会触发失败重附着，造成画面已恢复但键鼠永久失效。
+fn reattach_thread_on_input_desktop(api: &User32InputApi) -> bool {
+    let on_default = crate::win::dxgi::input_desktop_name()
+        .map(|name| name.eq_ignore_ascii_case("default"))
+        .unwrap_or(false);
+    if !on_default {
+        return false;
+    }
+    let (Some(open_input), Some(set_thread)) = (api.open_input_desktop, api.set_thread_desktop)
+    else {
+        return false;
+    };
+    unsafe {
+        // DESKTOP_ALL_ACCESS = 0x01FF
+        let desktop = open_input(0, 0, 0x01FF);
+        if desktop == 0 {
+            return false;
+        }
+        let ok = set_thread(desktop) != 0;
+        if ok {
+            THREAD_DESKTOP.with(|slot| {
+                let prev = slot.replace(desktop);
+                if prev != 0 && prev != desktop {
+                    if let Some(close_fn) = api.close_desktop {
+                        let _ = close_fn(prev);
+                    }
+                }
+            });
+        } else if let Some(close_fn) = api.close_desktop {
+            let _ = close_fn(desktop);
+        }
+        ok
+    }
+}
+
+/// 把当前（工作）线程附着到输入桌面。首次调用附着；之后每 2 秒自检一次线程桌面
+/// 是否仍与当前输入桌面一致（例如锁屏期间被剪贴板路径切到 Winlogon 桌面后，解锁即拉回
+/// Default），注入失败时仍由调用方立即触发重附着。
+fn ensure_thread_on_input_desktop(api: &User32InputApi) {
+    let already = THREAD_DESKTOP.with(|slot| slot.get() != 0);
+    if !already {
+        let _ = reattach_thread_on_input_desktop(api);
+        return;
+    }
+    let due = LAST_DESKTOP_CHECK.with(|last| {
+        let now = std::time::Instant::now();
+        let due = last
+            .get()
+            .is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_secs(2));
+        if due {
+            last.set(Some(now));
+        }
+        due
+    });
+    if !due {
+        return;
+    }
+    let on_default = crate::win::dxgi::input_desktop_name()
+        .map(|name| name.eq_ignore_ascii_case("default"))
+        .unwrap_or(false);
+    if !on_default {
+        return;
+    }
+    let thread_on_default = crate::win::dxgi::thread_desktop_name()
+        .map(|name| name.eq_ignore_ascii_case("default"))
+        .unwrap_or(false);
+    if !thread_on_default && reattach_thread_on_input_desktop(api) {
+        crate::log_diag(
+            "[rd-host-input] thread re-attached to Default desktop after desktop switch",
+        );
+    }
+}
+
+unsafe fn sym<T: Copy>(module: windows::Win32::Foundation::HMODULE, name: PCSTR) -> Option<T> {
+    let p = GetProcAddress(module, name)?;
+    Some(std::mem::transmute_copy::<_, T>(&p))
+}
+
+fn api() -> Option<&'static User32InputApi> {
+    static API: OnceLock<Option<User32InputApi>> = OnceLock::new();
+    API.get_or_init(|| unsafe {
+        let user = LoadLibraryW(w!("user32.dll")).ok()?;
+        Some(User32InputApi {
+            send_input: sym(user, s!("SendInput"))?,
+            set_cursor_pos: sym(user, s!("SetCursorPos")),
+            get_cursor_pos: sym(user, s!("GetCursorPos")),
+            get_system_metrics: sym(user, s!("GetSystemMetrics")),
+            map_virtual_key: sym(user, s!("MapVirtualKeyW")),
+            lock_workstation: sym(user, s!("LockWorkStation")),
+            open_input_desktop: sym(user, s!("OpenInputDesktop")),
+            set_thread_desktop: sym(user, s!("SetThreadDesktop")),
+            close_desktop: sym(user, s!("CloseDesktop")),
+            set_thread_dpi_ctx: sym(user, s!("SetThreadDpiAwarenessContext")),
+            enum_display_monitors: sym(user, s!("EnumDisplayMonitors")),
+        })
+    })
+    .as_ref()
+}
+
+/// RD8：执行系统电源/锁屏动作（由 Host 策略闸门前置校验权限后调用）。
+pub fn execute_system_action(action: crate::session::SystemActionKind) -> Result<String, String> {
+    use crate::session::SystemActionKind;
+    match action {
+        SystemActionKind::Lock => {
+            let a = api().ok_or_else(|| "user32.dll unavailable".to_string())?;
+            let f = a
+                .lock_workstation
+                .ok_or_else(|| "LockWorkStation unavailable".to_string())?;
+            if unsafe { f() } != 0 {
+                Ok("workstation locked".into())
+            } else {
+                Err("LockWorkStation failed".into())
+            }
+        }
+        SystemActionKind::Logoff => run_shutdown(&["/l"], "logoff initiated"),
+        SystemActionKind::Restart => run_shutdown(
+            &["/r", "/t", "5", "/c", "MobiHop Remote Desktop restart"],
+            "restart scheduled in 5s",
+        ),
+        SystemActionKind::Shutdown => run_shutdown(
+            &["/s", "/t", "5", "/c", "MobiHop Remote Desktop shutdown"],
+            "shutdown scheduled in 5s",
+        ),
+    }
+}
+
+fn run_shutdown(args: &[&str], ok_msg: &str) -> Result<String, String> {
+    let sysdir = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    let exe = format!("{sysdir}\\System32\\shutdown.exe");
+    let status = std::process::Command::new(exe)
+        .args(args)
+        .status()
+        .map_err(|e| format!("shutdown.exe failed: {e}"))?;
+    if status.success() {
+        Ok(ok_msg.into())
+    } else {
+        Err(format!("shutdown.exe exited with {:?}", status.code()))
+    }
+}
+
+pub struct WinInputBackend {
+    geometry: DisplayGeometry,
+    /// 全部显示器（与 `geometry` 同一 DXGI 物理坐标系），供热切换时重建几何。
+    displays: Vec<DisplayInfo>,
+    /// 当前生效显示器序号的共享原子（与采集源共用同一 Arc）；`None` 时不跟随切换。
+    active: Option<Arc<AtomicU32>>,
+    active_index: u32,
+    /// 坐标映射诊断剩余条数（前几次 MouseMove 写 stderr 落 desktop.log，
+    /// 用于真机比对查看器归一化值与宿主绝对值是否同源）。
+    diag_left: u32,
+    /// 最近一次读到的实时屏幕布局签名 `(x, y, w, h, monitor_count)`（PMv2 物理像素）。
+    /// 分辨率/DPI/显示器数量变化时签名改变，触发按实时几何重建映射。
+    last_layout: Option<(i32, i32, u32, u32, i32)>,
+    /// 最近一次几何刷新时刻（兜底：即使签名相同也每 2s 复核一次布局）。
+    last_refresh_at: Instant,
+}
+
+unsafe extern "system" fn collect_monitor_rect(
+    _hmon: isize,
+    _hdc: isize,
+    rect: *const WinRect,
+    lparam: isize,
+) -> i32 {
+    if !rect.is_null() && lparam != 0 {
+        let r = *rect;
+        let w = (r.right - r.left).max(0) as u32;
+        let h = (r.bottom - r.top).max(0) as u32;
+        if w > 0 && h > 0 {
+            let out = &mut *(lparam as *mut Vec<(i32, i32, u32, u32)>);
+            out.push((r.left, r.top, w, h));
+        }
+    }
+    1
+}
+
+/// 在 PER_MONITOR_AWARE_V2 上下文下通过 `EnumDisplayMonitors` 枚举 Windows 真实虚拟桌面的
+/// 全部活动显示器物理矩形（包含 DXGI 未枚举到的副屏/扩展坞/虚拟屏）。
+pub(crate) fn enum_win32_monitor_rects() -> Vec<(i32, i32, u32, u32)> {
+    let Some(a) = api() else {
+        return Vec::new();
+    };
+    ensure_thread_on_input_desktop(a);
+    let Some(enum_fn) = a.enum_display_monitors else {
+        return Vec::new();
+    };
+    let prev_dpi = a.set_thread_dpi_ctx.map(|f| unsafe { f(-4) }); // PER_MONITOR_AWARE_V2
+    let mut rects: Vec<(i32, i32, u32, u32)> = Vec::new();
+    unsafe {
+        let _ = enum_fn(
+            0,
+            std::ptr::null(),
+            collect_monitor_rect,
+            (&mut rects as *mut Vec<(i32, i32, u32, u32)>) as isize,
+        );
+    }
+    if let Some(sm) = a.get_system_metrics {
+        unsafe {
+            let sm_x = sm(76); // SM_XVIRTUALSCREEN
+            let sm_y = sm(77); // SM_YVIRTUALSCREEN
+            let sm_w = sm(78); // SM_CXVIRTUALSCREEN
+            let sm_h = sm(79); // SM_CYVIRTUALSCREEN
+            let sm_n = sm(80); // SM_CMONITORS
+            crate::log_diag(&format!(
+                "[rd-host-input] sm_monitors={sm_n} sm_virtual=({sm_x},{sm_y},{sm_w}x{sm_h})"
+            ));
+        }
+    }
+    if let (Some(f), Some(prev)) = (a.set_thread_dpi_ctx, prev_dpi) {
+        if prev != 0 {
+            unsafe {
+                let _ = f(prev);
+            }
+        }
+    }
+    rects
+}
+
+/// 查询当前桌面真实虚拟屏幕矩形 `(x, y, width, height)`（物理像素）。
+///
+/// 必须在 `PER_MONITOR_AWARE_V2` 线程上下文调用：`SendInput` 的
+/// `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` 归一化正是以该矩形为基准。
+fn live_virtual_screen_bounds(api: &User32InputApi) -> Option<(i32, i32, u32, u32)> {
+    let sm = api.get_system_metrics?;
+    let (x, y, w, h) = unsafe { (sm(76), sm(77), sm(78), sm(79)) };
+    if w <= 1 || h <= 1 {
+        return None;
+    }
+    Some((x, y, w as u32, h as u32))
+}
+
+/// 外部（dxgi 兜底枚举）读取实时物理虚拟屏幕矩形；自带 PMv2 线程上下文。
+pub(crate) fn live_virtual_screen_bounds_pub() -> Option<(i32, i32, u32, u32)> {
+    let a = api()?;
+    ensure_thread_on_input_desktop(a);
+    let prev_dpi = a.set_thread_dpi_ctx.map(|f| unsafe { f(-4) });
+    let bounds = live_virtual_screen_bounds(a);
+    if let (Some(f), Some(prev)) = (a.set_thread_dpi_ctx, prev_dpi) {
+        if prev != 0 {
+            unsafe {
+                let _ = f(prev);
+            }
+        }
+    }
+    bounds
+}
+
+/// 判断虚拟屏幕矩形是否完整覆盖目标显示器矩形。
+fn bounds_cover_display(bounds: (i32, i32, u32, u32), display: (i32, i32, u32, u32)) -> bool {
+    let (bx, by, bw, bh) = bounds;
+    let (dx, dy, dw, dh) = display;
+    dx >= bx
+        && dy >= by
+        && dx.saturating_add(dw as i32) <= bx.saturating_add(bw as i32)
+        && dy.saturating_add(dh as i32) <= by.saturating_add(bh as i32)
+}
+
+/// 由全部显示器的物理矩形并集构造目标显示器的输入几何。
+///
+/// 同时合并 `EnumDisplayMonitors`（在 `PER_MONITOR_AWARE_V2` 下返回全部物理屏，含 DXGI
+/// 未枚举的异构/扩展坞副屏）与 DXGI 枚举结果：
+/// - 解决「双屏机 DXGI 只枚举到 1 块屏，导致 `virtual` 少算副屏、点击全部偏向右/右上」；
+/// - 若 `EnumDisplayMonitors` 因旧环境 DPI 感知失败返回小于 DXGI 物理尺寸的虚拟化矩形，
+///   自动忽略该条并仅取物理尺寸，杜绝混算缩放错位。
+/// - 虚拟桌面边界优先采用当前桌面真实的 `SM_*VIRTUALSCREEN`：DXGI 可能枚举到未参与当前
+///   桌面的虚拟/停用显示器，若直接求并集会让虚拟桌面宽高偏大，SendInput 归一化坐标被压缩，
+///   表现为远端响应位置整体偏左上（上方最明显）。
+fn geometry_for_displays(displays: &[DisplayInfo], info: &DisplayInfo) -> DisplayGeometry {
+    let target = (info.x, info.y, info.width.max(1), info.height.max(1));
+    let mut rects: Vec<(i32, i32, u32, u32)> = displays
+        .iter()
+        .map(|d| (d.x, d.y, d.width, d.height))
+        .collect();
+    let dxgi_bounds = DisplayGeometry::virtual_bounds(&rects);
+    let win32_rects = enum_win32_monitor_rects();
+    if !win32_rects.is_empty() {
+        let win32_bounds = DisplayGeometry::virtual_bounds(&win32_rects);
+        // 仅当 Win32 枚举的物理总范围不少于 DXGI 范围时采用（排除 DPI 虚拟化缩小）。
+        if win32_bounds.2 >= dxgi_bounds.2 && win32_bounds.3 >= dxgi_bounds.3 {
+            crate::log_diag(&format!(
+                "[rd-host-input] win32_monitors={} bounds=({},{},{}x{})",
+                win32_rects
+                    .iter()
+                    .map(|(x, y, w, h)| format!("({x},{y},{w}x{h})"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                win32_bounds.0,
+                win32_bounds.1,
+                win32_bounds.2,
+                win32_bounds.3
+            ));
+            rects.extend(win32_rects);
+        }
+    }
+    let union_bounds = DisplayGeometry::virtual_bounds(&rects);
+    let live_bounds = api().and_then(|a| {
+        ensure_thread_on_input_desktop(a);
+        let prev_dpi = a.set_thread_dpi_ctx.map(|f| unsafe { f(-4) });
+        let bounds = live_virtual_screen_bounds(a);
+        if let (Some(f), Some(prev)) = (a.set_thread_dpi_ctx, prev_dpi) {
+            if prev != 0 {
+                unsafe {
+                    let _ = f(prev);
+                }
+            }
+        }
+        bounds
+    });
+    let bounds = match live_bounds {
+        Some(b) if bounds_cover_display(b, target) => b,
+        _ => union_bounds,
+    };
+    if let Some(b) = live_bounds {
+        if b != union_bounds {
+            crate::log_diag(&format!(
+                "[rd-host-input] virtual bounds mismatch: live=({},{},{}x{}) union=({},{},{}x{}) -> use live",
+                b.0, b.1, b.2, b.3, union_bounds.0, union_bounds.1, union_bounds.2, union_bounds.3
+            ));
+        }
+    }
+    DisplayGeometry::for_display_in_virtual(target, bounds)
+}
+
+impl WinInputBackend {
+    pub fn for_display(display: &DisplayInfo) -> Result<Self, String> {
+        api().ok_or_else(|| "user32.dll SendInput unavailable".to_string())?;
+        Ok(Self {
+            geometry: geometry_for_displays(std::slice::from_ref(display), display),
+            displays: vec![display.clone()],
+            active: None,
+            active_index: display.index,
+            diag_left: 8,
+            last_layout: Self::live_layout_signature(),
+            last_refresh_at: Instant::now(),
+        })
+    }
+
+    /// 多显示器构造：虚拟桌面取全部 DXGI 矩形的并集，且跟随 `active` 热切换
+    /// （旧实现几何在被控启动时钉死在首块屏，切到另一块屏后坐标整体错位）。
+    pub fn for_displays(
+        displays: Vec<DisplayInfo>,
+        active: Arc<AtomicU32>,
+    ) -> Result<Self, String> {
+        let _ = api().ok_or_else(|| "user32.dll SendInput unavailable".to_string())?;
+        let idx = active.load(Ordering::Acquire);
+        let info = displays
+            .iter()
+            .find(|d| d.index == idx)
+            .or_else(|| displays.first())
+            .ok_or_else(|| "no_such_display: no displays available".to_string())?
+            .clone();
+        let geometry = geometry_for_displays(&displays, &info);
+        crate::log_diag(&format!(
+            "[rd-host-input] geometry display=({},{},{}x{} dpi{}%) virtual=({},{},{}x{}) displays={}",
+            geometry.x,
+            geometry.y,
+            geometry.width,
+            geometry.height,
+            info.dpi_scale_percent,
+            geometry.virtual_x,
+            geometry.virtual_y,
+            geometry.virtual_width,
+            geometry.virtual_height,
+            displays
+                .iter()
+                .map(|d| format!("#{}@{},{}){}x{}{}%", d.index, d.x, d.y, d.width, d.height, d.dpi_scale_percent))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ));
+        Ok(Self {
+            geometry,
+            active_index: info.index,
+            displays,
+            active: Some(active),
+            diag_left: 8,
+            last_layout: Self::live_layout_signature(),
+            last_refresh_at: Instant::now(),
+        })
+    }
+
+    /// 在 PER_MONITOR_AWARE_V2 下读取实时屏幕布局签名：物理虚拟屏幕矩形 + 显示器数。
+    fn live_layout_signature() -> Option<(i32, i32, u32, u32, i32)> {
+        let a = api()?;
+        ensure_thread_on_input_desktop(a);
+        let prev_dpi = a.set_thread_dpi_ctx.map(|f| unsafe { f(-4) });
+        let sig = a.get_system_metrics.and_then(|sm| unsafe {
+            let (x, y, w, h, n) = (sm(76), sm(77), sm(78), sm(79), sm(80));
+            if w > 1 && h > 1 {
+                Some((x, y, w as u32, h as u32, n))
+            } else {
+                None
+            }
+        });
+        if let (Some(f), Some(prev)) = (a.set_thread_dpi_ctx, prev_dpi) {
+            if prev != 0 {
+                unsafe {
+                    let _ = f(prev);
+                }
+            }
+        }
+        sig
+    }
+
+    /// 按**实时**桌面布局刷新目标显示器矩形与几何（启动时/切屏时各算一次远远不够）。
+    ///
+    /// 根因（v0.11.68 真机日志实证）：`self.displays` 是 Host 启动时的 DXGI 快照，远程桌面
+    /// 会话重连、显示器模式切换或 DPI 变化后实际屏幕变成 2560×1440，而快照仍停在启动时的
+    /// 2874×1458@200%。`norm → 像素` 仍按旧宽高放大（点 79% 算成 2269 而非 2021），
+    /// 光标随距离线性偏移，看起来像「漂移」；1080p 下恰好与启动尺寸一致所以正常。
+    /// 这里在每次处理事件前比对实时布局签名；一旦变化立即重新枚举 DXGI（暂时不可用则用
+    /// Win32 显示器矩形兜底）并重建映射。每 2s 也会复核一次，覆盖多屏重排但并集不变的情况。
+    fn refresh_geometry_live(&mut self) {
+        let sig = Self::live_layout_signature();
+        let idx = self
+            .active
+            .as_ref()
+            .map(|a| a.load(Ordering::Acquire))
+            .unwrap_or(self.active_index);
+        let switched = idx != self.active_index;
+        let layout_changed =
+            matches!((self.last_layout, sig), (Some(old), Some(new)) if old != new);
+        let periodic = self.last_refresh_at.elapsed() >= Duration::from_secs(2);
+        if !switched && !layout_changed && !periodic {
+            return;
+        }
+        self.last_refresh_at = Instant::now();
+        if let Some(s) = sig {
+            self.last_layout = Some(s);
+        }
+        self.active_index = idx;
+        let prev = self.geometry;
+
+        // 1) 优先实时 DXGI 枚举：反映分辨率/缩放/显示器增删后的最新物理矩形。
+        let mut info: Option<DisplayInfo> = None;
+        if let Some(list) = crate::win::dxgi::list_displays()
+            .ok()
+            .filter(|v| !v.is_empty())
+        {
+            let picked = list
+                .iter()
+                .find(|d| d.index == idx)
+                .or_else(|| if list.len() == 1 { list.first() } else { None })
+                .cloned();
+            if let Some(p) = picked {
+                self.displays = list;
+                info = Some(p);
+            }
+        }
+        // 2) DXGI 不可用（RDP 会话断开 / 锁屏期间输出消失）时用实时 Win32 显示器矩形兜底，
+        //    仍能跟上 SM 虚拟屏幕给出的新尺寸，避免沿用启动旧尺寸。
+        if info.is_none() {
+            if let Some(mut base) = self
+                .displays
+                .iter()
+                .find(|d| d.index == idx)
+                .or_else(|| self.displays.first())
+                .cloned()
+            {
+                let rects = enum_win32_monitor_rects();
+                let cx = prev.x + prev.width as i32 / 2;
+                let cy = prev.y + prev.height as i32 / 2;
+                let picked = rects
+                    .iter()
+                    .find(|&&(rx, ry, rw, rh)| {
+                        cx >= rx && cx < rx + rw as i32 && cy >= ry && cy < ry + rh as i32
+                    })
+                    .copied()
+                    .or_else(|| {
+                        if rects.len() == 1 {
+                            rects.first().copied()
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| sig.map(|(x, y, w, h, _)| (x, y, w, h)));
+                if let Some((x, y, w, h)) = picked {
+                    base.x = x;
+                    base.y = y;
+                    base.width = w.max(1);
+                    base.height = h.max(1);
+                    info = Some(base);
+                }
+            }
+        }
+        let Some(info) = info else { return };
+        let geometry = geometry_for_displays(&self.displays, &info);
+        let changed = geometry.x != prev.x
+            || geometry.y != prev.y
+            || geometry.width != prev.width
+            || geometry.height != prev.height
+            || geometry.virtual_x != prev.virtual_x
+            || geometry.virtual_y != prev.virtual_y
+            || geometry.virtual_width != prev.virtual_width
+            || geometry.virtual_height != prev.virtual_height;
+        if changed {
+            self.diag_left = 8;
+            crate::log_diag(&format!(
+                "[rd-host-input] geometry refreshed{}: display=({},{},{}x{}) virtual=({},{},{}x{}) (was {}x{} virt {}x{})",
+                if switched { " (display switch)" } else { "" },
+                geometry.x,
+                geometry.y,
+                geometry.width,
+                geometry.height,
+                geometry.virtual_x,
+                geometry.virtual_y,
+                geometry.virtual_width,
+                geometry.virtual_height,
+                prev.width,
+                prev.height,
+                prev.virtual_width,
+                prev.virtual_height,
+            ));
+        }
+        self.geometry = geometry;
+    }
+
+    fn send(&self, input: WinInput) -> Result<(), String> {
+        let a = api().ok_or_else(|| "user32.dll SendInput unavailable".to_string())?;
+        ensure_thread_on_input_desktop(a);
+        let mut sent = unsafe { (a.send_input)(1, &input, std::mem::size_of::<WinInput>() as i32) };
+        if sent == 0 {
+            // 锁屏/UAC/屏保/桌面切换后旧桌面句柄失效，重新附着到当前输入桌面并立即重试一次。
+            if reattach_thread_on_input_desktop(a) {
+                sent = unsafe { (a.send_input)(1, &input, std::mem::size_of::<WinInput>() as i32) };
+                crate::log_diag(&format!(
+                    "[rd-host-input] SendInput recovered after desktop re-attach: sent={sent}"
+                ));
+            }
+        }
+        if sent == 0 {
+            let err = unsafe { windows::Win32::Foundation::GetLastError() };
+            return Err(format!(
+                "SendInput rejected (UIPI / secure desktop), Win32Error={}",
+                err.0
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl InputBackend for WinInputBackend {
+    fn apply(&mut self, event: &InputEvent) -> Result<(), String> {
+        // 先按实时布局刷新几何（分辨率/DPI 变化或切屏后首次移动仍须精确落点）。
+        self.refresh_geometry_live();
+        match event {
+            InputEvent::MouseMove { x, y } => {
+                let nx = x.clamp(0.0, 1.0);
+                let ny = y.clamp(0.0, 1.0);
+                let px = (self.geometry.x as f64
+                    + nx * (self.geometry.width.saturating_sub(1) as f64))
+                    .round() as i32;
+                let py = (self.geometry.y as f64
+                    + ny * (self.geometry.height.saturating_sub(1) as f64))
+                    .round() as i32;
+
+                let a = api().ok_or_else(|| "user32.dll SendInput unavailable".to_string())?;
+                ensure_thread_on_input_desktop(a);
+                let prev_dpi = a.set_thread_dpi_ctx.map(|f| unsafe { f(-4) });
+
+                // 主路径：SendInput 绝对移动（MOUSEEVENTF_MOVE | ABSOLUTE | VIRTUALDESK）。
+                // 与真实鼠标一样产生完整输入事件（WM_MOUSEMOVE / WM_POINTERUPDATE / 低级钩子 /
+                // TrackMouseEvent 悬停），Win11 任务栏等 XAML 控件才会给出悬浮选中反馈。
+                // 旧实现用 SetCursorPos 只改光标位置，任务栏收不到输入事件所以没有任何悬浮反馈。
+                //
+                // 注意：绝不能在 SendInput 之后立刻 GetCursorPos 回读并「按像素偏差二次校准」。
+                // SendInput 只是把事件异步入队，紧接着读到的位置可能仍是上一条移动的结果（甚至
+                // 发送前位置）；把上一目标误当成本次落点后按差值重发，会把位移叠加放大，高频
+                // 移动时光标在多个位置间乱跳、到处触发悬停反馈（v0.11.64 实测回归）。
+                //
+                // 归一化必须使用当前桌面真实虚拟屏幕（SM_*VIRTUALSCREEN，PMv2 物理像素）：
+                // SendInput 内部按该矩形映射 0..65535。若用 DXGI 输出并集（可能含未参与桌面的
+                // 虚拟/停用显示器）会得到偏大的虚拟桌面，归一化坐标被压缩，远端响应位置整体
+                // 偏左上（上方最明显，v0.11.65 实测错位）。每帧读取实时指标还能跟上热插拔。
+                let live_bounds = live_virtual_screen_bounds(a).filter(|b| {
+                    px >= b.0
+                        && py >= b.1
+                        && px < b.0.saturating_add(b.2 as i32)
+                        && py < b.1.saturating_add(b.3 as i32)
+                });
+                let used_bounds = live_bounds.unwrap_or((
+                    self.geometry.virtual_x,
+                    self.geometry.virtual_y,
+                    self.geometry.virtual_width,
+                    self.geometry.virtual_height,
+                ));
+                let (ax, ay) = DisplayGeometry::pixel_to_virtual_abs(px, py, used_bounds);
+                let mut path = "SendInput";
+                let mut send_err: Option<String> = None;
+                let mut ok = true;
+                if let Err(e) = self.send(absolute_move_input(ax, ay)) {
+                    send_err = Some(e);
+                    // 极端环境 SendInput 被拒时回退 SetCursorPos，保证至少能定位光标。
+                    ok = a
+                        .set_cursor_pos
+                        .is_some_and(|set_pos| unsafe { set_pos(px, py) } != 0);
+                    if ok {
+                        path = "SetCursorPos-fallback";
+                    }
+                }
+                if let (Some(f), Some(prev)) = (a.set_thread_dpi_ctx, prev_dpi) {
+                    if prev != 0 {
+                        unsafe {
+                            let _ = f(prev);
+                        }
+                    }
+                }
+                if !ok {
+                    return Err(send_err.unwrap_or_else(|| "mouse move failed".to_string()));
+                }
+                if self.diag_left > 0 {
+                    self.diag_left -= 1;
+                    let mut actual = WinPoint { x: px, y: py };
+                    let have_actual = a
+                        .get_cursor_pos
+                        .is_some_and(|get_pos| unsafe { get_pos(&mut actual) != 0 });
+                    crate::log_diag(&format!(
+                        "[rd-host-input] move({path}) norm=({x:.4},{y:.4}) -> target=({px},{py}) cursor=({},{}) abs=({ax},{ay}) geom=({},{},{}x{}) virt=({},{},{}x{}) live={}",
+                        if have_actual { actual.x } else { -1 },
+                        if have_actual { actual.y } else { -1 },
+                        self.geometry.x,
+                        self.geometry.y,
+                        self.geometry.width,
+                        self.geometry.height,
+                        used_bounds.0,
+                        used_bounds.1,
+                        used_bounds.2,
+                        used_bounds.3,
+                        live_bounds.is_some(),
+                    ));
+                }
+                Ok(())
+            }
+            InputEvent::MouseMoveRel { dx, dy } => self.send(WinInput {
+                r#type: INPUT_MOUSE,
+                u: InputUnion {
+                    mi: MouseInput {
+                        dx: (*dx).clamp(-2000, 2000),
+                        dy: (*dy).clamp(-2000, 2000),
+                        mouse_data: 0,
+                        dw_flags: MOUSEEVENTF_MOVE,
+                        time: 0,
+                        dw_extra_info: 0,
+                    },
+                },
+            }),
+            InputEvent::MouseButton { button, down } => {
+                let (flags, data) = match (button, *down) {
+                    (MouseButton::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0),
+                    (MouseButton::Left, false) => (MOUSEEVENTF_LEFTUP, 0),
+                    (MouseButton::Right, true) => (MOUSEEVENTF_RIGHTDOWN, 0),
+                    (MouseButton::Right, false) => (MOUSEEVENTF_RIGHTUP, 0),
+                    (MouseButton::Middle, true) => (MOUSEEVENTF_MIDDLEDOWN, 0),
+                    (MouseButton::Middle, false) => (MOUSEEVENTF_MIDDLEUP, 0),
+                    (MouseButton::Back, true) => (MOUSEEVENTF_XDOWN, XBUTTON1),
+                    (MouseButton::Back, false) => (MOUSEEVENTF_XUP, XBUTTON1),
+                    (MouseButton::Forward, true) => (MOUSEEVENTF_XDOWN, XBUTTON2),
+                    (MouseButton::Forward, false) => (MOUSEEVENTF_XUP, XBUTTON2),
+                };
+                self.send(WinInput {
+                    r#type: INPUT_MOUSE,
+                    u: InputUnion {
+                        mi: MouseInput {
+                            dx: 0,
+                            dy: 0,
+                            mouse_data: data,
+                            dw_flags: flags,
+                            time: 0,
+                            dw_extra_info: 0,
+                        },
+                    },
+                })
+            }
+            InputEvent::MouseWheel { dx, dy } => {
+                if *dy != 0 {
+                    self.send(WinInput {
+                        r#type: INPUT_MOUSE,
+                        u: InputUnion {
+                            mi: MouseInput {
+                                dx: 0,
+                                dy: 0,
+                                mouse_data: (*dy) as u32,
+                                dw_flags: MOUSEEVENTF_WHEEL,
+                                time: 0,
+                                dw_extra_info: 0,
+                            },
+                        },
+                    })?;
+                }
+                if *dx != 0 {
+                    self.send(WinInput {
+                        r#type: INPUT_MOUSE,
+                        u: InputUnion {
+                            mi: MouseInput {
+                                dx: 0,
+                                dy: 0,
+                                mouse_data: (*dx) as u32,
+                                dw_flags: MOUSEEVENTF_HWHEEL,
+                                time: 0,
+                                dw_extra_info: 0,
+                            },
+                        },
+                    })?;
+                }
+                Ok(())
+            }
+            InputEvent::Key { code, down } => {
+                let Some((vk, extended)) = dom_code_to_vk(code) else {
+                    return Ok(()); // 未知键静默忽略，不中断会话
+                };
+                let scan = api()
+                    .and_then(|a| a.map_virtual_key)
+                    .map(|f| unsafe { f(vk as u32, 0) as u16 })
+                    .unwrap_or(0);
+                let mut flags = 0u32;
+                if extended {
+                    flags |= KEYEVENTF_EXTENDEDKEY;
+                }
+                if !down {
+                    flags |= KEYEVENTF_KEYUP;
+                }
+                self.send(WinInput {
+                    r#type: INPUT_KEYBOARD,
+                    u: InputUnion {
+                        ki: KeybdInput {
+                            w_vk: vk,
+                            w_scan: scan,
+                            dw_flags: flags,
+                            time: 0,
+                            dw_extra_info: 0,
+                        },
+                    },
+                })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absolute_move_input_uses_virtual_desktop_sendinput_flags() {
+        let input = absolute_move_input(1234, 5678);
+        assert_eq!(input.r#type, INPUT_MOUSE);
+        let mi = unsafe { input.u.mi };
+        assert_eq!(mi.dx, 1234);
+        assert_eq!(mi.dy, 5678);
+        assert_eq!(
+            mi.dw_flags,
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
+        );
+        assert_eq!(mi.mouse_data, 0);
+    }
+
+    /// 真机缺陷回归：Host 启动时快照若是旧的 2874×1458（如 RDP 重连前的高 DPI 虚拟屏），
+    /// 实际屏幕恢复到 2560×1440 后，首次鼠标事件前必须按实时布局纠正几何，不能再按旧宽高放大。
+    #[test]
+    fn refresh_geometry_live_corrects_stale_snapshot_to_real_layout() {
+        let Some(sig) = WinInputBackend::live_layout_signature() else {
+            return; // 无桌面会话（Session 0/无头环境）
+        };
+        if sig.4 != 1 {
+            return; // 多显示器环境由真机验收覆盖，单元测试只断言单屏布局
+        }
+        let stale = DisplayInfo {
+            index: 0,
+            adapter_index: 0,
+            output_index: 0,
+            name: "\\\\.\\DISPLAY1".into(),
+            adapter_name: "stale".into(),
+            width: 2874,
+            height: 1458,
+            x: 0,
+            y: 0,
+            rotation: 0,
+            dpi_scale_percent: 200,
+            primary: true,
+            hdr: Default::default(),
+        };
+        let mut backend =
+            WinInputBackend::for_displays(vec![stale.clone()], Arc::new(AtomicU32::new(0)))
+                .unwrap();
+        // 模拟启动时拿到的陈旧快照与新布局签名不一致。
+        backend.geometry = geometry_for_displays(std::slice::from_ref(&stale), &stale);
+        backend.last_layout = Some((0, 0, 2874, 1458, 1));
+        backend.last_refresh_at = Instant::now() - Duration::from_secs(10);
+        backend.refresh_geometry_live();
+        let (lx, ly, lw, lh, _) = sig;
+        assert_eq!(
+            (
+                backend.geometry.x,
+                backend.geometry.y,
+                backend.geometry.width,
+                backend.geometry.height
+            ),
+            (lx, ly, lw, lh)
+        );
+        assert_ne!(
+            (backend.geometry.width, backend.geometry.height),
+            (2874, 1458)
+        );
+        // 归一化坐标必须落在实时尺寸内（旧实现 0.79×2873=2269 会越过 2560 宽的实际屏幕缩放范围）。
+        let nx = 0.7898f64;
+        let px =
+            (backend.geometry.x as f64 + nx * (backend.geometry.width as f64 - 1.0)).round() as i32;
+        assert!(px < lx + lw as i32);
+    }
+}

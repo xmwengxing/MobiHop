@@ -1,0 +1,27 @@
+{
+  "name": "@mobihop/cli-darwin-arm64",
+  "version": "0.3.0-beta.1",
+  "description": "Precompiled macOS Apple Silicon (arm64) binary for @mobihop/cli",
+  "author": "xmwengxing",
+  "license": "AGPL-3.0-only",
+  "homepage": "https://github.com/xmwengxing/MobiHop#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xmwengxing/MobiHop.git",
+    "directory": "packaging/npm/platforms/cli-darwin-arm64"
+  },
+  "bugs": {
+    "url": "https://github.com/xmwengxing/MobiHop/issues"
+  },
+  "os": ["darwin"],
+  "cpu": ["arm64"],
+  "files": [
+    "bin/mobihop",
+    "checksums.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

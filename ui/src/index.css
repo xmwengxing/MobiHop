@@ -1,0 +1,704 @@
+/*
+ * MobiHop 控制台全局样式（Tailwind v4）。
+ *
+ * Tailwind v4 采用 CSS-first 配置：不再需要 `tailwind.config.js`，
+ * 主题变量通过 `@theme` 定义，工具类自动生成。
+ */
+
+@import "tailwindcss";
+
+/*
+ * 主题令牌：深邃极客暗黑风 + 莫比乌斯无界环青紫渐变。
+ *
+ * 主题切换在**令牌层**完成：Tailwind v4 的颜色工具类全部编译成
+ * `var(--color-<色板>-<档位>)`（带透明度的走 `color-mix(in oklab, var(--color-…) N%, transparent)`），
+ * 所以只需在 `[data-theme='light']` 下重定义色板，全站上千处 `slate-* / cyan-* / rose-* …`
+ * 即可整体翻转，不必逐个组件改类名。
+ *
+ * 浅色不是「把深色反相」：档位按**角色**重新映射 —— 深色里 `slate-950` 是底色、
+ * `slate-200` 是正文；浅色里角色互换（`slate-950` 变最深文字、`slate-200` 变浅底）。
+ * 强调色（cyan / violet / emerald / amber / rose / sky / red / fuchsia / teal）
+ * 同步下调明度，保证在白底上仍满足正文 4.5:1、图标/描边 3:1 的对比度。
+ */
+@theme {
+  --color-mhop-cyan: #06b6d4;
+  --color-mhop-violet: #8b5cf6;
+  /* 深邃极客暗黑风底色（原型 #090D16 / 面板 #0F172A）。 */
+  --color-mhop-ink: #0a1019;
+  --color-mhop-panel: #111d2b;
+  --color-mhop-surface: #0e1723;
+  --color-mhop-surface-2: #111a2e;
+  /* 1px 半透明细边框：代替实心 #1e293b，避免大面积高对比描边。 */
+  --color-mhop-border: rgb(148 163 184 / 0.16);
+  /* 流光线：青色 = 普通流量，紫色 =智能体 RPC。 */
+  --color-mhop-flow-traffic: #06b6d4;
+  --color-mhop-flow-agent: #a855f7;
+
+  /*
+   * 深色默认档的可达性修正：Tailwind 默认的 slate-500/600 在深底上
+   * 只有 2.2–4.1:1，cyan-600 扛不住白字（3.6:1），均低于 AA 4.5:1。这里只抬高
+   * 深色档的取值（正文 ≥4.5:1、按钮白字 ≥4.5:1）；浅色由 [data-theme='light']
+   * 逐档覆盖，不受影响。
+   */
+  --color-slate-500: oklch(0.67 0.046 257.417);
+  --color-slate-600: oklch(0.63 0.043 257.281);
+  --color-cyan-600: oklch(0.54 0.115 221.723);
+
+  --font-mono: "JetBrains Mono", "Cascadia Code", "SF Mono", "Menlo", "Consolas",
+    "Noto Sans Mono CJK SC", monospace;
+
+  --animate-pulse-glow: pulse-glow 2.8s ease-in-out infinite;
+  --animate-dash-flow: dash-flow 1.4s linear infinite;
+}
+
+@keyframes pulse-glow {
+  0%,
+  100% {
+    opacity: 1;
+    filter: drop-shadow(0 0 6px rgba(34, 211, 238, 0.65));
+  }
+  50% {
+    opacity: 0.55;
+    filter: drop-shadow(0 0 2px rgba(139, 92, 246, 0.35));
+  }
+}
+
+@keyframes dash-flow {
+  to {
+    stroke-dashoffset: -24;
+  }
+}
+
+/*
+ * 全局基础样式。
+ */
+:root {
+  color-scheme: dark;
+}
+
+/* 界面语义色（两套主题共用同一组变量名，浅色只改值）。 */
+:root {
+  --mhop-body-bg: var(--color-mhop-ink);
+  --mhop-body-fg: #e2e8f0;
+  --mhop-scroll-thumb: #334155;
+  --mhop-scroll-thumb-hover: #475569;
+  --mhop-focus-ring: #22d3ee;
+  --mhop-grid-line: rgba(34, 211, 238, 0.045);
+  --mhop-row-hover: rgba(34, 211, 238, 0.06);
+  --mhop-mark-border: #337374;
+  --mhop-mark-bg: #163738;
+  --mhop-nav-fg: #bac9da;
+  --mhop-nav-hover-bg: #1a2a3d;
+  --mhop-nav-hover-fg: #edf4fb;
+  --mhop-nav-current-border: #2d5b5e;
+  --mhop-nav-current-fg: #c6fffa;
+  --mhop-heading-fg: #edf4fb;
+  --mhop-control-bg: #0d1724;
+  --mhop-control-hover-bg: #1c2d40;
+  --mhop-primary-hover-bg: #a1f0e4;
+  --mhop-primary-fg: #062521;
+  --mhop-danger-border: #714553;
+  --mhop-danger-fg: #ffa5ac;
+  --mhop-pressed-border: #337374;
+  --mhop-online-border: #295749;
+  --mhop-online-bg: #112e2d;
+  --mhop-online-fg: #86e5b5;
+  --mhop-dialog-border: #35495c;
+  --mhop-dialog-shadow: #0008;
+  --mhop-backdrop: #03060cbf;
+  --mhop-gui-nav-current-border: #2b5a5d;
+  --mhop-gui-nav-current-fg: #cbfffa;
+  --mhop-gui-nav-hover-bg: #203445;
+  --mhop-canvas-bg: #090d16;
+  --mhop-terminal-bg: #050505;
+  --mhop-drawer-bg: #0f172a;
+  --mhop-embed-bg: #ffffff;
+  --mhop-scrim: #00000099;
+  /* 冻结导航与横幅、折叠卡片凹凸态令牌（深色）。 */
+  --mhop-sticky-bg: rgba(10, 16, 25, 0.92);
+  --mhop-sticky-gui-bg: rgba(14, 23, 35, 0.94);
+  --mhop-sticky-shadow: rgba(0, 0, 0, 0.45);
+  --mhop-fold-surface: #152436;
+  --mhop-fold-surface-hover: #1b2e45;
+  --mhop-fold-open-bg: #0c1522;
+  --mhop-fold-highlight: rgba(255, 255, 255, 0.09);
+  --mhop-fold-shadow: rgba(0, 0, 0, 0.48);
+  --mhop-fold-inset-top: rgba(0, 0, 0, 0.54);
+  --mhop-fold-inset-bottom: rgba(255, 255, 255, 0.05);
+  --mhop-fold-pill-bg: #1d3148;
+  --mhop-fold-pill-fg: #cbd5e1;
+  --mhop-fold-pill-border: #36506c;
+  /* 拓扑 Canvas 绘制色（Canvas 2D 不解析 var()，由 JS 每帧读取）。 */
+  --mhop-canvas-grid: rgba(34, 211, 238, 0.06);
+  --mhop-canvas-link-direct: rgba(34, 211, 238, 0.5);
+  --mhop-canvas-link-relay: rgba(167, 139, 250, 0.55);
+  --mhop-canvas-link-down: rgba(71, 85, 105, 0.45);
+  --mhop-canvas-node-up: #22d3ee;
+  --mhop-canvas-node-down: #475569;
+  --mhop-canvas-node-ring: rgba(148, 163, 184, 0.28);
+  --mhop-canvas-node-ring-hover: rgba(34, 211, 238, 0.85);
+  --mhop-canvas-label: #e2e8f0;
+  --mhop-canvas-label-local: #f5d0fe;
+  --mhop-canvas-label-down: #94a3b8;
+  --mhop-canvas-meta: rgba(148, 163, 184, 0.8);
+  --mhop-canvas-glyph: rgba(15, 23, 42, 0.92);
+  --mhop-canvas-local-fallback: #e879f9;
+  --mhop-canvas-link-peer-relay: rgba(56, 189, 248, 0.65);
+  --mhop-canvas-link-degraded: rgba(239, 68, 68, 0.85);
+  /* 跨网段对端：控制面直连但 L3 不通 ⇒ 琥珀虚线，不得画成青色直连。 */
+  --mhop-canvas-link-l3-blocked: rgba(245, 158, 11, 0.9);
+  --mhop-canvas-tx: #06b6d4;
+  --mhop-canvas-rx: #10b981;
+  --mhop-canvas-agent: #c084fc;
+  --mhop-canvas-warn: #f59e0b;
+  --mhop-canvas-danger: #ef4444;
+  --mhop-canvas-pill-bg: rgba(10, 16, 30, 0.9);
+  --mhop-canvas-pill-border: rgba(148, 163, 184, 0.28);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background-color: var(--mhop-body-bg);
+  color: var(--mhop-body-fg);
+  font-family: "Inter", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+/* 滚动条：跟随主题。 */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--mhop-scroll-thumb) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background-color: var(--mhop-scroll-thumb);
+  border-radius: 9999px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background-color: var(--mhop-scroll-thumb-hover);
+}
+
+/* 键盘可达性：明显的 focus ring。 */
+:focus-visible {
+  outline: 2px solid var(--mhop-focus-ring);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+/* 网格底纹背景，营造“极客”质感。 */
+.bg-grid-pattern {
+  background-image:
+    linear-gradient(var(--mhop-grid-line) 1px, transparent 1px),
+    linear-gradient(90deg, var(--mhop-grid-line) 1px, transparent 1px);
+  background-size: 32px 32px;
+}
+
+/* 莫比乌斯渐变文字。 */
+.text-gradient-mobius {
+  background-image: linear-gradient(90deg, #22d3ee 0%, #818cf8 50%, #a855f7 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+/* 莫比乌斯渐变边框条。 */
+.bar-gradient-mobius {
+  background-image: linear-gradient(90deg, #06b6d4, #8b5cf6);
+}
+
+/* 表格斑马纹 + 悬停高亮。 */
+.table-row-hover:hover {
+  background-color: var(--mhop-row-hover);
+}
+
+:root {
+  --console-border: #28384b;
+  --console-accent: #6ae4d3;
+  --console-muted: #a1b2c6;
+  --console-active: #163b40;
+}
+
+.console-web { display: grid; grid-template-columns: 212px minmax(0, 1fr); height: 100dvh; min-width: 0; }
+.console-rail { display: flex; min-height: 0; flex-direction: column; gap: 14px; overflow: auto; border-right: 1px solid var(--console-border); padding: 14px 12px; background: var(--color-mhop-surface); }
+.console-rail > * { flex-shrink: 0; }
+.console-rail > .console-brand, .console-rail > .console-link { border-bottom: 1px solid var(--console-border); padding: 6px 7px 12px; }
+.console-rail > .console-link { border-top: 1px solid var(--console-border); border-bottom: 0; padding-block: 12px; }
+.console-brand { display: flex; align-items: center; gap: 10px; white-space: nowrap; }
+.console-brand small { border-left: 1px solid var(--console-border); padding-left: 10px; font-size: 12px; letter-spacing: .08em; color: var(--console-muted); }
+.console-brand-version { border: 1px solid var(--console-border); border-radius: 999px; padding: 1px 6px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; line-height: 1.35; letter-spacing: .02em; color: var(--console-muted); }
+.console-rail > .console-brand { flex-direction: column; align-items: flex-start; gap: 7px; }
+.console-rail > .console-brand small { border-left: 0; padding-left: 2px; }
+.console-rail > .console-brand .console-brand-version { margin-left: 2px; }
+
+/* 品牌标识（v2）：资产在 ui/src/assets/brand，尺寸由组件内联，深浅底图按 [data-theme] 切换。 */
+.brand-lockup, .brand-mark-small { display: block; flex: none; background: center / contain no-repeat; }
+.brand-lockup { background-image: url('./assets/brand/lockup-horizontal.svg'); }
+.brand-mark-small { background-image: url('./assets/brand/mark-small.svg'); }
+[data-theme='light'] .brand-lockup { background-image: url('./assets/brand/lockup-horizontal-on-light.svg'); }
+[data-theme='light'] .brand-mark-small { background-image: url('./assets/brand/mark-small-ink.svg'); }
+.console-mark { display: grid; place-items: center; flex: none; width: 34px; height: 34px; border: 1px solid var(--mhop-mark-border); border-radius: 9px; background: var(--mhop-mark-bg); color: var(--console-accent); font-size: 24px; line-height: 1; }
+.console-nav { display: grid; gap: 10px; }
+.console-nav-group { display: grid; gap: 1px; }
+.console-nav-group > p { padding: 0 8px 3px; font-size: 12px; color: var(--console-muted); }
+.console-nav a { display: flex; align-items: center; gap: 9px; min-height: 40px; padding: 5px 8px; border: 1px solid transparent; border-radius: 7px; color: var(--mhop-nav-fg); font-size: 13px; }
+.console-nav a:hover { background: var(--mhop-nav-hover-bg); color: var(--mhop-nav-hover-fg); }
+.console-nav a[aria-current='page'] { border-color: var(--mhop-nav-current-border); background: var(--console-active); color: var(--mhop-nav-current-fg); font-weight: 600; }
+.console-workspace { display: flex; min-width: 0; min-height: 0; flex-direction: column; }
+.console-topbar { display: flex; flex: none; align-items: center; flex-wrap: wrap; gap: 8px; min-height: 55px; border-bottom: 1px solid var(--console-border); padding: 8px 18px; background: var(--color-mhop-surface); }
+.console-breadcrumb { margin-right: auto; color: var(--console-muted); font-size: 13px; }
+.console-mobile-menu, .console-mobile-brand { display: none !important; }
+.console-topbar kbd { border: 1px solid var(--console-border); border-radius: 4px; padding: 0 4px; color: var(--console-muted); font-size: 11px; }
+.console-status { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--console-border); border-radius: 24px; padding: 3px 8px; color: var(--console-muted); font-size: 12px; }
+.console-status[data-online='true'] { border-color: var(--mhop-online-border); background: var(--mhop-online-bg); color: var(--mhop-online-fg); }
+.console-status > span { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.console-work { flex: 1; overflow: auto; min-height: 0; min-width: 0; }
+.console-content { max-width: 1540px; min-width: 0; margin-inline: auto; padding: 14px clamp(14px, 2.5vw, 38px) 36px; }
+.console-content :where(section, article, aside, select, input, textarea) { min-width: 0; }
+.console-page-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; margin-bottom: 12px; }
+.console-page-title h1 { width: fit-content; color: var(--mhop-heading-fg); font-size: clamp(19px, 1.8vw, 24px); font-weight: 700; line-height: 1.25; }
+.console-page-title p { color: var(--console-muted); font-size: 12px; }
+.console-subnav { position: sticky; top: 0; z-index: 20; display: flex; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; gap: 3px 8px; margin-bottom: 14px; padding-top: 2px; border-bottom: 1px solid var(--console-border); background: var(--mhop-sticky-bg); backdrop-filter: blur(10px); box-shadow: 0 6px 14px -10px var(--mhop-sticky-shadow); }
+.console-subnav::-webkit-scrollbar { display: none; }
+.console-subnav > a { flex: none; white-space: nowrap; display: inline-flex; align-items: center; min-height: 40px; padding: 5px 8px; border-bottom: 2px solid transparent; color: var(--console-muted); font-size: 13px; font-weight: 600; }
+.console-subnav > a:hover, .console-subnav > [aria-current='location'] { color: var(--console-accent); }
+.console-subnav > [aria-current='location'] { border-bottom-color: var(--console-accent); }
+.console-gui-main .console-subnav { background: var(--mhop-sticky-gui-bg); }
+.console-sticky-banner { position: sticky; top: 43px; z-index: 15; box-shadow: 0 10px 22px -14px var(--mhop-sticky-shadow); }
+.console-sticky-banner[data-dirty='true'] { border-color: var(--console-accent); }
+.console-button, .console-link { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 40px; padding: 6px 10px; border: 1px solid var(--console-border); border-radius: 8px; background: var(--mhop-control-bg); color: var(--mhop-heading-fg); font-size: 13px; font-weight: 600; }
+.console-button:not(:disabled):hover { background: var(--mhop-control-hover-bg); }
+.console-button:disabled { opacity: .55; cursor: not-allowed; }
+.console-button.console-primary { border-color: var(--console-accent); background: var(--console-accent); color: var(--mhop-primary-fg); }
+.console-button.console-primary:not(:disabled):hover { background: var(--mhop-primary-hover-bg); }
+.console-button.console-danger { border-color: var(--mhop-danger-border); color: var(--mhop-danger-fg); }
+.console-link { justify-content: flex-start; border-color: transparent; background: transparent; color: var(--console-accent); }
+.console-link:hover { text-decoration: underline; }
+.console-input { min-height: 40px; padding: 6px 9px; border: 1px solid var(--console-border); border-radius: 8px; background: var(--mhop-control-bg); color: var(--mhop-heading-fg); font-size: 14px; }
+.console-card { min-width: 0; padding: 14px; border: 1px solid var(--console-border); border-radius: 12px; background: var(--color-mhop-panel); }
+
+/*
+ * 折叠容器统一凹凸态（深浅主题通用）：
+ * - 收起态：轻微凸起（顶部高光 + 底部外阴影 + 右侧指示胶囊），明确区分「可点展开」与普通标题横幅；
+ * - 展开态：标题栏内凹压下（顶部内阴影 + 主题色三角旋转），正文区以细分隔线承接。
+ */
+details > summary { list-style: none; }
+details > summary::-webkit-details-marker { display: none; }
+details > summary::marker { content: ''; }
+
+.console-fold,
+details.console-card {
+  min-width: 0;
+  padding: 0;
+  border: 1px solid var(--console-border);
+  border-radius: 12px;
+  background: var(--color-mhop-panel);
+  box-shadow: inset 0 1px 0 var(--mhop-fold-highlight), 0 3px 8px -2px var(--mhop-fold-shadow);
+  overflow: hidden;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+.console-fold:not([open]):hover,
+details.console-card:not([open]):hover {
+  border-color: var(--console-accent);
+}
+.console-fold[open],
+details.console-card[open] {
+  box-shadow: 0 2px 6px -2px var(--mhop-fold-shadow);
+}
+.console-fold > summary,
+details.console-card > summary {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  min-height: 46px;
+  padding: 11px 14px;
+  cursor: pointer;
+  user-select: none;
+  background: var(--mhop-fold-surface);
+  color: var(--mhop-heading-fg);
+  box-shadow: inset 0 1px 0 var(--mhop-fold-highlight), inset 0 -1px 0 var(--mhop-fold-shadow);
+  transition: background-color 140ms ease, box-shadow 140ms ease, color 140ms ease;
+}
+.console-fold > summary:hover,
+details.console-card > summary:hover {
+  background: var(--mhop-fold-surface-hover);
+}
+.console-fold[open] > summary,
+details.console-card[open] > summary {
+  background: var(--mhop-fold-open-bg);
+  border-bottom: 1px solid var(--console-border);
+  box-shadow: inset 0 2px 6px var(--mhop-fold-inset-top), inset 0 -1px 0 var(--mhop-fold-inset-bottom);
+}
+.console-fold > summary::before,
+details.console-card > summary::before {
+  content: '';
+  flex: none;
+  width: 0;
+  height: 0;
+  border-style: solid;
+  border-width: 5px 0 5px 7px;
+  border-color: transparent transparent transparent var(--console-muted);
+  transition: transform 160ms ease, border-left-color 160ms ease;
+}
+.console-fold[open] > summary::before,
+details.console-card[open] > summary::before {
+  transform: rotate(90deg);
+  border-left-color: var(--console-accent);
+}
+.console-fold > summary::after,
+details.console-card > summary::after {
+  content: '展开';
+  margin-left: auto;
+  flex: none;
+  padding: 2px 8px;
+  border: 1px solid var(--mhop-fold-pill-border);
+  border-radius: 9999px;
+  background: var(--mhop-fold-pill-bg);
+  color: var(--mhop-fold-pill-fg);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  box-shadow: inset 0 1px 0 var(--mhop-fold-highlight), 0 1px 2px var(--mhop-fold-shadow);
+}
+.console-fold[open] > summary::after,
+details.console-card[open] > summary::after {
+  content: '收起';
+  border-color: var(--console-accent);
+  color: var(--console-accent);
+  box-shadow: inset 0 1px 3px var(--mhop-fold-inset-top);
+}
+.console-fold-body {
+  padding: 14px;
+}
+details.console-card > :not(summary) {
+  margin: 12px 14px 14px;
+}
+.console-gui .console-fold > summary,
+.console-gui details.console-card > summary {
+  padding: 9px 11px;
+}
+.console-gui .console-fold-body {
+  padding: 11px;
+}
+
+/* 行内/嵌套 <details> 也统一凹凸质感与旋转指示三角（避免显得像普通纯文本标题）。 */
+:where(details:not(.console-fold):not(.console-card)) {
+  border-radius: 9px;
+}
+:where(details:not(.console-fold):not(.console-card)) > summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding: 7px 10px;
+  border: 1px solid var(--console-border);
+  border-radius: 8px;
+  background: var(--mhop-fold-surface);
+  box-shadow: inset 0 1px 0 var(--mhop-fold-highlight), 0 2px 4px -1px var(--mhop-fold-shadow);
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+}
+:where(details:not(.console-fold):not(.console-card)) > summary:hover {
+  background: var(--mhop-fold-surface-hover);
+  border-color: var(--console-accent);
+}
+:where(details:not(.console-fold):not(.console-card))[open] > summary {
+  background: var(--mhop-fold-open-bg);
+  box-shadow: inset 0 2px 5px var(--mhop-fold-inset-top), inset 0 -1px 0 var(--mhop-fold-inset-bottom);
+}
+:where(details:not(.console-fold):not(.console-card)) > summary::before {
+  content: '';
+  flex: none;
+  width: 0;
+  height: 0;
+  border-style: solid;
+  border-width: 4px 0 4px 6px;
+  border-color: transparent transparent transparent var(--console-muted);
+  transition: transform 160ms ease, border-left-color 160ms ease;
+}
+:where(details:not(.console-fold):not(.console-card))[open] > summary::before {
+  transform: rotate(90deg);
+  border-left-color: var(--console-accent);
+}
+.console-overview-grid { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); align-items: start; }
+.console-button:is([aria-pressed='true'], [aria-current='location']) { background: var(--console-active); color: var(--console-accent); border-color: var(--mhop-pressed-border); }
+@media (min-width: 1180px) { .console-overview-grid { grid-template-columns: minmax(0, 2.6fr) minmax(0, 1fr); } }
+.console-gui .console-card { padding: 11px; }
+.console-search-results { display: grid; gap: 5px; margin-top: 12px; }
+.console-search-results > a { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; border: 1px solid var(--console-border); border-radius: 8px; padding: 8px 10px; font-size: 13px; }
+.console-search-results > a:hover { border-color: var(--console-accent); }
+.console-search-results > a > span { color: var(--console-muted); }
+.console-skip { position: fixed; top: 5px; left: 5px; z-index: 70; transform: translateY(-130%); padding: 6px 9px; border-radius: 7px; background: var(--color-mhop-panel); color: var(--console-accent); }
+.console-skip:focus { transform: none; }
+.console-dialog { position: fixed; inset: 0; width: calc(100% - 24px); max-height: calc(100dvh - 24px); margin: auto; padding: 0; overflow: hidden; border: 1px solid var(--mhop-dialog-border); border-radius: 13px; background: var(--color-mhop-panel); color: var(--mhop-heading-fg); box-shadow: 0 16px 55px var(--mhop-dialog-shadow); }
+.console-dialog::backdrop { background: var(--mhop-backdrop); }
+.console-dialog-right { inset: 0 0 0 auto; width: min(440px, 100%); max-height: 100dvh; height: 100dvh; margin: 0; border-radius: 13px 0 0 13px; }
+.console-dialog-right > div { height: 100%; }
+.console-dialog-bottom { inset: auto 0 0; width: min(600px, 100%); max-height: min(76dvh, 650px); margin: auto auto 0; border-radius: 13px 13px 0 0; }
+body:has(.console-dialog[open]) { overflow: hidden; }
+.console-gui-stage { display: grid; place-items: start center; min-height: 100dvh; padding: 12px; }
+.console-gui { display: flex; flex-direction: column; width: min(100%, 600px); height: min(760px, calc(100dvh - 24px)); overflow: hidden; border: 1px solid var(--console-border); border-radius: 13px; background: var(--color-mhop-surface); }
+.console-gui[data-desktop='true'] { width: 100%; height: 100dvh; border: 0; border-radius: 0; }
+.console-gui-stage:has(.console-gui[data-desktop='true']) { padding: 0; }
+.console-topbar-gui { justify-content: space-between; padding-inline: 11px; }
+.console-topbar-gui .console-status { margin-right: auto; }
+.console-gui-main { flex: 1; min-height: 0; min-width: 0; overflow: auto; padding: 12px; }
+.console-gui-nav { display: grid; flex: none; grid-template-columns: repeat(6, minmax(0, 1fr)) 36px; gap: 1px; padding: 4px; border-top: 1px solid var(--console-border); background: var(--color-mhop-surface); }
+.console-gui-nav :is(a, button) { display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 3px; min-height: 43px; padding: 2px 1px; border: 1px solid transparent; border-radius: 7px; color: var(--mhop-nav-fg); font-size: 11px; line-height: 1.15; text-align: center; }
+.console-gui-nav [aria-current='page'] { border-color: var(--mhop-gui-nav-current-border); background: var(--console-active); color: var(--mhop-gui-nav-current-fg); }
+.console-gui-nav :is(a, button):hover { background: var(--mhop-gui-nav-hover-bg); }
+
+@media (max-width: 879px) {
+  .console-web { grid-template-columns: minmax(0, 1fr); }
+  .console-rail, .console-breadcrumb { display: none; }
+  .console-mobile-menu, .console-mobile-brand { display: inline-flex !important; }
+  .console-mobile-brand { margin-right: auto; align-items: center; gap: 6px; font-weight: 700; }
+  .console-topbar { padding-inline: 12px; }
+}
+@media (max-width: 590px) {
+  .console-topbar:not(.console-topbar-gui) :is(kbd, .console-status[data-online='true']) { display: none; }
+  .console-topbar-gui .console-button { padding-inline: 7px; font-size: 12px; }
+  .console-content { padding-top: 17px; }
+  .console-gui-stage { padding: 0; }
+  .console-gui { height: 100dvh; border-radius: 0; }
+}
+
+/*
+ * 浅色主题令牌（`[data-theme='light']`）。
+ *
+ * 映射原则：**按角色翻转，不做数值反相**。
+ * - 深色里 `slate-950` 是页面底色、`slate-200` 是正文；浅色里角色互换，
+ *   所以 `slate-950` 变成最深文字、`slate-200` 变成浅底 —— 组件里那些
+ *   `bg-slate-950/70 text-slate-200` 不用改一行就自动成立。
+ * - 强调色整体下调明度：深色下 200/300 档（浅字）叠在深底上，浅色下同一档
+ *   必须换成更深的值才能在白底上达到对比度。档位号在两套主题里**不对应**，
+ *   这正是「不反相」的原因。
+ * - 带透明度的用法（`bg-cyan-500/10`、`border-slate-700/60` 等，共 600+ 处）
+ *   编译成 `color-mix(in oklab, var(--color-…) N%, transparent)`，随本块变量
+ *   自动变成浅底浅调，不需要逐个处理。
+ */
+[data-theme='light'] {
+  color-scheme: light;
+
+  /* slate：角色翻转（深色 950=底 / 200=正文 → 浅色 200=底 / 950=正文）。 */
+  --color-slate-50: oklch(12.9% 0.042 264.695);
+  --color-slate-100: oklch(20.8% 0.042 265.755);
+  --color-slate-200: oklch(27.9% 0.041 260.031);
+  --color-slate-300: oklch(37.2% 0.044 257.287);
+  --color-slate-400: oklch(44.6% 0.043 257.281);
+  --color-slate-500: oklch(42% 0.04 257.417);
+  --color-slate-600: oklch(46% 0.042 257.417);
+  --color-slate-700: oklch(80% 0.028 257.417);
+  --color-slate-800: oklch(90% 0.018 255.508);
+  --color-slate-900: oklch(94.5% 0.012 255.508);
+  --color-slate-950: oklch(97.6% 0.006 247.858);
+
+  /* 强调色：浅色下统一换成更深的值，保证白底对比度。 */
+  --color-cyan-100: oklch(37% 0.09 221.723);
+  --color-cyan-200: oklch(40% 0.1 221.723);
+  --color-cyan-300: oklch(44% 0.11 221.723);
+  --color-cyan-400: oklch(40% 0.1 221.723);
+  --color-cyan-500: oklch(52% 0.13 221.723);
+  /* 600 档是「实心按钮底 + 白字」的语义位，浅色下必须够深（白字 ≥ 4.5:1）。 */
+  --color-cyan-600: oklch(44% 0.11 221.723);
+
+  --color-violet-200: oklch(40% 0.18 292.717);
+  --color-violet-300: oklch(43% 0.2 292.717);
+  --color-violet-400: oklch(46% 0.22 292.717);
+  --color-violet-500: oklch(49% 0.24 292.717);
+
+  --color-emerald-100: oklch(37% 0.1 163.223);
+  --color-emerald-200: oklch(40% 0.11 163.223);
+  --color-emerald-300: oklch(43% 0.12 163.223);
+  --color-emerald-400: oklch(47% 0.14 163.223);
+  --color-emerald-500: oklch(51% 0.15 163.223);
+  --color-emerald-600: oklch(44% 0.13 163.223);
+  --color-emerald-700: oklch(59% 0.17 163.223);
+
+  --color-amber-100: oklch(30% 0.09 70.08);
+  --color-amber-200: oklch(32% 0.1 70.08);
+  --color-amber-300: oklch(35% 0.11 70.08);
+  --color-amber-400: oklch(52% 0.16 70.08);
+  --color-amber-500: oklch(58% 0.17 70.08);
+  --color-amber-600: oklch(62% 0.18 70.08);
+  --color-amber-700: oklch(66% 0.19 70.08);
+
+  --color-rose-100: oklch(38% 0.15 16.439);
+  --color-rose-200: oklch(41% 0.17 16.439);
+  --color-rose-300: oklch(44% 0.19 16.439);
+  --color-rose-400: oklch(48% 0.21 16.439);
+  --color-rose-500: oklch(52% 0.23 16.439);
+  --color-rose-600: oklch(44% 0.2 16.439);
+
+  --color-sky-100: oklch(38% 0.11 237.323);
+  --color-sky-200: oklch(41% 0.12 237.323);
+  --color-sky-300: oklch(44% 0.13 237.323);
+  --color-sky-400: oklch(48% 0.15 237.323);
+  --color-sky-500: oklch(52% 0.16 237.323);
+  --color-sky-600: oklch(44% 0.13 237.323);
+
+  --color-red-300: oklch(42% 0.18 25.331);
+  --color-red-400: oklch(46% 0.2 25.331);
+  --color-red-500: oklch(50% 0.22 25.331);
+  --color-red-600: oklch(44% 0.2 25.331);
+  --color-red-800: oklch(60% 0.26 25.331);
+
+  --color-fuchsia-300: oklch(42% 0.22 322.15);
+  --color-fuchsia-500: oklch(48% 0.26 322.15);
+
+  --color-teal-100: oklch(36% 0.07 180.426);
+  --color-teal-200: oklch(39% 0.08 180.426);
+  --color-teal-800: oklch(72% 0.07 188.216);
+  --color-teal-950: oklch(93% 0.03 192.524);
+
+  /* 品牌与界面语义色。 */
+  --color-mhop-cyan: #0891b2;
+  --color-mhop-violet: #7c3aed;
+  --color-mhop-ink: #f4f6fa;
+  --color-mhop-panel: #ffffff;
+  --color-mhop-surface: #ffffff;
+  --color-mhop-surface-2: #f1f5f9;
+  --color-mhop-border: rgb(15 23 42 / 0.16);
+  --color-mhop-flow-traffic: #0891b2;
+  --color-mhop-flow-agent: #7c3aed;
+
+  --console-border: #cbd5e1;
+  --console-accent: #0e7490;
+  --console-muted: #475569;
+  --console-active: #cffafe;
+
+  --mhop-body-fg: #0f172a;
+  --mhop-scroll-thumb: #cbd5e1;
+  --mhop-scroll-thumb-hover: #94a3b8;
+  --mhop-focus-ring: #0891b2;
+  --mhop-grid-line: rgba(8, 145, 178, 0.07);
+  --mhop-row-hover: rgba(8, 145, 178, 0.08);
+  --mhop-mark-border: #99f6e4;
+  --mhop-mark-bg: #ecfeff;
+  --mhop-nav-fg: #334155;
+  --mhop-nav-hover-bg: #e2e8f0;
+  --mhop-nav-hover-fg: #0f172a;
+  --mhop-nav-current-border: #67e8f9;
+  --mhop-nav-current-fg: #155e75;
+  --mhop-heading-fg: #0f172a;
+  --mhop-control-bg: #ffffff;
+  --mhop-control-hover-bg: #f1f5f9;
+  --mhop-primary-hover-bg: #0e7490;
+  --mhop-primary-fg: #ffffff;
+  --mhop-danger-border: #fda4af;
+  --mhop-danger-fg: #be123c;
+  --mhop-pressed-border: #67e8f9;
+  --mhop-online-border: #6ee7b7;
+  --mhop-online-bg: #ecfdf5;
+  --mhop-online-fg: #047857;
+  --mhop-dialog-border: #cbd5e1;
+  --mhop-dialog-shadow: #0f172a33;
+  --mhop-backdrop: #0f172a66;
+  --mhop-gui-nav-current-border: #67e8f9;
+  --mhop-gui-nav-current-fg: #155e75;
+  --mhop-gui-nav-hover-bg: #e2e8f0;
+  --mhop-canvas-bg: #f8fafc;
+  --mhop-terminal-bg: #0f172a;
+  --mhop-drawer-bg: #ffffff;
+  --mhop-scrim: #0f172a66;
+  /* 冻结导航与横幅、折叠卡片凹凸态令牌（浅色）。 */
+  --mhop-sticky-bg: rgba(244, 246, 250, 0.94);
+  --mhop-sticky-gui-bg: rgba(255, 255, 255, 0.96);
+  --mhop-sticky-shadow: rgba(15, 23, 42, 0.14);
+  --mhop-fold-surface: #f8fafc;
+  --mhop-fold-surface-hover: #f1f5f9;
+  --mhop-fold-open-bg: #edf2f7;
+  --mhop-fold-highlight: rgba(255, 255, 255, 0.95);
+  --mhop-fold-shadow: rgba(15, 23, 42, 0.12);
+  --mhop-fold-inset-top: rgba(15, 23, 42, 0.14);
+  --mhop-fold-inset-bottom: rgba(255, 255, 255, 0.85);
+  --mhop-fold-pill-bg: #e2e8f0;
+  --mhop-fold-pill-fg: #1e293b;
+  --mhop-fold-pill-border: #cbd5e1;
+  /* 拓扑 Canvas 绘制色（浅色）。 */
+  --mhop-canvas-grid: rgba(8, 145, 178, 0.08);
+  --mhop-canvas-link-direct: rgba(8, 145, 178, 0.55);
+  --mhop-canvas-link-relay: rgba(124, 58, 237, 0.6);
+  --mhop-canvas-link-down: rgba(100, 116, 139, 0.45);
+  --mhop-canvas-node-up: #0891b2;
+  --mhop-canvas-node-down: #94a3b8;
+  --mhop-canvas-node-ring: rgba(15, 23, 42, 0.18);
+  --mhop-canvas-node-ring-hover: rgba(8, 145, 178, 0.9);
+  --mhop-canvas-label: #0f172a;
+  --mhop-canvas-label-local: #7c3aed;
+  --mhop-canvas-label-down: #64748b;
+  --mhop-canvas-meta: rgba(51, 65, 85, 0.85);
+  --mhop-canvas-glyph: rgba(255, 255, 255, 0.95);
+  --mhop-canvas-local-fallback: #7c3aed;
+  --mhop-canvas-link-peer-relay: rgba(2, 132, 199, 0.65);
+  --mhop-canvas-link-degraded: rgba(220, 38, 38, 0.85);
+  --mhop-canvas-link-l3-blocked: rgba(217, 119, 6, 0.9);
+  --mhop-canvas-tx: #0891b2;
+  --mhop-canvas-rx: #059669;
+  --mhop-canvas-agent: #9333ea;
+  --mhop-canvas-warn: #d97706;
+  --mhop-canvas-danger: #dc2626;
+  --mhop-canvas-pill-bg: rgba(255, 255, 255, 0.94);
+  --mhop-canvas-pill-border: rgba(15, 23, 42, 0.16);
+}
+
+/*
+ * 全局触控基线：可交互控件的命中区不小于 40×40 CSS 像素（WCAG 2.2 AA 2.5.8 目标尺寸）。
+ *
+ * 用 :where() 是为了**零特异度**：它只做兜底，任何组件自己写的高度（
+ * min-h-[40px] / h-10 / 自绘标题栏的 h-6 w-7）都仍然优先生效，
+ * 所以这里不需要、也不应该逐个组件去改类名。
+ *
+ * 范围：按钮、链接型入口、表单控件、搜索结果条目、页内导航。
+ * 排除：① 非交互元素（[aria-hidden] / disabled 仍保留尺寸便于读屏）；
+ *      ② 显式标注的紧凑控件（data-touch='compact'），例如表格里的行内小动作，
+ *         它们靠外层行提供命中区；
+ *      ③ 抽屉遮罩这类「整屏可点」的元素（尺寸本来就远大于 40）。
+ */
+:where(
+  button,
+  [role='button'],
+  [role='switch'],
+  [role='tab'],
+  input:not([type='hidden']):not([type='checkbox']):not([type='radio']),
+  select,
+  textarea,
+  .console-nav a,
+  .console-subnav > a,
+  .console-search-results > a,
+  a[href],
+  .console-link,
+  .console-button,
+):not([data-touch='compact']):not(.console-scrim) {
+  min-height: 40px;
+  min-width: 40px;
+}
+
+/* 命中区与视觉尺寸分离：图标按钮本体可以很小，但可点范围仍要 40px。 */
+:where(
+  button,
+  [role='button'],
+  [role='switch'],
+):not([data-touch='compact']):not(.console-scrim):where(.touch-target, .console-icon-button) {
+  min-height: 40px;
+  min-width: 40px;
+}

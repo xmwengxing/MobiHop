@@ -1,0 +1,31 @@
+[package]
+name = "mobihop-crypto"
+description = "MobiHop 节点身份密钥、Noise 握手会话与 AEAD 加解密"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+mobihop-proto.workspace = true
+bytes.workspace = true
+ed25519-dalek.workspace = true
+x25519-dalek.workspace = true
+ring.workspace = true
+snow.workspace = true
+# D7：混合握手后量子半边（FIPS 203 ML-KEM-768）。
+ml-kem.workspace = true
+blake3.workspace = true
+rand.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+# P1.6 对照基准用：被替换掉的 RustCrypto 实现，仅用于基线对比（不进产物）。
+chacha20poly1305 = "0.10"
+
+[[bench]]
+name = "crypto"
+harness = false

@@ -1,0 +1,13 @@
+{
+  "name": "__CRATE__",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "build": "jco componentize src/plugin.js --wit wit --world-name plugin -o plugin.wasm",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "@bytecodealliance/jco": "^1.8.0"
+  }
+}

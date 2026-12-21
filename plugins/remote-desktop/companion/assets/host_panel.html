@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>MobiHop 远程桌面 · Host 控制与同意面板</title>
+<style>
+  :root { color-scheme: dark; --bg:#070c16; --panel:#0f172a; --line:#1e293b; --text:#e2e8f0; --muted:#94a3b8; --cyan:#22d3ee; --green:#34d399; --amber:#fbbf24; --red:#fb7185; }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; background:var(--bg); color:var(--text); font:14px/1.55 "Segoe UI",system-ui,sans-serif; padding:24px; }
+  main { max-width:740px; margin:0 auto; }
+  h1 { margin:0 0 6px; font-size:22px; color:#f8fafc; }
+  .sub { margin:0 0 18px; color:var(--muted); }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:16px 18px; margin-bottom:14px; }
+  .row { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+  .pill { border:1px solid var(--line); border-radius:999px; padding:3px 11px; font:12px/1.5 ui-monospace,Consolas,monospace; color:var(--muted); }
+  .pill.wait { color:var(--cyan); border-color:rgba(34,211,238,.4); }
+  .pill.view { color:var(--green); border-color:rgba(52,211,153,.4); }
+  .pill.ctrl { color:var(--amber); border-color:rgba(251,191,36,.45); background:rgba(120,53,15,.22); }
+  .pill.stop { color:var(--red); border-color:rgba(251,113,133,.4); }
+  .actions { display:flex; gap:10px; flex-wrap:wrap; margin-top:12px; }
+  button { border:1px solid rgba(34,211,238,.4); border-radius:8px; padding:8px 14px; background:rgba(8,145,178,.2); color:#cffafe; cursor:pointer; font:13px/1.4 inherit; }
+  button:hover:not(:disabled) { background:rgba(8,145,178,.35); }
+  button.warn { border-color:rgba(251,191,36,.5); background:rgba(146,64,14,.25); color:#fde68a; }
+  button.danger { border-color:rgba(251,113,133,.5); background:rgba(159,18,57,.28); color:#fecdd3; }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  textarea { width:100%; height:72px; margin-top:8px; padding:10px; border-radius:8px; border:1px solid var(--line); background:#020617; color:#bae6fd; font:12px/1.4 ui-monospace,Consolas,monospace; resize:none; }
+  pre { margin:8px 0 0; padding:12px; max-height:220px; overflow:auto; border-radius:8px; border:1px solid var(--line); background:#020617; color:#cbd5e1; font:12px/1.45 ui-monospace,Consolas,monospace; }
+  .meta { color:var(--muted); font-size:12px; margin-top:6px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Host 同意与会话控制</h1>
+  <p class="sub">仅监听本机回环。默认仅查看；远程键鼠控制需你显式点击授权，收回或停止时立即释放全部按键。</p>
+
+  <div class="card">
+    <div class="row">
+      <div><strong id="sid">—</strong> <span class="meta" id="addr">—</span></div>
+      <span class="pill wait" id="state">加载中…</span>
+    </div>
+    <div class="meta" id="stats">帧数 0 · 字节 0 · 拒绝连接 0</div>
+    <div class="actions">
+      <button id="btn-grant" class="warn" type="button" disabled>授权远程控制</button>
+      <button id="btn-revoke" type="button" disabled>收回控制（切回仅查看）</button>
+      <button id="btn-stop" class="danger" type="button">立即停止会话</button>
+    </div>
+  </div>
+
+  <div class="card" id="invite-card">
+    <div class="row">
+      <strong>一次性邀请串</strong>
+      <button id="btn-copy" type="button">复制邀请串</button>
+    </div>
+    <textarea id="invite" readonly></textarea>
+    <div class="meta">仅在等待连接阶段显示；首个 Viewer 连入或过期后自动失效并清除。</div>
+  </div>
+
+  <div class="card">
+    <strong>本地审计记录（脱敏）</strong>
+    <pre id="audit">[]</pre>
+  </div>
+</main>
+<script>
+(() => {
+  "use strict";
+  const TOKEN = "__MRD_PANEL_TOKEN__";
+  const $ = (id) => document.getElementById(id);
+
+  async function api(path, method) {
+    const res = await fetch(path, {
+      method: method || "GET",
+      headers: { "X-Mrd-Token": TOKEN },
+    });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    return res.json();
+  }
+
+  function render(data) {
+    const s = data.snapshot;
+    $("sid").textContent = s.session_id;
+    $("addr").textContent = s.listen_addr + " (" + s.transport + ") · 显示器 #" + s.display;
+    const labels = {
+      waiting: ["等待连接", "wait"],
+      streaming_view: ["仅查看中", "view"],
+      streaming_control: ["远程控制中", "ctrl"],
+      stopped: ["已停止", "stop"],
+    };
+    const [text, cls] = labels[s.state] || [s.state, "wait"];
+    $("state").textContent = text;
+    $("state").className = "pill " + cls;
+    $("stats").textContent = "已发送 " + s.frames_sent + " 帧 · " + (s.bytes_sent / 1024).toFixed(1) + " KiB · 已拒绝 " + s.rejected_connections + " 次";
+
+    const active = s.state !== "stopped";
+    $("btn-grant").disabled = !active || s.allow_control;
+    $("btn-revoke").disabled = !active || !s.allow_control;
+    $("btn-stop").disabled = !active;
+
+    if (data.invite && s.state === "waiting") {
+      $("invite-card").style.display = "block";
+      $("invite").value = data.invite;
+    } else {
+      $("invite").value = "";
+      $("invite-card").style.display = "none";
+    }
+    $("audit").textContent = JSON.stringify(data.audit || [], null, 2);
+  }
+
+  async function poll() {
+    try { render(await api("/api/state", "GET")); } catch (_) {}
+  }
+
+  $("btn-grant").addEventListener("click", async () => { await api("/api/grant-control", "POST"); await poll(); });
+  $("btn-revoke").addEventListener("click", async () => { await api("/api/revoke-control", "POST"); await poll(); });
+  $("btn-stop").addEventListener("click", async () => { await api("/api/stop", "POST"); await poll(); });
+  $("btn-copy").addEventListener("click", () => {
+    const el = $("invite");
+    el.select();
+    document.execCommand("copy");
+  });
+
+  void poll();
+  window.setInterval(poll, 1000);
+})();
+</script>
+</body>
+</html>

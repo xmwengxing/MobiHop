@@ -1,0 +1,78 @@
+# MobiHop 云控制台镜像（迭代 5，多阶段构建）
+#
+# 阶段 1：node 编译前端产物（ui/dist，含 cloud.html，且供 mhop-rpc build.rs 校验）；
+# 阶段 2：rust 编译 mobihop-control（完整 workspace 清单缓存层）；
+# 阶段 3：只保留二进制 + 前端静态产物 + CA 证书。
+#
+# 构建上下文为仓库根目录：docker build -f deploy/Dockerfile.control .
+
+# 阶段 1：构建前端产物（含 cloud.html）。
+FROM node:22-alpine AS ui-builder
+WORKDIR /ui
+COPY ui/package.json ui/package-lock.json ./
+RUN npm ci
+COPY ui/ ./
+RUN npm run build
+
+# 阶段 2：构建控制面二进制。
+FROM rust:1.99-slim-bookworm AS builder
+WORKDIR /src
+
+# 拷贝全部 17 个 workspace 成员清单以利用依赖缓存（缺一会导致 cargo 解析 workspace 失败）。
+COPY Cargo.toml Cargo.lock ./
+COPY crates/mobihop-proto/Cargo.toml crates/mobihop-proto/
+COPY crates/mobihop-crypto/Cargo.toml crates/mobihop-crypto/
+COPY crates/mobihop-transport/Cargo.toml crates/mobihop-transport/
+COPY crates/mobihop-routing/Cargo.toml crates/mobihop-routing/
+COPY crates/mobihop-dataplane/Cargo.toml crates/mobihop-dataplane/
+COPY crates/mobihop-node/Cargo.toml crates/mobihop-node/
+COPY crates/mobihop-cli/Cargo.toml crates/mobihop-cli/
+COPY crates/mobihop-relay/Cargo.toml crates/mobihop-relay/
+COPY crates/mobihop-control/Cargo.toml crates/mobihop-control/
+COPY crates/mhop-rpc/Cargo.toml crates/mhop-rpc/
+COPY crates/mobihop-bundle/Cargo.toml crates/mobihop-bundle/
+COPY crates/mhop-plugin/Cargo.toml crates/mhop-plugin/
+COPY crates/mhop-plugin-host/Cargo.toml crates/mhop-plugin-host/
+COPY crates/mhop-plugin-runtime/Cargo.toml crates/mhop-plugin-runtime/
+COPY crates/mobihop-agent/Cargo.toml crates/mobihop-agent/
+COPY crates/mobihop-host/Cargo.toml crates/mobihop-host/
+COPY crates/mhop-android/Cargo.toml crates/mhop-android/
+COPY plugins/remote-agent/Cargo.toml plugins/remote-agent/
+COPY vendor ./vendor
+
+# 占位源码让 cargo 预编译第三方依赖层（随后用真实源码覆盖）。
+RUN for d in crates/mobihop-proto crates/mobihop-crypto crates/mobihop-transport \
+             crates/mobihop-routing crates/mobihop-dataplane crates/mobihop-node \
+             crates/mobihop-relay crates/mobihop-control crates/mhop-rpc \
+             crates/mobihop-bundle crates/mhop-plugin crates/mhop-plugin-host \
+             crates/mhop-plugin-runtime crates/mobihop-agent crates/mobihop-host \
+             crates/mhop-android plugins/remote-agent; do \
+      mkdir -p "$d/src" && echo "" > "$d/src/lib.rs"; \
+    done \
+  && mkdir -p crates/mobihop-cli/src crates/mobihop-relay/src/bin crates/mobihop-control/src/bin \
+  && echo 'fn main() {}' > crates/mobihop-cli/src/main.rs \
+  && echo 'fn main() {}' > crates/mobihop-relay/src/bin/mobihop-relay.rs \
+  && echo 'fn main() {}' > crates/mobihop-control/src/bin/mobihop-control.rs \
+  && cargo build --release -p mobihop-control --bin mobihop-control
+
+# 拷贝真实源码与前端构建产物，编译正式二进制。
+COPY . .
+COPY --from=ui-builder /ui/dist ./ui/dist
+# mobihop-cli 源码树只有 main.rs：删掉预编译层留下的空 lib.rs，避免 cargo 多出
+# 该包本不存在的 lib target（其余成员的占位 lib.rs 已被上方 COPY 覆盖）。
+RUN rm -f crates/mobihop-cli/src/lib.rs \
+ && touch crates/mobihop-proto/src/lib.rs crates/mobihop-crypto/src/lib.rs \
+           crates/mobihop-control/src/lib.rs crates/mobihop-control/src/bin/mobihop-control.rs \
+ && cargo build --release -p mobihop-control --bin mobihop-control
+
+# 阶段 3：最终镜像。
+FROM debian:bookworm-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates wget \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /src/target/release/mobihop-control /usr/local/bin/mobihop-control
+COPY --from=ui-builder /ui/dist /ui
+VOLUME ["/data"]
+EXPOSE 8181
+ENTRYPOINT ["/usr/local/bin/mobihop-control"]
+CMD ["--listen", "0.0.0.0:8181", "--data-dir", "/data", "--ui-dir", "/ui"]

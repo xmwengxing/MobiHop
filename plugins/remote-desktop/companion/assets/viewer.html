@@ -1,0 +1,2667 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>MobiHop 远程桌面查看器</title>
+<style>
+  :root {
+    --bg: #070b14;
+    --panel: rgba(15, 23, 42, 0.94);
+    --panel-soft: rgba(30, 41, 59, 0.72);
+    --border: rgba(56, 189, 248, 0.24);
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --danger: #f43f5e;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: var(--bg); color: var(--text);
+    font: 13px/1.45 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    overflow: hidden; user-select: none;
+  }
+  #stage {
+    position: fixed; inset: 36px 0 0 0;
+    display: flex; align-items: center; justify-content: center;
+    background: #020617; overflow: auto;
+    transition: top 0.18s ease;
+  }
+  body.mrd-fullscreen #stage { inset: 0; }
+  #stage.zoomed { align-items: flex-start; justify-content: flex-start; }
+  #stage.scale-contain:not(.zoomed) canvas { max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain; }
+  #stage.scale-fill:not(.zoomed) canvas { width: 100%; height: 100%; object-fit: fill; }
+  #stage.scale-pixel { align-items: flex-start; justify-content: flex-start; }
+  #stage.scale-pixel:not(.zoomed) canvas { width: auto; height: auto; max-width: none; max-height: none; }
+  #stage.scale-center:not(.zoomed) canvas { max-width: 96%; max-height: 96%; width: auto; height: auto; box-shadow: 0 0 32px rgba(0,0,0,0.65); }
+  #stage.zoomed canvas { max-width: none; max-height: none; flex: 0 0 auto; }
+  canvas { background: #000; display: block; outline: none; cursor: default; }
+
+  #overlay {
+    position: fixed; inset: 0; z-index: 30;
+    display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 10px;
+    background: rgba(2, 6, 23, 0.78); backdrop-filter: blur(4px);
+    color: #cbd5e1; font-size: 14px;
+  }
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 2px 9px; border-radius: 999px; font-size: 11px;
+    background: rgba(30, 41, 59, 0.9); color: #cbd5e1; border: 1px solid rgba(148,163,184,0.2);
+  }
+  .pill.ok { background: rgba(6, 78, 59, 0.85); color: #6ee7b7; border-color: rgba(52,211,153,0.35); }
+  .pill.ctrl { background: rgba(120, 53, 15, 0.85); color: #fde68a; border-color: rgba(251,191,36,0.35); }
+  .pill.err { background: rgba(136, 19, 55, 0.85); color: #fda4af; border-color: rgba(244,63,94,0.4); }
+
+  /* 实时性能监控浮窗（支持透明度与四角位置） */
+  #perf-hud {
+    position: fixed; top: 44px; left: 12px; z-index: 20;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    padding: 5px 10px; border-radius: 9px;
+    background: rgba(15, 23, 42, var(--hud-bg-alpha, 0.36)); backdrop-filter: blur(6px);
+    border: 1px solid rgba(56, 189, 248, 0.18); font-size: 11px; color: #cbd5e1;
+    opacity: var(--hud-opacity, 0.72);
+    pointer-events: none; transition: opacity 0.18s ease, top 0.18s ease;
+  }
+  body.mrd-fullscreen #perf-hud.pos-tl,
+  body.mrd-fullscreen #perf-hud.pos-tr { top: 12px; }
+  #perf-hud.pos-tl { top: 44px; left: 12px; right: auto; bottom: auto; }
+  #perf-hud.pos-tr { top: 44px; right: 12px; left: auto; bottom: auto; }
+  #perf-hud.pos-bl { bottom: 12px; left: 12px; top: auto; right: auto; }
+  #perf-hud.pos-br { bottom: 12px; right: 12px; top: auto; left: auto; }
+  #perf-hud.hidden { display: none; }
+  #perf-hud .kv { display: inline-flex; gap: 4px; font-family: ui-monospace, "Cascadia Code", monospace; }
+  #perf-hud .kv b { color: #f8fafc; font-weight: 600; }
+
+  /* 窗口模式顶部标题控制栏（不遮挡画面）& 全屏顶部边缘自动隐藏滑出 */
+  #top-edge-trigger {
+    display: none; position: fixed; top: 0; left: 0; right: 0; height: 8px; z-index: 41;
+    justify-content: center; align-items: flex-start;
+  }
+  #top-edge-trigger::after {
+    content: ""; width: 48px; height: 3px; margin-top: 2px; border-radius: 999px;
+    background: rgba(148, 163, 184, 0.35); transition: background 0.15s;
+  }
+  #top-edge-trigger:hover::after { background: rgba(56, 189, 248, 0.85); }
+  body.mrd-fullscreen #top-edge-trigger { display: flex; }
+
+  #top-bar {
+    position: fixed; top: 0; left: 0; right: 0; height: 36px; z-index: 42;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 0 12px;
+    background: rgba(10, 16, 30, 0.94); backdrop-filter: blur(10px);
+    border-bottom: 1px solid rgba(56, 189, 248, 0.18);
+    transition: transform 0.2s ease, opacity 0.2s ease;
+  }
+  body.mrd-fullscreen #top-bar {
+    transform: translateY(-100%); opacity: 0; pointer-events: none;
+    background: rgba(10, 16, 30, 0.86);
+  }
+  body.mrd-fullscreen #top-bar.revealed {
+    transform: translateY(0); opacity: 1; pointer-events: auto;
+  }
+  .tb-left, .tb-right { display: flex; align-items: center; gap: 7px; min-width: 0; }
+  .tb-brand { font-weight: 600; font-size: 12px; color: #f8fafc; white-space: nowrap; letter-spacing: 0.02em; }
+  .tb-btn {
+    position: relative;
+    border: 1px solid rgba(148,163,184,0.24); background: rgba(30, 41, 59, 0.72);
+    color: var(--text); border-radius: 6px; padding: 3px 9px; font-size: 11.5px;
+    cursor: pointer; transition: background 0.15s, border-color 0.15s; white-space: nowrap;
+  }
+  .tb-btn:hover { background: rgba(51, 65, 85, 0.92); border-color: rgba(56,189,248,0.55); }
+  .tb-btn.active { background: rgba(2, 132, 199, 0.35); border-color: var(--accent); color: #e0f2fe; }
+  .tb-btn.danger { border-color: rgba(244,63,94,0.45); background: rgba(136,19,55,0.4); color: #fecdd3; }
+  .tb-btn.danger:hover { background: rgba(159,18,57,0.75); }
+  .tb-btn .rec-dot {
+    position: absolute; top: -3px; right: -3px; width: 9px; height: 9px;
+    border-radius: 50%; background: var(--danger); border: 2px solid #020617;
+    display: none;
+  }
+  .tb-btn.recording .rec-dot { display: block; }
+
+  /* 半透明悬浮全屏/窗口切换按钮：窗口化与全屏都常驻右下角，
+     F11 不可用时（WebView2/快捷键冲突）总有可点的全屏入口。 */
+  #btn-float-fullscreen {
+    position: fixed; right: 14px; bottom: 14px; z-index: 38;
+    min-width: 78px; height: 34px; padding: 0 12px;
+    border-radius: 999px; border: 1px solid rgba(56,189,248,0.5);
+    background: rgba(15,23,42,0.55); color: #e2e8f0;
+    backdrop-filter: blur(6px); font-size: 12.5px; cursor: pointer;
+    opacity: 0.62; transition: opacity 0.15s, background 0.15s;
+  }
+  #btn-float-fullscreen:hover { opacity: 1; background: rgba(15,23,42,0.9); }
+  #btn-float-fullscreen.active { opacity: 0.9; border-color: var(--accent); }
+
+  /* UU 风格 7 分类控制中心 */
+  #hud-panel {
+    position: fixed; top: 44px; right: 12px; z-index: 39;
+    width: 430px; max-width: calc(100vw - 24px); max-height: calc(100vh - 60px);
+    background: var(--panel); backdrop-filter: blur(14px);
+    border: 1px solid var(--border); border-radius: 14px;
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.62);
+    display: none; flex-direction: column; overflow: hidden;
+  }
+  #hud-panel.open { display: flex; }
+  .hud-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 14px; border-bottom: 1px solid rgba(148,163,184,0.14);
+  }
+  .hud-title { font-weight: 600; font-size: 13px; color: #f8fafc; display: flex; align-items: center; gap: 8px; }
+  .hud-tabs {
+    display: grid; grid-template-columns: repeat(7, 1fr);
+    background: rgba(2, 6, 23, 0.45);
+    border-bottom: 1px solid rgba(148,163,184,0.14);
+  }
+  .hud-tab {
+    border: none; background: transparent; color: var(--muted);
+    padding: 9px 2px; font-size: 12px; cursor: pointer;
+    border-bottom: 2px solid transparent; transition: color 0.15s, border-color 0.15s;
+  }
+  .hud-tab:hover { color: #e2e8f0; }
+  .hud-tab.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
+  .hud-body { padding: 14px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+  .tab-pane { display: none; flex-direction: column; gap: 12px; }
+  .tab-pane.active { display: flex; }
+
+  .group-label { font-size: 11px; color: var(--muted); margin-bottom: 6px; display: flex; justify-content: space-between; }
+  .btn-row { display: flex; flex-wrap: wrap; gap: 7px; }
+  #preset-btns { display: flex; flex-direction: column; gap: 6px; }
+  #preset-btns .btn-row { align-items: center; }
+  .preset-res { font-size: 11px; color: var(--muted); min-width: 38px; }
+  .preset-note { margin-top: 6px; font-size: 10.5px; color: var(--muted); line-height: 1.4; }
+  .btn {
+    border: 1px solid rgba(148,163,184,0.28); background: var(--panel-soft);
+    color: var(--text); border-radius: 8px; padding: 6px 11px; font-size: 12px;
+    cursor: pointer; transition: background 0.15s, border-color 0.15s;
+  }
+  .btn:hover { background: rgba(51, 65, 85, 0.9); border-color: rgba(56,189,248,0.55); }
+  .btn.active { background: rgba(2, 132, 199, 0.35); border-color: var(--accent); color: #e0f2fe; }
+  .btn.danger { border-color: rgba(244,63,94,0.5); background: rgba(136,19,55,0.45); color: #fecdd3; }
+  .btn.danger:hover { background: rgba(159,18,57,0.75); }
+  .btn.ok { border-color: rgba(52,211,153,0.45); background: rgba(6,78,59,0.45); color: #a7f3d0; }
+
+  .row-between {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 8px 10px; border-radius: 8px; background: rgba(15, 23, 42, 0.65);
+    border: 1px solid rgba(148,163,184,0.14);
+  }
+  input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer; }
+  .hint-box {
+    padding: 10px 12px; border-radius: 8px; font-size: 12px; color: var(--muted);
+    background: rgba(15, 23, 42, 0.55); border: 1px dashed rgba(148,163,184,0.25);
+  }
+  .toast {
+    position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); z-index: 50;
+    padding: 7px 14px; border-radius: 999px; font-size: 12px;
+    background: rgba(15, 23, 42, 0.92); color: #e0f2fe; border: 1px solid var(--border);
+    box-shadow: 0 8px 24px rgba(0,0,0,0.45); opacity: 0; pointer-events: none; transition: opacity 0.2s;
+  }
+  .toast.show { opacity: 1; }
+  #pip-video { position: fixed; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+  /* RD8 移动端/平板虚拟快捷条 */
+  #touch-bar {
+    position: fixed; left: 50%; bottom: 12px; transform: translateX(-50%); z-index: 35;
+    display: none; flex-wrap: nowrap; align-items: center; gap: 5px;
+    max-width: calc(100vw - 16px); overflow-x: auto;
+    padding: 6px 8px; border-radius: 12px;
+    background: rgba(15, 23, 42, 0.9); backdrop-filter: blur(10px);
+    border: 1px solid var(--border); box-shadow: 0 8px 24px rgba(0,0,0,0.5);
+  }
+  #touch-bar.show { display: flex; }
+  #touch-bar .tkey {
+    flex: 0 0 auto; border: 1px solid rgba(148,163,184,0.3); background: rgba(30,41,59,0.85);
+    color: var(--text); border-radius: 7px; padding: 6px 10px; font-size: 12px; cursor: pointer;
+  }
+  #touch-bar .tkey.latched { background: rgba(2, 132, 199, 0.48); border-color: var(--accent); color: #fff; }
+  .combo-chip {
+    display: inline-flex; align-items: center; gap: 5px;
+    border: 1px solid rgba(56,189,248,0.32); background: rgba(15,23,42,0.8);
+    border-radius: 8px; padding: 4px 8px; font-size: 12px; color: #e0f2fe;
+  }
+  .combo-chip button { background: none; border: none; color: inherit; cursor: pointer; padding: 0 2px; font-size: 12px; }
+/* 桌面墙缩略格子（?embed=1&preview=1）：只留画面，隐藏 HUD/角标/提示，避免格子内出现可点击控件。 */
+body.mrd-embed #perf-hud,
+body.mrd-embed #top-bar,
+body.mrd-embed #btn-float-fullscreen,
+body.mrd-embed #top-edge-trigger,
+body.mrd-embed #hud-panel,
+body.mrd-embed #toast,
+body.mrd-embed .touch-bar { display: none !important; }
+body.mrd-embed { background: #000; cursor: default; }
+body.mrd-embed #stage { inset: 0; width: 100vw; height: 100vh; }
+body.mrd-embed #screen { max-width: 100%; max-height: 100%; }
+body.mrd-embed #overlay { font-size: 11px; padding: 8px; text-align: center; line-height: 1.5; }
+body.mrd-embed #overlay #msg { max-width: 92%; }
+</style>
+</head>
+<body>
+
+<div id="stage" class="scale-contain">
+  <canvas id="screen" tabindex="0"></canvas>
+</div>
+
+<video id="pip-video" muted playsinline></video>
+
+<div id="top-edge-trigger" title="移至屏幕顶部显示控制栏"></div>
+<header id="top-bar" aria-label="远程桌面标题控制栏">
+  <div class="tb-left">
+    <span class="tb-brand">MobiHop 远程桌面</span>
+    <span id="status" class="pill">连接中…</span>
+    <span id="perm" class="pill">仅查看</span>
+  </div>
+  <div class="tb-right">
+    <button id="btn-toggle-hud" class="tb-btn active" title="显示/隐藏实时性能监控浮窗">HUD</button>
+    <button id="btn-toggle-panel" class="tb-btn" title="展开/收起控制中心">控制中心<span class="rec-dot"></span></button>
+    <button id="btn-top-fullscreen" class="tb-btn" title="切换全屏（全屏时控制栏贴边隐藏）">全屏</button>
+    <button id="btn-top-disconnect" class="tb-btn danger" title="断开远程会话">断开</button>
+  </div>
+</header>
+
+<div id="perf-hud" class="pos-tl">
+  <span class="kv">目标 FPS <b id="hud-target-fps">—</b></span>
+  <span class="kv">绘制 FPS <b id="hud-fps">0</b></span>
+  <span class="kv">解码队列 <b id="hud-queue">0</b></span>
+  <span class="kv">背压丢帧 <b id="hud-drops">0</b></span>
+  <span class="kv">RTT <b id="hud-rtt">—</b></span>
+  <span class="kv">码率 <b id="hud-kbps">0</b> kbps</span>
+  <span class="kv">画面 <b id="hud-res">—</b></span>
+  <span class="kv">格式 <b id="hud-pixfmt">—</b></span>
+  <span class="kv">通道 <b id="hud-proto">—</b></span>
+</div>
+
+<section id="hud-panel" aria-label="远程控制中心">
+  <div class="hud-head">
+    <div class="hud-title">
+      <span>MobiHop 控制中心</span>
+      <span id="hud-phase-pill" class="pill ok">v__MRD_VERSION__</span>
+    </div>
+    <button id="btn-close-hud" class="btn" style="padding:3px 9px">收起</button>
+  </div>
+
+  <nav class="hud-tabs" role="tablist">
+    <button class="hud-tab active" data-tab="display">显示</button>
+    <button class="hud-tab" data-tab="quality">画质</button>
+    <button class="hud-tab" data-tab="actions">操作</button>
+    <button class="hud-tab" data-tab="audio">声音</button>
+    <button class="hud-tab" data-tab="peripherals">外设</button>
+    <button class="hud-tab" data-tab="tools">工具</button>
+    <button class="hud-tab" data-tab="more">更多</button>
+  </nav>
+
+  <div class="hud-body">
+    <!-- 1. 显示 -->
+    <div class="tab-pane active" data-pane="display">
+      <div>
+        <div class="group-label"><span>多显示器热切换与布局</span><span>快捷键 Ctrl+Alt+→</span></div>
+        <div id="display-list" class="btn-row">
+          <span style="color:var(--muted);font-size:12px">等待被控端上报显示器列表…</span>
+        </div>
+        <div id="vdd-hint" style="font-size:11px;color:var(--muted);margin-top:5px">虚拟显示器：待探测（不捆绑内核驱动，支持已装开源 VDD）</div>
+      </div>
+      <div>
+        <div class="group-label"><span>分辨率自动适配</span><span id="res-match-hint">一键对齐目标屏分辨率</span></div>
+        <div class="btn-row" id="res-follow-btns">
+          <button id="btn-follow-local" class="btn">跟随当前显示屏</button>
+          <button id="btn-follow-remote" class="btn">跟随被控端</button>
+        </div>
+      </div>
+      <div>
+        <div class="group-label"><span>画面比例与布局</span></div>
+        <div class="btn-row" id="scale-modes">
+          <button class="btn active" data-scale="contain">自适应</button>
+          <button class="btn" data-scale="center">等比居中</button>
+          <button class="btn" data-scale="pixel">1:1 原尺寸</button>
+          <button class="btn" data-scale="fill">铺满拉伸</button>
+        </div>
+      </div>
+      <div>
+        <div class="group-label"><span>画面缩放（100%–200%）</span><b id="zoom-val">100%</b></div>
+        <input id="zoom-slider" type="range" min="100" max="200" step="5" value="100" />
+        <div class="btn-row" id="zoom-btns" style="margin-top:6px">
+          <button class="btn active" data-zoom="100">100%</button>
+          <button class="btn" data-zoom="125">125%</button>
+          <button class="btn" data-zoom="150">150%</button>
+          <button class="btn" data-zoom="175">175%</button>
+          <button class="btn" data-zoom="200">200%</button>
+        </div>
+      </div>
+      <div>
+        <div class="group-label"><span>窗口模式</span></div>
+        <div class="btn-row">
+          <button id="btn-fullscreen" class="btn">切换全屏</button>
+          <button id="btn-pip" class="btn">悬浮小窗 (PiP)</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 2. 画质 -->
+    <div class="tab-pane" data-pane="quality">
+      <div>
+        <div class="group-label"><span>画质预设（无断连热切换）</span><span id="cur-preset-meta">—</span></div>
+        <div id="preset-btns">
+          <div class="btn-row"><span class="preset-res">720p</span>
+            <button class="btn" data-preset="720p30">30</button>
+            <button class="btn" data-preset="720p60">60</button>
+            <button class="btn" data-preset="720p90">90</button>
+            <button class="btn" data-preset="720p120">120</button>
+            <button class="btn" data-preset="720p144">144</button>
+          </div>
+          <div class="btn-row"><span class="preset-res">1080p</span>
+            <button class="btn" data-preset="1080p30">30</button>
+            <button class="btn" data-preset="1080p60">60</button>
+            <button class="btn" data-preset="1080p90">90</button>
+            <button class="btn" data-preset="1080p120">120</button>
+            <button class="btn" data-preset="1080p144">144</button>
+          </div>
+          <div class="btn-row"><span class="preset-res">2K</span>
+            <button class="btn" data-preset="2k30">30</button>
+            <button class="btn" data-preset="2k60">60</button>
+            <button class="btn" data-preset="2k90">90</button>
+            <button class="btn" data-preset="2k120">120</button>
+            <button class="btn" data-preset="2k144">144</button>
+          </div>
+          <div class="btn-row"><span class="preset-res">4K</span>
+            <button class="btn" data-preset="4k30">30</button>
+            <button class="btn" data-preset="4k60">60</button>
+            <button class="btn" data-preset="4k90">90</button>
+          </div>
+        </div>
+        <div class="preset-note">90/120/144fps 需要被控端 ≥ 对应刷新率显示输出；源刷新率不足时实测帧率会低于目标（不会假装达标）。</div>
+      </div>
+      <div>
+        <div class="group-label"><span>帧率上限</span></div>
+        <div class="btn-row" id="fps-btns">
+          <button class="btn" data-fps="15">15 fps</button>
+          <button class="btn" data-fps="30">30 fps</button>
+          <button class="btn" data-fps="60">60 fps</button>
+          <button class="btn" data-fps="90">90 fps</button>
+          <button class="btn" data-fps="120">120 fps</button>
+          <button class="btn" data-fps="144">144 fps</button>
+        </div>
+      </div>
+      <div>
+        <div class="group-label"><span>目标码率</span><b id="bitrate-val">3.0 Mbps</b></div>
+        <input id="bitrate-slider" type="range" min="500" max="100000" step="500" value="3000" />
+        <div class="btn-row" id="bitrate-quick-btns" style="margin-top:6px">
+          <button class="btn" data-kbps="6000">6M</button>
+          <button class="btn" data-kbps="15000">15M</button>
+          <button class="btn" data-kbps="30000">30M</button>
+          <button class="btn" data-kbps="50000">50M</button>
+          <button class="btn" data-kbps="80000">80M</button>
+        </div>
+      </div>
+      <div class="row-between">
+        <span>ABR 自适应码率（弱网自动降档）</span>
+        <input id="chk-abr" type="checkbox" checked />
+      </div>
+      <div>
+        <div class="group-label"><span>编码器策略</span></div>
+        <div class="btn-row" id="enc-btns">
+          <button class="btn active" data-enc="auto">自动（硬件优先）</button>
+          <button class="btn" data-enc="hardware">仅硬件</button>
+          <button class="btn" data-enc="software">仅软件</button>
+        </div>
+      </div>
+      <div class="row-between">
+        <span>清晰文字模式（YUV 4:4:4 · 12 Mbps）</span>
+        <input id="chk-chroma-444" type="checkbox" title="启用真 YUV 4:4:4（High 4:4:4 Predictive）编码，色度不欠采样，细字不再有彩色边缘；本机编码器或浏览器硬解不支持时如实回落 4:2:0" />
+      </div>
+      <div class="row-between">
+        <span>HDR10 透传（10 位 P010）</span>
+        <input id="chk-hdr10" type="checkbox" title="被控端显示器为 HDR 且本机浏览器能解 10 位 H.264（High 10）时，请求 10 位透传；否则如实回落 SDR 色调映射" />
+      </div>
+      <div class="btn-row">
+        <button id="btn-kf" class="btn">刷新关键帧</button>
+      </div>
+    </div>
+
+    <!-- 3. 操作 -->
+    <div class="tab-pane" data-pane="actions">
+      <div class="row-between">
+        <span>远程输入权限</span>
+        <span id="actions-perm-text" class="pill">仅查看</span>
+      </div>
+      <div>
+        <div class="group-label"><span>鼠标模式</span><span id="mouse-mode-hint">办公推荐绝对模式</span></div>
+        <div class="btn-row" id="mouse-mode-btns">
+          <button class="btn active" data-mm="abs">绝对鼠标</button>
+          <button class="btn" data-mm="rel">相对鼠标 (Pointer Lock)</button>
+          <button id="btn-release-all" class="btn">释放全部键鼠</button>
+        </div>
+      </div>
+      <div>
+        <div class="group-label"><span>常用系统组合键</span></div>
+        <div class="btn-row" id="builtin-combos">
+          <button class="btn" data-combo="MetaLeft+KeyD">Win + D</button>
+          <button class="btn" data-combo="AltLeft+Tab">Alt + Tab</button>
+          <button class="btn" data-combo="ControlLeft+ShiftLeft+Escape">任务管理器</button>
+          <button class="btn" data-combo="MetaLeft+KeyE">资源管理器</button>
+          <button class="btn" data-combo="MetaLeft+KeyR">运行 Win+R</button>
+          <button class="btn" data-combo="AltLeft+F4">Alt + F4</button>
+        </div>
+        <div id="cad-hint" class="hint-box" style="margin-top:6px">
+          Ctrl+Alt+Del 不是可转发组合键：Windows 安全桌面不接受普通会话注入。需要时请在远端用「任务管理器」或「锁屏」替代。
+        </div>
+      </div>
+      <div>
+        <div class="group-label"><span>自定义快捷键</span><button id="btn-rec-combo" class="btn" style="padding:2px 8px;font-size:11px">+ 录制组合键</button></div>
+        <div id="custom-combos" class="btn-row"></div>
+      </div>
+      <div>
+        <div class="group-label"><span>隐私防护（Windows 原生无驱动 · 撤权/断线自动恢复）</span></div>
+        <div style="margin-bottom:8px">
+          <div class="group-label" style="margin-bottom:4px"><span>防窥隐私屏模式（远端可见 · 现场防窥）</span></div>
+          <div class="btn-row" id="privacy-mode-btns">
+            <button class="btn active" data-privacy-mode="off">关闭</button>
+            <button class="btn" data-privacy-mode="display_off">关闭显示</button>
+            <button class="btn" data-privacy-mode="screensaver">隐私屏保</button>
+          </div>
+        </div>
+        <div class="row-between">
+          <span>锁定被控端本地键鼠（需管理员）</span>
+          <input id="chk-lock-input" type="checkbox" />
+        </div>
+        <div id="privacy-hint" style="font-size:11px;color:var(--muted);margin-top:4px">支持「关闭显示」（纯黑息屏）与「隐私屏保」双模式；本地热键 Ctrl+Alt+Shift+P 可随时退出</div>
+      </div>
+      <div>
+        <div class="group-label"><span>系统电源与会话（需被控端开启授权）</span></div>
+        <div class="btn-row" id="power-btns">
+          <button class="btn" data-power="lock">锁屏</button>
+          <button class="btn" data-power="logoff">注销</button>
+          <button class="btn danger" data-power="restart">重启 (5s)</button>
+          <button class="btn danger" data-power="shutdown">关机 (5s)</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 4. 声音 -->
+    <div class="tab-pane" data-pane="audio">
+      <div class="row-between">
+        <span>接收被控端系统声音（48 kHz 立体声）</span>
+        <input id="chk-audio-en" type="checkbox" checked />
+      </div>
+      <div>
+        <div class="group-label"><span>主控端音量</span><b id="audio-vol-val">100%</b></div>
+        <input id="audio-vol" type="range" min="0" max="100" step="1" value="100" />
+      </div>
+      <div class="btn-row">
+        <button id="btn-local-mute" class="btn">本地静音</button>
+      </div>
+      <div class="row-between">
+        <span>被控端静音（主控端仍可听音 · 断开自动恢复）</span>
+        <input id="chk-host-mute" type="checkbox" />
+      </div>
+      <div id="audio-status-hint" class="hint-box">音频未开启（点击上方开关启动 WASAPI / PulseAudio 同步）。</div>
+      <div class="row-between" style="margin-top:4px">
+        <span>远程麦克风输入（将本机语音传至被控端 · 需控制权）</span>
+        <input id="chk-mic-en" type="checkbox" />
+      </div>
+      <div id="mic-status-hint" class="hint-box">远程麦克风未开启（开启后向被控端输送 48 kHz 语音；搭配 VB-Cable 可作虚拟麦克风）。</div>
+    </div>
+
+    <!-- 5. 外设 -->
+    <div class="tab-pane" data-pane="peripherals">
+      <div class="row-between">
+        <span>全屏时捕获系统快捷键到被控端</span>
+        <input id="chk-kbd-lock" type="checkbox" />
+      </div>
+      <div>
+        <div class="group-label"><span>跨系统键位映射（Ctrl ↔ Cmd）</span></div>
+        <div class="btn-row" id="keymap-btns">
+          <button class="btn active" data-km="none">原样透传</button>
+          <button class="btn" data-km="mac2win">Mac → Win</button>
+          <button class="btn" data-km="win2mac">Win → Mac</button>
+        </div>
+      </div>
+      <div class="row-between">
+        <span>显示底部移动端虚拟快捷条</span>
+        <input id="chk-touch-bar" type="checkbox" />
+      </div>
+      <div class="row-between">
+        <span>游戏手柄透传（Gamepad API · 60Hz）</span>
+        <input id="chk-gamepad" type="checkbox" disabled title="系统级虚拟手柄注入尚未实现" />
+      </div>
+      <div id="gamepad-hint" class="hint-box">
+        当前版本暂未启用系统级手柄注入（仅预留协议，待后续版本接入 ViGEmBus / uinput）。
+      </div>
+    </div>
+
+    <!-- 6. 工具 -->
+    <div class="tab-pane" data-pane="tools">
+      <div>
+        <div class="group-label"><span>画面采集（本地导出，零上传）</span><span id="rec-timer"></span></div>
+        <div class="btn-row">
+          <button id="btn-screenshot" class="btn ok">本地截屏 (PNG)</button>
+          <button id="btn-record" class="btn">开始录屏 (WebM)</button>
+        </div>
+      </div>
+      <div>
+        <div class="group-label"><span>双向剪贴板同步（文本 ≤ 128 KiB · 支持 Ctrl+V 粘贴文件/截图）</span></div>
+        <textarea id="clip-text" rows="2" placeholder="在此粘贴或查看远端剪贴板文本…" style="width:100%;border-radius:8px;border:1px solid rgba(148,163,184,0.28);background:rgba(2,6,23,0.75);color:#e2e8f0;padding:6px 8px;font:12px/1.4 ui-monospace,monospace;resize:vertical"></textarea>
+        <div class="btn-row" style="margin-top:6px">
+          <button id="btn-clip-pull" class="btn">拉取远端剪贴板</button>
+          <button id="btn-clip-push" class="btn">推送到远端</button>
+        </div>
+      </div>
+      <div>
+        <div class="group-label"><span>文件互传（安全收件箱 · SHA-256 校验）</span><span id="file-progress"></span></div>
+        <div id="drop-zone" style="border:1px dashed rgba(56,189,248,0.45);border-radius:8px;padding:10px;text-align:center;color:var(--muted);font-size:12px;cursor:pointer;background:rgba(2,6,23,0.45)">
+          拖拽文件、Ctrl+V 粘贴文件/截图，或点击选择上传（完成后自动写入远端剪贴板）
+          <input id="file-input" type="file" multiple style="display:none" />
+        </div>
+        <div class="btn-row" style="margin-top:7px">
+          <button id="btn-file-list" class="btn">刷新远端收件箱</button>
+          <span id="inbox-dir-hint" style="font-size:11px;color:var(--muted);align-self:center;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:260px"></span>
+        </div>
+        <div id="remote-files" style="display:flex;flex-direction:column;gap:5px;margin-top:6px;max-height:130px;overflow-y:auto"></div>
+      </div>
+      <div id="remote-agent-hint" class="hint-box">
+        远程终端（CMD / PowerShell / Bash）：可在 MobiHop 控制台「智能体协同 / 远程智能体」中直接打开。
+      </div>
+    </div>
+
+    <!-- 7. 更多 -->
+    <div class="tab-pane" data-pane="more">
+      <div class="row-between">
+        <span>显示实时性能监控 HUD</span>
+        <input id="chk-perf-hud" type="checkbox" checked />
+      </div>
+      <div>
+        <div class="group-label"><span>HUD 透明度</span><b id="hud-opacity-val">72%</b></div>
+        <input id="hud-opacity-slider" type="range" min="20" max="100" step="4" value="72" />
+      </div>
+      <div>
+        <div class="group-label"><span>HUD 显示位置</span></div>
+        <div class="btn-row" id="hud-pos-btns">
+          <button class="btn active" data-pos="tl">左上</button>
+          <button class="btn" data-pos="tr">右上</button>
+          <button class="btn" data-pos="bl">左下</button>
+          <button class="btn" data-pos="br">右下</button>
+        </div>
+      </div>
+      <div class="row-between">
+        <span>全屏时顶部控制栏自动贴边隐藏</span>
+        <input id="chk-fs-autohide" type="checkbox" checked />
+      </div>
+      <div class="row-between" style="font-size:12px;color:var(--muted)">
+        <span>累计解码帧 / 关键帧</span>
+        <b id="more-frame-stats" style="color:#e2e8f0">0 / 0</b>
+      </div>
+      <div class="row-between" style="font-size:12px;color:var(--muted)">
+        <span>目标 fps / 绘制 fps</span>
+        <b id="more-fps-stats" style="color:#e2e8f0">— / 0</b>
+      </div>
+      <div class="row-between" style="font-size:12px;color:var(--muted)">
+        <span>解码队列长度 / 背压丢帧数</span>
+        <b id="more-queue-stats" style="color:#e2e8f0">0 / 0</b>
+      </div>
+      <div class="btn-row">
+        <button id="btn-stop" class="btn danger" style="width:100%">断开远程会话</button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<button id="btn-float-fullscreen" title="全屏 (F11)">⛶ 全屏</button>
+
+<div id="touch-bar" aria-label="移动端虚拟快捷条">
+  <button class="tkey" data-mod="ControlLeft">Ctrl</button>
+  <button class="tkey" data-mod="AltLeft">Alt</button>
+  <button class="tkey" data-mod="ShiftLeft">Shift</button>
+  <button class="tkey" data-mod="MetaLeft">Win</button>
+  <button class="tkey" data-tap="Escape">Esc</button>
+  <button class="tkey" data-tap="Tab">Tab</button>
+  <button class="tkey" data-tap="Delete">Del</button>
+  <button class="tkey" data-tap="ArrowLeft">←</button>
+  <button class="tkey" data-tap="ArrowUp">↑</button>
+  <button class="tkey" data-tap="ArrowDown">↓</button>
+  <button class="tkey" data-tap="ArrowRight">→</button>
+</div>
+
+<div id="overlay"><div id="msg">正在与本机 Viewer Companion 认证并等待关键帧…</div></div>
+<div id="toast" class="toast"></div>
+
+<script>
+(() => {
+  const LOCAL_TOKEN = "__MRD_LOCAL_TOKEN__";
+  // 桌面墙缩略格子：preview=1 走 1 fps / 480×270 / 500 kbps 的低码率巡检配置，embed=1 隐藏全部 HUD。
+  // 参数只来自本机 Companion 生成的地址，格子外层由插件页挡掉所有指针事件。
+  const PAGE_PARAMS = new URLSearchParams(window.location.search);
+  const PREVIEW_MODE = PAGE_PARAMS.get("preview") === "1";
+  const EMBED_MODE = PAGE_PARAMS.get("embed") === "1" || PREVIEW_MODE;
+  if (EMBED_MODE) {
+    document.body.classList.add("mrd-embed");
+  }
+  const PREVIEW_STREAM_CONFIG = {
+    preset: "smooth",
+    max_width: 480,
+    max_height: 270,
+    max_fps: 1,
+    bitrate_bps: 500000,
+    abr_enabled: false,
+  };
+  const stage = document.getElementById("stage");
+  const canvas = document.getElementById("screen");
+  const ctx = canvas.getContext("2d", { alpha: false, desynchronized: true }) || canvas.getContext("2d");
+  const pipVideo = document.getElementById("pip-video");
+
+  const elStatus = document.getElementById("status");
+  const elPerm = document.getElementById("perm");
+  const elActionsPerm = document.getElementById("actions-perm-text");
+  const elOverlay = document.getElementById("overlay");
+  const elMsg = document.getElementById("msg");
+  const elToast = document.getElementById("toast");
+
+  const elPerfHud = document.getElementById("perf-hud");
+  const elHudFps = document.getElementById("hud-fps");
+  const elHudTargetFps = document.getElementById("hud-target-fps");
+  const elHudQueue = document.getElementById("hud-queue");
+  const elHudDrops = document.getElementById("hud-drops");
+  const elHudRtt = document.getElementById("hud-rtt");
+  const elHudKbps = document.getElementById("hud-kbps");
+  const elHudRes = document.getElementById("hud-res");
+  const elHudProto = document.getElementById("hud-proto");
+  const elMoreStats = document.getElementById("more-frame-stats");
+  const elMoreFpsStats = document.getElementById("more-fps-stats");
+  const elMoreQueueStats = document.getElementById("more-queue-stats");
+
+  const topBar = document.getElementById("top-bar");
+  const topEdgeTrigger = document.getElementById("top-edge-trigger");
+  const btnTogglePanel = document.getElementById("btn-toggle-panel");
+  const btnToggleHud = document.getElementById("btn-toggle-hud");
+  const btnTopFullscreen = document.getElementById("btn-top-fullscreen");
+  const btnFloatFullscreen = document.getElementById("btn-float-fullscreen");
+  const btnTopDisconnect = document.getElementById("btn-top-disconnect");
+  const hudPanel = document.getElementById("hud-panel");
+  const elDisplayList = document.getElementById("display-list");
+  const elBitrateSlider = document.getElementById("bitrate-slider");
+  const elBitrateVal = document.getElementById("bitrate-val");
+  const elChkAbr = document.getElementById("chk-abr");
+  const elPresetMeta = document.getElementById("cur-preset-meta");
+  const elBtnRecord = document.getElementById("btn-record");
+  const elRecTimer = document.getElementById("rec-timer");
+
+  let allowControl = false;
+  let ws = null;
+  let decoder = null;
+  let decoderKey = "";
+  let decodedFrames = 0;
+  let keyframeCount = 0;
+  let renderedCount = 0;
+  let bytesThisSecond = 0;
+  let lastRttMs = null;
+  let gotKeyframe = false;
+  // 解码背压：解码队列积压时丢弃 delta 帧（关键帧永远不丢），连续丢弃达阈值才请求一次关键帧。
+  const DECODE_QUEUE_LIMIT = 8;   // decodeQueueSize > 8 即视为积压（RD21.14：与 ABR 阈值对齐，防抖动误杀帧）
+  let lastVideoId = null;
+  let recoveryAt = null;
+  let lastSyncRequest = -Infinity;
+  function waitForSync(now) {
+    gotKeyframe = false;
+    recoveryAt ??= now;
+    if (now - lastSyncRequest >= 500) {
+      lastSyncRequest = now;
+      sendJson({ type: "request_keyframe" });
+    }
+  }
+  let droppedByBackpressure = 0;
+  // 只画最新帧：decoder output 只把最新帧推进 pendingFrames，rAF 循环消费并释放旧帧。
+  let pendingFrames = [];
+  let renderRafId = 0;
+  let movePending = null;
+  let moveTimer = null;
+  let displays = [];
+  let activeDisplay = 0;
+  let currentFps = 30;
+  let toastTimer = null;
+
+  let mediaRecorder = null;
+  let recordedChunks = [];
+  let recStartedAt = 0;
+  let recInterval = null;
+
+  function toast(text) {
+    elToast.textContent = text;
+    elToast.classList.add("show");
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => elToast.classList.remove("show"), 2200);
+  }
+  function showOverlay(text) {
+    elMsg.textContent = text;
+    elOverlay.style.display = "flex";
+  }
+  function hideOverlay() { elOverlay.style.display = "none"; }
+  function setStatus(text, cls) {
+    elStatus.textContent = text;
+    elStatus.className = "pill" + (cls ? " " + cls : "");
+  }
+  function updatePermUi(perms) {
+    allowControl = Array.isArray(perms) && perms.includes("control");
+    const txt = allowControl ? "允许控制" : "仅查看";
+    const cls = "pill " + (allowControl ? "ctrl" : "ok");
+    elPerm.textContent = txt;
+    elPerm.className = cls;
+    elActionsPerm.textContent = txt;
+    elActionsPerm.className = cls;
+  }
+  function sendJson(obj) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(obj));
+    }
+  }
+
+  /* ── 窗口顶栏 / 全屏顶部边缘自动隐藏滑出 / 控制中心开关 ── */
+  let fsHideTimer = null;
+  function isFsAutoHideEnabled() {
+    const chk = document.getElementById("chk-fs-autohide");
+    return !chk || chk.checked;
+  }
+  function revealTopBar() {
+    if (fsHideTimer) { clearTimeout(fsHideTimer); fsHideTimer = null; }
+    topBar.classList.add("revealed");
+  }
+  function scheduleHideTopBar() {
+    if (!document.fullscreenElement || !isFsAutoHideEnabled()) return;
+    if (hudPanel.classList.contains("open")) return;
+    if (fsHideTimer) clearTimeout(fsHideTimer);
+    fsHideTimer = setTimeout(() => {
+      if (!hudPanel.classList.contains("open")) {
+        topBar.classList.remove("revealed");
+      }
+    }, 450);
+  }
+  function setPanelOpen(open) {
+    hudPanel.classList.toggle("open", open);
+    btnTogglePanel.classList.toggle("active", open);
+    if (open) revealTopBar();
+    else scheduleHideTopBar();
+  }
+  btnTogglePanel.addEventListener("click", () => {
+    setPanelOpen(!hudPanel.classList.contains("open"));
+  });
+  document.getElementById("btn-close-hud").addEventListener("click", () => {
+    setPanelOpen(false);
+  });
+  topEdgeTrigger.addEventListener("mouseenter", revealTopBar);
+  topBar.addEventListener("mouseenter", revealTopBar);
+  topBar.addEventListener("mouseleave", scheduleHideTopBar);
+  // 鼠标移到全屏最顶部 6px 边缘时立即滑出控制栏
+  document.addEventListener("mousemove", (e) => {
+    if (!document.fullscreenElement || !isFsAutoHideEnabled()) return;
+    if (e.clientY <= 6) revealTopBar();
+  }, { passive: true });
+
+  /* ── HUD 透明度 / 开关 / 四角位置（持久化） ── */
+  let hudVisible = true;
+  let hudOpacity = 72;
+  let hudPos = "tl";
+  try {
+    const savedVis = localStorage.getItem("mrd_hud_visible");
+    if (savedVis === "0") hudVisible = false;
+    const savedOp = Number(localStorage.getItem("mrd_hud_opacity"));
+    if (savedOp >= 20 && savedOp <= 100) hudOpacity = savedOp;
+    const savedPos = localStorage.getItem("mrd_hud_pos");
+    if (["tl", "tr", "bl", "br"].includes(savedPos)) hudPos = savedPos;
+  } catch (_) {}
+  function applyHudSettings() {
+    elPerfHud.classList.toggle("hidden", !hudVisible);
+    const chk = document.getElementById("chk-perf-hud");
+    if (chk) chk.checked = hudVisible;
+    btnToggleHud.classList.toggle("active", hudVisible);
+    const op = hudOpacity / 100;
+    const bgAlpha = Math.max(0.14, Math.min(0.82, op * 0.52));
+    elPerfHud.style.setProperty("--hud-opacity", op.toFixed(2));
+    elPerfHud.style.setProperty("--hud-bg-alpha", bgAlpha.toFixed(2));
+    const opSlider = document.getElementById("hud-opacity-slider");
+    const opVal = document.getElementById("hud-opacity-val");
+    if (opSlider) opSlider.value = String(hudOpacity);
+    if (opVal) opVal.textContent = hudOpacity + "%";
+    elPerfHud.classList.remove("pos-tl", "pos-tr", "pos-bl", "pos-br");
+    elPerfHud.classList.add("pos-" + hudPos);
+    document.querySelectorAll("#hud-pos-btns .btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.pos === hudPos);
+    });
+  }
+  btnToggleHud.addEventListener("click", () => {
+    hudVisible = !hudVisible;
+    try { localStorage.setItem("mrd_hud_visible", hudVisible ? "1" : "0"); } catch (_) {}
+    applyHudSettings();
+  });
+  document.getElementById("hud-opacity-slider").addEventListener("input", (e) => {
+    hudOpacity = Number(e.target.value);
+    try { localStorage.setItem("mrd_hud_opacity", String(hudOpacity)); } catch (_) {}
+    applyHudSettings();
+  });
+  document.querySelectorAll("#hud-pos-btns .btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      hudPos = btn.dataset.pos;
+      try { localStorage.setItem("mrd_hud_pos", hudPos); } catch (_) {}
+      applyHudSettings();
+    });
+  });
+  applyHudSettings();
+
+  /* ── 7 分类 Tab 切换 ── */
+  document.querySelectorAll(".hud-tab").forEach((tab) => {
+    tab.addEventListener("click", () => {
+      const target = tab.dataset.tab;
+      document.querySelectorAll(".hud-tab").forEach((t) => t.classList.toggle("active", t === tab));
+      document.querySelectorAll(".tab-pane").forEach((p) => p.classList.toggle("active", p.dataset.pane === target));
+    });
+  });
+
+  /* ── 显示菜单：多屏 / 缩放 / 全屏 / 画中画 ── */
+  function renderDisplays() {
+    if (!displays.length) {
+      elDisplayList.innerHTML = '<span style="color:var(--muted);font-size:12px">当前仅检测到单块显示器</span>';
+      return;
+    }
+    elDisplayList.innerHTML = "";
+    displays.forEach((d) => {
+      const b = document.createElement("button");
+      b.className = "btn" + (d.index === activeDisplay ? " active" : "");
+      b.textContent = "屏 " + (d.index + 1) + (d.primary ? " (主)" : "") + " · " + d.width + "×" + d.height;
+      b.addEventListener("click", () => {
+        sendJson({ type: "switch_display", index: d.index });
+        toast("正在切换至显示器 " + (d.index + 1));
+      });
+      elDisplayList.appendChild(b);
+    });
+  }
+  function cycleDisplay() {
+    if (displays.length < 2) return;
+    const pos = displays.findIndex((d) => d.index === activeDisplay);
+    const next = displays[(pos + 1) % displays.length];
+    sendJson({ type: "switch_display", index: next.index });
+    toast("热切换显示器 → 屏 " + (next.index + 1));
+  }
+
+  let currentScaleMode = "contain";
+  let zoomPercent = 100;
+  const elZoomSlider = document.getElementById("zoom-slider");
+  const elZoomVal = document.getElementById("zoom-val");
+  function applyZoom() {
+    elZoomVal.textContent = zoomPercent + "%";
+    elZoomSlider.value = String(zoomPercent);
+    document.querySelectorAll("#zoom-btns .btn").forEach((b) => {
+      b.classList.toggle("active", Number(b.dataset.zoom) === zoomPercent);
+    });
+    if (zoomPercent <= 100) {
+      stage.classList.remove("zoomed");
+      canvas.style.width = "";
+      canvas.style.height = "";
+      return;
+    }
+    stage.classList.add("zoomed");
+    const cw = canvas.width || 1280;
+    const ch = canvas.height || 720;
+    const sw = Math.max(1, stage.clientWidth);
+    const sh = Math.max(1, stage.clientHeight);
+    let baseW = cw, baseH = ch;
+    if (currentScaleMode === "fill") {
+      baseW = sw; baseH = sh;
+    } else if (currentScaleMode !== "pixel") {
+      const k = Math.min(sw / cw, sh / ch) * (currentScaleMode === "center" ? 0.96 : 1);
+      baseW = cw * k;
+      baseH = ch * k;
+    }
+    const factor = zoomPercent / 100;
+    canvas.style.width = Math.max(1, Math.round(baseW * factor)) + "px";
+    canvas.style.height = Math.max(1, Math.round(baseH * factor)) + "px";
+  }
+  function setZoom(pct) {
+    zoomPercent = Math.max(100, Math.min(200, Math.round(pct)));
+    applyZoom();
+  }
+  elZoomSlider.addEventListener("input", () => setZoom(Number(elZoomSlider.value)));
+  document.querySelectorAll("#zoom-btns .btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      setZoom(Number(btn.dataset.zoom));
+      toast("画面缩放已设为 " + zoomPercent + "%");
+    });
+  });
+  window.addEventListener("resize", () => { if (zoomPercent > 100) applyZoom(); });
+
+  function clampEven(n, lo, hi) {
+    const v = Math.max(lo, Math.min(hi, Math.round(n)));
+    return v & ~1;
+  }
+  const btnFollowLocal = document.getElementById("btn-follow-local");
+  const btnFollowRemote = document.getElementById("btn-follow-remote");
+  // 分辨率跟随模式："local" | "remote" | null（固定档位）。用于保持两项互斥勾选状态，
+  // 选固定画质预设时清除勾选，避免看起来「选了跟随但一直亮着」。
+  let resolutionFollowMode = null;
+  btnFollowLocal.addEventListener("click", () => {
+    const dpr = Math.max(1, window.devicePixelRatio || 1);
+    const w = clampEven((window.screen.width || window.innerWidth) * dpr, 320, 3840);
+    const h = clampEven((window.screen.height || window.innerHeight) * dpr, 240, 2160);
+    sendJson({ type: "update_stream_config", max_width: w, max_height: h, preset: null });
+    resolutionFollowMode = "local";
+    btnFollowLocal.classList.add("active");
+    btnFollowRemote.classList.remove("active");
+    toast("已适配当前显示屏分辨率：" + w + "×" + h);
+  });
+  btnFollowRemote.addEventListener("click", () => {
+    const active = displays.find((d) => d.index === activeDisplay) || displays[0];
+    const rawW = active ? active.width : (canvas.width || 3840);
+    const rawH = active ? active.height : (canvas.height || 2160);
+    const w = clampEven(rawW, 320, 3840);
+    const h = clampEven(rawH, 240, 2160);
+    sendJson({ type: "update_stream_config", max_width: w, max_height: h, preset: null });
+    resolutionFollowMode = "remote";
+    btnFollowRemote.classList.add("active");
+    btnFollowLocal.classList.remove("active");
+    toast("已跟随被控端分辨率：" + w + "×" + h);
+  });
+
+  document.querySelectorAll("#scale-modes .btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      currentScaleMode = btn.dataset.scale;
+      stage.className = "scale-" + currentScaleMode + (zoomPercent > 100 ? " zoomed" : "");
+      document.querySelectorAll("#scale-modes .btn").forEach((b) => b.classList.toggle("active", b === btn));
+      applyZoom();
+    });
+  });
+
+  async function toggleFullscreen() {
+    try {
+      if (!document.fullscreenElement) await document.documentElement.requestFullscreen();
+      else await document.exitFullscreen();
+    } catch (e) { toast("全屏切换失败：" + e.message); }
+  }
+  document.getElementById("btn-fullscreen").addEventListener("click", toggleFullscreen);
+  btnTopFullscreen.addEventListener("click", toggleFullscreen);
+  if (btnFloatFullscreen) btnFloatFullscreen.addEventListener("click", toggleFullscreen);
+  function syncFullscreenUi() {
+    const isFs = !!document.fullscreenElement;
+    document.body.classList.toggle("mrd-fullscreen", isFs);
+    btnTopFullscreen.textContent = isFs ? "退出全屏" : "全屏";
+    btnTopFullscreen.classList.toggle("active", isFs);
+    if (btnFloatFullscreen) {
+      btnFloatFullscreen.textContent = isFs ? "🗗 窗口" : "⛶ 全屏";
+      btnFloatFullscreen.classList.toggle("active", isFs);
+      btnFloatFullscreen.title = isFs ? "退出全屏 (F11)" : "全屏 (F11)";
+    }
+    if (!isFs || !isFsAutoHideEnabled()) {
+      topBar.classList.add("revealed");
+    } else if (!hudPanel.classList.contains("open")) {
+      topBar.classList.remove("revealed");
+    }
+    if (zoomPercent > 100) applyZoom();
+  }
+  document.addEventListener("fullscreenchange", syncFullscreenUi);
+  document.getElementById("chk-fs-autohide").addEventListener("change", syncFullscreenUi);
+  syncFullscreenUi();
+
+  document.getElementById("btn-pip").addEventListener("click", async () => {
+    try {
+      if (document.pictureInPictureElement) {
+        await document.exitPictureInPicture();
+        return;
+      }
+      if (!document.pictureInPictureEnabled || typeof canvas.captureStream !== "function") {
+        toast("当前浏览器不支持画中画小窗");
+        return;
+      }
+      if (!pipVideo.srcObject) {
+        pipVideo.srcObject = canvas.captureStream(30);
+      }
+      await pipVideo.play();
+      await pipVideo.requestPictureInPicture();
+      toast("已开启悬浮小窗 (PiP)");
+    } catch (e) {
+      toast("画中画失败：" + e.message);
+    }
+  });
+
+  /* ── 画质菜单：预设 / 帧率 / 码率 / ABR / 编码器 ── */
+  // Host 回报实际生效的分辨率/帧率后，把对应的预设按钮点亮（ABR 自动降档时也要跟着变）。
+  function syncPresetButtons(maxWidth, maxHeight, fps) {
+    if (resolutionFollowMode) {
+      // 跟随本机/被控端时不把固定档位点亮，保持两项跟随按钮的互斥勾选状态。
+      document.querySelectorAll("#preset-btns .btn").forEach((b) => b.classList.remove("active"));
+      return;
+    }
+    let res = "";
+    const h = Number(maxHeight || 0);
+    if (h > 1440) res = "4k";
+    else if (h > 1080) res = "2k";
+    else if (h > 720) res = "1080p";
+    else res = "720p";
+    const want = res + String(fps);
+    document.querySelectorAll("#preset-btns .btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.preset === want);
+    });
+  }
+   document.querySelectorAll("#preset-btns .btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const preset = btn.dataset.preset;
+      sendJson({ type: "update_stream_config", preset });
+      // 选择固定画质预设即退出「跟随当前显示屏 / 跟随被控端」模式。
+      resolutionFollowMode = null;
+      btnFollowLocal.classList.remove("active");
+      btnFollowRemote.classList.remove("active");
+      document.querySelectorAll("#preset-btns .btn").forEach((b) => b.classList.toggle("active", b === btn));
+      toast("已切换画质预设：" + preset);
+    });
+  });
+  document.querySelectorAll("#fps-btns .btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const fps = Number(btn.dataset.fps);
+      sendJson({ type: "update_stream_config", max_fps: fps });
+      toast("已请求帧率上限：" + fps + " fps");
+    });
+  });
+  function syncBitrateQuickButtons(kbps) {
+    document.querySelectorAll("#bitrate-quick-btns .btn").forEach((b) => {
+      b.classList.toggle("active", Number(b.dataset.kbps) === kbps);
+    });
+  }
+  elBitrateSlider.addEventListener("input", () => {
+    const kbps = Number(elBitrateSlider.value);
+    elBitrateVal.textContent = (kbps / 1000).toFixed(1) + " Mbps";
+    syncBitrateQuickButtons(kbps);
+  });
+  elBitrateSlider.addEventListener("change", () => {
+    const bps = Number(elBitrateSlider.value) * 1000;
+    sendJson({ type: "update_stream_config", bitrate_bps: bps });
+    toast("目标码率已调整至 " + (bps / 1e6).toFixed(1) + " Mbps");
+  });
+  document.querySelectorAll("#bitrate-quick-btns .btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const kbps = Number(btn.dataset.kbps);
+      elBitrateSlider.value = String(kbps);
+      elBitrateVal.textContent = (kbps / 1000).toFixed(1) + " Mbps";
+      syncBitrateQuickButtons(kbps);
+      sendJson({ type: "update_stream_config", bitrate_bps: kbps * 1000 });
+      toast("目标码率已调整至 " + (kbps / 1000).toFixed(1) + " Mbps");
+    });
+  });
+  elChkAbr.addEventListener("change", () => {
+    sendJson({ type: "update_stream_config", abr_enabled: elChkAbr.checked });
+    toast(elChkAbr.checked ? "已开启 ABR 自适应码率" : "已关闭 ABR（锁定手动码率）");
+  });
+  document.querySelectorAll("#enc-btns .btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const enc = btn.dataset.enc;
+      sendJson({ type: "update_stream_config", encoder_preference: enc });
+      document.querySelectorAll("#enc-btns .btn").forEach((b) => b.classList.toggle("active", b === btn));
+      toast("已切换编码器策略：" + btn.textContent);
+    });
+  });
+  document.getElementById("btn-kf").addEventListener("click", () => {
+    sendJson({ type: "request_keyframe" });
+    toast("已请求刷新关键帧");
+  });
+
+  /* ── RD8 操作与外设（相对鼠标 / 组合键 / 自定义录制 / 电源 / 键位映射 / 全屏键捕获 / 触控条） ── */
+  let relativeMouse = false;
+  let keymapMode = "none";
+  let recordingCombo = false;
+  let customCombos = [];
+  const touchLatchedMods = new Set();
+  try {
+    const saved = JSON.parse(localStorage.getItem("mrd_custom_combos") || "[]");
+    if (Array.isArray(saved)) customCombos = saved;
+  } catch (_) {}
+
+  function mapKeyCode(code) {
+    if (keymapMode === "none") return code;
+    if (code === "MetaLeft") return "ControlLeft";
+    if (code === "MetaRight") return "ControlRight";
+    if (code === "ControlLeft") return "MetaLeft";
+    if (code === "ControlRight") return "MetaRight";
+    return code;
+  }
+
+  function sendCombo(codes) {
+    if (!allowControl) { toast("当前为仅查看模式，无法发送组合键"); return; }
+    const events = [];
+    codes.forEach((c) => events.push({ kind: "key", code: c, down: true }));
+    codes.slice().reverse().forEach((c) => events.push({ kind: "key", code: c, down: false }));
+    sendJson({ type: "input", events });
+    toast("已发送组合键：" + codes.join(" + "));
+  }
+
+  function syncMouseModeUi() {
+    document.querySelectorAll("#mouse-mode-btns .btn[data-mm]").forEach((b) => {
+      b.classList.toggle("active", (b.dataset.mm === "rel") === relativeMouse);
+    });
+    const hint = document.getElementById("mouse-mode-hint");
+    if (hint) hint.textContent = relativeMouse ? "相对位移模式（按 Esc 退出锁定）" : "办公推荐绝对模式";
+  }
+
+  document.querySelectorAll("#mouse-mode-btns .btn[data-mm]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const wantRel = btn.dataset.mm === "rel";
+      if (wantRel) {
+        if (typeof canvas.requestPointerLock !== "function") {
+          toast("当前浏览器不支持 Pointer Lock 相对鼠标");
+          return;
+        }
+        canvas.requestPointerLock();
+      } else {
+        if (document.pointerLockElement) document.exitPointerLock();
+        relativeMouse = false;
+        syncMouseModeUi();
+        toast("已切换回绝对鼠标模式");
+      }
+    });
+  });
+  document.addEventListener("pointerlockchange", () => {
+    relativeMouse = document.pointerLockElement === canvas;
+    syncMouseModeUi();
+    if (relativeMouse) {
+      setPanelOpen(false);
+      toast("已进入相对鼠标模式（按 Esc 退出）");
+    }
+  });
+
+  document.querySelectorAll("#builtin-combos .btn[data-combo]").forEach((btn) => {
+    btn.addEventListener("click", () => sendCombo(btn.dataset.combo.split("+")));
+  });
+  // Ctrl+Alt+Del 已从可点按钮降级为说明卡（Windows 安全桌面不接受普通会话注入），
+  // 这里不再绑定点击事件，避免出现点了就弹一句「做不到」的假按钮。
+
+  const elCustomCombos = document.getElementById("custom-combos");
+  const elBtnRecCombo = document.getElementById("btn-rec-combo");
+  function saveCustomCombos() {
+    try { localStorage.setItem("mrd_custom_combos", JSON.stringify(customCombos)); } catch (_) {}
+  }
+  function renderCustomCombos() {
+    elCustomCombos.innerHTML = "";
+    if (!customCombos.length) {
+      elCustomCombos.innerHTML = '<span style="color:var(--muted);font-size:12px">暂无自定义组合键，点击右上角录制</span>';
+      return;
+    }
+    customCombos.forEach((combo, idx) => {
+      const chip = document.createElement("span");
+      chip.className = "combo-chip";
+      const runBtn = document.createElement("button");
+      runBtn.textContent = combo.label;
+      runBtn.addEventListener("click", () => sendCombo(combo.codes));
+      const delBtn = document.createElement("button");
+      delBtn.textContent = "×";
+      delBtn.title = "删除";
+      delBtn.addEventListener("click", () => {
+        customCombos.splice(idx, 1);
+        saveCustomCombos();
+        renderCustomCombos();
+      });
+      chip.appendChild(runBtn);
+      chip.appendChild(delBtn);
+      elCustomCombos.appendChild(chip);
+    });
+  }
+  renderCustomCombos();
+  elBtnRecCombo.addEventListener("click", () => {
+    recordingCombo = !recordingCombo;
+    elBtnRecCombo.textContent = recordingCombo ? "请按下组合键…" : "+ 录制组合键";
+    elBtnRecCombo.classList.toggle("active", recordingCombo);
+  });
+
+  let currentPrivacyMode = "off";
+  function renderPrivacyModeButtons(mode) {
+    currentPrivacyMode = (mode === "display_off" || mode === "screensaver") ? mode : "off";
+    document.querySelectorAll("#privacy-mode-btns .btn[data-privacy-mode]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.privacyMode === currentPrivacyMode);
+    });
+  }
+  function sendPrivacyControl(nextMode) {
+    const mode = nextMode !== undefined ? nextMode : currentPrivacyMode;
+    renderPrivacyModeButtons(mode);
+    sendJson({
+      type: "privacy_control",
+      privacy_screen: currentPrivacyMode !== "off",
+      privacy_mode: currentPrivacyMode,
+      lock_local_input: document.getElementById("chk-lock-input").checked,
+    });
+  }
+  document.querySelectorAll("#privacy-mode-btns .btn[data-privacy-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => sendPrivacyControl(btn.dataset.privacyMode));
+  });
+  document.getElementById("chk-lock-input").addEventListener("change", () => sendPrivacyControl());
+
+  document.querySelectorAll("#power-btns .btn[data-power]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const action = btn.dataset.power;
+      const label = btn.textContent;
+      if (!window.confirm("确认向被控端发送「" + label + "」指令吗？")) return;
+      sendJson({ type: "system_action", action });
+      toast("已发送系统指令：" + label);
+    });
+  });
+
+  async function syncKeyboardLock() {
+    const want = document.getElementById("chk-kbd-lock").checked && !!document.fullscreenElement;
+    if (!navigator.keyboard) return;
+    try {
+      if (want && typeof navigator.keyboard.lock === "function") {
+        await navigator.keyboard.lock();
+      } else if (typeof navigator.keyboard.unlock === "function") {
+        navigator.keyboard.unlock();
+      }
+    } catch (_) {}
+  }
+  document.getElementById("chk-kbd-lock").addEventListener("change", () => {
+    syncKeyboardLock();
+    toast(document.getElementById("chk-kbd-lock").checked ? "全屏时将捕获系统快捷键到被控端" : "已关闭系统快捷键捕获");
+  });
+  document.addEventListener("fullscreenchange", syncKeyboardLock);
+
+  document.querySelectorAll("#keymap-btns .btn[data-km]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      keymapMode = btn.dataset.km;
+      document.querySelectorAll("#keymap-btns .btn[data-km]").forEach((b) => b.classList.toggle("active", b === btn));
+      toast("键位映射：" + btn.textContent);
+    });
+  });
+
+  const elTouchBar = document.getElementById("touch-bar");
+  const elChkTouchBar = document.getElementById("chk-touch-bar");
+  const isCoarsePointer = window.matchMedia && window.matchMedia("(pointer: coarse)").matches;
+  if (isCoarsePointer) {
+    elChkTouchBar.checked = true;
+    elTouchBar.classList.add("show");
+  }
+  elChkTouchBar.addEventListener("change", () => {
+    elTouchBar.classList.toggle("show", elChkTouchBar.checked);
+  });
+  elTouchBar.querySelectorAll(".tkey").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (!allowControl) { toast("当前为仅查看模式"); return; }
+      const mod = btn.dataset.mod;
+      const tap = btn.dataset.tap;
+      if (mod) {
+        if (touchLatchedMods.has(mod)) {
+          touchLatchedMods.delete(mod);
+          btn.classList.remove("latched");
+          sendJson({ type: "input", events: [{ kind: "key", code: mod, down: false }] });
+        } else {
+          touchLatchedMods.add(mod);
+          btn.classList.add("latched");
+          sendJson({ type: "input", events: [{ kind: "key", code: mod, down: true }] });
+        }
+      } else if (tap) {
+        const events = [
+          { kind: "key", code: tap, down: true },
+          { kind: "key", code: tap, down: false },
+        ];
+        touchLatchedMods.forEach((m) => events.push({ kind: "key", code: m, down: false }));
+        touchLatchedMods.clear();
+        elTouchBar.querySelectorAll(".tkey.latched").forEach((b) => b.classList.remove("latched"));
+        sendJson({ type: "input", events });
+      }
+    });
+  });
+
+  document.getElementById("btn-release-all").addEventListener("click", () => {
+    sendJson({ type: "release_all" });
+    toast("已发送释放全部键鼠指令");
+  });
+  document.getElementById("chk-perf-hud").addEventListener("change", (e) => {
+    hudVisible = !!e.target.checked;
+    try { localStorage.setItem("mrd_hud_visible", hudVisible ? "1" : "0"); } catch (_) {}
+    applyHudSettings();
+  });
+  function disconnectSession() {
+    sendJson({ type: "stop" });
+    if (ws) ws.close();
+  }
+  document.getElementById("btn-stop").addEventListener("click", disconnectSession);
+  btnTopDisconnect.addEventListener("click", disconnectSession);
+
+  // 窗口/标签页关闭时通知本机 Companion 停止会话：原生窗口（Tauri）、Edge --app 窗口
+  // 与普通浏览器标签页都走同一条路径，避免「窗口关了但远端会话还挂着」。
+  // 只发一次、只发本地回环地址、令牌随查询串带（本机不写访问日志）。
+  window.addEventListener("pagehide", () => {
+    try {
+      navigator.sendBeacon("/stop?token=" + encodeURIComponent(LOCAL_TOKEN), "");
+    } catch (_) {}
+  });
+
+  /* ── 清晰文字模式（RD17 真 4:4:4）+ Gamepad API 手柄轮询 ── */
+  let prefer444 = false;
+  // Host 回报的实际生效像素格式（可能因编码器/硬解不支持而回落 4:2:0）。
+  let activeCodec = "h264";
+  let appliedPixelFormat = "nv12";
+  const elChk444 = document.getElementById("chk-chroma-444");
+  function applyPixelFormat(fmt) {
+    // Phase 4：p010 = HDR10 透传（10 位 4:2:0），yuv444 与 nv12 维持原语义。
+    const next = fmt === "p010" ? "p010" : fmt === "yuv444" ? "yuv444" : "nv12";
+    const changed = next !== appliedPixelFormat;
+    appliedPixelFormat = next;
+    const el = document.getElementById("hud-pixfmt");
+    const codecLabel = activeCodec === "hevc" ? "HEVC" : "H.264";
+    if (el) {
+      el.textContent =
+        appliedPixelFormat === "p010"
+          ? codecLabel + " 10 位 HDR"
+          : appliedPixelFormat === "yuv444"
+            ? codecLabel + " 4:4:4"
+            : codecLabel + " 4:2:0";
+    }
+    return changed;
+  }
+  async function decoderSupports444() {
+    try {
+      const sup = await VideoDecoder.isConfigSupported({
+        codec: "avc1.f40033",
+        optimizeForLatency: true,
+      });
+      return !!(sup && sup.supported);
+    } catch (_) {
+      return false;
+    }
+  }
+  // Phase 4：10 位 High10（profile_idc 110=0x6E）探测，与 444 同款「先探测再请求」。
+  async function decoderSupports10bit() {
+    try {
+      const sup = await VideoDecoder.isConfigSupported({
+        codec: "avc1.6e0033",
+        optimizeForLatency: true,
+      });
+      return !!(sup && sup.supported);
+    } catch (_) {
+      return false;
+    }
+  }
+  const elChkHdr10 = document.getElementById("chk-hdr10");
+  if (elChkHdr10) {
+    elChkHdr10.addEventListener("change", async () => {
+      if (elChkHdr10.checked) {
+        if (!(await decoderSupports10bit())) {
+          elChkHdr10.checked = false;
+          toast("本机浏览器硬解不支持 H.264 10 位（High 10），保持 SDR 色调映射");
+          return;
+        }
+        sendJson({
+          type: "update_stream_config",
+          abr_enabled: true,
+          pixel_format: "p010",
+        });
+        toast("已请求 HDR10 透传；被控端非 HDR 或编码器不支持时将如实回落 SDR 色调映射");
+      } else {
+        sendJson({ type: "update_stream_config", abr_enabled: true, pixel_format: "nv12" });
+        toast("已恢复标准 4:2:0（SDR）");
+      }
+    });
+  }
+  if (elChk444) {
+    elChk444.addEventListener("change", async () => {
+      prefer444 = elChk444.checked;
+      if (prefer444) {
+        // 本机解码器不支持 High 4:4:4 时不要假装切换：如实提示并保持 4:2:0。
+        if (!(await decoderSupports444())) {
+          prefer444 = false;
+          elChk444.checked = false;
+          toast("本机浏览器硬解不支持 H.264 High 4:4:4 Predictive，保持 4:2:0");
+          return;
+        }
+        sendJson({
+          type: "update_stream_config",
+          bitrate_bps: 12000000,
+          abr_enabled: false,
+          pixel_format: "yuv444",
+        });
+        // 真实结果以 Host 回报的 `stream_config.pixel_format` 为准；这里只提示「已请求」，
+        // 绝不把请求值当成已生效（编码器可能接受 I444 却仍写 4:2:0 的 SPS）。
+        toast("已请求清晰文字模式（YUV 4:4:4）；实际格式以 Host 回报为准，不支持会如实回落 4:2:0");
+      } else {
+        sendJson({ type: "update_stream_config", abr_enabled: true, pixel_format: "nv12" });
+        toast("已恢复标准 4:2:0 + ABR 模式");
+      }
+    });
+  }
+
+  let gamepadTimer = null;
+  let lastGamepadSig = "";
+  const elChkGamepad = document.getElementById("chk-gamepad");
+  function pollGamepad() {
+    if (!allowControl || !elChkGamepad || !elChkGamepad.checked || typeof navigator.getGamepads !== "function") return;
+    const pads = navigator.getGamepads();
+    for (let i = 0; i < pads.length; i++) {
+      const p = pads[i];
+      if (!p || !p.connected) continue;
+      let mask = 0;
+      for (let b = 0; b < Math.min(20, p.buttons.length); b++) {
+        if (p.buttons[b] && p.buttons[b].pressed) mask |= (1 << b);
+      }
+      const normAxis = (v) => Math.max(-32768, Math.min(32767, Math.round((v || 0) * 32767)));
+      const state = {
+        index: i,
+        buttons: mask >>> 0,
+        lx: normAxis(p.axes[0]),
+        ly: normAxis(p.axes[1]),
+        rx: normAxis(p.axes[2]),
+        ry: normAxis(p.axes[3]),
+        lt: Math.round(((p.buttons[6] && p.buttons[6].value) || 0) * 255),
+        rt: Math.round(((p.buttons[7] && p.buttons[7].value) || 0) * 255),
+      };
+      const sig = JSON.stringify(state);
+      if (sig !== lastGamepadSig) {
+        lastGamepadSig = sig;
+        sendJson({ type: "gamepad_input", state });
+      }
+      break;
+    }
+  }
+  // 只有 Host 明确报告 gamepad_injection_supported=true 时才允许打开；
+  // 默认 disabled + 未勾选，后端也就收不到任何会被丢弃的 60Hz 帧。
+  function applyGamepadCapability(supported) {
+    if (!elChkGamepad) return;
+    elChkGamepad.disabled = !supported;
+    if (!supported) {
+      elChkGamepad.checked = false;
+      if (gamepadTimer) { clearInterval(gamepadTimer); gamepadTimer = null; }
+      lastGamepadSig = "";
+      elChkGamepad.title = "本机未检测到虚拟手柄驱动（Windows 装 ViGEmBus，Linux 需可写的 /dev/uinput）";
+    } else {
+      elChkGamepad.title = "Gamepad API 60Hz 透传";
+    }
+  }
+  if (elChkGamepad) {
+    elChkGamepad.addEventListener("change", () => {
+      if (elChkGamepad.checked) {
+        if (!gamepadTimer) gamepadTimer = setInterval(pollGamepad, 16);
+        toast("已开启 Gamepad API 手柄监听 (60Hz)");
+      } else {
+        if (gamepadTimer) { clearInterval(gamepadTimer); gamepadTimer = null; }
+        lastGamepadSig = "";
+        toast("已关闭手柄透传");
+      }
+    });
+  }
+
+  /* ── RD10 远端系统音频（IMA-ADPCM 解码 → WebAudio 低延迟队列播放） ── */
+  const IMA_INDEX_TABLE = [-1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8];
+  const IMA_STEP_TABLE = [
+    7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,130,143,
+    157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,
+    1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,
+    10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,27086,29794,32767
+  ];
+  let audioCtx = null;
+  let audioGain = null;
+  let audioNextTime = 0;
+  let audioLocalMuted = false;
+
+  const elChkAudio = document.getElementById("chk-audio-en");
+  const elChkHostMute = document.getElementById("chk-host-mute");
+  const elAudioVol = document.getElementById("audio-vol");
+  const elAudioVolVal = document.getElementById("audio-vol-val");
+  const elBtnLocalMute = document.getElementById("btn-local-mute");
+  const elAudioHint = document.getElementById("audio-status-hint");
+
+  function ensureAudioCtx(sampleRate) {
+    if (!audioCtx) {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return null;
+      audioCtx = new Ctx({ sampleRate: sampleRate || 48000, latencyHint: "interactive" });
+      audioGain = audioCtx.createGain();
+      audioGain.gain.value = audioLocalMuted ? 0 : (Number(elAudioVol.value) / 100);
+      audioGain.connect(audioCtx.destination);
+      audioNextTime = 0;
+    }
+    if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+    return audioCtx;
+  }
+
+  function decodeStereoImaAdpcm(u8) {
+    if (u8.length < 8) return null;
+    const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    let lp = dv.getInt16(0, true), li = Math.max(0, Math.min(88, u8[2]));
+    let rp = dv.getInt16(4, true), ri = Math.max(0, Math.min(88, u8[6]));
+    const count = (u8.length - 8) + 1;
+    const left = new Float32Array(count);
+    const right = new Float32Array(count);
+    left[0] = lp / 32768;
+    right[0] = rp / 32768;
+    for (let i = 8, idx = 1; i < u8.length; i++, idx++) {
+      const b = u8[i];
+      for (let ch = 0; ch < 2; ch++) {
+        const code = ch === 0 ? (b & 0x0f) : ((b >> 4) & 0x0f);
+        const step = IMA_STEP_TABLE[ch === 0 ? li : ri];
+        let diff = step >> 3;
+        if (code & 4) diff += step;
+        if (code & 2) diff += step >> 1;
+        if (code & 1) diff += step >> 2;
+        if (ch === 0) {
+          lp = Math.max(-32768, Math.min(32767, (code & 8) ? (lp - diff) : (lp + diff)));
+          li = Math.max(0, Math.min(88, li + IMA_INDEX_TABLE[code]));
+          left[idx] = lp / 32768;
+        } else {
+          rp = Math.max(-32768, Math.min(32767, (code & 8) ? (rp - diff) : (rp + diff)));
+          ri = Math.max(0, Math.min(88, ri + IMA_INDEX_TABLE[code]));
+          right[idx] = rp / 32768;
+        }
+      }
+    }
+    return { left, right, count };
+  }
+
+  function handleAudioState(msg) {
+    elChkAudio.checked = !!msg.enabled;
+    elChkHostMute.checked = !!msg.mute_host;
+    elAudioHint.textContent = (msg.enabled ? "运行中 · " : "已停止 · ") +
+      (msg.sample_rate || 48000) + " Hz · " + (msg.channels || 2) + "ch · " + (msg.message || "");
+  }
+
+  function handleAudioFrame(msg) {
+    if (!elChkAudio.checked || !msg.data_b64) return;
+    const ctxAudio = ensureAudioCtx(msg.sample_rate || 48000);
+    if (!ctxAudio || !audioGain) return;
+    const decoded = decodeStereoImaAdpcm(base64ToBytes(msg.data_b64));
+    if (!decoded) return;
+    const ab = ctxAudio.createBuffer(2, decoded.count, msg.sample_rate || 48000);
+    ab.copyToChannel(decoded.left, 0);
+    ab.copyToChannel(decoded.right, 1);
+    const src = ctxAudio.createBufferSource();
+    src.buffer = ab;
+    src.connect(audioGain);
+    const now = ctxAudio.currentTime;
+    // 抖动缓冲窗口控制在 40ms–160ms，避免累积延迟
+    if (audioNextTime < now || audioNextTime > now + 0.16) {
+      audioNextTime = now + 0.04;
+    }
+    src.start(audioNextTime);
+    audioNextTime += ab.duration;
+  }
+
+  function sendAudioControl() {
+    if (elChkAudio.checked) ensureAudioCtx(48000);
+    sendJson({ type: "audio_control", enabled: elChkAudio.checked, mute_host: elChkHostMute.checked });
+  }
+  elChkAudio.addEventListener("change", sendAudioControl);
+  elChkHostMute.addEventListener("change", sendAudioControl);
+  elAudioVol.addEventListener("input", () => {
+    elAudioVolVal.textContent = elAudioVol.value + "%";
+    if (audioGain && !audioLocalMuted) audioGain.gain.value = Number(elAudioVol.value) / 100;
+  });
+  elBtnLocalMute.addEventListener("click", () => {
+    audioLocalMuted = !audioLocalMuted;
+    elBtnLocalMute.classList.toggle("active", audioLocalMuted);
+    elBtnLocalMute.textContent = audioLocalMuted ? "取消本地静音" : "本地静音";
+    if (audioGain) audioGain.gain.value = audioLocalMuted ? 0 : (Number(elAudioVol.value) / 100);
+  });
+
+  /* ── Phase 3 远程麦克风输入（Viewer 采集 → 48 kHz 立体声 IMA-ADPCM 上行 → Host） ── */
+  const elChkMic = document.getElementById("chk-mic-en");
+  const elMicHint = document.getElementById("mic-status-hint");
+  let micStream = null;
+  let micCtx = null;
+  let micSource = null;
+  let micProcessor = null;
+  let micSinkGain = null;
+  let micSeq = 0;
+  let micPending = [];
+
+  function clampI16(v) {
+    const n = Math.round(v * 32767);
+    return n < -32768 ? -32768 : (n > 32767 ? 32767 : n);
+  }
+
+  function encodeImaSample(st, sample) {
+    const step = IMA_STEP_TABLE[st.index];
+    let diff = sample - st.predictor;
+    let code = 0;
+    if (diff < 0) { code = 8; diff = -diff; }
+    let vpdiff = step >> 3;
+    if (diff >= step) { code |= 4; diff -= step; vpdiff += step; }
+    if (diff >= (step >> 1)) { code |= 2; diff -= step >> 1; vpdiff += step >> 1; }
+    if (diff >= (step >> 2)) { code |= 1; vpdiff += step >> 2; }
+    st.predictor = Math.max(-32768, Math.min(32767, (code & 8) ? (st.predictor - vpdiff) : (st.predictor + vpdiff)));
+    st.index = Math.max(0, Math.min(88, st.index + IMA_INDEX_TABLE[code]));
+    return code;
+  }
+
+  function encodeStereoImaAdpcm(samplesF32) {
+    const count = samplesF32.length;
+    if (count < 2) return null;
+    let peak = 0;
+    for (let i = 0; i < count; i++) {
+      const a = Math.abs(samplesF32[i]);
+      if (a > peak) peak = a;
+    }
+    if (peak * 32767 < 8) return null; // 静音抑制
+    const out = new Uint8Array(8 + (count - 1));
+    const dv = new DataView(out.buffer);
+    const first = clampI16(samplesF32[0]);
+    const ls = { predictor: first, index: 0 };
+    const rs = { predictor: first, index: 0 };
+    dv.setInt16(0, ls.predictor, true);
+    out[2] = 0; out[3] = 0;
+    dv.setInt16(4, rs.predictor, true);
+    out[6] = 0; out[7] = 0;
+    for (let i = 1; i < count; i++) {
+      const s = clampI16(samplesF32[i]);
+      const lc = encodeImaSample(ls, s);
+      const rc = encodeImaSample(rs, s);
+      out[8 + i - 1] = (lc & 0x0f) | ((rc & 0x0f) << 4);
+    }
+    return out;
+  }
+
+  function resampleMonoTo48k(input, srcRate) {
+    if (!srcRate || srcRate === 48000) return input;
+    const outLen = Math.max(1, Math.round(input.length * (48000 / srcRate)));
+    const out = new Float32Array(outLen);
+    const ratio = (input.length - 1) / Math.max(1, outLen - 1);
+    for (let i = 0; i < outLen; i++) {
+      const pos = i * ratio;
+      const idx = Math.floor(pos);
+      const frac = pos - idx;
+      const a = input[idx] || 0;
+      const b = input[Math.min(input.length - 1, idx + 1)] || a;
+      out[i] = a + (b - a) * frac;
+    }
+    return out;
+  }
+
+  function stopRemoteMic(notifyHost) {
+    if (micProcessor) { try { micProcessor.disconnect(); } catch (_) {} micProcessor = null; }
+    if (micSource) { try { micSource.disconnect(); } catch (_) {} micSource = null; }
+    if (micSinkGain) { try { micSinkGain.disconnect(); } catch (_) {} micSinkGain = null; }
+    if (micCtx) { try { micCtx.close(); } catch (_) {} micCtx = null; }
+    if (micStream) {
+      try { micStream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+      micStream = null;
+    }
+    micPending = [];
+    if (notifyHost) sendJson({ type: "mic_control", enabled: false });
+  }
+
+  async function startRemoteMic() {
+    if (!allowControl) {
+      elChkMic.checked = false;
+      toast("当前为仅查看模式，无法开启远程麦克风");
+      return;
+    }
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== "function") {
+      elChkMic.checked = false;
+      elMicHint.textContent = "当前浏览器或非安全上下文不支持麦克风采集（getUserMedia 不可用）。";
+      toast("浏览器不支持麦克风采集");
+      return;
+    }
+    try {
+      micStream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+      const AC = window.AudioContext || window.webkitAudioContext;
+      micCtx = new AC({ sampleRate: 48000 });
+      if (micCtx.state === "suspended") await micCtx.resume();
+      micSource = micCtx.createMediaStreamSource(micStream);
+      micProcessor = micCtx.createScriptProcessor(1024, 1, 1);
+      micSinkGain = micCtx.createGain();
+      micSinkGain.gain.value = 0; // 避免主控端本地回声
+      micPending = [];
+      micProcessor.onaudioprocess = (ev) => {
+        if (!elChkMic.checked || !ws || ws.readyState !== 1) return;
+        const ch = ev.inputBuffer.getChannelData(0);
+        const resampled = resampleMonoTo48k(ch, micCtx ? micCtx.sampleRate : 48000);
+        for (let i = 0; i < resampled.length; i++) micPending.push(resampled[i]);
+        while (micPending.length >= 960) {
+          const frame = new Float32Array(micPending.splice(0, 960));
+          const pkt = encodeStereoImaAdpcm(frame);
+          if (pkt) {
+            sendJson({
+              type: "mic_frame",
+              seq: (++micSeq) >>> 0,
+              sample_rate: 48000,
+              channels: 2,
+              data_b64: bytesToBase64(pkt),
+            });
+          }
+        }
+      };
+      micSource.connect(micProcessor);
+      micProcessor.connect(micSinkGain);
+      micSinkGain.connect(micCtx.destination);
+      sendJson({ type: "mic_control", enabled: true });
+      elMicHint.textContent = "正在启动远程麦克风上行（48 kHz IMA-ADPCM）…";
+    } catch (e) {
+      stopRemoteMic(false);
+      elChkMic.checked = false;
+      elMicHint.textContent = "无法打开本机麦克风：" + (e && e.message ? e.message : String(e));
+      toast("麦克风权限被拒绝或设备不可用");
+    }
+  }
+
+  function handleMicState(msg) {
+    const on = !!msg.enabled;
+    elChkMic.checked = on;
+    if (!on) stopRemoteMic(false);
+    elMicHint.textContent = (on ? "上行中 · " : "已停止 · ") +
+      (msg.sample_rate || 48000) + " Hz · " + (msg.channels || 2) + "ch · " + (msg.message || "");
+  }
+
+  if (elChkMic) {
+    elChkMic.addEventListener("change", () => {
+      if (elChkMic.checked) startRemoteMic();
+      else stopRemoteMic(true);
+    });
+  }
+
+  /* ── RD9 双向剪贴板 + 文件互传 ── */
+  const elClipText = document.getElementById("clip-text");
+  const elDropZone = document.getElementById("drop-zone");
+  const elFileInput = document.getElementById("file-input");
+  const elFileProgress = document.getElementById("file-progress");
+  const elRemoteFiles = document.getElementById("remote-files");
+  const elInboxHint = document.getElementById("inbox-dir-hint");
+  const activeUploads = new Map();
+  const activeDownloads = new Map();
+  let nextTransferId = 1;
+
+  function bytesToBase64(u8) {
+    let bin = "";
+    const step = 0x8000;
+    for (let i = 0; i < u8.length; i += step) {
+      bin += String.fromCharCode.apply(null, u8.subarray(i, i + step));
+    }
+    return btoa(bin);
+  }
+  function base64ToBytes(b64) {
+    const bin = atob(b64);
+    const u8 = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+    return u8;
+  }
+  async function sha256Hex(buf) {
+    if (!crypto || !crypto.subtle) return null;
+    const hash = await crypto.subtle.digest("SHA-256", buf);
+    return Array.from(new Uint8Array(hash)).map((b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  document.getElementById("btn-clip-pull").addEventListener("click", () => {
+    sendJson({ type: "clipboard_request" });
+    toast("正在拉取远端剪贴板…");
+  });
+  document.getElementById("btn-clip-push").addEventListener("click", async () => {
+    let text = elClipText.value || "";
+    if (!text && navigator.clipboard && typeof navigator.clipboard.readText === "function") {
+      try { text = await navigator.clipboard.readText(); elClipText.value = text; } catch (_) {}
+    }
+    if (!text) { toast("请先在文本框输入或粘贴要推送的文本"); return; }
+    sendJson({ type: "clipboard_sync", text, sha256: "" });
+  });
+
+  function startFileUpload(file) {
+    if (!allowControl) { toast("当前为仅查看模式，无法上传文件"); return; }
+    const tid = "up-" + (nextTransferId++);
+    activeUploads.set(tid, { file, offset: 0 });
+    elFileProgress.textContent = "准备上传 " + file.name + "…";
+    sendJson({
+      type: "file_upload_begin",
+      transfer_id: tid,
+      name: file.name,
+      total_bytes: file.size,
+      resume: true,
+    });
+  }
+  async function handleFileAck(tid, startOffset) {
+    const job = activeUploads.get(tid);
+    if (!job) return;
+    const file = job.file;
+    const buf = await file.arrayBuffer();
+    const u8 = new Uint8Array(buf);
+    const CHUNK = 48 * 1024;
+    let off = startOffset;
+    while (off < u8.length) {
+      if (!activeUploads.has(tid)) return;
+      const slice = u8.subarray(off, Math.min(u8.length, off + CHUNK));
+      sendJson({
+        type: "file_upload_chunk",
+        transfer_id: tid,
+        offset: off,
+        data_b64: bytesToBase64(slice),
+      });
+      off += slice.length;
+      const pct = u8.length ? Math.round((off / u8.length) * 100) : 100;
+      elFileProgress.textContent = "上传 " + file.name + " " + pct + "%";
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    const sha = await sha256Hex(buf);
+    sendJson({ type: "file_upload_finish", transfer_id: tid, sha256: sha });
+  }
+  function handleFileDone(msg) {
+    activeUploads.delete(msg.transfer_id);
+    elFileProgress.textContent = "";
+    toast(msg.ok ? ("✓ 上传完成：" + (msg.saved_name || "")) : ("✕ 上传失败：" + (msg.message || "")));
+    if (msg.ok) sendJson({ type: "file_list_request" });
+  }
+  function renderRemoteFiles(dir, entries) {
+    elInboxHint.textContent = dir;
+    elInboxHint.title = dir;
+    elRemoteFiles.innerHTML = "";
+    if (!entries.length) {
+      elRemoteFiles.innerHTML = '<span style="color:var(--muted);font-size:12px">收件箱为空</span>';
+      return;
+    }
+    entries.forEach((e) => {
+      const row = document.createElement("div");
+      row.className = "row-between";
+      row.style.padding = "5px 8px";
+      const label = document.createElement("span");
+      label.style.fontSize = "12px";
+      label.style.overflow = "hidden";
+      label.style.textOverflow = "ellipsis";
+      label.textContent = e.name + " (" + (e.size < 1024 ? (e.size + " B") : ((e.size / 1024).toFixed(1) + " KB")) + ")";
+      const btn = document.createElement("button");
+      btn.className = "btn";
+      btn.style.padding = "3px 8px";
+      btn.textContent = "下载";
+      btn.addEventListener("click", () => {
+        const tid = "dl-" + (nextTransferId++);
+        activeDownloads.set(tid, { name: e.name, chunks: [] });
+        sendJson({ type: "file_download_request", transfer_id: tid, name: e.name });
+        toast("开始下载：" + e.name);
+      });
+      row.appendChild(label);
+      row.appendChild(btn);
+      elRemoteFiles.appendChild(row);
+    });
+  }
+  function handleFileDownloadChunk(msg) {
+    const job = activeDownloads.get(msg.transfer_id);
+    if (!job) return;
+    if (msg.data_b64) job.chunks.push(base64ToBytes(msg.data_b64));
+    const pct = msg.total_bytes ? Math.min(100, Math.round(((msg.offset + (msg.data_b64 ? msg.data_b64.length * 0.75 : 0)) / msg.total_bytes) * 100)) : 100;
+    elFileProgress.textContent = "下载 " + job.name + " " + pct + "%";
+    if (msg.eof) {
+      activeDownloads.delete(msg.transfer_id);
+      elFileProgress.textContent = "";
+      const blob = new Blob(job.chunks, { type: "application/octet-stream" });
+      const url = URL.createObjectURL(blob);
+      triggerDownload(url, job.name);
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+      toast("✓ 下载完成：" + job.name);
+    }
+  }
+
+  elDropZone.addEventListener("click", () => elFileInput.click());
+  elFileInput.addEventListener("change", () => {
+    Array.from(elFileInput.files || []).forEach(startFileUpload);
+    elFileInput.value = "";
+  });
+  elDropZone.addEventListener("dragover", (e) => { e.preventDefault(); elDropZone.style.borderColor = "#38bdf8"; });
+  elDropZone.addEventListener("dragleave", () => { elDropZone.style.borderColor = "rgba(56,189,248,0.45)"; });
+  elDropZone.addEventListener("drop", (e) => {
+    e.preventDefault();
+    elDropZone.style.borderColor = "rgba(56,189,248,0.45)";
+    Array.from((e.dataTransfer && e.dataTransfer.files) || []).forEach(startFileUpload);
+  });
+  document.getElementById("btn-file-list").addEventListener("click", () => {
+    sendJson({ type: "file_list_request" });
+  });
+
+  /* ── Phase 3：全局 Ctrl+V 粘贴文件/截图上传 & 文本同步 ── */
+  window.addEventListener("paste", (e) => {
+    const cd = e.clipboardData;
+    if (!cd) return;
+    const files = [];
+    if (cd.files && cd.files.length) {
+      for (let i = 0; i < cd.files.length; i++) files.push(cd.files[i]);
+    } else if (cd.items && cd.items.length) {
+      for (let i = 0; i < cd.items.length; i++) {
+        if (cd.items[i].kind === "file") {
+          const f = cd.items[i].getAsFile();
+          if (f) files.push(f);
+        }
+      }
+    }
+    if (files.length > 0) {
+      e.preventDefault();
+      if (!allowControl) { toast("当前为仅查看模式，无法粘贴上传文件"); return; }
+      files.forEach((raw, idx) => {
+        let uploadFile = raw;
+        if (!raw.name) {
+          const ext = (raw.type && raw.type.includes("/")) ? raw.type.split("/")[1].replace(/[^a-z0-9]/gi, "") : "bin";
+          uploadFile = new File([raw], "clipboard-" + tsTag() + (idx ? ("-" + idx) : "") + "." + (ext || "bin"), { type: raw.type });
+        }
+        startFileUpload(uploadFile);
+      });
+      toast("正在通过粘贴上传 " + files.length + " 个文件（完成后可在远端 Ctrl+V）");
+      return;
+    }
+    const target = e.target;
+    const isEditable = target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
+    if (!isEditable && allowControl) {
+      const text = cd.getData("text/plain");
+      if (text && text.length <= 128 * 1024) {
+        if (elClipText) elClipText.value = text;
+        sendJson({ type: "clipboard_sync", text, sha256: "" });
+        toast("已同步粘贴文本到远端剪贴板（" + text.length + " 字符）");
+      }
+    }
+  });
+
+  /* ── 工具菜单：本地截屏 PNG / 本地录屏 WebM ── */
+  function tsTag() {
+    const d = new Date();
+    const p = (n) => String(n).padStart(2, "0");
+    return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + "-" + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds());
+  }
+  function triggerDownload(url, filename) {
+    const a = document.createElement("a");
+    a.href = url; a.download = filename;
+    document.body.appendChild(a); a.click(); a.remove();
+  }
+  document.getElementById("btn-screenshot").addEventListener("click", () => {
+    if (!canvas.width || !canvas.height) { toast("暂无可截取的画面"); return; }
+    const url = canvas.toDataURL("image/png");
+    triggerDownload(url, "mobihop-rd-" + tsTag() + ".png");
+    toast("已保存 PNG 截屏");
+  });
+  elBtnRecord.addEventListener("click", () => {
+    if (mediaRecorder && mediaRecorder.state === "recording") {
+      mediaRecorder.stop();
+      return;
+    }
+    if (typeof MediaRecorder === "undefined" || typeof canvas.captureStream !== "function") {
+      toast("当前浏览器不支持 MediaRecorder 录屏");
+      return;
+    }
+    const mime = MediaRecorder.isTypeSupported("video/webm;codecs=vp9")
+      ? "video/webm;codecs=vp9"
+      : (MediaRecorder.isTypeSupported("video/webm") ? "video/webm" : "");
+    try {
+      const stream = canvas.captureStream(30);
+      recordedChunks = [];
+      mediaRecorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+      mediaRecorder.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) recordedChunks.push(ev.data); };
+      mediaRecorder.onstop = () => {
+        clearInterval(recInterval); recInterval = null;
+        elRecTimer.textContent = "";
+        btnTogglePanel.classList.remove("recording");
+        elBtnRecord.textContent = "开始录屏 (WebM)";
+        elBtnRecord.classList.remove("danger");
+        if (recordedChunks.length) {
+          const blob = new Blob(recordedChunks, { type: "video/webm" });
+          const url = URL.createObjectURL(blob);
+          triggerDownload(url, "mobihop-rd-" + tsTag() + ".webm");
+          setTimeout(() => URL.revokeObjectURL(url), 10000);
+          toast("录屏已保存 (" + (blob.size / 1024 / 1024).toFixed(2) + " MB)");
+        }
+      };
+      mediaRecorder.start(500);
+      recStartedAt = Date.now();
+      btnTogglePanel.classList.add("recording");
+      elBtnRecord.textContent = "停止并保存录屏";
+      elBtnRecord.classList.add("danger");
+      recInterval = setInterval(() => {
+        const s = Math.floor((Date.now() - recStartedAt) / 1000);
+        elRecTimer.textContent = "录制中 " + Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
+      }, 500);
+      toast("已开始本地录屏");
+    } catch (e) {
+      toast("启动录屏失败：" + e.message);
+    }
+  });
+
+  /* ── WebCodecs 动态 H.264 Level 解码器 ── */
+  if (typeof VideoDecoder === "undefined") {
+    setStatus("不支持 WebCodecs", "err");
+    showOverlay("当前浏览器不支持 WebCodecs VideoDecoder，请使用最新版 Edge / Chrome。");
+    return;
+  }
+
+  /* ── H.264 Table A-1：按实际收到的分辨率/帧率推导所需 Level ── */
+  // level_idc（十进制）→ [MaxMBPS, MaxFS, MaxBR(Main/Baseline, kbit/s)]
+  // 数值与 Chromium `media/video/h264_level_limits.cc` 一致，与 Host 侧 `abr.rs::H264_LEVELS` 同表。
+  const H264_LEVELS = [
+    [31, 108000, 3600, 14000],
+    [32, 216000, 5120, 20000],
+    [40, 245760, 8192, 20000],
+    [41, 245760, 8192, 50000],
+    [42, 522240, 8704, 50000],
+    [50, 589824, 22080, 135000],
+    [51, 983040, 36864, 240000],
+    [52, 2073600, 36864, 240000],
+    [60, 4177920, 139264, 240000],
+    [61, 8355840, 139264, 480000],
+    [62, 16711680, 139264, 800000],
+  ];
+  // 页面拿不到目标码率，MaxBR（码率上限）这一条不参与判定，只用 MaxFS / MaxMBPS 两条。
+  function requiredLevelIdc(width, height, fps) {
+    const w = Math.max(1, Number(width) || 0);
+    const h = Math.max(1, Number(height) || 0);
+    const rate = Math.max(1, Number(fps) || 0);
+    const mb = Math.ceil(w / 16) * Math.ceil(h / 16);   // 宏块数 MB
+    const mbps = mb * rate;                            // 每秒宏块数
+    for (const [idc, maxMbps, maxFs] of H264_LEVELS) {
+      if (mb <= maxFs && mbps <= maxMbps) return idc;   // 表按升序 ⇒ 第一个满足的就是最小 Level
+    }
+    return 62;
+  }
+  // level_idc → codec 字符串里的两位十六进制（3.1=1f / 5.1=33 / 5.2=34 / 6.0=3c）。
+  function levelIdcHex(idc) {
+    return (Number(idc) & 0xff).toString(16).padStart(2, "0");
+  }
+
+  function pickH264Candidates(width, height, fps) {
+    const idc = requiredLevelIdc(width, height, fps);
+    const hex = levelIdcHex(idc);
+    // 候选顺序：High → Main → Baseline（avc1.6400XX / avc1.4d00XX / avc1.42e0XX），
+    // 每个 profile 先 prefer-hardware 再 no-preference；Level 按实际分辨率/帧率动态推导，不写死。
+    const list = [];
+    for (const pfx of ["6400", "4d00", "42e0"]) {
+      list.push({ codec: "avc1." + pfx + hex, hardwareAcceleration: "prefer-hardware" });
+      list.push({ codec: "avc1." + pfx + hex, hardwareAcceleration: "no-preference" });
+    }
+    // RD17：清晰文字模式下 Host 送的是 High 4:4:4 Predictive（profile_idc 0xF4），必须前置协商；
+    // 不支持时 Host 已回落 4:2:0，后面的 4:2:0 候选仍可接管。
+    // 4:4:4 档沿用 5.1 下限（与既有 avc1.f40033 一致），分辨率/帧率更高时随 Table A-1 上抬。
+    if (appliedPixelFormat === "yuv444") {
+      const hex444 = levelIdcHex(Math.max(idc, 51));
+      list.unshift({ codec: "avc1.f400" + hex444, hardwareAcceleration: "no-preference" });
+      list.unshift({ codec: "avc1.f400" + hex444, hardwareAcceleration: "prefer-hardware" });
+    }
+    // Phase 4：HDR10 透传时 Host 送 High10（profile_idc 0x6E，avc1.6e00XX），必须前置协商。
+    if (appliedPixelFormat === "p010") {
+      const hex10 = levelIdcHex(Math.max(idc, 51));
+      list.unshift({ codec: "avc1.6e00" + hex10, hardwareAcceleration: "no-preference" });
+      list.unshift({ codec: "avc1.6e00" + hex10, hardwareAcceleration: "prefer-hardware" });
+    }
+    return list;
+  }
+
+  /* ── 只画最新帧：decoder output 只入队最新帧，rAF 循环消费；旧帧立刻 close，队列恒为 1 ── */
+  function closePendingFrames() {
+    for (const f of pendingFrames) {
+      try { f.close(); } catch (_) {}
+    }
+    pendingFrames = [];
+  }
+  function drawLatestFrame() {
+    const frame = pendingFrames.pop();
+    closePendingFrames();
+    if (!frame) return;
+    try {
+      if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+        canvas.width = frame.displayWidth;
+        canvas.height = frame.displayHeight;
+        elHudRes.textContent = frame.displayWidth + "×" + frame.displayHeight;
+      }
+      ctx.drawImage(frame, 0, 0);
+      renderedCount++;
+      hideOverlay();
+    } catch (e) {
+      setStatus("渲染错误", "err");
+      showOverlay("画面渲染失败：" + (e && e.message ? e.message : e));
+    } finally {
+      try { frame.close(); } catch (_) {}
+    }
+  }
+  function scheduleRender() {
+    if (renderRafId) return;
+    renderRafId = window.requestAnimationFrame(() => {
+      renderRafId = 0;
+      drawLatestFrame();
+      if (pendingFrames.length) scheduleRender();
+    });
+  }
+  function currentDecodeQueueSize() {
+    try {
+      return decoder && decoder.state !== "closed" ? decoder.decodeQueueSize : 0;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  /* ── 解码器错误自动恢复 ──
+   * 背压丢帧可能让解码器拿到「缺参考帧」的 delta 帧，WebCodecs 遇到解码错误会关闭解码器，
+   * 页面就会停在黑屏再也不恢复。这里做一次有界退避的自动重建 + 关键帧请求。 */
+  let decoderRecoveryTimer = null;
+  let decoderRecoveryDelay = 500;
+  let lastDecoderWidth = 1280;
+  let lastDecoderHeight = 720;
+  let lastDecoderFps = 30;
+  function scheduleDecoderRecovery() {
+    if (decoderRecoveryTimer) return;
+    decoderRecoveryTimer = window.setTimeout(() => {
+      decoderRecoveryTimer = null;
+      if (decoder && decoder.state === "configured") return;   // 已经自己恢复了就不动
+      decoderKey = "";
+      initDecoder(lastDecoderWidth, lastDecoderHeight, lastDecoderFps)
+        .then(() => { sendJson({ type: "request_keyframe" }); })
+        .catch(() => {});
+      decoderRecoveryDelay = Math.min(8000, decoderRecoveryDelay * 2);
+    }, decoderRecoveryDelay);
+  }
+
+  function pickHevcCandidates() {
+    // Phase 5：HEVC (H.265) Main / Main10 硬件解码候选（优先 hev1 / hvc1 硬件加速）。
+    const profiles =
+      appliedPixelFormat === "p010"
+        ? ["hev1.2.4.L153.B0", "hvc1.2.4.L153.B0", "hev1.2.4.L120.90", "hvc1.2.4.L120.90"]
+        : ["hev1.1.6.L153.B0", "hvc1.1.6.L153.B0", "hev1.1.6.L120.90", "hvc1.1.6.L120.90"];
+    const list = [];
+    for (const c of profiles) {
+      list.push({ codec: c, hardwareAcceleration: "prefer-hardware" });
+      list.push({ codec: c, hardwareAcceleration: "no-preference" });
+    }
+    return list;
+  }
+
+  let decoderGeneration = 0;
+  async function initDecoder(width, height, fps) {
+    // 像素格式与编码格式也是重建解码器的理由：4:2:0 ↔ 4:4:4 或 H.264 ↔ HEVC 必须重新协商。
+    const key =
+      (width || 1280) + "x" + (height || 720) + "@" + (fps || 30) + "/" + activeCodec + "/" + appliedPixelFormat;
+    if (decoder && decoder.state === "configured" && decoderKey === key) return;
+    if (decoder && decoder.state !== "closed") {
+      try { decoder.close(); } catch (_) {}
+    }
+    closePendingFrames();
+    const generation = ++decoderGeneration;
+    const candidates =
+      activeCodec === "hevc" ? pickHevcCandidates() : pickH264Candidates(width, height, fps);
+    let config = null;
+    for (const cand of candidates) {
+      const test = { codec: cand.codec, optimizeForLatency: true, hardwareAcceleration: cand.hardwareAcceleration };
+      try {
+        const sup = await VideoDecoder.isConfigSupported(test);
+        if (sup && sup.supported) { config = test; break; }
+      } catch (_) {}
+    }
+    if (generation !== decoderGeneration) return;
+    if (!config) {
+      // 全部候选都不支持：如实报错，不假装成功（不建解码器 ⇒ 帧被忽略，等待下一次配置变化重试）。
+      decoder = null;
+      decoderKey = "";
+      setStatus("解码配置不支持", "err");
+      showOverlay("本机浏览器不支持 " + (width || 1280) + "×" + (height || 720) + "@" + (fps || 30) +
+        " 的 H.264 解码配置（已尝试 " + candidates.map((c) => c.codec).join(" / ") +
+        "），请降低画质预设或换用最新版 Edge / Chrome。");
+      return;
+    }
+    decoder = new VideoDecoder({
+      output: (frame) => {
+        if (generation !== decoderGeneration) { frame.close(); return; }
+        // 只保留最新帧：旧帧立刻 close，pendingFrames 长度恒为 1，绝不无界增长。
+        closePendingFrames();
+        pendingFrames.push(frame);
+        scheduleRender();
+        decoderRecoveryDelay = 500;   // 又能出帧 ⇒ 恢复退避复位
+      },
+      error: (err) => {
+        if (generation !== decoderGeneration) return;
+        setStatus("解码错误", "err");
+        showOverlay("VideoDecoder 错误：" + err.message);
+        scheduleDecoderRecovery();
+      },
+    });
+    // 解码器把队列里的块取走时触发一次：借此刷新队列读数，不为此另开定时器。
+    decoder.addEventListener("dequeue", () => {
+      elHudQueue.textContent = String(currentDecodeQueueSize());
+    });
+    decoder.configure(config);
+    decoderKey = key;
+    gotKeyframe = false;
+    lastDecoderWidth = width || 1280;
+    lastDecoderHeight = height || 720;
+    lastDecoderFps = fps || 30;
+    canvas.width = width || 1280;
+    canvas.height = height || 720;
+    elHudRes.textContent = canvas.width + "×" + canvas.height;
+    applyZoom();
+  }
+
+  /* ── 本地 OS 硬件光标渲染（Phase 2：<5ms 零延迟） ── */
+  const cursorCache = new Map();
+  let lastCursorUrl = null;
+  function handleCursorShape(msg) {
+    if (!msg.visible) {
+      // 绝对鼠标模式不把本地光标隐藏为 none（DXGI 切屏/硬件平面瞬时 visible=false 会导致光标消失）。
+      if (relativeMouse && document.pointerLockElement === canvas) {
+        canvas.style.cursor = "none";
+      } else {
+        canvas.style.cursor = lastCursorUrl || "default";
+      }
+      return;
+    }
+    const key = String(msg.shape_hash || "");
+    let entry = cursorCache.get(key);
+    if (!entry && msg.rgba_b64 && msg.width > 0 && msg.height > 0) {
+      try {
+        const bin = atob(msg.rgba_b64);
+        const bytes = new Uint8ClampedArray(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        if (bytes.length === msg.width * msg.height * 4) {
+          const off = document.createElement("canvas");
+          off.width = msg.width;
+          off.height = msg.height;
+          const octx = off.getContext("2d");
+          octx.putImageData(new ImageData(bytes, msg.width, msg.height), 0, 0);
+          const url = off.toDataURL("image/png");
+          entry = {
+            url,
+            hx: Math.max(0, Math.min(msg.width - 1, msg.hotspot_x || 0)),
+            hy: Math.max(0, Math.min(msg.height - 1, msg.hotspot_y || 0)),
+          };
+          if (cursorCache.size >= 32) {
+            const firstKey = cursorCache.keys().next().value;
+            cursorCache.delete(firstKey);
+          }
+          cursorCache.set(key, entry);
+        }
+      } catch (_) {}
+    }
+    if (entry) {
+      lastCursorUrl = `url("${entry.url}") ${entry.hx} ${entry.hy}, auto`;
+      canvas.style.cursor = lastCursorUrl;
+    } else if (lastCursorUrl) {
+      canvas.style.cursor = lastCursorUrl;
+    } else {
+      canvas.style.cursor = "default";
+    }
+  }
+
+  /* ── 键鼠输入转发 + Ctrl+Alt+→ 切屏热键 ── */
+  function normPos(ev) {
+    const r = canvas.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return null;
+    return {
+      x: Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width)),
+      y: Math.max(0, Math.min(1, (ev.clientY - r.top) / r.height)),
+    };
+  }
+  let lastMoveSentAt = 0;
+  function flushMove() {
+    moveTimer = null;
+    if (!allowControl || !movePending) return;
+    lastMoveSentAt = performance.now();
+    sendJson({ type: "input", events: [{ kind: "mouse_move", x: movePending.x, y: movePending.y }] });
+    movePending = null;
+  }
+  const BTN_MAP = ["left", "middle", "right", "back", "forward"];
+  function onPointerMoveInput(ev) {
+    if (!allowControl) return;
+    if (relativeMouse && document.pointerLockElement === canvas) {
+      if (ev.movementX || ev.movementY) {
+        sendJson({ type: "input", events: [{ kind: "mouse_move_rel", dx: Math.round(ev.movementX), dy: Math.round(ev.movementY) }] });
+      }
+      return;
+    }
+    const pos = normPos(ev);
+    if (!pos) return;
+    // 首沿立发 + 4ms 尾沿合并：起步移动 0ms 延迟，高速拖动不洪泛 WS。
+    const now = performance.now();
+    if (!moveTimer && now - lastMoveSentAt >= 4) {
+      lastMoveSentAt = now;
+      movePending = null;
+      sendJson({ type: "input", events: [{ kind: "mouse_move", x: pos.x, y: pos.y }] });
+    } else {
+      movePending = pos;
+      if (!moveTimer) moveTimer = window.setTimeout(flushMove, 4);
+    }
+  }
+  canvas.addEventListener("pointermove", onPointerMoveInput);
+  canvas.addEventListener("mousedown", (ev) => {
+    if (!allowControl) return;
+    ev.preventDefault();
+    canvas.focus();
+    if (moveTimer) {
+      clearTimeout(moveTimer);
+      moveTimer = null;
+    }
+    movePending = null;
+    const btn = BTN_MAP[ev.button] || "left";
+    const events = [];
+    if (!relativeMouse) {
+      const pos = normPos(ev);
+      if (pos) events.push({ kind: "mouse_move", x: pos.x, y: pos.y });
+    }
+    events.push({ kind: "mouse_button", button: btn, down: true });
+    sendJson({ type: "input", events });
+  });
+  canvas.addEventListener("mouseup", (ev) => {
+    if (!allowControl) return;
+    ev.preventDefault();
+    const btn = BTN_MAP[ev.button] || "left";
+    sendJson({ type: "input", events: [{ kind: "mouse_button", button: btn, down: false }] });
+  });
+  canvas.addEventListener("contextmenu", (ev) => ev.preventDefault());
+  canvas.addEventListener("wheel", (ev) => {
+    if (!allowControl) return;
+    ev.preventDefault();
+    const dy = Math.round(-Math.sign(ev.deltaY) * 120);
+    const dx = Math.round(Math.sign(ev.deltaX) * 120);
+    sendJson({ type: "input", events: [{ kind: "mouse_wheel", dx, dy }] });
+  }, { passive: false });
+
+  /* ── 移动端触摸手势（单指点击 / 长按右键 / 双指滚轮） ── */
+  let touchTimer = null, touchLongFired = false, touchTwoY = null;
+  canvas.addEventListener("touchstart", (ev) => {
+    if (!allowControl) return;
+    ev.preventDefault();
+    if (ev.touches.length === 1) {
+      const t = ev.touches[0];
+      const pos = normPos(t);
+      touchLongFired = false;
+      if (pos) sendJson({ type: "input", events: [{ kind: "mouse_move", x: pos.x, y: pos.y }] });
+      touchTimer = setTimeout(() => {
+        touchLongFired = true;
+        sendJson({ type: "input", events: [
+          { kind: "mouse_button", button: "right", down: true },
+          { kind: "mouse_button", button: "right", down: false },
+        ]});
+      }, 500);
+    } else if (ev.touches.length === 2) {
+      clearTimeout(touchTimer);
+      touchTwoY = (ev.touches[0].clientY + ev.touches[1].clientY) / 2;
+    }
+  }, { passive: false });
+  canvas.addEventListener("touchmove", (ev) => {
+    if (!allowControl) return;
+    ev.preventDefault();
+    clearTimeout(touchTimer);
+    if (ev.touches.length === 1) {
+      const pos = normPos(ev.touches[0]);
+      if (pos) sendJson({ type: "input", events: [{ kind: "mouse_move", x: pos.x, y: pos.y }] });
+    } else if (ev.touches.length === 2 && touchTwoY !== null) {
+      const midY = (ev.touches[0].clientY + ev.touches[1].clientY) / 2;
+      const delta = midY - touchTwoY;
+      if (Math.abs(delta) > 12) {
+        sendJson({ type: "input", events: [{ kind: "mouse_wheel", dx: 0, dy: Math.round(Math.sign(delta) * 120) }] });
+        touchTwoY = midY;
+      }
+    }
+  }, { passive: false });
+  canvas.addEventListener("touchend", (ev) => {
+    if (!allowControl) return;
+    clearTimeout(touchTimer);
+    if (ev.touches.length === 0 && !touchLongFired && touchTwoY === null) {
+      sendJson({ type: "input", events: [
+        { kind: "mouse_button", button: "left", down: true },
+        { kind: "mouse_button", button: "left", down: false },
+      ]});
+    }
+    if (ev.touches.length < 2) touchTwoY = null;
+  });
+
+  let lastSyncedClipText = "";
+  async function syncLocalClipboardToHost() {
+    if (!allowControl || !navigator.clipboard || typeof navigator.clipboard.readText !== "function") return;
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text && text.length <= 128 * 1024 && text !== lastSyncedClipText) {
+        lastSyncedClipText = text;
+        if (elClipText) elClipText.value = text;
+        sendJson({ type: "clipboard_sync", text, sha256: "" });
+      }
+    } catch (_) {}
+  }
+  window.addEventListener("focus", () => { syncLocalClipboardToHost(); });
+
+  const MOD_CODES = new Set(["ControlLeft","ControlRight","ShiftLeft","ShiftRight","AltLeft","AltRight","MetaLeft","MetaRight"]);
+  window.addEventListener("keydown", (ev) => {
+    if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.code === "KeyV" && allowControl) {
+      // 浏览器里 keydown preventDefault 会阻断原生 paste 事件；按 Ctrl+V 前先主动同步本地剪贴板文本。
+      syncLocalClipboardToHost();
+    }
+    // F11 切全屏：必须在录制/权限守卫之前拦截——Tauri WebView2 里 F11 默认无动作，
+    // 浏览器里又可能被快捷键占用；这里统一接住并阻止转发给被控端（重复按下忽略）。
+    if (ev.code === "F11") {
+      ev.preventDefault();
+      if (!ev.repeat) toggleFullscreen();
+      return;
+    }
+    if (recordingCombo) {
+      ev.preventDefault();
+      if (MOD_CODES.has(ev.code)) return;
+      const codes = [];
+      if (ev.ctrlKey) codes.push("ControlLeft");
+      if (ev.altKey) codes.push("AltLeft");
+      if (ev.shiftKey) codes.push("ShiftLeft");
+      if (ev.metaKey) codes.push("MetaLeft");
+      codes.push(ev.code);
+      const label = codes.map((c) => c.replace("Left","").replace("Control","Ctrl").replace("Meta","Win").replace("Key","")).join("+");
+      customCombos.push({ label, codes });
+      saveCustomCombos();
+      renderCustomCombos();
+      recordingCombo = false;
+      elBtnRecCombo.textContent = "+ 录制组合键";
+      elBtnRecCombo.classList.remove("active");
+      toast("已保存自定义组合键：" + label);
+      return;
+    }
+    if (ev.ctrlKey && ev.altKey && ev.code === "ArrowRight") {
+      ev.preventDefault();
+      cycleDisplay();
+      return;
+    }
+    if (!allowControl) return;
+    if (document.activeElement && document.activeElement.tagName === "INPUT") return;
+    ev.preventDefault();
+    sendJson({ type: "input", events: [{ kind: "key", code: mapKeyCode(ev.code), down: true }] });
+  });
+  window.addEventListener("keyup", (ev) => {
+    if (ev.code === "F11") { ev.preventDefault(); return; }
+    if (recordingCombo) return;
+    if (!allowControl) return;
+    if (document.activeElement && document.activeElement.tagName === "INPUT") return;
+    ev.preventDefault();
+    sendJson({ type: "input", events: [{ kind: "key", code: mapKeyCode(ev.code), down: false }] });
+  });
+  window.addEventListener("blur", () => {
+    if (allowControl) sendJson({ type: "release_all" });
+  });
+
+  let sampleAt = performance.now();
+  let invalidSample = document.hidden;
+  document.addEventListener('visibilitychange', () => { invalidSample = true; });
+  const statsTimer = window.setInterval(() => {
+    const now = performance.now();
+    const elapsed = Math.max(1, now - sampleAt);
+    sampleAt = now;
+    if (recoveryAt !== null) waitForSync(now);
+    const valid = !document.hidden && !invalidSample;
+    invalidSample = document.hidden;
+    const fps = valid ? Math.round(renderedCount * 1000 / elapsed) : null;
+    const queueLen = currentDecodeQueueSize();
+    elHudFps.textContent = fps ?? '—';
+    elHudTargetFps.textContent = currentFps > 0 ? String(currentFps) : "—";
+    elHudQueue.textContent = String(queueLen);
+    elHudDrops.textContent = String(droppedByBackpressure);
+    elHudRtt.textContent = lastRttMs === null ? "—" : (lastRttMs + "ms");
+    elHudKbps.textContent = valid ? String(Math.round(bytesThisSecond * 8 / elapsed)) : '—';
+    elMoreStats.textContent = decodedFrames + " / " + keyframeCount;
+    elMoreFpsStats.textContent = (currentFps > 0 ? currentFps : "—") + " / " + (fps ?? '—');
+    elMoreQueueStats.textContent = queueLen + " / " + droppedByBackpressure;
+    // RD18：把解码队列与背压丢帧回报给本机 Companion，再由它转发给 Host 的自适应控制器
+    // （Host 据此判断「Viewer 解不动」并降档，而不是让画面假死）。
+    if (ws && ws.readyState === 1) {
+      sendJson({
+        type: "viewer_stats",
+        decode_queue: queueLen,
+        dropped: droppedByBackpressure,
+        rendered_fps: fps,
+      });
+    }
+    renderedCount = 0;
+    bytesThisSecond = 0;
+  }, 1000);
+
+  /* ── WebSocket 连接与消息分发 ── */
+  // 桌面墙缩略页运行在插件面板的 sandbox iframe（opaque origin）里：浏览器发出的
+  // Origin 是 null，必须把 preview=1 带给 /ws，服务端才会放行这种只读预览会话。
+  const wsQuery = PREVIEW_MODE ? "?preview=1&embed=1" : "";
+  const wsUrl = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws" + wsQuery;
+  ws = new WebSocket(wsUrl);
+  ws.binaryType = "arraybuffer";
+  ws.onopen = () => {
+    sendJson({ type: "auth", token: LOCAL_TOKEN });
+    if (PREVIEW_MODE) sendJson({ type: "update_stream_config", ...PREVIEW_STREAM_CONFIG });
+  };
+  ws.onclose = () => {
+    stopRemoteMic(false);
+    decoderGeneration++;
+    clearInterval(statsTimer);
+    clearTimeout(decoderRecoveryTimer);
+    cancelAnimationFrame(renderRafId);
+    closePendingFrames();
+    if (decoder && decoder.state !== 'closed') decoder.close();
+    setStatus("已断开", "err");
+    showOverlay(PREVIEW_MODE ? "连接已断开" : "会话已断开。");
+  };
+  ws.onerror = () => setStatus("连接错误", "err");
+
+  ws.onmessage = async (ev) => {
+    if (typeof ev.data === "string") {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === "welcome") {
+        updatePermUi(msg.permissions);
+        activeCodec = (msg.codec || "h264").toLowerCase();
+        applyPixelFormat(appliedPixelFormat);
+        currentFps = msg.fps || 30;
+        elHudProto.textContent = (msg.transport || "quic").toUpperCase();
+        setStatus("已连接", "ok");
+        await initDecoder(msg.width, msg.height, currentFps);
+        sendJson({ type: "request_keyframe" });
+        if (!PREVIEW_MODE) {
+          sendJson({ type: "probe_capabilities" });
+          // RD21.18：连接即按当前开关状态同步音频（默认开），否则要手动点开关才有声。
+          sendAudioControl();
+        }
+      } else if (msg.type === "stats") {
+        lastRttMs = msg.rtt_ms;
+      } else if (msg.type === "permissions") {
+        updatePermUi(msg.permissions);
+      } else if (msg.type === "displays") {
+        displays = Array.isArray(msg.displays) ? msg.displays : [];
+        activeDisplay = typeof msg.active_display === "number" ? msg.active_display : 0;
+        renderDisplays();
+      } else if (msg.type === "stream_config") {
+        currentFps = msg.fps || currentFps;
+        activeDisplay = typeof msg.display === "number" ? msg.display : activeDisplay;
+        const kbps = Math.round((msg.bitrate_bps || 3000000) / 1000);
+        elBitrateSlider.value = String(Math.min(100000, Math.max(500, kbps)));
+        elBitrateVal.textContent = (kbps / 1000).toFixed(1) + " Mbps";
+        syncBitrateQuickButtons(kbps);
+        elChkAbr.checked = msg.abr_enabled !== false;
+        // 以 Host 回报的实际格式为准（请求 4:4:4 被回落时这里会显示 4:2:0，开关同步复位）。
+        const fmtChanged = applyPixelFormat(msg.pixel_format);
+        if (elChk444 && appliedPixelFormat !== "yuv444" && elChk444.checked && msg.pixel_format) {
+          prefer444 = false;
+          elChk444.checked = false;
+          toast("本机编码器不支持真 4:4:4，已回落到 4:2:0");
+        }
+        // Phase 4：请求了透传却被回落到 SDR 时，复位开关并如实提示（编码器/显示器不支持）。
+        if (
+          elChkHdr10 &&
+          appliedPixelFormat !== "p010" &&
+          elChkHdr10.checked &&
+          msg.pixel_format
+        ) {
+          elChkHdr10.checked = false;
+          toast("HDR10 透传未生效（显示器非 HDR 或编码器不支持 10 位），已回落 SDR 色调映射");
+        }
+        elPresetMeta.textContent = msg.max_width + "×" + msg.max_height + " · " + currentFps + "fps";
+        elHudProto.textContent = (msg.transport || "quic").toUpperCase();
+        document.querySelectorAll("#fps-btns .btn").forEach((b) => b.classList.toggle("active", Number(b.dataset.fps) === currentFps));
+        syncPresetButtons(msg.max_width, msg.max_height, currentFps);
+        document.querySelectorAll("#enc-btns .btn").forEach((b) => b.classList.toggle("active", b.dataset.enc === msg.encoder_preference));
+        renderDisplays();
+        if (fmtChanged) {
+          // 格式变化要立刻换 profile 重协商解码器，否则 4:4:4 流会解不出来。
+          decoderKey = "";
+        }
+        await initDecoder(msg.max_width, msg.max_height, currentFps);
+      } else if (msg.type === "action_result") {
+        toast((msg.ok ? "✓ " : "✕ ") + (msg.message || msg.action));
+      } else if (msg.type === "clipboard_sync") {
+        lastSyncedClipText = msg.text || "";
+        const el = document.getElementById("clip-text");
+        if (el) el.value = msg.text || "";
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          navigator.clipboard.writeText(msg.text || "").catch(() => {});
+        }
+        toast("已同步远端剪贴板（" + (msg.text || "").length + " 字符）");
+      } else if (msg.type === "file_list") {
+        renderRemoteFiles(msg.dir || "", msg.entries || []);
+      } else if (msg.type === "file_ack") {
+        handleFileAck(msg.transfer_id, msg.accepted_offset || 0);
+      } else if (msg.type === "file_done") {
+        handleFileDone(msg);
+      } else if (msg.type === "file_download_chunk") {
+        handleFileDownloadChunk(msg);
+      } else if (msg.type === "cursor_shape") {
+        handleCursorShape(msg);
+      } else if (msg.type === "audio_state") {
+        handleAudioState(msg);
+      } else if (msg.type === "audio_frame") {
+        handleAudioFrame(msg);
+      } else if (msg.type === "mic_state") {
+        handleMicState(msg);
+      } else if (msg.type === "privacy_state") {
+        const mode = msg.privacy_mode || (msg.privacy_screen ? "display_off" : "off");
+        renderPrivacyModeButtons(mode);
+        document.getElementById("chk-lock-input").checked = !!msg.lock_local_input;
+        const ph = document.getElementById("privacy-hint");
+        if (ph && msg.message) ph.textContent = msg.message;
+        toast(msg.message || "隐私防护状态已更新");
+      } else if (msg.type === "host_capabilities") {
+        const c = msg.capabilities || {};
+        const vdd = document.getElementById("vdd-hint");
+        if (vdd) {
+          vdd.textContent = c.virtual_display_detected
+            ? "虚拟显示器：已检测到虚拟屏（可在上方直接切换）"
+            : "虚拟显示器：未检测到（无头主机可自行安装开源 Virtual Display Driver）";
+        }
+        const gp = document.getElementById("gamepad-hint");
+        if (gp) {
+          if (c.gamepad_injection_supported === true) {
+            gp.textContent = "手柄注入已就绪：" + (c.gamepad_driver_name || "virtual gamepad");
+          } else if (c.gamepad_driver_detected) {
+            gp.textContent = "已装驱动（" + (c.gamepad_driver_name || "detected") + "）但本会话未能建立虚拟手柄，手柄开关保持关闭";
+          } else {
+            gp.textContent = "未检测到 ViGEmBus / /dev/uinput（系统级虚拟手柄需自行安装驱动，MobiHop 不装内核驱动）";
+          }
+        }
+        const ra = document.getElementById("remote-agent-hint");
+        if (ra && c.remote_agent_hint) ra.textContent = "远程终端：" + c.remote_agent_hint;
+        applyGamepadCapability(c.gamepad_injection_supported === true);
+      } else if (msg.type === "error") {
+        setStatus("错误", "err");
+        showOverlay(msg.message || "远端错误");
+      }
+      return;
+    }
+    if (!decoder || decoder.state !== "configured") return;
+    const buf = new Uint8Array(ev.data);
+    if (buf.byteLength <= 13) return;
+    bytesThisSecond += buf.byteLength;
+    const keyframe = (buf[0] & 1) !== 0;
+    const view = new DataView(ev.data);
+    const id = view.getUint32(1, false);
+    const gap = lastVideoId !== null && id !== ((lastVideoId + 1) >>> 0);
+    lastVideoId = id;
+    if (!keyframe && (!gotKeyframe || gap || decoder.decodeQueueSize > DECODE_QUEUE_LIMIT)) {
+      if (decoder.decodeQueueSize > DECODE_QUEUE_LIMIT) droppedByBackpressure++;
+      waitForSync(performance.now());
+      return;
+    }
+    gotKeyframe = true;
+    recoveryAt = null;
+    if (keyframe) keyframeCount++;
+    const ptsUs = Number(view.getBigUint64(5, false));
+    const chunk = new EncodedVideoChunk({
+      type: keyframe ? "key" : "delta",
+      timestamp: ptsUs,
+      data: buf.subarray(13),
+    });
+    try {
+      decoder.decode(chunk);
+      decodedFrames++;
+    } catch (_) {
+      waitForSync(performance.now());
+    }
+  };
+})();
+</script>
+</body>
+</html>

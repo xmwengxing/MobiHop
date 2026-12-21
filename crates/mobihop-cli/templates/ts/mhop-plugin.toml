@@ -1,0 +1,16 @@
+manifest_version = 1
+id = "__ID__"
+name = "__NAME__"
+version = "0.1.0"
+description = "__DESCRIPTION__"
+author = "MobiHop"
+plugin_type = "workflow"
+runtime = "wasm-component"
+entrypoint = "plugin.wasm"
+
+[ui]
+index = "ui/index.html"
+title = "__NAME__"
+
+[permissions]
+network_read = true

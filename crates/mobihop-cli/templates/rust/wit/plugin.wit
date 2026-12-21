@@ -1,0 +1,26 @@
+package mhop:plugin@1.0.0;
+
+interface host {
+  log: func(level: string, message: string);
+  get-time: func() -> u64;
+  register-udp-hook: func(port: u16) -> s32;
+  update-node-meta: func(key: string, value: string) -> s32;
+  subscribe-event: func(topic: string) -> s32;
+  unsubscribe-event: func(topic: string) -> s32;
+  send-peer-packet: func(peer-id: string, sub-type: u16, payload: list<u8>) -> s32;
+  list-agent-tools: func(agent-id: string) -> result<string, s32>;
+  read-workspace-file: func(path: string) -> result<list<u8>, s32>;
+  write-workspace-file: func(path: string, data: list<u8>) -> s32;
+  git-status: func(repo-path: string) -> result<string, s32>;
+  host-sessions: func(method: string, args-json: string) -> result<string, s32>;
+  host-terminal: func(method: string, args-json: string) -> result<string, s32>;
+  host-webproxy: func(method: string, args-json: string) -> result<string, s32>;
+}
+
+world plugin {
+  import host;
+  export ping: func();
+  export add: func(a: s32, b: s32) -> s32;
+  export shutdown: func();
+  export on-event: func(topic: string, payload: string);
+}

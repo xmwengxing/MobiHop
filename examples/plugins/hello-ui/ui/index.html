@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Hello UI</title>
+    <style>
+      :root { color-scheme: dark; }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background: linear-gradient(135deg, #07111f, #111a2e 60%, #1d1330);
+        color: #dbeafe;
+        font: 14px/1.6 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+      }
+      main { max-width: 720px; margin: 0 auto; padding: 28px 22px; }
+      .badge {
+        display: inline-flex; align-items: center; gap: 7px;
+        padding: 3px 9px; border: 1px solid #0e7490; border-radius: 999px;
+        color: #67e8f9; font: 11px/1.4 ui-monospace, monospace; letter-spacing: .06em;
+      }
+      h1 { margin: 14px 0 6px; font-size: 22px; color: #f0f9ff; }
+      p { margin: 0 0 18px; color: #94a3b8; }
+      button {
+        border: 1px solid #0891b2; border-radius: 8px; padding: 8px 12px;
+        background: rgba(8, 145, 178, .18); color: #cffafe; cursor: pointer;
+        font: inherit;
+      }
+      button:hover { background: rgba(8, 145, 178, .32); }
+      pre {
+        margin: 16px 0 0; padding: 14px; min-height: 160px; overflow: auto;
+        border: 1px solid #1e3a5f; border-radius: 10px; background: rgba(2, 6, 23, .78);
+        color: #bae6fd; font: 12px/1.55 ui-monospace, "Cascadia Code", monospace;
+        white-space: pre-wrap; word-break: break-word;
+      }
+      .hint { margin-top: 12px; color: #64748b; font-size: 11px; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <span class="badge">MOBIHOP · SANDBOX UI</span>
+      <h1>Hello UI</h1>
+      <p>这个页面运行在 <code>sandbox="allow-scripts"</code> iframe 中，没有控制面 Token。</p>
+      <button id="refresh" type="button">刷新连接状态</button>
+      <button id="peers" type="button">列出对端</button>
+      <pre id="output">等待 host.ready…</pre>
+      <p class="hint">
+        Host API: network.connection_status.get / network.node_discovery.list_peers（需 network.read）；
+        协议 v2 会定时回应 plugin.ping，连续 3 次不应答会被控制台卸载。
+      </p>
+    </main>
+    <script src="./app.js"></script>
+  </body>
+</html>

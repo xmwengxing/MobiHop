@@ -1,0 +1,49 @@
+# MobiHop 中继（mobihop-relay）systemd unit
+#
+# 安装（install-relay.sh 会自动做这几步）：
+#   sudo install -m 0755 mobihop-relay /usr/local/bin/mobihop-relay
+#   sudo install -d -m 0700 /var/lib/mobihop-relay
+#   sudo install -m 0644 deploy/mobihop-relay.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now mobihop-relay
+#
+# 参数不写在 unit 里，而是放在 /etc/default/mobihop-relay 的 RELAY_ARGS：
+# 这样切换「令牌中继 / 盲中继」、换令牌、加 --ws-listen 都不用改 unit 文件。
+# 也就是说该文件**必须存在**（缺失时 systemd 会直接启动失败，这是故意的：
+# 宁可起不来，也不要用一份猜的参数把中继跑成开放代理）。
+
+[Unit]
+Description=MobiHop relay (mobihop-relay)
+Documentation=file:///usr/share/doc/mobihop-relay/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/default/mobihop-relay
+# 未加引号的 $RELAY_ARGS 会被 systemd 按空白拆成多个参数，这是这里依赖的行为。
+ExecStart=/usr/local/bin/mobihop-relay $RELAY_ARGS
+Restart=always
+RestartSec=3
+
+# 中继只读 32B 头、只转发密文：没有 TUN、不写数据面，权限可以收得很紧。
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+ReadWritePaths=/var/lib/mobihop-relay
+LimitNOFILE=65536
+
+# 默认监听 51820（> 1024），本不需要特权；这里仍以 root 跑是为了避免
+# 「data_dir 属主 / 端口 / 文件权限」三类问题在首次部署时互相打架。
+# 要降权：打开下面两行，并把 /var/lib/mobihop-relay 与 /etc/default/mobihop-relay
+# 的属主改给该用户（install-relay.sh 默认不降权）。
+#User=mobihop-relay
+#Group=mobihop-relay
+
+[Install]
+WantedBy=multi-user.target

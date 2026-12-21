@@ -1,0 +1,27 @@
+{
+  "name": "@mobihop/cli-linux-armv7",
+  "version": "0.3.0-beta.1",
+  "description": "Precompiled Linux armv7 (armhf) binary for @mobihop/cli (glibc >= 2.28)",
+  "author": "xmwengxing",
+  "license": "AGPL-3.0-only",
+  "homepage": "https://github.com/xmwengxing/MobiHop#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xmwengxing/MobiHop.git",
+    "directory": "packaging/npm/platforms/cli-linux-armv7"
+  },
+  "bugs": {
+    "url": "https://github.com/xmwengxing/MobiHop/issues"
+  },
+  "os": ["linux"],
+  "cpu": ["arm"],
+  "files": [
+    "bin/mobihop",
+    "checksums.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

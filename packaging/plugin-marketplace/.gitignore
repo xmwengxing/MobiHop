@@ -1,0 +1,5 @@
+# Runtime artifacts / local tooling
+node_modules/
+.DS_Store
+*.log
+health.json

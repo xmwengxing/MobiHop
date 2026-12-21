@@ -1,0 +1,7 @@
+target/
+dist/
+.local/
+plugin/bin/*
+!plugin/bin/.gitkeep
+*.log
+*.pdb

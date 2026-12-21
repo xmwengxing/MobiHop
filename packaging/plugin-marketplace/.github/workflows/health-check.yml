@@ -1,0 +1,26 @@
+name: Marketplace source health check
+
+on:
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  health:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Probe published npm packages / bundles
+        run: node scripts/check-health.mjs --remote --strict --json > health.json || (cat health.json; exit 1)
+      - name: Upload health report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: marketplace-health
+          path: health.json

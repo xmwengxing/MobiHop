@@ -1,0 +1,529 @@
+//! TUN 设备抽象与 tappers 适配（Windows wintun-runtime / Linux `/dev/net/tun`）。
+//!
+//! 平台差异：
+//! - Windows：[`tappers::tokio::AsyncTun::new_named`]（spawn_blocking 收发，阻塞模式高效等待）。
+//! - Linux：上游 `AsyncTun::new_named` 未设非阻塞会阻塞 reactor（上游缺陷），故自建
+//!   `Tun::new_named` + `set_nonblocking(true)` + `AsyncFd` 包装。
+//!
+//! IP 地址/路由/MTU 由 [`crate::platform`] 经 OS 工具下发（Windows netsh / Linux ip）。
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use bytes::Bytes;
+use mobihop_transport::BoxFuture;
+#[cfg(all(feature = "tappers", not(target_os = "android")))]
+use tappers::Interface;
+#[cfg(all(
+    feature = "tappers",
+    not(target_os = "windows"),
+    not(target_os = "android")
+))]
+use tappers::Tun;
+use tokio::sync::watch;
+
+use crate::error::DataPlaneError;
+
+/// TUN 读缓冲上限（覆盖以太网 MTU）。
+#[cfg(all(feature = "tappers", not(target_os = "android")))]
+const RECV_BUF: usize = 1500;
+
+/// 异步 TUN 设备抽象（核心层不直接触平台 syscall）。
+pub trait TunDevice: Send + Sync {
+    /// 接口名。
+    fn name(&self) -> &str;
+    /// 读取一个出站 IP 包（本机应用发往虚拟网络）。
+    fn recv(&self) -> BoxFuture<'_, Result<Bytes, DataPlaneError>>;
+    /// 写入一个入站 IP 包（解密后交付本机协议栈）。
+    fn send(&self, packet: Bytes) -> BoxFuture<'_, Result<(), DataPlaneError>>;
+
+    /// 批量读取出站包（最多 `max` 个）。默认退化为单包读取。
+    ///
+    /// Linux TUN 路径会重写为「等待一次可读 → 非阻塞排空」，减少每包 readiness 唤醒。
+    fn recv_batch(&self, max: usize) -> BoxFuture<'_, Result<Vec<Bytes>, DataPlaneError>> {
+        Box::pin(async move {
+            let _ = max;
+            Ok(vec![self.recv().await?])
+        })
+    }
+
+    /// 批量写入入站包。默认逐个 `send`；Linux TUN 路径重写为一次可写等待内尽量写完。
+    fn send_batch(&self, packets: Vec<Bytes>) -> BoxFuture<'_, Result<(), DataPlaneError>> {
+        Box::pin(async move {
+            for packet in packets {
+                self.send(packet).await?;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// tappers 适配的 TUN 设备。
+#[cfg(all(feature = "tappers", not(target_os = "android")))]
+pub struct TappersTun {
+    name: String,
+    #[cfg(target_os = "windows")]
+    inner: tappers::tokio::AsyncTun,
+    #[cfg(not(target_os = "windows"))]
+    inner: tokio::io::unix::AsyncFd<Tun>,
+}
+
+#[cfg(all(feature = "tappers", not(target_os = "android")))]
+impl TappersTun {
+    /// 系统里是否已经存在同名接口（只查名字，不打开会话）。
+    ///
+    /// Windows 重启时旧 Wintun 适配器可能仍被驱动登记着；直接 `create` 会走
+    /// `WintunOpenAdapter` + `WintunStartSession`，在旧会话未释放时**阻塞 10s**。
+    /// 启动前先用这个轻量探测跳过陈旧名字，直接建新名字。
+    pub fn interface_exists(interface_name: &str) -> bool {
+        Interface::new(interface_name)
+            .ok()
+            .and_then(|iface| iface.exists().ok())
+            .unwrap_or(false)
+    }
+
+    /// 创建并拉起指定名称的 TUN 设备（需管理员/root）。
+    pub fn create(interface_name: &str) -> Result<Self, DataPlaneError> {
+        let iface = Interface::new(interface_name)
+            .map_err(|e| DataPlaneError::Tun(format!("invalid interface name: {e}")))?;
+
+        #[cfg(target_os = "windows")]
+        let (inner, name) = {
+            let tun = tappers::tokio::AsyncTun::new_named(iface)
+                .map_err(|e| DataPlaneError::Tun(e.to_string()))?;
+            // 不在此调用 set_up：接口启用、IP/MTU 与路由统一由 platform::configure 经
+            // netsh 下发（唯一写入口）。Wintun 适配器刚创建时索引绑定可能尚未完成，
+            // 在这里额外 SetIfEntry 既多余又会和 netsh 抢时序。
+            let name = tun
+                .name()
+                .map_err(|e| DataPlaneError::Tun(e.to_string()))?
+                .name()
+                .to_string_lossy()
+                .into_owned();
+            (tun, name)
+        };
+
+        #[cfg(not(target_os = "windows"))]
+        let (inner, name) = {
+            let mut tun = Tun::new_named(iface).map_err(|e| DataPlaneError::Tun(e.to_string()))?;
+            tun.set_nonblocking(true)
+                .map_err(|e| DataPlaneError::Tun(e.to_string()))?;
+            tun.set_up()
+                .map_err(|e| DataPlaneError::Tun(e.to_string()))?;
+            let name = tun
+                .name()
+                .map_err(|e| DataPlaneError::Tun(e.to_string()))?
+                .name()
+                .to_string_lossy()
+                .into_owned();
+            // SAFETY: Tun 拥有其 /dev/net/tun fd，as_raw_fd() 在其生命周期内恒返回同一有效
+            // fd；AsyncFd 取得 Tun 所有权，二者寿命一致，满足 register 的 I/O 安全契约。
+            let fd = unsafe { tokio::io::unix::AsyncFd::register(tun) }
+                .map_err(|e| DataPlaneError::Tun(e.to_string()))?;
+            (fd, name)
+        };
+
+        Ok(Self { name, inner })
+    }
+}
+
+#[cfg(all(feature = "tappers", not(target_os = "android")))]
+impl TunDevice for TappersTun {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[cfg(target_os = "windows")]
+    fn recv(&self) -> BoxFuture<'_, Result<Bytes, DataPlaneError>> {
+        Box::pin(async move {
+            let mut buf = [0u8; RECV_BUF];
+            let n = self
+                .inner
+                .recv(&mut buf)
+                .await
+                .map_err(|e| DataPlaneError::Tun(e.to_string()))?;
+            Ok(Bytes::copy_from_slice(&buf[..n]))
+        })
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn recv(&self) -> BoxFuture<'_, Result<Bytes, DataPlaneError>> {
+        Box::pin(async move {
+            let mut buf = [0u8; RECV_BUF];
+            loop {
+                let mut guard = self
+                    .inner
+                    .readable()
+                    .await
+                    .map_err(|e| DataPlaneError::Tun(e.to_string()))?;
+                match guard.try_io(|tun| tun.get_ref().recv(&mut buf)) {
+                    Ok(Ok(n)) => return Ok(Bytes::copy_from_slice(&buf[..n])),
+                    Ok(Err(e)) => return Err(DataPlaneError::Tun(e.to_string())),
+                    Err(_would_block) => continue,
+                }
+            }
+        })
+    }
+
+    #[cfg(target_os = "windows")]
+    fn send(&self, packet: Bytes) -> BoxFuture<'_, Result<(), DataPlaneError>> {
+        Box::pin(async move {
+            self.inner
+                .send(&packet)
+                .await
+                .map_err(|e| DataPlaneError::Tun(e.to_string()))?;
+            Ok(())
+        })
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn send(&self, packet: Bytes) -> BoxFuture<'_, Result<(), DataPlaneError>> {
+        Box::pin(async move {
+            loop {
+                let mut guard = self
+                    .inner
+                    .writable()
+                    .await
+                    .map_err(|e| DataPlaneError::Tun(e.to_string()))?;
+                match guard.try_io(|tun| tun.get_ref().send(&packet)) {
+                    Ok(Ok(_)) => return Ok(()),
+                    Ok(Err(e)) => return Err(DataPlaneError::Tun(e.to_string())),
+                    Err(_would_block) => continue,
+                }
+            }
+        })
+    }
+
+    /// Linux 批量读：一次 `readable` 唤醒后非阻塞排空到 `max` 个包。
+    #[cfg(not(target_os = "windows"))]
+    fn recv_batch(&self, max: usize) -> BoxFuture<'_, Result<Vec<Bytes>, DataPlaneError>> {
+        Box::pin(async move {
+            let max = max.max(1);
+            let mut out = Vec::with_capacity(max.min(32));
+            loop {
+                let mut guard = self
+                    .inner
+                    .readable()
+                    .await
+                    .map_err(|e| DataPlaneError::Tun(e.to_string()))?;
+                let outcome = guard.try_io(|tun| {
+                    let tun = tun.get_ref();
+                    let mut buf = [0u8; RECV_BUF];
+                    while out.len() < max {
+                        match tun.recv(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => out.push(Bytes::copy_from_slice(&buf[..n])),
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    Ok(())
+                });
+                match outcome {
+                    Ok(Ok(())) => {
+                        if !out.is_empty() {
+                            return Ok(out);
+                        }
+                    }
+                    Ok(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if !out.is_empty() {
+                            return Ok(out);
+                        }
+                    }
+                    Ok(Err(e)) => return Err(DataPlaneError::Tun(e.to_string())),
+                    Err(_would_block) => {
+                        if !out.is_empty() {
+                            return Ok(out);
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    /// Linux 批量写：一次 `writable` 唤醒内连续写入多个包，满队列再等下一次可写。
+    #[cfg(not(target_os = "windows"))]
+    fn send_batch(&self, packets: Vec<Bytes>) -> BoxFuture<'_, Result<(), DataPlaneError>> {
+        Box::pin(async move {
+            if packets.is_empty() {
+                return Ok(());
+            }
+            let mut pending: std::collections::VecDeque<Bytes> = packets.into();
+            let mut offset = 0usize;
+            loop {
+                if pending.is_empty() {
+                    return Ok(());
+                }
+                let mut guard = self
+                    .inner
+                    .writable()
+                    .await
+                    .map_err(|e| DataPlaneError::Tun(e.to_string()))?;
+                let outcome = guard.try_io(|tun| {
+                    let tun = tun.get_ref();
+                    while let Some(front) = pending.front() {
+                        if offset >= front.len() {
+                            pending.pop_front();
+                            offset = 0;
+                            continue;
+                        }
+                        match tun.send(&front[offset..]) {
+                            Ok(0) => {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::WriteZero,
+                                    "写入返回 0",
+                                ));
+                            }
+                            Ok(n) => {
+                                offset += n;
+                                if offset >= front.len() {
+                                    pending.pop_front();
+                                    offset = 0;
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    Ok(())
+                });
+                match outcome {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Ok(Err(e)) => return Err(DataPlaneError::Tun(e.to_string())),
+                    Err(_would_block) => continue,
+                }
+            }
+        })
+    }
+}
+
+/// 共享 TUN 句柄。
+pub type SharedTun = Arc<dyn TunDevice>;
+
+/// 可动态挂载/替换的 TUN 设备包装器。
+///
+/// 适用于节点先启动控制 API、再由宿主（如 Android `VpnService`）延迟交付或重建
+/// TUN 描述符的场景：
+/// - 未挂载时 `recv()` 挂起等待、`send()` 静默丢弃而不终止数据面写循环；
+/// - `replace(Some(new_tun))` 原子切换到新设备并打断旧设备上的阻塞 `recv()`；
+/// - `close()` 显式关闭通道，使数据面循环干净退出。
+pub struct SwappableTun {
+    name: String,
+    tx: watch::Sender<Option<Arc<dyn TunDevice>>>,
+    closed: AtomicBool,
+}
+
+impl SwappableTun {
+    /// 创建可替换 TUN 句柄（初始可为 `None`，待宿主建立 VPN 后再 `replace`）。
+    pub fn new(initial: Option<Arc<dyn TunDevice>>, name: impl Into<String>) -> Self {
+        let (tx, _rx) = watch::channel(initial);
+        Self {
+            name: name.into(),
+            tx,
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    /// 挂载或替换底层 TUN 设备（传 `None` 表示暂存挂起，旧设备会在无在途调用后释放）。
+    pub fn replace(&self, tun: Option<Arc<dyn TunDevice>>) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        self.tx.send_replace(tun);
+    }
+
+    /// 当前是否已挂载底层 TUN 设备。
+    pub fn is_attached(&self) -> bool {
+        !self.closed.load(Ordering::Acquire) && self.tx.borrow().is_some()
+    }
+
+    /// 关闭包装器并唤醒等待中的 `recv()` 循环，释放持有的底层设备。
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.tx.send_replace(None);
+    }
+}
+
+impl TunDevice for SwappableTun {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn recv(&self) -> BoxFuture<'_, Result<Bytes, DataPlaneError>> {
+        Box::pin(async move {
+            let mut rx = self.tx.subscribe();
+            loop {
+                if self.closed.load(Ordering::Acquire) {
+                    return Err(DataPlaneError::Tun("tun closed".into()));
+                }
+                let current = rx.borrow_and_update().clone();
+                let Some(tun) = current else {
+                    if rx.changed().await.is_err() {
+                        return Err(DataPlaneError::Tun("tun closed".into()));
+                    }
+                    continue;
+                };
+                tokio::select! {
+                    res = tun.recv() => match res {
+                        Ok(pkt) => return Ok(pkt),
+                        Err(err) => {
+                            if self.closed.load(Ordering::Acquire) {
+                                return Err(err);
+                            }
+                            if rx.has_changed().unwrap_or(false) {
+                                continue;
+                            }
+                            // 底层设备提前异常（如 OS 先撤销 fd），清空当前槽位后继续等待宿主重建或关闭。
+                            self.tx.send_if_modified(|slot| {
+                                if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &tun)) {
+                                    *slot = None;
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                        }
+                    },
+                    changed = rx.changed() => {
+                        if changed.is_err() {
+                            return Err(DataPlaneError::Tun("tun closed".into()));
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    fn send(&self, packet: Bytes) -> BoxFuture<'_, Result<(), DataPlaneError>> {
+        Box::pin(async move {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(DataPlaneError::Tun("tun closed".into()));
+            }
+            let current = self.tx.borrow().clone();
+            let Some(tun) = current else {
+                return Ok(());
+            };
+            match tun.send(packet).await {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    if self.closed.load(Ordering::Acquire) {
+                        Err(err)
+                    } else {
+                        tracing::debug!(error = %err, "SwappableTun 写入失败（可能正在重建），保持写循环存活");
+                        Ok(())
+                    }
+                }
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::{mpsc, Mutex};
+
+    struct MockTun {
+        name: String,
+        rx: Mutex<mpsc::Receiver<Result<Bytes, DataPlaneError>>>,
+        tx: mpsc::Sender<Bytes>,
+    }
+
+    impl MockTun {
+        fn pair(
+            name: &str,
+        ) -> (
+            Arc<Self>,
+            mpsc::Sender<Result<Bytes, DataPlaneError>>,
+            mpsc::Receiver<Bytes>,
+        ) {
+            let (in_tx, in_rx) = mpsc::channel(8);
+            let (out_tx, out_rx) = mpsc::channel(8);
+            let tun = Arc::new(Self {
+                name: name.to_string(),
+                rx: Mutex::new(in_rx),
+                tx: out_tx,
+            });
+            (tun, in_tx, out_rx)
+        }
+    }
+
+    impl TunDevice for MockTun {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn recv(&self) -> BoxFuture<'_, Result<Bytes, DataPlaneError>> {
+            Box::pin(async move {
+                self.rx
+                    .lock()
+                    .await
+                    .recv()
+                    .await
+                    .unwrap_or_else(|| Err(DataPlaneError::Tun("mock closed".into())))
+            })
+        }
+
+        fn send(&self, packet: Bytes) -> BoxFuture<'_, Result<(), DataPlaneError>> {
+            Box::pin(async move {
+                self.tx
+                    .send(packet)
+                    .await
+                    .map_err(|_| DataPlaneError::Tun("mock closed".into()))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn swappable_tun_waits_for_attach_and_switches_on_replace() {
+        let swappable = Arc::new(SwappableTun::new(None, "ext-tun"));
+        assert!(!swappable.is_attached());
+        // 未挂载时 send 不报错。
+        swappable
+            .send(Bytes::from_static(b"dropped"))
+            .await
+            .unwrap();
+
+        let (tun1, in1, mut out1) = MockTun::pair("t1");
+        let (tun2, in2, mut out2) = MockTun::pair("t2");
+
+        let s = swappable.clone();
+        let recv_task = tokio::spawn(async move { s.recv().await });
+        tokio::task::yield_now().await;
+
+        swappable.replace(Some(tun1));
+        assert!(swappable.is_attached());
+        in1.send(Ok(Bytes::from_static(b"pkt1"))).await.unwrap();
+        assert_eq!(
+            recv_task.await.unwrap().unwrap(),
+            Bytes::from_static(b"pkt1")
+        );
+
+        swappable.send(Bytes::from_static(b"to-1")).await.unwrap();
+        assert_eq!(out1.recv().await.unwrap(), Bytes::from_static(b"to-1"));
+
+        // recv 挂起在 tun1 上时，replace(tun2) 会打断旧 recv 并切到新设备。
+        let s2 = swappable.clone();
+        let recv_task2 = tokio::spawn(async move { s2.recv().await });
+        tokio::task::yield_now().await;
+
+        swappable.replace(Some(tun2));
+        in2.send(Ok(Bytes::from_static(b"pkt2"))).await.unwrap();
+        assert_eq!(
+            recv_task2.await.unwrap().unwrap(),
+            Bytes::from_static(b"pkt2")
+        );
+
+        swappable.send(Bytes::from_static(b"to-2")).await.unwrap();
+        assert_eq!(out2.recv().await.unwrap(), Bytes::from_static(b"to-2"));
+
+        // close 打断等待中的 recv。
+        let s3 = swappable.clone();
+        let recv_task3 = tokio::spawn(async move { s3.recv().await });
+        tokio::task::yield_now().await;
+        swappable.close();
+        assert!(!swappable.is_attached());
+        assert!(recv_task3.await.unwrap().is_err());
+    }
+}

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-mh-open-url-window"
+description = "Enables the mh_open_url_window command without any pre-configured scope."
+commands.allow = ["mh_open_url_window"]
+
+[[permission]]
+identifier = "deny-mh-open-url-window"
+description = "Denies the mh_open_url_window command without any pre-configured scope."
+commands.deny = ["mh_open_url_window"]

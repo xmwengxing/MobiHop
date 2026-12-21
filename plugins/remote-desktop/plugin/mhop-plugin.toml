@@ -1,0 +1,85 @@
+manifest_version = 1
+id = "com.mobihop.remote-desktop"
+name = "远程桌面"
+version = "0.11.69"
+description = "MobiHop 官方远程桌面插件（v0.11.69：修复 2K+ 被控端鼠标错位漂移（按实时屏幕布局刷新坐标映射）、初始画质预设不生效（主控建连即请求预设、被控默认档位热更新、查看器跟随本机/被控端菜单互斥勾选），以及被控端显示暂时消失时可正常启动/自动恢复与僵尸 Host 句柄清理。"
+author = "MobiHop"
+license = "AGPL-3.0-only"
+supported_os = ["windows"]
+plugin_type = "application-adapter"
+runtime = "native-companion"
+entrypoint = "bin/mobihop-rd-host.exe"
+min_mobihop_version = "0.1.2"
+boot_load = true
+
+[ui]
+index = "ui/index.html"
+title = "远程桌面"
+window = "standalone"
+
+[config]
+schema_version = 1
+
+[[config.items]]
+key = "default_preset"
+type = "enum"
+title = "初始画质预设"
+options = ["720p30", "720p60", "720p90", "720p120", "720p144", "1080p30", "1080p60", "1080p90", "1080p120", "1080p144", "2k30", "2k60", "2k90", "2k120", "2k144", "4k30", "4k60", "4k90"]
+default = "1080p60"
+
+[[config.items]]
+key = "listen_port"
+type = "number"
+title = "监听端口"
+min = 1024
+max = 65535
+default = 47900
+
+[[config.items]]
+key = "restrict_direct"
+type = "boolean"
+title = "限制他人直接控制本机"
+default = false
+
+[[config.items]]
+key = "auth_password"
+type = "boolean"
+title = "访问密码认证"
+default = false
+
+[[config.items]]
+key = "auth_account"
+type = "boolean"
+title = "系统账号认证"
+default = false
+
+[[config.items]]
+key = "allow_assist"
+type = "boolean"
+title = "允许他人远程协助"
+default = true
+
+[[config.items]]
+key = "allow_power"
+type = "boolean"
+title = "允许他人重启/关机本机"
+default = false
+
+[[config.items]]
+key = "prevent_sleep"
+type = "boolean"
+title = "防止休眠"
+default = true
+
+[[config.items]]
+key = "wall_favorites"
+type = "string"
+title = "桌面墙收藏（内部）"
+min_length = 0
+max_length = 1024
+default = ""
+
+[permissions]
+native_rpc = true
+network_read = true
+device_read = true

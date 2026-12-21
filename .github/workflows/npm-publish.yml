@@ -1,0 +1,243 @@
+name: Publish npm CLI
+
+# 发布 @mobihop/cli 主包与 6 个平台子包。
+# - release.yml 通过 workflow_call 调用：从同一 run 下载 `npm-binaries-*` 产物，
+#   先装配 + 离线冒烟 + `npm publish --dry-run`，正式发布还要经过
+#   `environment: npm-release` 人工审批。
+# - workflow_dispatch 可独立干跑：有 run_id 时下载该次运行产物；没有时只构建
+#   Linux 宿主机包做结构/冒烟/dry-run 校验（不会真实发布）。
+# - 预发布版本（含 `-`）使用 dist-tag `next`，正式版使用 `latest`。
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: '版本号'
+        required: true
+        type: string
+      dry_run:
+        description: '只干跑（不真实发布）'
+        required: false
+        type: boolean
+        default: true
+      run_id:
+        description: '可选：指定 workflow run 下载产物'
+        required: false
+        type: string
+        default: ''
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号（留空读取当前 workspace 版本）'
+        required: false
+        type: string
+        default: ''
+      dry_run:
+        description: '只校验与 npm publish --dry-run（默认开启）'
+        type: boolean
+        default: true
+      run_id:
+        description: '可选：从指定 workflow run 下载 npm-binaries-* 产物；留空则只构建宿主机包干跑'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: npm-publish-${{ inputs.version || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  assemble:
+    name: assemble, smoke and dry-run npm packages
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      dist_tag: ${{ steps.meta.outputs.dist_tag }}
+      dry_run: ${{ steps.meta.outputs.dry_run }}
+      mode: ${{ steps.mode.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Resolve version and npm dist-tag
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          version='${{ inputs.version }}'
+          if [ -z "$version" ]; then
+            version=$(node -p "require('./ui/package.json').version")
+          fi
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "invalid version: $version" >&2
+            exit 1
+          fi
+          checked=$(node -p "JSON.parse(require('node:fs').readFileSync('packaging/npm/mobihop/package.json','utf8')).version")
+          if [ "$checked" != "$version" ]; then
+            echo "version mismatch: requested $version, packaging/npm/mobihop/package.json is $checked" >&2
+            exit 1
+          fi
+          if [ "${version#*-}" != "$version" ]; then
+            dist_tag=next
+          else
+            dist_tag=latest
+          fi
+          dry_run='${{ inputs.dry_run }}'
+          if [ -z "$dry_run" ]; then dry_run=true; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "dist_tag=$dist_tag" >> "$GITHUB_OUTPUT"
+          echo "dry_run=$dry_run" >> "$GITHUB_OUTPUT"
+          echo "resolved version=$version dist-tag=$dist_tag dry_run=$dry_run"
+
+      - name: Download CLI artifacts from requested run
+        if: inputs.run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          pattern: npm-binaries-*
+          path: dist/npm-binaries
+          merge-multiple: true
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download CLI artifacts from current run
+        if: inputs.run_id == ''
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: npm-binaries-*
+          path: dist/npm-binaries
+          merge-multiple: true
+
+      - name: Determine assembly mode
+        id: mode
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=0
+          for f in \
+            mobihop-win32-x64.exe \
+            mobihop-linux-x64 \
+            mobihop-linux-arm64 \
+            mobihop-linux-armv7 \
+            mobihop-darwin-x64 \
+            mobihop-darwin-arm64; do
+            if [ ! -f "dist/npm-binaries/$f" ]; then
+              echo "missing artifact binary: $f"
+              missing=1
+            fi
+          done
+          if [ "$missing" -eq 0 ]; then
+            echo "mode=full" >> "$GITHUB_OUTPUT"
+            echo "all 6 platform binaries present"
+            exit 0
+          fi
+          if [ "${{ steps.meta.outputs.dry_run }}" != "true" ]; then
+            echo "real npm publish requires all 6 platform artifacts; pass run_id of a completed release dry-run" >&2
+            exit 1
+          fi
+          if [ "${{ github.event_name }}" != "workflow_dispatch" ] || [ -n "${{ inputs.run_id }}" ]; then
+            echo "missing platform artifacts in a release/non-host dry-run" >&2
+            ls -la dist/npm-binaries || true
+            exit 1
+          fi
+          echo "mode=host" >> "$GITHUB_OUTPUT"
+          echo "::notice::No artifacts provided to workflow_dispatch; building host-only Linux package for structural dry-run"
+
+      - name: Install Rust toolchain (host-only dry-run)
+        if: steps.mode.outputs.mode == 'host'
+        run: rustup toolchain install --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        if: steps.mode.outputs.mode == 'host'
+        with:
+          key: npm-publish-host
+          workspaces: '. -> target'
+      - name: Build host CLI binary (host-only dry-run)
+        if: steps.mode.outputs.mode == 'host'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/npm-binaries
+          (cd ui && npm ci && npm run build)
+          cargo build -j 2 -p mobihop-cli
+          cp target/debug/mobihop dist/npm-binaries/mobihop-linux-x64
+
+      - name: Assemble npm packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=(--version "${{ steps.meta.outputs.version }}" --binaries-dir dist/npm-binaries --out dist/npm-packages)
+          if [ "${{ steps.mode.outputs.mode }}" = "host" ]; then
+            args+=(--allow-partial)
+          fi
+          node packaging/npm/scripts/prepare-npm-packages.mjs "${args[@]}"
+
+      - name: Smoke install @mobihop/cli (linux-x64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x dist/npm-binaries/mobihop-linux-x64
+          node packaging/npm/scripts/smoke-npm-install.mjs --binary dist/npm-binaries/mobihop-linux-x64
+
+      - name: npm publish --dry-run (all assembled packages)
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          dirs=(dist/npm-packages/cli-* dist/npm-packages/mobihop)
+          if [ "${#dirs[@]}" -eq 0 ]; then echo "no packages assembled" >&2; exit 1; fi
+          for dir in "${dirs[@]}"; do
+            echo "== npm publish --dry-run ($dir) tag=${{ steps.meta.outputs.dist_tag }} =="
+            (cd "$dir" && npm publish --dry-run --access public --tag "${{ steps.meta.outputs.dist_tag }}")
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-packages-final
+          path: dist/npm-packages
+          if-no-files-found: error
+
+  publish:
+    name: publish npm packages (approval + provenance)
+    needs: assemble
+    if: ${{ inputs.dry_run != true }}
+    runs-on: ubuntu-latest
+    environment: npm-release
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-packages-final
+          path: dist/npm-packages
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+      - name: Upgrade npm for Trusted Publishing / provenance
+        run: npm install -g npm@latest
+      - name: Stage npm packages for manual 2FA approval
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "NPM_TOKEN is not configured; relying on npm Trusted Publishing (OIDC)"
+            rm -f "$HOME/.npmrc"
+          fi
+          dist_tag='${{ needs.assemble.outputs.dist_tag }}'
+          if [ "$dist_tag" != "latest" ] && [ "$dist_tag" != "next" ]; then
+            echo "invalid dist-tag: $dist_tag" >&2
+            exit 1
+          fi
+          for dir in dist/npm-packages/cli-* dist/npm-packages/mobihop; do
+            echo "== npm stage publish $dir (tag=$dist_tag, provenance) =="
+            (cd "$dir" && npm stage publish --access public --tag "$dist_tag" --provenance)
+          done

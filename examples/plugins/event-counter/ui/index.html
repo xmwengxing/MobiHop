@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>event-counter</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #ffffff;
+        --fg: #18181b;
+        --muted: #71717a;
+        --border: #e4e4e7;
+        --accent: #2563eb;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root { --bg: #09090b; --fg: #fafafa; --muted: #a1a1aa; --border: #27272a; --accent: #60a5fa; }
+      }
+      body { margin: 0; padding: 24px; background: var(--bg); color: var(--fg);
+        font: 14px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; }
+      h1 { font-size: 18px; margin: 0 0 12px; }
+      .card { border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+      button { border: 1px solid var(--border); background: transparent; color: inherit;
+        border-radius: 8px; padding: 6px 12px; cursor: pointer; }
+      button:hover { border-color: var(--accent); color: var(--accent); }
+      pre { white-space: pre-wrap; word-break: break-word; color: var(--muted); }
+    </style>
+  </head>
+  <body>
+    <h1>event-counter</h1>
+    <div class="card">
+      <p>这个页面运行在 `sandbox="allow-scripts"` iframe 内，只能通过 postMessage 调用控制面代理的 Host API。</p>
+      <button id="refresh">读取网络状态</button>
+      <pre id="output">等待 host.ready…</pre>
+    </div>
+    <script src="./app.js"></script>
+  </body>
+</html>

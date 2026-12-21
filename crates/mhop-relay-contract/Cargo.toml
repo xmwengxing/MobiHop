@@ -1,0 +1,12 @@
+[package]
+name = "mhop-relay-contract"
+description = "MobiHop 中继部署 / 边缘优选共享契约（Core 与官方插件 Companion 共用）"
+version.workspace = true
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+async-trait = "0.1"

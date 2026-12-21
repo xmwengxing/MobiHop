@@ -1,0 +1,16 @@
+manifest_version = 1
+id = "com.example.event-counter"
+name = "event-counter"
+version = "0.1.0"
+description = "后端事件计数 + UI 桥的第二个示例插件"
+author = "MobiHop"
+plugin_type = "workflow"
+runtime = "wasm-component"
+entrypoint = "plugin.wasm"
+
+[ui]
+index = "ui/index.html"
+title = "event-counter"
+
+[permissions]
+network_read = true

@@ -1,0 +1,77 @@
+# MobiHop 云控制台部署（迭代 5）
+#
+# 架构（对应综合计划 §3.2 / §3.6）：
+#   Browser --HTTPS--> Caddy (TLS 终结 + HSTS) --HTTP--> mobihop-control --SQLite--> /data
+#   Node --出站 HTTPS/WSS 心跳--> Caddy --> mobihop-control
+#
+# **无公网入站管理端口**：容器只监听 127.0.0.1:8181（宿主机不暴露 8181）；
+# 唯一公网入口是 Caddy 的 80/443，且 80 只做 ACME 挑战 + 301 跳转 HTTPS。
+# 控制面 API 从不直接暴露到公网，全部经 Caddy TLS 反向代理。
+#
+# 用法：
+#   1. 准备环境变量（不入库）： export MOBIHOP_DOMAIN=console.example.com
+#                              export MOBIHOP_ADMIN_EMAIL=admin@example.com
+#   2. docker compose -f deploy/docker-compose.yml up -d
+#   3. 首次启动凭据见卷内 data_dir/bootstrap-admin.txt
+#      docker compose exec mobihop-control cat /data/bootstrap-admin.txt
+#   4. 浏览器打开 https://$MOBIHOP_DOMAIN ，用一次性口令登录后改密。
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    container_name: mobihop-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"      # ACME HTTP-01 挑战 + 301 跳转（不承载管理 API）
+      - "443:443"    # 唯一公网管理入口（TLS）
+    environment:
+      MOBIHOP_DOMAIN: ${MOBIHOP_DOMAIN:-console.example.com}
+      MOBIHOP_ADMIN_EMAIL: ${MOBIHOP_ADMIN_EMAIL:-admin@example.com}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - mobihop-control
+    networks:
+      - mobihop-edge
+
+  mobihop-control:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.control
+    container_name: mobihop-control
+    restart: unless-stopped
+    # 只绑定容器网络内部地址；宿主机不映射 8181（无公网入站管理端口）。
+    expose:
+      - "8181"
+    command:
+      - "--listen"
+      - "0.0.0.0:8181"
+      - "--data-dir"
+      - "/data"
+      - "--network"
+      - "${MOBIHOP_NETWORK:-test-net}"
+      - "--pool"
+      - "${MOBIHOP_IPV4_POOL:-10.77.0.0/24}"
+      - "--ui-dir"
+      - "/ui"
+    volumes:
+      - control-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8181/api/v1/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - mobihop-edge
+
+networks:
+  mobihop-edge:
+    driver: bridge
+
+volumes:
+  caddy-data:
+  caddy-config:
+  control-data:
