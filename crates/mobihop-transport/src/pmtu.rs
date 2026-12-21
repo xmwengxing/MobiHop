@@ -264,7 +264,6 @@ impl DplpmtudMachine {
             .iter()
             .copied()
             .find(|&m| m > current && m <= ceiling)
-            .or_else(|| (ceiling > current).then_some(ceiling))
     }
 
     fn prev_candidate_below(&self, failed: u16) -> u16 {
@@ -416,12 +415,13 @@ impl DplpmtudMachine {
             self.upper_bound
                 .map_or(failed_mtu, |cur| cur.min(failed_mtu)),
         );
+        let min_mtu = self.key.addr_family.min_mtu();
         // 严格 1280B 禁分片 IPv4 underlay：若升探值（如 1320）触发 EMSGSIZE 且尚未验证
         // 当前 `effective_mtu`（如 1280）本身能否通过，不得直接锁定 SearchComplete，
         // 而是立刻向下探测 `effective_mtu`；若它同样失败则会继续阶梯回退至 `MIN_PMTU_V4 (1200)`。
         if failed_mtu > self.effective_mtu
             && fallback == self.effective_mtu
-            && self.effective_mtu > self.key.addr_family.min_mtu()
+            && self.effective_mtu > min_mtu
         {
             self.state = DplpmtudState::Searching;
             self.pending_mtu = Some(self.effective_mtu);
@@ -430,14 +430,16 @@ impl DplpmtudMachine {
         }
         if fallback < self.effective_mtu {
             self.effective_mtu = fallback;
-            if fallback > self.key.addr_family.min_mtu() {
+            // 尚未真正探测过 fallback（包括刚好落到 min_mtu 时）：先验证 fallback 可达性，
+            // 只有 min_mtu 本身也失败（failed_mtu <= min_mtu）才进入 Error 冷却。
+            if failed_mtu > min_mtu {
                 self.state = DplpmtudState::Searching;
                 self.pending_mtu = Some(fallback);
                 self.next_action_ms = now_ms;
                 return;
             }
         }
-        self.state = if self.effective_mtu <= self.key.addr_family.min_mtu() {
+        self.state = if self.effective_mtu <= min_mtu && failed_mtu <= min_mtu {
             DplpmtudState::Error
         } else {
             DplpmtudState::SearchComplete
@@ -983,7 +985,14 @@ mod tests {
         m.on_emsgsize(1200, 500);
         assert_eq!(m.effective_mtu(), MIN_PMTU_V6);
         assert_eq!(m.emsgsize_fallbacks(), 1);
+        assert_eq!(m.state(), DplpmtudState::Searching);
+
+        // 先探测下限 MIN_PMTU_V6，下限本身也失败才进入 Error 冷却
+        let p_min = m.next_probe(500).unwrap();
+        assert_eq!(p_min.probe_mtu, MIN_PMTU_V6);
+        m.on_emsgsize(MIN_PMTU_V6, 510);
         assert_eq!(m.state(), DplpmtudState::Error);
+        assert_eq!(m.emsgsize_fallbacks(), 2);
 
         // 冷却期内不再发探针
         assert!(m.next_probe(1_000).is_none());
@@ -1078,9 +1087,16 @@ mod tests {
         let p3 = m.next_probe(20).unwrap();
         assert_eq!(p3.probe_mtu, 1240);
 
-        // 1240 仍撞 EMSGSIZE → 落到 MIN_PMTU_V4 (1200，外层 1276B <= 1280B)。
+        // 1240 仍撞 EMSGSIZE → 落到 MIN_PMTU_V4 (1200，外层 1276B <= 1280B) 并立即探测 1200。
         m.on_emsgsize(1240, 30);
         assert_eq!(m.effective_mtu(), MIN_PMTU_V4);
-        assert_eq!(m.state(), DplpmtudState::Error);
+        assert_eq!(m.state(), DplpmtudState::Searching);
+        let p4 = m.next_probe(30).unwrap();
+        assert_eq!(p4.probe_mtu, MIN_PMTU_V4);
+        // 1200 收到确认后直接收敛到 SearchComplete，不得再按 1B 步长重探 1239。
+        assert!(m.on_probe_ack(p4.nonce, MIN_PMTU_V4, 40));
+        assert_eq!(m.effective_mtu(), MIN_PMTU_V4);
+        assert_eq!(m.state(), DplpmtudState::SearchComplete);
+        assert!(m.next_probe(50).is_none());
     }
 }
