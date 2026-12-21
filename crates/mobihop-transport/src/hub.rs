@@ -2340,13 +2340,13 @@ mod tests {
         use std::sync::atomic::AtomicBool;
         use std::sync::Arc;
         use std::time::{Duration, Instant};
-        use tokio::sync::{mpsc, Mutex};
+        use tokio::sync::Mutex;
 
         let direct_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let relay_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let send_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
 
-        let (_tx, rx) = mpsc::channel(4);
+        let (_tx, rx) = super::peer_inbox();
         // 构造一条「直连入站已超过 DIRECT_LIVENESS」的链路记录。
         let stale_base = Instant::now() - DIRECT_LIVENESS - Duration::from_secs(1);
         let direct_seen = Arc::new(super::DirectSeen::starting_at(stale_base));
@@ -2393,12 +2393,12 @@ mod tests {
         use std::net::SocketAddr;
         use std::sync::atomic::AtomicBool;
         use std::sync::Arc;
-        use tokio::sync::{mpsc, Mutex};
+        use tokio::sync::Mutex;
 
         let peer: SocketAddr = "203.0.113.10:51900".parse().unwrap();
         let direct: SocketAddr = "203.0.113.11:41000".parse().unwrap();
         let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let (tx, rx) = mpsc::channel(1);
+        let (tx, rx) = super::peer_inbox();
         drop(tx);
 
         let plain = HubLink {
@@ -2416,7 +2416,7 @@ mod tests {
         };
         assert_eq!(plain.peer_addr(), Some(peer));
 
-        let (tx, rx) = mpsc::channel(1);
+        let (tx, rx) = super::peer_inbox();
         drop(tx);
         let dual = HubLink {
             _demux: Default::default(),
