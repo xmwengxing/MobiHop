@@ -206,6 +206,15 @@ pub struct PathAccounting {
     pub direct_candidate_hits: u64,
     /// 本机作为中继转发出去的帧数（对端经我转发）。
     pub relay_forwarded: u64,
+    /// 出站 UDP `send` 命中 `EMSGSIZE`（`WSAEMSGSIZE`）的次数。
+    #[serde(default)]
+    pub egress_emsgsize_errors: u64,
+    /// UDP 入站 per-peer 队列历史高水位（包数）。
+    #[serde(default)]
+    pub queue_high_water_packets: usize,
+    /// UDP 入站 per-peer 队列历史高水位（字节数）。
+    #[serde(default)]
+    pub queue_high_water_bytes: usize,
 }
 
 impl PathAccounting {
@@ -1990,6 +1999,39 @@ async fn prometheus_text(state: &ApiState) -> String {
             out,
             "mobihop_udp_relay_forwarded_total {}",
             a.relay_forwarded
+        );
+        let _ = writeln!(
+            out,
+            "# HELP mobihop_udp_egress_emsgsize_errors_total 出站 UDP 发送触发 EMSGSIZE/WSAEMSGSIZE 的次数"
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE mobihop_udp_egress_emsgsize_errors_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "mobihop_udp_egress_emsgsize_errors_total {}",
+            a.egress_emsgsize_errors
+        );
+        let _ = writeln!(
+            out,
+            "# HELP mobihop_udp_queue_high_water_packets UDP 入站单对端队列历史高水位（包数）"
+        );
+        let _ = writeln!(out, "# TYPE mobihop_udp_queue_high_water_packets gauge");
+        let _ = writeln!(
+            out,
+            "mobihop_udp_queue_high_water_packets {}",
+            a.queue_high_water_packets
+        );
+        let _ = writeln!(
+            out,
+            "# HELP mobihop_udp_queue_high_water_bytes UDP 入站单对端队列历史高水位（字节）"
+        );
+        let _ = writeln!(out, "# TYPE mobihop_udp_queue_high_water_bytes gauge");
+        let _ = writeln!(
+            out,
+            "mobihop_udp_queue_high_water_bytes {}",
+            a.queue_high_water_bytes
         );
     }
 

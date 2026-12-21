@@ -116,6 +116,161 @@ pub fn metrics_snapshot() -> PunchMetricsSnapshot {
     snapshot_metrics(metrics())
 }
 
+/// 单对端打洞统计上限（超过时淘汰最早更新的对端，防止恶意节点洪泛撑爆内存）。
+const MAX_PEER_PUNCH_STATS: usize = 1_024;
+
+#[derive(Clone, Debug, Default)]
+struct PeerPunchStats {
+    attempts: u64,
+    probes_sent: u64,
+    probes_received: u64,
+    acks_sent: u64,
+    acks_received: u64,
+    upgrades: u64,
+    failures: u64,
+    attempt_started_ms: u64,
+    last_duration_ms: Option<u64>,
+    last_update_ms: u64,
+}
+
+/// 按对端维度的打洞统计快照（Phase 0 可观测性）。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PeerPunchMetricsSnapshot {
+    pub attempts: u64,
+    pub probes_sent: u64,
+    pub probes_received: u64,
+    pub acks_sent: u64,
+    pub acks_received: u64,
+    pub upgrades: u64,
+    pub failures: u64,
+    pub last_duration_ms: Option<u64>,
+    pub reply_rate: f64,
+}
+
+fn peer_metrics_map() -> &'static StdMutex<std::collections::HashMap<NodeId, PeerPunchStats>> {
+    static MAP: OnceLock<StdMutex<std::collections::HashMap<NodeId, PeerPunchStats>>> =
+        OnceLock::new();
+    MAP.get_or_init(|| StdMutex::new(std::collections::HashMap::new()))
+}
+
+fn update_peer_stats(peer: NodeId, f: impl FnOnce(&mut PeerPunchStats, u64)) {
+    let now = unix_now_ms();
+    let mut map = peer_metrics_map().lock().unwrap_or_else(|e| e.into_inner());
+    if !map.contains_key(&peer) && map.len() >= MAX_PEER_PUNCH_STATS {
+        if let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, s)| s.last_update_ms)
+            .map(|(k, _)| *k)
+        {
+            map.remove(&oldest);
+        }
+    }
+    let entry = map.entry(peer).or_default();
+    f(entry, now);
+    entry.last_update_ms = now;
+}
+
+fn peer_stats_to_snapshot(s: &PeerPunchStats) -> PeerPunchMetricsSnapshot {
+    let reply_rate = if s.probes_sent == 0 {
+        0.0
+    } else {
+        (s.acks_received as f64 / s.probes_sent as f64).clamp(0.0, 1.0)
+    };
+    PeerPunchMetricsSnapshot {
+        attempts: s.attempts,
+        probes_sent: s.probes_sent,
+        probes_received: s.probes_received,
+        acks_sent: s.acks_sent,
+        acks_received: s.acks_received,
+        upgrades: s.upgrades,
+        failures: s.failures,
+        last_duration_ms: s.last_duration_ms,
+        reply_rate,
+    }
+}
+
+/// 读取指定对端的打洞统计快照。
+pub fn peer_metrics_snapshot(peer: NodeId) -> Option<PeerPunchMetricsSnapshot> {
+    let map = peer_metrics_map().lock().unwrap_or_else(|e| e.into_inner());
+    map.get(&peer).map(peer_stats_to_snapshot)
+}
+
+/// 读取所有已记录对端的打洞统计快照（按 `NodeId` 排序）。
+pub fn all_peer_metrics() -> Vec<(NodeId, PeerPunchMetricsSnapshot)> {
+    let map = peer_metrics_map().lock().unwrap_or_else(|e| e.into_inner());
+    let mut out: Vec<(NodeId, PeerPunchMetricsSnapshot)> = map
+        .iter()
+        .map(|(id, s)| (*id, peer_stats_to_snapshot(s)))
+        .collect();
+    out.sort_by_key(|(id, _)| id.0);
+    out
+}
+
+fn record_peer_attempt(peer: NodeId) {
+    metrics().attempts.fetch_add(1, Ordering::Relaxed);
+    mark_first_attempt();
+    update_peer_stats(peer, |s, now| {
+        s.attempts = s.attempts.saturating_add(1);
+        s.attempt_started_ms = now;
+    });
+}
+
+fn record_peer_probe_sent(peer: NodeId) {
+    metrics().probes_sent.fetch_add(1, Ordering::Relaxed);
+    update_peer_stats(peer, |s, _| {
+        s.probes_sent = s.probes_sent.saturating_add(1);
+    });
+}
+
+fn record_peer_probe_received(peer: NodeId) {
+    metrics().probes_received.fetch_add(1, Ordering::Relaxed);
+    update_peer_stats(peer, |s, _| {
+        s.probes_received = s.probes_received.saturating_add(1);
+    });
+}
+
+fn record_peer_ack_sent(peer: NodeId, count: u64) {
+    metrics().acks_sent.fetch_add(count, Ordering::Relaxed);
+    update_peer_stats(peer, |s, _| {
+        s.acks_sent = s.acks_sent.saturating_add(count);
+    });
+}
+
+fn record_peer_ack_received(peer: NodeId) {
+    metrics().acks_received.fetch_add(1, Ordering::Relaxed);
+    update_peer_stats(peer, |s, _| {
+        s.acks_received = s.acks_received.saturating_add(1);
+    });
+}
+
+fn record_peer_upgrade(peer: NodeId) {
+    metrics().upgrades.fetch_add(1, Ordering::Relaxed);
+    mark_direct();
+    update_peer_stats(peer, |s, now| {
+        s.upgrades = s.upgrades.saturating_add(1);
+        if s.attempt_started_ms > 0 && now >= s.attempt_started_ms {
+            s.last_duration_ms = Some(now - s.attempt_started_ms);
+        }
+    });
+}
+
+fn record_peer_failure(peer: NodeId) {
+    metrics().failures.fetch_add(1, Ordering::Relaxed);
+    update_peer_stats(peer, |s, now| {
+        s.failures = s.failures.saturating_add(1);
+        if s.attempt_started_ms > 0 && now >= s.attempt_started_ms {
+            s.last_duration_ms = Some(now - s.attempt_started_ms);
+        }
+    });
+}
+
+/// 入站打洞观察者过滤器：只放行 `HolePunch` 控制帧与非 MobiHop 线速帧（如裸 STUN 回包）。
+///
+/// 避免数据面流量洪泛占满 `UdpHub` 有界观察者队列、挤掉关键打洞探测/确认帧。
+pub(crate) fn is_punch_or_stun_frame(hdr: Option<&mobihop_proto::Header>) -> bool {
+    hdr.is_none() || hdr.is_some_and(|h| h.msg_type == MessageType::HolePunch)
+}
+
 fn snapshot_metrics(m: &PunchMetrics) -> PunchMetricsSnapshot {
     let first = m.first_attempt_ms.load(Ordering::Relaxed);
     let direct = m.direct_at_ms.load(Ordering::Relaxed);
@@ -803,7 +958,9 @@ pub struct PunchRuntime {
 /// 观察者把所有入站帧（含数据）复制一份；无界通道意味着对端洪泛时
 /// 内存可被无限堆积。满时由 hub 丢帧 + 计数，打洞逻辑靠重试自然恢复。
 pub fn spawn(rt: PunchRuntime) {
-    let observer_rx = rt.hub.observe_incoming_bounded();
+    let observer_rx = rt
+        .hub
+        .observe_incoming_bounded_filtered(is_punch_or_stun_frame);
     spawn_with_observer(rt, observer_rx);
 }
 
@@ -822,7 +979,9 @@ pub fn spawn_with_stun_and_signaling(
     startup: StunStartup,
     signaling_rx: Option<mpsc::Receiver<Bytes>>,
 ) -> Arc<StunProbeRunner> {
-    let observer = rt.hub.observe_incoming_bounded();
+    let observer = rt
+        .hub
+        .observe_incoming_bounded_filtered(is_punch_or_stun_frame);
     install_punch(rt, observer, startup, signaling_rx)
 }
 
@@ -1067,8 +1226,7 @@ fn spawn_initiator(
                 if !allowed {
                     continue;
                 }
-                metrics().attempts.fetch_add(1, Ordering::Relaxed);
-                mark_first_attempt();
+                record_peer_attempt(peer);
                 let rtt_sample = relay_rtt_ms
                     .as_ref()
                     .map(|r| r.load(Ordering::Relaxed))
@@ -1101,7 +1259,7 @@ fn spawn_initiator(
                     };
                     for target in warmup_targets {
                         if send_probe_to(&hub, target, self_id, peer, &probe).await {
-                            metrics().probes_sent.fetch_add(1, Ordering::Relaxed);
+                            record_peer_probe_sent(peer);
                         }
                     }
                 }
@@ -1219,7 +1377,7 @@ fn spawn_initiator(
                         };
                         for target in targets {
                             if send_probe_to(&hub, target, self_id, peer, &probe).await {
-                                metrics().probes_sent.fetch_add(1, Ordering::Relaxed);
+                                record_peer_probe_sent(peer);
                             }
                         }
                         // ③ 硬对称洗牌扫描：仅在目标为对称 NAT 且未走纯多 socket 池时在主 socket 辅助扫描。
@@ -1230,7 +1388,7 @@ fn spawn_initiator(
                             };
                             for target in sweep {
                                 if send_probe_to(&hub, target, self_id, peer, &probe).await {
-                                    metrics().probes_sent.fetch_add(1, Ordering::Relaxed);
+                                    record_peer_probe_sent(peer);
                                 }
                             }
                         }
@@ -1248,7 +1406,7 @@ fn spawn_initiator(
                     pc.is_direct(peer)
                 };
                 if !direct {
-                    metrics().failures.fetch_add(1, Ordering::Relaxed);
+                    record_peer_failure(peer);
                     tracing::info!(%peer, "同步打洞窗口结束未验证直连，保持中继");
                 }
             }
@@ -1514,10 +1672,10 @@ fn spawn_observer(
                     }
                     PunchMessage::PunchProbe { .. } => {
                         if let Some(src) = udp_src {
-                            metrics().probes_received.fetch_add(1, Ordering::Relaxed);
+                            record_peer_probe_received(from);
                             let ack = pc.on_probe(from, &msg, src);
                             if ack.is_some() {
-                                metrics().acks_sent.fetch_add(1, Ordering::Relaxed);
+                                record_peer_ack_sent(from, 1);
                                 // ① 只回 Ack 是单边的：发起方一验证成功就升级，响应方却没有
                                 // 任何「收到过对方 Ack」这件事 ⇒ 永远停在「未验证」，
                                 // 一升级就变成单边直连，随后按链路活性回落中继。
@@ -1543,7 +1701,7 @@ fn spawn_observer(
                         if let Some(src) = udp_src {
                             became_direct = pc.on_ack(from, &msg, src);
                             if became_direct {
-                                metrics().acks_received.fetch_add(1, Ordering::Relaxed);
+                                record_peer_ack_received(from);
                                 tracing::info!(
                                     %from,
                                     ?src,
@@ -1641,7 +1799,7 @@ fn spawn_observer(
                 // 预热：响应方在约定窗口前先向每个候选发一帧。
                 for target in &targets {
                     if send_probe_to(&hub, *target, self_id, from, &probe).await {
-                        metrics().probes_sent.fetch_add(1, Ordering::Relaxed);
+                        record_peer_probe_sent(from);
                     }
                 }
                 // Phase B：若双端均为对称 NAT，响应方同样启用 32-socket 池瞄准对端端口簇 ±16。
@@ -1684,7 +1842,7 @@ fn spawn_observer(
                             // 64-socket 池实现生日悖论高概率碰撞，同时避免瞬时洪泛触发路由丢包。
                             for target in &targets {
                                 if send_probe_to(&hub, *target, self_id, from, &probe).await {
-                                    metrics().probes_sent.fetch_add(1, Ordering::Relaxed);
+                                    record_peer_probe_sent(from);
                                 }
                             }
                             let scan_start = tokio::time::Instant::now();
@@ -1720,7 +1878,7 @@ fn spawn_observer(
                                         }
                                     }
                                     if send_probe_to(&hub, target, self_id, from, &probe).await {
-                                        metrics().probes_sent.fetch_add(1, Ordering::Relaxed);
+                                        record_peer_probe_sent(from);
                                     }
                                     sent_in_scan += 1;
                                     if sent_in_scan.is_multiple_of(BIRTHDAY_SCAN_MINI_BATCH) {
@@ -1743,7 +1901,7 @@ fn spawn_observer(
                                 }
                                 for target in &targets {
                                     if send_probe_to(&hub, *target, self_id, from, &probe).await {
-                                        metrics().probes_sent.fetch_add(1, Ordering::Relaxed);
+                                        record_peer_probe_sent(from);
                                     }
                                 }
                                 tokio::time::sleep(Duration::from_millis(interval_ms)).await;
@@ -1774,8 +1932,7 @@ fn spawn_observer(
                         match router.replace_link(from, Arc::new(link)).await {
                             Ok(()) => {
                                 dual_entry = Some(true);
-                                metrics().upgrades.fetch_add(1, Ordering::Relaxed);
-                                mark_direct();
+                                record_peer_upgrade(from);
                                 tracing::info!(%from, ?src, "中继→直连升级完成（双入口）");
                             }
                             Err(e) => {
@@ -1785,8 +1942,7 @@ fn spawn_observer(
                         }
                     } else {
                         dual_entry = Some(false);
-                        metrics().upgrades.fetch_add(1, Ordering::Relaxed);
-                        mark_direct();
+                        record_peer_upgrade(from);
                         tracing::info!(%from, ?src, "中继→直连升级完成");
                     }
                     if let (Some(dual_entry), Some(log)) = (dual_entry, decisions.as_ref()) {
@@ -1907,7 +2063,7 @@ async fn run_multi_socket_punch(
         let mut validated = false;
         match msg {
             PunchMessage::PunchAck { .. } => {
-                metrics().acks_received.fetch_add(1, Ordering::Relaxed);
+                record_peer_ack_received(peer);
                 let accepted = {
                     let mut pc = coordinator.lock().unwrap_or_else(|e| e.into_inner());
                     pc.on_ack(peer, &msg, remote)
@@ -1923,13 +2079,13 @@ async fn run_multi_socket_punch(
                         for _ in 0..2 {
                             let _ = winning_socket.send_to(&ack_wire, remote).await;
                         }
-                        metrics().acks_sent.fetch_add(2, Ordering::Relaxed);
+                        record_peer_ack_sent(peer, 2);
                     }
                     validated = true;
                 }
             }
             PunchMessage::PunchProbe { .. } => {
-                metrics().probes_received.fetch_add(1, Ordering::Relaxed);
+                record_peer_probe_received(peer);
                 let ack = {
                     let mut pc = coordinator.lock().unwrap_or_else(|e| e.into_inner());
                     pc.on_probe(peer, &msg, remote)
@@ -1943,10 +2099,10 @@ async fn run_multi_socket_punch(
                 while tokio::time::Instant::now() < confirm_deadline {
                     if let Some(ref w) = ack_wire {
                         let _ = winning_socket.send_to(w, remote).await;
-                        metrics().acks_sent.fetch_add(1, Ordering::Relaxed);
+                        record_peer_ack_sent(peer, 1);
                     }
                     let _ = winning_socket.send_to(&probe_wire, remote).await;
-                    metrics().probes_sent.fetch_add(1, Ordering::Relaxed);
+                    record_peer_probe_sent(peer);
 
                     let step = Duration::from_millis(150).min(
                         confirm_deadline.saturating_duration_since(tokio::time::Instant::now()),
@@ -1968,7 +2124,7 @@ async fn run_multi_socket_punch(
                                     pc.on_ack(peer, &reply_msg, remote)
                                 };
                                 if accepted {
-                                    metrics().acks_received.fetch_add(1, Ordering::Relaxed);
+                                    record_peer_ack_received(peer);
                                     if let Some(ref w) = ack_wire {
                                         let _ = winning_socket.send_to(w, remote).await;
                                     }
@@ -1989,8 +2145,7 @@ async fn run_multi_socket_punch(
             let link = DedicatedUdpLink::new(winning_socket, remote);
             match router.replace_link(peer, Arc::new(link)).await {
                 Ok(()) => {
-                    metrics().upgrades.fetch_add(1, Ordering::Relaxed);
-                    mark_direct();
+                    record_peer_upgrade(peer);
                     tracing::info!(
                         %peer,
                         local = %hit.local_addr,
@@ -2859,5 +3014,52 @@ mod tests {
         );
         assert!(router.has_link(peer_id).await);
         assert!(!router.is_relayed_link(peer_id).await);
+    }
+
+    #[test]
+    fn observer_filter_keeps_hole_punch_and_stun_and_drops_data() {
+        let punch_hdr = mobihop_proto::Header::new(
+            MessageType::HolePunch,
+            NodeId([1; 8]),
+            NodeId([2; 8]),
+            1,
+            0,
+        );
+        let data_hdr =
+            mobihop_proto::Header::new(MessageType::Data, NodeId([1; 8]), NodeId([2; 8]), 1, 0);
+        let ping_hdr =
+            mobihop_proto::Header::new(MessageType::Ping, NodeId([1; 8]), NodeId([2; 8]), 1, 0);
+        assert!(is_punch_or_stun_frame(None), "裸 STUN 帧必须放行");
+        assert!(
+            is_punch_or_stun_frame(Some(&punch_hdr)),
+            "HolePunch 帧必须放行"
+        );
+        assert!(
+            !is_punch_or_stun_frame(Some(&data_hdr)),
+            "Data 帧不得挤占打洞观察者队列"
+        );
+        assert!(
+            !is_punch_or_stun_frame(Some(&ping_hdr)),
+            "Ping 帧不得挤占打洞观察者队列"
+        );
+    }
+
+    #[test]
+    fn per_peer_punch_metrics_track_reply_rate_and_duration() {
+        let peer = NodeId([0xaa, 0xbb, 0xcc, 0xdd, 0x00, 0x00, 0x00, 0x42]);
+        record_peer_attempt(peer);
+        record_peer_probe_sent(peer);
+        record_peer_probe_sent(peer);
+        record_peer_ack_received(peer);
+        record_peer_upgrade(peer);
+
+        let snap = peer_metrics_snapshot(peer).expect("应存在该对端打洞统计");
+        assert!(snap.attempts >= 1);
+        assert!(snap.probes_sent >= 2);
+        assert!(snap.acks_received >= 1);
+        assert!(snap.upgrades >= 1);
+        assert!(snap.last_duration_ms.is_some());
+        assert!((0.0..=1.0).contains(&snap.reply_rate));
+        assert!(all_peer_metrics().iter().any(|(id, _)| *id == peer));
     }
 }

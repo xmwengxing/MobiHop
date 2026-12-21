@@ -178,6 +178,9 @@ impl NodeView for MockView {
             direct_route_bypass: 3,
             direct_candidate_hits: 5,
             relay_forwarded: 7,
+            egress_emsgsize_errors: 0,
+            queue_high_water_packets: 0,
+            queue_high_water_bytes: 0,
         })
     }
 

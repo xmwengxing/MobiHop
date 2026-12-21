@@ -585,7 +585,10 @@ impl PathManager {
 
     /// 消费一批重探测结果（`on_probe` + `mark_validated`），并重新评估。
     pub fn apply_reprobe(&mut self, results: &[(NodeId, PathId, u32, f64)]) -> Vec<SwitchRecord> {
-        let pending = std::mem::take(&mut self.reprobe_pending);
+        let resolved: std::collections::HashSet<NodeId> =
+            results.iter().map(|(dst, ..)| *dst).collect();
+        let pending: Vec<NodeId> = self.reprobe_pending.clone();
+        self.reprobe_pending.retain(|dst| !resolved.contains(dst));
         let mut records = Vec::new();
         for (dst, path, rtt, loss) in results {
             self.on_probe(*dst, *path, *rtt, *loss);

@@ -1044,6 +1044,9 @@ impl mhop_rpc::server::NodeView for RpcState {
             direct_route_bypass: mobihop_transport::UdpHub::direct_route_bypass_count(),
             direct_candidate_hits: mobihop_transport::UdpHub::direct_candidate_hits(),
             relay_forwarded: self.router.relay_counters().2,
+            egress_emsgsize_errors: mobihop_transport::UdpHub::egress_emsgsize_errors(),
+            queue_high_water_packets: mobihop_transport::UdpHub::queue_high_water().0,
+            queue_high_water_bytes: mobihop_transport::UdpHub::queue_high_water().1,
         })
     }
 

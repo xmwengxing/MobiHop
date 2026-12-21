@@ -236,10 +236,34 @@ impl TunDevice for UtunDevice {
         })
     }
 
+    fn recv_batch(&self, max: usize) -> BoxFuture<'_, Result<Vec<Bytes>, DataPlaneError>> {
+        Box::pin(async move {
+            let frames = self.inner.recv_batch(max).await?;
+            let mut out = Vec::with_capacity(frames.len());
+            for frame in frames {
+                out.push(strip_family_prefix(frame)?);
+            }
+            Ok(out)
+        })
+    }
+
     fn send(&self, packet: Bytes) -> BoxFuture<'_, Result<(), DataPlaneError>> {
         Box::pin(async move {
             let framed = add_family_prefix(packet)?;
             self.inner.send(framed).await
+        })
+    }
+
+    fn send_batch(&self, packets: Vec<Bytes>) -> BoxFuture<'_, Result<(), DataPlaneError>> {
+        Box::pin(async move {
+            if packets.is_empty() {
+                return Ok(());
+            }
+            let mut framed = Vec::with_capacity(packets.len());
+            for packet in packets {
+                framed.push(add_family_prefix(packet)?);
+            }
+            self.inner.send_batch(framed).await
         })
     }
 }

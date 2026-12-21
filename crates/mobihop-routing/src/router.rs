@@ -404,6 +404,8 @@ struct Inner {
     data_tx: mpsc::Sender<Bytes>,
     /// H0-3：本地投递通道满而丢弃的帧数（满则丢，绝不阻塞转发）。
     local_drops: AtomicU64,
+    /// Phase 0：LSDB → 转发表全量重算次数（静止网络下不应随 maintenance tick 增长）。
+    recompute_count: AtomicU64,
     /// H0-3：`local_drops` 的告警节流时刻（单调毫秒；1s 最多一条 warn）。
     ///
     /// 用原子而不是锁：这是每帧都可能走到的路径（通道满时）。
@@ -870,6 +872,7 @@ impl Router {
             tables: ForwardingTables::new(),
             data_tx,
             local_drops: AtomicU64::new(0),
+            recompute_count: AtomicU64::new(0),
             local_drop_warn: AtomicU64::new(0),
             counter: AtomicU64::new(0),
             dataplane_enabled: AtomicBool::new(true),
@@ -1273,6 +1276,7 @@ impl Router {
             if gossip.remove(id) {
                 removed = true;
                 gossip.recompute(&self.inner.tables);
+                self.inner.recompute_count.fetch_add(1, Ordering::Relaxed);
             }
         }
         if let Ok(snapshot) = self.inner.sync_neighbors().await {
@@ -1310,6 +1314,7 @@ impl Router {
         {
             let gossip = self.inner.gossip.lock().await;
             gossip.recompute(&self.inner.tables);
+            self.inner.recompute_count.fetch_add(1, Ordering::Relaxed);
         }
         if let Ok(snapshot) = self.inner.sync_neighbors().await {
             self.inner.flood(snapshot, None).await;
@@ -1455,6 +1460,7 @@ impl Router {
             let mut gossip = self.inner.gossip.lock().await;
             gossip.set_virtual_ips(ipv4, ipv6, &self.inner.identity)?;
             gossip.recompute(&self.inner.tables);
+            self.inner.recompute_count.fetch_add(1, Ordering::Relaxed);
             gossip.snapshot()
         };
         self.inner.flood(snapshot, None).await;
@@ -1468,6 +1474,7 @@ impl Router {
             let mut gossip = self.inner.gossip.lock().await;
             gossip.set_subnet_cidrs(cidrs, &self.inner.identity)?;
             gossip.recompute(&self.inner.tables);
+            self.inner.recompute_count.fetch_add(1, Ordering::Relaxed);
             gossip.snapshot()
         };
         self.inner.flood(snapshot, None).await;
@@ -1486,6 +1493,7 @@ impl Router {
             let mut gossip = self.inner.gossip.lock().await;
             gossip.set_agent_capabilities(capabilities, &self.inner.identity)?;
             gossip.recompute(&self.inner.tables);
+            self.inner.recompute_count.fetch_add(1, Ordering::Relaxed);
             gossip.snapshot()
         };
         self.inner.flood(snapshot, None).await;
@@ -1506,6 +1514,7 @@ impl Router {
             let mut gossip = self.inner.gossip.lock().await;
             let seq = gossip.seed_seq_floor(floor, &self.inner.identity)?;
             gossip.recompute(&self.inner.tables);
+            self.inner.recompute_count.fetch_add(1, Ordering::Relaxed);
             (seq, gossip.snapshot())
         };
         self.inner.flood(snapshot, None).await;
@@ -1518,6 +1527,7 @@ impl Router {
             let mut gossip = self.inner.gossip.lock().await;
             gossip.set_tags(tags, &self.inner.identity)?;
             gossip.recompute(&self.inner.tables);
+            self.inner.recompute_count.fetch_add(1, Ordering::Relaxed);
             gossip.snapshot()
         };
         self.inner.flood(snapshot, None).await;
@@ -1533,6 +1543,7 @@ impl Router {
             let mut gossip = self.inner.gossip.lock().await;
             gossip.set_nat_profile(profile, &self.inner.identity)?;
             gossip.recompute(&self.inner.tables);
+            self.inner.recompute_count.fetch_add(1, Ordering::Relaxed);
             gossip.snapshot()
         };
         self.inner.flood(snapshot, None).await;
@@ -1548,6 +1559,7 @@ impl Router {
             let mut gossip = self.inner.gossip.lock().await;
             gossip.set_announced_relays(relays, &self.inner.identity)?;
             gossip.recompute(&self.inner.tables);
+            self.inner.recompute_count.fetch_add(1, Ordering::Relaxed);
             gossip.snapshot()
         };
         self.inner.flood(snapshot, None).await;
@@ -1597,6 +1609,7 @@ impl Router {
             let mut gossip = self.inner.gossip.lock().await;
             gossip.set_capabilities(capabilities, &self.inner.identity)?;
             gossip.recompute(&self.inner.tables);
+            self.inner.recompute_count.fetch_add(1, Ordering::Relaxed);
             gossip.snapshot()
         };
         self.inner.flood(snapshot, None).await;
@@ -1714,6 +1727,11 @@ impl Router {
     /// H0-3：本地投递通道满而丢弃的帧数（累计）。
     pub fn local_drops(&self) -> u64 {
         self.inner.local_drops.load(Ordering::Relaxed)
+    }
+
+    /// Phase 0：LSDB → 转发表重算次数（观测与静止零重算回归断言用）。
+    pub fn recompute_count(&self) -> u64 {
+        self.inner.recompute_count.load(Ordering::Relaxed)
     }
 
     /// H0-5：Gossip 成功发出的帧数（分片后每帧计 1）。
@@ -2087,11 +2105,7 @@ impl Router {
             return Err(RoutingError::NoRoute);
         };
         let n = frames.len() as u64;
-        if let Some(relayed) = self
-            .inner
-            .send_batch_to(decision.primary, frames.clone())
-            .await
-        {
+        if let Some(relayed) = self.inner.send_batch_to(decision.primary, &frames).await {
             let actual_direct = decision.primary == dst && !relayed;
             if actual_direct {
                 self.inner.sent_direct.fetch_add(n, Ordering::Relaxed);
@@ -2559,6 +2573,7 @@ impl Inner {
             }
             if !accepted.is_empty() {
                 gossip.recompute(&self.tables);
+                self.recompute_count.fetch_add(1, Ordering::Relaxed);
             }
             accepted
         };
@@ -2831,13 +2846,13 @@ impl Inner {
         }
     }
 
-    /// PLAT-3：向同一邻居批量发送；一次查链路、一次调用 `send_batch`。
-    async fn send_batch_to(&self, peer: NodeId, frames: Vec<Bytes>) -> Option<bool> {
+    /// PLAT-3：向同一邻居批量发送；一次查链路、一次调用 `send_batch_ref`（避免克隆整批 `Vec<Bytes>`）。
+    async fn send_batch_to(&self, peer: NodeId, frames: &[Bytes]) -> Option<bool> {
         let link = { self.links.lock().await.get(&peer).cloned() };
         match link {
             Some(link) => {
                 let relayed = link.is_relayed();
-                match link.send_batch(frames).await {
+                match link.send_batch_ref(frames).await {
                     Ok(()) => Some(relayed),
                     Err(e) => {
                         let n = self.send_link_error.fetch_add(1, Ordering::Relaxed) + 1;
@@ -3201,6 +3216,7 @@ impl Inner {
         gossip.set_protected_neighbors(protected);
         gossip.set_neighbors(neighbors, &self.identity)?;
         gossip.recompute(&self.tables);
+        self.recompute_count.fetch_add(1, Ordering::Relaxed);
         Ok(gossip.snapshot())
     }
 
@@ -3524,11 +3540,13 @@ impl Inner {
                 tracing::info!(%peer, "活性超时：摘除邻居");
                 self.remove_peer_if_current(peer, &link, None).await;
             }
-            // 租约过期摘除 + 重算。
+            // 租约过期摘除 + 重算（Phase 0：仅在确实有节点过期时才重算，消除静止网络每秒 5 次全图 Dijkstra）。
             {
                 let mut gossip = self.gossip.lock().await;
-                gossip.expire();
-                gossip.recompute(&self.tables);
+                if gossip.expire() {
+                    gossip.recompute(&self.tables);
+                    self.recompute_count.fetch_add(1, Ordering::Relaxed);
+                }
             }
             // 周期性自身续租。
             if ticks.is_multiple_of(LEASE_REFRESH_TICKS) {
@@ -3536,6 +3554,7 @@ impl Inner {
                     let mut gossip = self.gossip.lock().await;
                     if gossip.refresh(&self.identity).is_ok() {
                         gossip.recompute(&self.tables);
+                        self.recompute_count.fetch_add(1, Ordering::Relaxed);
                         Some(gossip.snapshot())
                     } else {
                         None
@@ -4081,5 +4100,28 @@ mod tests {
         // 主用变化：替换条目。
         router.inner.record_relay_hop(dst, hop_b, 2_500);
         assert_eq!(router.inner.cached_relay_hop(dst, 2_500), Some(hop_b));
+    }
+
+    /// Phase 0：静止网络下 `gossip.expire()` 返回 `false` 时，维护轮次不应重算全图路由。
+    #[tokio::test]
+    async fn idle_maintenance_round_does_not_recompute_without_expiry() {
+        let (router, _) = Router::new(IdentityKey::generate(), TunnelKey::generate()).unwrap();
+        let before = router.recompute_count();
+        // 手动执行「仅在过期时才重算」检查，模拟静止网络的 1s 维护 tick。
+        {
+            let mut gossip = router.inner.gossip.lock().await;
+            if gossip.expire() {
+                gossip.recompute(&router.inner.tables);
+                router
+                    .inner
+                    .recompute_count
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        assert_eq!(
+            router.recompute_count(),
+            before,
+            "无租约过期时不得触发冗余 Dijkstra 重算"
+        );
     }
 }

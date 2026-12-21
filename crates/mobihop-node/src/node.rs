@@ -3507,13 +3507,19 @@ pub(crate) async fn run_impl_scoped(
                                 plugin_events::dispatch(&sink, event);
                             }
                         }
-                        // 以真实链路状态作为重探测证据：Router 仍有到该节点的直连链路即视为可用。
-                        let mut results = Vec::new();
-                        for dst in pending {
-                            if router.has_link(dst).await {
-                                results.push((dst, PathId::Direct(dst), 0, 0.0));
+                        // 以真实链路状态与实测样本作为重探测证据：
+                        // 仅当目标为非中继直连且具备足够 Ping/Pong 样本与有效 RTT 时才回填，
+                        // 避免在无测量数据时伪造 `(0ms, 0%)` 误导选路状态机。
+                        let qualities = router.link_qualities().await;
+                        let mut direct_candidates = Vec::new();
+                        for dst in &pending {
+                            if !router.is_relayed_link(*dst).await {
+                                if let Some(q) = qualities.get(dst) {
+                                    direct_candidates.push((*dst, *q));
+                                }
                             }
                         }
+                        let results = build_reprobe_results(&pending, &direct_candidates);
                         if !results.is_empty() {
                             let records = {
                                 let mut pm = paths.lock().expect("path manager lock");
@@ -5131,6 +5137,74 @@ fn apply_relay_feedback(fb: &RelayPunchFeedback, relay: NodeId, effect: RelayRep
 
 type RelayClientTarget = (NodeId, bool, Option<[u8; 8]>);
 
+fn build_reprobe_results(
+    pending: &[NodeId],
+    direct_qualities: &[(NodeId, mobihop_routing::router::LinkQuality)],
+) -> Vec<(NodeId, PathId, u32, f64)> {
+    let mut results = Vec::new();
+    for &dst in pending {
+        if let Some((_, q)) = direct_qualities.iter().find(|(id, _)| *id == dst) {
+            if q.samples >= mobihop_routing::router::LOSS_MIN_SAMPLES && q.rtt_ms > 0 {
+                results.push((dst, PathId::Direct(dst), q.rtt_ms, q.loss_rate));
+            }
+        }
+    }
+    results
+}
+
+#[cfg(test)]
+mod reprobe_tests {
+    use super::*;
+    use mobihop_routing::router::{LinkQuality, LOSS_MIN_SAMPLES};
+
+    #[test]
+    fn build_reprobe_results_requires_real_samples_and_non_zero_rtt() {
+        let a = NodeId([1; 8]);
+        let b = NodeId([2; 8]);
+        let c = NodeId([3; 8]);
+        let d = NodeId([4; 8]);
+        let direct = vec![
+            (
+                a,
+                LinkQuality {
+                    rtt_ms: 25,
+                    loss_rate: 0.05,
+                    samples: LOSS_MIN_SAMPLES,
+                },
+            ),
+            (
+                b,
+                LinkQuality {
+                    rtt_ms: 15,
+                    loss_rate: 0.0,
+                    samples: LOSS_MIN_SAMPLES - 1,
+                },
+            ),
+            (
+                c,
+                LinkQuality {
+                    rtt_ms: 0,
+                    loss_rate: 0.0,
+                    samples: LOSS_MIN_SAMPLES,
+                },
+            ),
+        ];
+        let results = build_reprobe_results(&[a, b, c, d], &direct);
+        assert_eq!(results, vec![(a, PathId::Direct(a), 25, 0.05)]);
+    }
+
+    #[test]
+    fn apply_reprobe_retains_unresolved_pending_peers() {
+        let a = NodeId([1; 8]);
+        let b = NodeId([2; 8]);
+        let mut pm = PathManager::default();
+        pm.on_network_change(crate::path::NetworkEvent::PeerOnline(a));
+        pm.on_network_change(crate::path::NetworkEvent::PeerOnline(b));
+        let _ = pm.apply_reprobe(&[(a, PathId::Direct(a), 18, 0.0)]);
+        assert_eq!(pm.reprobe_pending(), &[b]);
+    }
+}
+
 fn relay_client_targets(
     relays: &StdMutex<Vec<(NodeId, SocketAddr, bool)>>,
     room_tag: &StdMutex<Option<[u8; 8]>>,
@@ -5173,10 +5247,15 @@ fn record_relay_reply(
                 .take()
                 .map(|t| t.elapsed().as_millis().max(1) as u64);
             tracing::info!(%relay, session_id = *session_id, "中继认证通过");
-            // U-26 方案 A：盲中继会下发房间限速与本房间拒绝计数。
+            // U-26 方案 A：盲中继会下发房间限速与本房间拒绝计数（按本节点实例 + 中继作用域隔离）。
             if let Some(limit) = room_limit {
-                crate::relay_capacity::record(*limit);
-                crate::relay_capacity::note_rejected(limit.rejected_packets);
+                let instance_scope = self_id.to_string();
+                crate::relay_capacity::record_for(&instance_scope, relay, *limit);
+                crate::relay_capacity::note_rejected_for(
+                    &instance_scope,
+                    relay,
+                    limit.rejected_packets,
+                );
             }
         }
         RelayMessage::AuthReject { node_id, reason }

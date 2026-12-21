@@ -3099,9 +3099,46 @@ struct PlatformFacts {
     listen_port: u16,
 }
 
+/// 从 macOS `ifconfig <iface>` 输出中解析 MTU。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn parse_macos_interface_mtu(text: &str) -> Option<u32> {
+    text.lines().find_map(|line| {
+        let mut iter = line.split_whitespace();
+        while let Some(tok) = iter.next() {
+            if tok == "mtu" {
+                return iter.next().and_then(|v| v.parse::<u32>().ok());
+            }
+        }
+        None
+    })
+}
+
+/// 从 macOS `/sbin/route -n get default` 输出中解析 `(iface, gw_ip)`。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn parse_macos_default_route(
+    text: &str,
+) -> Option<(String, Option<std::net::Ipv4Addr>)> {
+    let mut iface = None;
+    let mut gw = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("interface:") {
+            let name = rest.trim();
+            if !name.is_empty() {
+                iface = Some(name.to_string());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("gateway:") {
+            gw = rest.trim().parse::<std::net::Ipv4Addr>().ok();
+        }
+    }
+    iface.map(|i| (i, gw))
+}
+
 #[cfg(unix)]
 mod platform {
     use super::{is_global_ipv6, PlatformFacts};
+    #[cfg(target_os = "macos")]
+    use super::{parse_macos_default_route, parse_macos_interface_mtu};
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::path::Path;
 
@@ -3110,6 +3147,8 @@ mod platform {
         let mut facts = PlatformFacts {
             platform: if cfg!(target_os = "android") {
                 "android"
+            } else if cfg!(target_os = "macos") {
+                "macos"
             } else {
                 "linux"
             },
@@ -3117,19 +3156,48 @@ mod platform {
             ..Default::default()
         };
         facts.iface_name = Some(interface.to_string());
-        facts.iface_present = Some(Path::new("/sys/class/net").join(interface).is_dir());
-        facts.iface_mtu =
-            std::fs::read_to_string(Path::new("/sys/class/net").join(interface).join("mtu"))
-                .ok()
-                .and_then(|text| text.trim().parse().ok());
+        if cfg!(target_os = "macos") {
+            let out = std::process::Command::new("/sbin/ifconfig")
+                .arg(interface)
+                .output()
+                .or_else(|_| {
+                    std::process::Command::new("ifconfig")
+                        .arg(interface)
+                        .output()
+                });
+            match out {
+                Ok(o) if o.status.success() => {
+                    let text = String::from_utf8_lossy(&o.stdout);
+                    facts.iface_present = Some(true);
+                    facts.iface_mtu = parse_macos_interface_mtu(&text);
+                }
+                _ => {
+                    facts.iface_present = Some(false);
+                    facts.iface_mtu = None;
+                }
+            }
+        } else {
+            facts.iface_present = Some(Path::new("/sys/class/net").join(interface).is_dir());
+            facts.iface_mtu =
+                std::fs::read_to_string(Path::new("/sys/class/net").join(interface).join("mtu"))
+                    .ok()
+                    .and_then(|text| text.trim().parse().ok());
+        }
 
-        if cfg!(target_os = "android") {
-            facts.tun_path = Some("Android VpnService TUN".to_string());
-            facts.tun_available = Some(true);
-            facts.is_admin = None;
+        if cfg!(target_os = "android") || cfg!(target_os = "macos") {
+            if cfg!(target_os = "android") {
+                facts.tun_path = Some("Android VpnService TUN".to_string());
+                facts.tun_available = Some(true);
+                facts.is_admin = None;
+            } else {
+                facts.tun_path = Some("utun (macOS PF_SYSTEM)".to_string());
+                facts.tun_available = Some(true);
+                facts.is_admin = Some(unsafe { libc::geteuid() == 0 });
+            }
             let snapshot = crate::network::host_network_snapshot();
             for (iface, cidrs) in &snapshot.addresses {
                 if iface.starts_with("tun")
+                    || iface.starts_with("utun")
                     || (!snapshot.up.is_empty() && !snapshot.up.contains(iface))
                 {
                     continue;
@@ -3247,6 +3315,7 @@ mod platform {
     }
 
     /// 从 `/proc/net/if_inet6` 读取全局单播 IPv6（去重）。
+    #[cfg(not(target_os = "macos"))]
     fn read_global_ipv6() -> Vec<Ipv6Addr> {
         let Ok(text) = std::fs::read_to_string("/proc/net/if_inet6") else {
             return Vec::new();
@@ -3271,6 +3340,7 @@ mod platform {
     }
 
     /// 从 `/proc/net/fib_trie` 读取本机 IPv4（`host LOCAL` 条目，去重）。
+    #[cfg(not(target_os = "macos"))]
     fn read_local_ipv4() -> Result<Vec<Ipv4Addr>, String> {
         let text = std::fs::read_to_string("/proc/net/fib_trie")
             .map_err(|e| format!("读取 /proc/net/fib_trie 失败: {e}"))?;
@@ -3294,7 +3364,36 @@ mod platform {
         Ok(addrs.into_iter().collect())
     }
 
+    /// 读取默认路由：macOS 走 `/sbin/route -n get default`，Linux/Android 走 `/proc/net/route`。
+    #[cfg(target_os = "macos")]
+    fn read_default_route() -> Result<Option<(String, Option<Ipv4Addr>, String)>, String> {
+        let out = std::process::Command::new("/sbin/route")
+            .args(["-n", "get", "default"])
+            .output()
+            .or_else(|_| {
+                std::process::Command::new("route")
+                    .args(["-n", "get", "default"])
+                    .output()
+            })
+            .map_err(|e| format!("执行 route -n get default 失败: {e}"))?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        Ok(parse_macos_default_route(&text).map(|(iface, gw_ip)| {
+            let gateway = gw_ip
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| "0.0.0.0".into());
+            (
+                iface.clone(),
+                gw_ip,
+                format!("默认路由经 {iface}，网关 {gateway}（route -n get default）"),
+            )
+        }))
+    }
+
     /// 从 `/proc/net/route` 读取默认路由（目的 00000000 且 UP），返回 `(iface, gw, desc)`。
+    #[cfg(not(target_os = "macos"))]
     fn read_default_route() -> Result<Option<(String, Option<Ipv4Addr>, String)>, String> {
         let text = std::fs::read_to_string("/proc/net/route")
             .map_err(|e| format!("读取 /proc/net/route 失败: {e}"))?;
@@ -4459,5 +4558,22 @@ rtt min/avg/max/mdev = 0.400/0.600/0.800/0.141 ms
         cfg.path_hysteresis_ms = Some(15.0);
         cfg.path_switch_cooldown_ms = Some(15_000);
         assert!(profile_matches_config(weak, &cfg));
+    }
+
+    #[test]
+    fn macos_mtu_and_default_route_parsers_work() {
+        let ifcfg = "utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1420\n\tinet 10.77.0.2 --> 10.77.0.2 netmask 0xffffff00\n";
+        assert_eq!(parse_macos_interface_mtu(ifcfg), Some(1420));
+        assert_eq!(parse_macos_interface_mtu("lo0: flags=8049<UP>"), None);
+
+        let route_out = "   route to: default\ndestination: default\n       mask: default\n    gateway: 192.0.2.1\n  interface: en0\n";
+        assert_eq!(
+            parse_macos_default_route(route_out),
+            Some(("en0".to_string(), Some("192.0.2.1".parse().unwrap())))
+        );
+        assert_eq!(
+            parse_macos_default_route("route: writing to routing socket: not in table"),
+            None
+        );
     }
 }

@@ -395,6 +395,52 @@ impl TunDevice for SwappableTun {
         })
     }
 
+    fn recv_batch(&self, max: usize) -> BoxFuture<'_, Result<Vec<Bytes>, DataPlaneError>> {
+        Box::pin(async move {
+            let max = max.max(1);
+            let mut rx = self.tx.subscribe();
+            loop {
+                if self.closed.load(Ordering::Acquire) {
+                    return Err(DataPlaneError::Tun("tun closed".into()));
+                }
+                let current = rx.borrow_and_update().clone();
+                let Some(tun) = current else {
+                    if rx.changed().await.is_err() {
+                        return Err(DataPlaneError::Tun("tun closed".into()));
+                    }
+                    continue;
+                };
+                tokio::select! {
+                    res = tun.recv_batch(max) => match res {
+                        Ok(pkts) => return Ok(pkts),
+                        Err(err) => {
+                            if self.closed.load(Ordering::Acquire) {
+                                return Err(err);
+                            }
+                            if rx.has_changed().unwrap_or(false) {
+                                continue;
+                            }
+                            // 底层设备提前异常，清空槽位后继续等待宿主重建或关闭。
+                            self.tx.send_if_modified(|slot| {
+                                if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &tun)) {
+                                    *slot = None;
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                        }
+                    },
+                    changed = rx.changed() => {
+                        if changed.is_err() {
+                            return Err(DataPlaneError::Tun("tun closed".into()));
+                        }
+                    }
+                }
+            }
+        })
+    }
+
     fn send(&self, packet: Bytes) -> BoxFuture<'_, Result<(), DataPlaneError>> {
         Box::pin(async move {
             if self.closed.load(Ordering::Acquire) {
@@ -411,6 +457,32 @@ impl TunDevice for SwappableTun {
                         Err(err)
                     } else {
                         tracing::debug!(error = %err, "SwappableTun 写入失败（可能正在重建），保持写循环存活");
+                        Ok(())
+                    }
+                }
+            }
+        })
+    }
+
+    fn send_batch(&self, packets: Vec<Bytes>) -> BoxFuture<'_, Result<(), DataPlaneError>> {
+        Box::pin(async move {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(DataPlaneError::Tun("tun closed".into()));
+            }
+            if packets.is_empty() {
+                return Ok(());
+            }
+            let current = self.tx.borrow().clone();
+            let Some(tun) = current else {
+                return Ok(());
+            };
+            match tun.send_batch(packets).await {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    if self.closed.load(Ordering::Acquire) {
+                        Err(err)
+                    } else {
+                        tracing::debug!(error = %err, "SwappableTun 批量写入失败（可能正在重建），保持写循环存活");
                         Ok(())
                     }
                 }
@@ -525,5 +597,37 @@ mod tests {
         swappable.close();
         assert!(!swappable.is_attached());
         assert!(recv_task3.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn swappable_tun_batch_passthrough_roundtrip() {
+        let swappable = Arc::new(SwappableTun::new(None, "ext-tun-batch"));
+        // 未挂载时 send_batch 静默成功。
+        swappable
+            .send_batch(vec![Bytes::from_static(b"drop")])
+            .await
+            .unwrap();
+
+        let (tun1, in1, mut out1) = MockTun::pair("t1");
+        swappable.replace(Some(tun1));
+
+        in1.send(Ok(Bytes::from_static(b"a"))).await.unwrap();
+        in1.send(Ok(Bytes::from_static(b"b"))).await.unwrap();
+        let batch = swappable.recv_batch(4).await.unwrap();
+        assert!(
+            !batch.is_empty(),
+            "已挂载底层 TUN 时 recv_batch 应透传返回数据包"
+        );
+        assert_eq!(batch[0], Bytes::from_static(b"a"));
+
+        swappable
+            .send_batch(vec![Bytes::from_static(b"x"), Bytes::from_static(b"y")])
+            .await
+            .unwrap();
+        assert_eq!(out1.recv().await.unwrap(), Bytes::from_static(b"x"));
+        assert_eq!(out1.recv().await.unwrap(), Bytes::from_static(b"y"));
+
+        swappable.close();
+        assert!(swappable.recv_batch(4).await.is_err());
     }
 }

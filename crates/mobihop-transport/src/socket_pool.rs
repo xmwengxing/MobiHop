@@ -226,6 +226,26 @@ impl PeerLink for DedicatedUdpLink {
         })
     }
 
+    fn send_batch(&self, frames: Vec<Bytes>) -> BoxFuture<'_, Result<(), TransportError>> {
+        Box::pin(async move { self.send_batch_ref(&frames).await })
+    }
+
+    fn send_batch_ref<'a>(
+        &'a self,
+        frames: &'a [Bytes],
+    ) -> BoxFuture<'a, Result<(), TransportError>> {
+        Box::pin(async move {
+            if frames.is_empty() {
+                return Ok(());
+            }
+            crate::hub::send_frames_to(&self.socket, frames, self.remote).await?;
+            for _ in frames {
+                record_dedicated_direct_tx(self.remote);
+            }
+            Ok(())
+        })
+    }
+
     fn recv(&self) -> BoxFuture<'_, Result<Bytes, TransportError>> {
         Box::pin(async move {
             let mut buf = self.recv_buf.lock().await;
@@ -237,6 +257,37 @@ impl PeerLink for DedicatedUdpLink {
                 record_dedicated_direct_rx(src);
                 return Ok(Bytes::copy_from_slice(&buf[..len]));
             }
+        })
+    }
+
+    fn recv_batch(&self, max: usize) -> BoxFuture<'_, Result<Vec<Bytes>, TransportError>> {
+        Box::pin(async move {
+            let max = max.max(1);
+            let mut buf = self.recv_buf.lock().await;
+            let mut out = Vec::with_capacity(max.min(16));
+            // 首次阻塞等待至少一个有效帧，随后非阻塞排空同源有效帧，减少唤醒与锁往返。
+            loop {
+                let (len, src) = self.socket.recv_from(&mut buf[..]).await?;
+                if src != self.remote || len < HEADER_LEN {
+                    continue;
+                }
+                record_dedicated_direct_rx(src);
+                out.push(Bytes::copy_from_slice(&buf[..len]));
+                break;
+            }
+            while out.len() < max {
+                match self.socket.try_recv_from(&mut buf[..]) {
+                    Ok((len, src)) => {
+                        if src != self.remote || len < HEADER_LEN {
+                            continue;
+                        }
+                        record_dedicated_direct_rx(src);
+                        out.push(Bytes::copy_from_slice(&buf[..len]));
+                    }
+                    Err(_) => break,
+                }
+            }
+            Ok(out)
         })
     }
 
@@ -340,5 +391,44 @@ mod tests {
             .unwrap();
         assert_eq!(from.port(), chosen.port());
         assert_eq!(&buf[..len], &wire[..]);
+    }
+
+    #[tokio::test]
+    async fn dedicated_udp_link_batch_send_and_recv_roundtrip() {
+        let sock_a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let sock_b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr_a = sock_a.local_addr().unwrap();
+        let addr_b = sock_b.local_addr().unwrap();
+
+        let link_a = DedicatedUdpLink::new(sock_a, addr_b);
+        let link_b = DedicatedUdpLink::new(sock_b, addr_a);
+
+        let frames: Vec<Bytes> = (0u64..4)
+            .map(|seq| {
+                let payload = format!("batch-{seq}");
+                let header = Header::new(
+                    MessageType::Ping,
+                    NodeId([1; 8]),
+                    NodeId([2; 8]),
+                    seq,
+                    payload.len() as u16,
+                );
+                let mut wire = Vec::new();
+                encode_frame(&header, payload.as_bytes(), &mut wire).unwrap();
+                Bytes::from(wire)
+            })
+            .collect();
+
+        link_a.send_batch_ref(&frames).await.unwrap();
+
+        let mut received = Vec::new();
+        while received.len() < frames.len() {
+            let chunk = tokio::time::timeout(Duration::from_secs(2), link_b.recv_batch(8))
+                .await
+                .unwrap()
+                .unwrap();
+            received.extend(chunk);
+        }
+        assert_eq!(received, frames);
     }
 }

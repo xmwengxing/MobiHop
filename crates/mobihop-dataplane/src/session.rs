@@ -1265,7 +1265,8 @@ impl Actor {
                     .await;
             }
             Err(SealError::TooLarge) => {
-                tracing::warn!(dst = %dst, "agent frame too large for single frame (agent_payload_too_large)");
+                crate::engine::record_drop(crate::engine::DropReason::SessionRejected);
+                tracing::warn!(dst = %dst, len = payload.len(), max = MAX_PLAINTEXT, "agent frame too large for single frame (agent_payload_too_large)");
             }
             Err(SealError::Failed) => {}
         }
@@ -1317,6 +1318,7 @@ impl Actor {
 
     async fn on_outbound(&mut self, dst: NodeId, packet: Bytes) {
         if packet.len() > MAX_PLAINTEXT {
+            crate::engine::record_drop(crate::engine::DropReason::SessionRejected);
             return;
         }
         if self.sessions.contains_key(&dst) {
@@ -1369,7 +1371,8 @@ impl Actor {
                 self.rekey_or_defer(dst, QueuedPayload::Data(packet)).await;
             }
             Err(SealError::TooLarge) => {
-                tracing::warn!(dst = %dst, "agent frame too large for single frame (agent_payload_too_large)");
+                crate::engine::record_drop(crate::engine::DropReason::SessionRejected);
+                tracing::warn!(dst = %dst, len = packet.len(), max = MAX_PLAINTEXT, "data frame too large for single frame");
             }
             Err(SealError::Failed) => {}
         }
@@ -1383,6 +1386,7 @@ impl Actor {
         let mut payload_lens: Vec<usize> = Vec::with_capacity(items.len());
         for (dst, packet) in items {
             if packet.len() > MAX_PLAINTEXT {
+                crate::engine::record_drop(crate::engine::DropReason::SessionRejected);
                 continue;
             }
             let ready = self.sessions.contains_key(&dst)
@@ -1418,9 +1422,12 @@ impl Actor {
                     self.rekey_or_defer(dst, QueuedPayload::Data(packet)).await;
                 }
                 Err(SealError::TooLarge) => {
+                    crate::engine::record_drop(crate::engine::DropReason::SessionRejected);
                     tracing::warn!(
                         dst = %dst,
-                        "agent frame too large for single frame (agent_payload_too_large)"
+                        len = packet.len(),
+                        max = MAX_PLAINTEXT,
+                        "data frame too large for single frame"
                     );
                 }
                 Err(SealError::Failed) => {}
@@ -2699,5 +2706,50 @@ mod per_peer_traffic_tests {
         let per = counters.per_peer_traffic();
         assert_eq!(per.get(&a), Some(&(1200, 400)));
         assert_eq!(per.get(&b), Some(&(800, 1600)));
+    }
+
+    #[tokio::test]
+    async fn oversized_outbound_packet_records_session_rejected_drop() {
+        let idx = crate::engine::DropReason::SessionRejected as usize;
+        let before = crate::engine::drop_counters()[idx];
+        let (router, _) = mobihop_routing::router::Router::new(
+            mobihop_crypto::identity::IdentityKey::generate(),
+            mobihop_crypto::identity::TunnelKey::generate(),
+        )
+        .unwrap();
+        let (tun_tx, _tun_rx) = mpsc::channel(4);
+        let mgr = SessionManager::spawn(
+            router,
+            mobihop_crypto::identity::TunnelKey::generate(),
+            [0u8; 32],
+            [0u8; 32],
+            tun_tx,
+        );
+        let oversized = Bytes::from(vec![0x45u8; MAX_PLAINTEXT + 1]);
+        mgr.outbound(NodeId([0x02; 8]), oversized.clone()).await;
+        let mut after_single = before;
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            after_single = crate::engine::drop_counters()[idx];
+            if after_single > before {
+                break;
+            }
+        }
+        assert!(after_single > before, "单包超长必须计入 session_rejected");
+
+        mgr.outbound_batch(vec![(NodeId([0x02; 8]), oversized)])
+            .await;
+        let mut after_batch = after_single;
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            after_batch = crate::engine::drop_counters()[idx];
+            if after_batch > after_single {
+                break;
+            }
+        }
+        assert!(
+            after_batch > after_single,
+            "批量超长包必须计入 session_rejected"
+        );
     }
 }

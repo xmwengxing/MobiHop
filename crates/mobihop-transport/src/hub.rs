@@ -18,7 +18,7 @@
 use arc_swap::{ArcSwap, ArcSwapOption};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -71,6 +71,70 @@ static PROBE_DROPS: AtomicU64 = AtomicU64::new(0);
 static OBSERVER_DROPS: AtomicU64 = AtomicU64::new(0);
 /// ISS-P2-09：UDP 出口发送失败次数（自愈探测 / 直连回退都计入）。
 static EGRESS_SEND_ERRORS: AtomicU64 = AtomicU64::new(0);
+/// Phase 0：UDP 出口因消息过大（`EMSGSIZE` / `WSAEMSGSIZE`）发送失败次数。
+static EGRESS_EMSGSIZE_ERRORS: AtomicU64 = AtomicU64::new(0);
+/// Phase 0：每 peer 入站通道高水位（包数 / 估算字节数）。
+static QUEUE_HIGH_WATER_PACKETS: AtomicUsize = AtomicUsize::new(0);
+static QUEUE_HIGH_WATER_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// 判断 I/O 错误是否为路径/套接字消息超限（`EMSGSIZE` / Windows `WSAEMSGSIZE`）。
+#[inline]
+pub(crate) fn is_emsgsize(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(libc::EMSGSIZE)
+    }
+    #[cfg(windows)]
+    {
+        err.raw_os_error() == Some(10040)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+#[inline]
+fn record_egress_send_error(err: &TransportError, count: u64) -> u64 {
+    if let TransportError::Io(io_err) = err {
+        if is_emsgsize(io_err) {
+            EGRESS_EMSGSIZE_ERRORS.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+    EGRESS_SEND_ERRORS.fetch_add(count, Ordering::Relaxed) + count
+}
+
+#[inline]
+fn update_high_water(slot: &AtomicUsize, value: usize) {
+    let mut cur = slot.load(Ordering::Relaxed);
+    while value > cur {
+        match slot.compare_exchange_weak(cur, value, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+#[inline]
+fn note_peer_enqueue(tx: &mpsc::Sender<Bytes>, queued_bytes: &AtomicUsize, frame_len: usize) {
+    let pkts = PEER_CHANNEL_CAP.saturating_sub(tx.capacity());
+    update_high_water(&QUEUE_HIGH_WATER_PACKETS, pkts);
+    let bytes = queued_bytes.fetch_add(frame_len, Ordering::Relaxed) + frame_len;
+    update_high_water(&QUEUE_HIGH_WATER_BYTES, bytes);
+}
+
+#[inline]
+fn note_peer_dequeue(queued_bytes: &AtomicUsize, frame_len: usize) {
+    let mut cur = queued_bytes.load(Ordering::Relaxed);
+    loop {
+        let next = cur.saturating_sub(frame_len);
+        match queued_bytes.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+}
 
 /// P1.5b 诊断：双入口链路的**实际出口**计数（直连 / 中继）。
 /// 只读观测量，不参与任何选路决策；用来区分「路由报直连」与「帧真的走直连」。
@@ -465,6 +529,8 @@ impl DirectSeen {
 struct PeerEntry {
     tx: mpsc::Sender<Bytes>,
     rx: Arc<Mutex<mpsc::Receiver<Bytes>>>,
+    /// Phase 0：当前已入队等待消费的估算字节数（仅用于高水位观测）。
+    queued_bytes: Arc<AtomicUsize>,
     /// P1.5b：该地址是某个双入口链路的**直连入口**时，指向其新鲜度时间戳。
     direct_seen: Option<Arc<DirectSeen>>,
     /// P1.5b：最近一帧的入口路径（true = 直连入口）。
@@ -478,6 +544,8 @@ struct LegEntry {
     via: SocketAddr,
     tx: mpsc::Sender<Bytes>,
     rx: Arc<Mutex<mpsc::Receiver<Bytes>>>,
+    /// Phase 0：当前已入队等待消费的估算字节数（与直连入口共享）。
+    queued_bytes: Arc<AtomicUsize>,
     /// 升级后填入直连地址；`None` = 纯中继腿。
     ///
     /// H0-1：降级（`demote_direct`）**不清空**该字段 —— 它同时是破冰探测的目标
@@ -547,11 +615,15 @@ pub struct UdpHub {
     /// 监听 socket 是否为 IPv6（双栈）：出站 IPv4 目的需要写成 v4-mapped。
     socket_is_v6: bool,
     peers: Arc<ArcSwap<HashMap<SocketAddr, PeerEntry>>>,
+    /// Phase 0：串行化 `peers` 的 COW 写者（读路径仍无锁；绝不跨 await 持有）。
+    peers_write: Arc<StdMutex<()>>,
     /// P1.5b：纯逻辑索引 `NodeId -> 该对端帧必须来自的中继地址`（地址匹配防伪造）。
     /// 必须与 `peers`（按地址）分开：中继转发的帧与发给中继自己的帧来自同一个地址。
     relay_routes: Arc<StdMutex<crate::hub_relay::RelayRoutes>>,
     /// P1.5b：经中继 / 双入口链路的登记项（按 NodeId）。
     relay_legs: Arc<ArcSwap<HashMap<NodeId, LegEntry>>>,
+    /// Phase 0：串行化 `relay_legs` 的 COW 写者。
+    relay_legs_write: Arc<StdMutex<()>>,
     /// 中继腿数量的非空快照（热路径免锁：为空时零额外开销）。
     relay_legs_count: Arc<std::sync::atomic::AtomicUsize>,
     /// K1：**已建过链**的直连对端地址（`link_to` 登记、`forget` 撤销）。
@@ -562,12 +634,16 @@ pub struct UdpHub {
     /// `direct_rx=580872` 与 `direct_rx=13` 两种结果）。分账不能取决于链路是否重建过，
     /// 所以「这个地址是直连对端」这件事记在这里，占位条目重建时按它归类。
     direct_addrs: Arc<ArcSwap<std::collections::HashSet<SocketAddr>>>,
+    /// Phase 0：串行化 `direct_addrs` 的 COW 写者。
+    direct_addrs_write: Arc<StdMutex<()>>,
     /// K24 收口：**配置里的中继地址**（节点启动时登记，早于中继腿建立）。
     ///
     /// 中继腿登记之前到达的帧（首轮注册窗口、中继重启后）走的是普通地址通道，
     /// 没有这条集合就会被记进 `direct_rx`（实测每轮残差 24–36 帧）。集合只在启动 /
     /// 热加载时追加，热路径是一次 `contains`（空集时零成本）。
     known_relay_addrs: Arc<ArcSwap<std::collections::HashSet<SocketAddr>>>,
+    /// Phase 0：串行化 `known_relay_addrs` 的 COW 写者。
+    known_relay_addrs_write: Arc<StdMutex<()>>,
     /// M4：入站帧副本观察通道（带真实源地址，供 STUN-lite / HolePunch 使用）。
     observer: ObserverSlot,
     /// P4.1 修复：`UdpProbe` 专用入站通道。
@@ -622,20 +698,25 @@ impl UdpHub {
         let peers = Arc::new(ArcSwap::from_pointee(
             HashMap::<SocketAddr, PeerEntry>::new(),
         ));
+        let peers_write = Arc::new(StdMutex::new(()));
         let relay_routes = Arc::new(StdMutex::new(crate::hub_relay::RelayRoutes::new()));
         let relay_legs: Arc<ArcSwap<HashMap<NodeId, LegEntry>>> =
             Arc::new(ArcSwap::from_pointee(HashMap::new()));
+        let relay_legs_write = Arc::new(StdMutex::new(()));
         let relay_legs_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let direct_addrs: Arc<ArcSwap<std::collections::HashSet<SocketAddr>>> =
             Arc::new(ArcSwap::from_pointee(std::collections::HashSet::new()));
+        let direct_addrs_write = Arc::new(StdMutex::new(()));
         let known_relay_addrs: Arc<ArcSwap<std::collections::HashSet<SocketAddr>>> =
             Arc::new(ArcSwap::from_pointee(std::collections::HashSet::new()));
+        let known_relay_addrs_write = Arc::new(StdMutex::new(()));
         let observer: ObserverSlot = Arc::new(ArcSwapOption::empty());
         let probe_tx: ProbeSink = Arc::new(StdMutex::new(None));
         let (incoming_tx, incoming_rx) = mpsc::channel(DISCOVERY_CAP);
         let task_socket = socket.clone();
         let task_socket_is_v6 = socket_is_v6;
         let task_peers = peers.clone();
+        let task_peers_write = peers_write.clone();
         let task_routes = relay_routes.clone();
         let task_legs = relay_legs.clone();
         let task_legs_count = relay_legs_count.clone();
@@ -781,18 +862,19 @@ impl UdpHub {
                                     direct_of,
                                     validated_candidate,
                                     leg.tx.clone(),
+                                    leg.queued_bytes.clone(),
                                     leg.direct_seen.clone(),
                                     leg.ingress_direct.clone(),
                                 )
                             })
                         };
                         match staged {
-                            Some((direct_of, _, _, _, _)) if direct_of == Some(addr) => {
+                            Some((direct_of, _, _, _, _, _)) if direct_of == Some(addr) => {
                                 // ①：落到下面的地址通道，当直连入口处理
                                 // （刷新新鲜度 + 计直连收帧）。
                                 DIRECT_ROUTE_BYPASS.fetch_add(1, Ordering::Relaxed);
                             }
-                            Some((_, true, tx, seen, path)) => {
+                            Some((_, true, tx, queued_bytes, seen, path)) => {
                                 // ②：已验证候选 + 未中继 ⇒ 直连入口。
                                 //
                                 // 只刷新新鲜度与入口标记，**不重写** `direct`：本循环早于
@@ -804,6 +886,7 @@ impl UdpHub {
                                 trace_direct(DirectTraceKind::RxDirect, addr);
                                 DIRECT_RX.fetch_add(1, Ordering::Relaxed);
                                 DIRECT_RX_LAST.store(Self::pack_last_addr(addr), Ordering::Relaxed);
+                                let frame_len = frame.len();
                                 if tx.try_send(frame).is_err() {
                                     let n = PEER_DROPS.fetch_add(1, Ordering::Relaxed) + 1;
                                     tracing::warn!(
@@ -811,17 +894,22 @@ impl UdpHub {
                                         %peer,
                                         "直连候选入口通道满/已关闭，丢帧"
                                     );
+                                } else {
+                                    note_peer_enqueue(&tx, &queued_bytes, frame_len);
                                 }
                                 continue;
                             }
-                            Some((_, false, tx, _, path)) => {
+                            Some((_, false, tx, queued_bytes, _, path)) => {
                                 // ③：真正的中继入口。
                                 trace_direct(DirectTraceKind::RxRelay, addr);
                                 RELAY_HITS.fetch_add(1, Ordering::Relaxed);
                                 path.store(false, Ordering::Relaxed);
+                                let frame_len = frame.len();
                                 if tx.try_send(frame).is_err() {
                                     let n = PEER_DROPS.fetch_add(1, Ordering::Relaxed) + 1;
                                     tracing::warn!(drops = n, %peer, "中继入口通道满/已关闭，丢帧");
+                                } else {
+                                    note_peer_enqueue(&tx, &queued_bytes, frame_len);
                                 }
                                 continue;
                             }
@@ -886,9 +974,12 @@ impl UdpHub {
                         }
                     }
                     // 通道满则丢弃（UDP 语义），不阻塞分解循环。
+                    let frame_len = frame.len();
                     if entry.tx.try_send(frame).is_err() {
                         let n = PEER_DROPS.fetch_add(1, Ordering::Relaxed) + 1;
                         tracing::warn!(drops = n, %addr, "peers 通道满丢帧（P1.2 诊断计数）");
+                    } else {
+                        note_peer_enqueue(&entry.tx, &entry.queued_bytes, frame_len);
                     }
                     continue;
                 }
@@ -914,26 +1005,53 @@ impl UdpHub {
                 trace_direct(DirectTraceKind::RxUnknown, addr);
                 let (tx, rx) = mpsc::channel(PEER_CHANNEL_CAP);
                 let rx = Arc::new(Mutex::new(rx));
-                let _ = tx.try_send(frame);
+                let queued_bytes = Arc::new(AtomicUsize::new(0));
+                let frame_len = frame.len();
+                if tx.try_send(frame).is_ok() {
+                    note_peer_enqueue(&tx, &queued_bytes, frame_len);
+                }
                 // K1：该地址曾经建过直连链路（`link_to` 登记）。链路重建会先删 peers 条目，
                 // 之后同一地址的首帧落到这里；若不按登记表恢复标记，整条链路会被重新记成
                 // `plain_rx`，分账结果随「有没有发生过链路重建」漂移（实测两跑 580872 vs 13）。
                 let known_direct = task_direct_addrs.load().contains(&addr);
-                let mut new_peers = (**peers).clone();
-                new_peers.insert(
-                    addr,
-                    PeerEntry {
-                        tx,
-                        rx: rx.clone(),
-                        direct_seen: None,
-                        ingress_direct: if known_direct {
+                let (inserted_rx, inserted_queued, inserted_ingress) = {
+                    let _guard = task_peers_write.lock().unwrap_or_else(|e| e.into_inner());
+                    let cur = task_peers.load();
+                    if let Some(existing) = cur.get(&addr) {
+                        (
+                            existing.rx.clone(),
+                            existing.queued_bytes.clone(),
+                            existing.ingress_direct.clone().unwrap_or_else(|| {
+                                Arc::new(std::sync::atomic::AtomicBool::new(true))
+                            }),
+                        )
+                    } else {
+                        let ingress = if known_direct {
                             Some(Arc::new(std::sync::atomic::AtomicBool::new(true)))
                         } else {
                             None
-                        },
-                    },
-                );
-                (*task_peers).store(Arc::new(new_peers));
+                        };
+                        let mut new_peers = (**cur).clone();
+                        new_peers.insert(
+                            addr,
+                            PeerEntry {
+                                tx,
+                                rx: rx.clone(),
+                                queued_bytes: queued_bytes.clone(),
+                                direct_seen: None,
+                                ingress_direct: ingress.clone(),
+                            },
+                        );
+                        task_peers.store(Arc::new(new_peers));
+                        (
+                            rx,
+                            queued_bytes,
+                            ingress.unwrap_or_else(|| {
+                                Arc::new(std::sync::atomic::AtomicBool::new(true))
+                            }),
+                        )
+                    }
+                };
                 let Some(owner) = task_lifetime.upgrade() else {
                     break;
                 };
@@ -942,19 +1060,26 @@ impl UdpHub {
                     socket: task_socket.clone(),
                     socket_is_v6: task_socket_is_v6,
                     peer: addr,
-                    rx,
+                    rx: inserted_rx,
+                    queued_bytes: inserted_queued,
                     relayed: false,
                     transit: false,
                     direct: new_direct_slot(None),
                     direct_seen: Arc::new(DirectSeen::new()),
-                    ingress_direct: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                    ingress_direct: inserted_ingress,
                 };
                 // H0-3：有界通道。装配端（节点侧）卡住时丢弃本次发现并撤掉刚建的
                 // peers 条目，避免留下一个「没人读的通道」把后续帧全部吃掉。
                 if incoming_tx.try_send((header.src, link)).is_err() {
-                    let mut new_peers = (**peers).clone();
-                    new_peers.remove(&addr);
-                    task_peers.store(Arc::new(new_peers));
+                    {
+                        let _guard = task_peers_write.lock().unwrap_or_else(|e| e.into_inner());
+                        let cur = task_peers.load();
+                        if cur.contains_key(&addr) {
+                            let mut new_peers = (**cur).clone();
+                            new_peers.remove(&addr);
+                            task_peers.store(Arc::new(new_peers));
+                        }
+                    }
                     let n = DISCOVERY_DROPS.fetch_add(1, Ordering::Relaxed) + 1;
                     tracing::warn!(drops = n, %addr, "入站发现通道满/已关闭，丢弃新邻居");
                 }
@@ -966,11 +1091,15 @@ impl UdpHub {
                 socket,
                 socket_is_v6,
                 peers,
+                peers_write,
                 relay_routes,
                 relay_legs,
+                relay_legs_write,
                 relay_legs_count,
                 direct_addrs,
+                direct_addrs_write,
                 known_relay_addrs,
+                known_relay_addrs_write,
                 observer,
                 probe_tx,
                 demux: lifetime,
@@ -1028,6 +1157,19 @@ impl UdpHub {
     /// （自愈探测往已失效的直连地址发是典型场景）。
     pub fn egress_send_errors() -> u64 {
         EGRESS_SEND_ERRORS.load(Ordering::Relaxed)
+    }
+
+    /// Phase 0：UDP 出口因 `EMSGSIZE` / `WSAEMSGSIZE` 发送失败的次数（PMTU 黑洞信号）。
+    pub fn egress_emsgsize_errors() -> u64 {
+        EGRESS_EMSGSIZE_ERRORS.load(Ordering::Relaxed)
+    }
+
+    /// Phase 0：每 peer 入站通道高水位 `(峰值包数, 峰值估算字节数)`。
+    pub fn queue_high_water() -> (usize, usize) {
+        (
+            QUEUE_HIGH_WATER_PACKETS.load(Ordering::Relaxed),
+            QUEUE_HIGH_WATER_BYTES.load(Ordering::Relaxed),
+        )
     }
 
     /// P1.5b 诊断：双入口链路的实际出口计数 `(直连, 中继)`。
@@ -1309,7 +1451,12 @@ impl UdpHub {
             }
         }
         {
-            let mut peers = (**self.peers.load()).clone();
+            let _guard = self.peers_write.lock().unwrap_or_else(|e| e.into_inner());
+            let cur = self.peers.load();
+            if !cur.contains_key(&addr) {
+                return false;
+            }
+            let mut peers = (**cur).clone();
             let removed = peers.remove(&addr).is_some();
             self.peers.store(Arc::new(peers));
             removed
@@ -1335,6 +1482,7 @@ impl UdpHub {
                         socket_is_v6: self.socket_is_v6,
                         peer: via,
                         rx: leg.rx.clone(),
+                        queued_bytes: leg.queued_bytes.clone(),
                         relayed: true,
                         transit: false,
                         direct: leg.direct.clone(),
@@ -1349,11 +1497,16 @@ impl UdpHub {
         self.note_relay_addr(via);
         let (tx, rx) = mpsc::channel(PEER_CHANNEL_CAP);
         let rx = Arc::new(Mutex::new(rx));
+        let queued_bytes = Arc::new(AtomicUsize::new(0));
         let direct = new_direct_slot(None);
         let direct_seen = Arc::new(DirectSeen::new());
         let ingress_direct = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let validated: Arc<StdMutex<Vec<SocketAddr>>> = Arc::new(StdMutex::new(Vec::new()));
         {
+            let _guard = self
+                .relay_legs_write
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let mut legs = (**self.relay_legs.load()).clone();
             legs.insert(
                 peer,
@@ -1361,6 +1514,7 @@ impl UdpHub {
                     via,
                     tx,
                     rx: rx.clone(),
+                    queued_bytes: queued_bytes.clone(),
                     direct: direct.clone(),
                     direct_seen: direct_seen.clone(),
                     ingress_direct: ingress_direct.clone(),
@@ -1383,6 +1537,7 @@ impl UdpHub {
             socket_is_v6: self.socket_is_v6,
             peer: via,
             rx,
+            queued_bytes,
             relayed: true,
             transit: false,
             direct,
@@ -1416,18 +1571,21 @@ impl UdpHub {
         }
         let tx = leg.tx.clone();
         let rx = leg.rx.clone();
+        let queued_bytes = leg.queued_bytes.clone();
         let direct = leg.direct.clone();
         let seen = leg.direct_seen.clone();
         let path = leg.ingress_direct.clone();
         drop(legs);
         // 直连地址也指向同一通道：直连帧与中继帧合并，一个读者。
         {
+            let _guard = self.peers_write.lock().unwrap_or_else(|e| e.into_inner());
             let mut peers = (**self.peers.load()).clone();
             peers.insert(
                 direct_addr,
                 PeerEntry {
                     tx,
                     rx: rx.clone(),
+                    queued_bytes: queued_bytes.clone(),
                     direct_seen: Some(seen.clone()),
                     ingress_direct: Some(path.clone()),
                 },
@@ -1442,6 +1600,7 @@ impl UdpHub {
             socket_is_v6: self.socket_is_v6,
             peer: via,
             rx,
+            queued_bytes,
             relayed: true,
             transit: false,
             direct,
@@ -1464,6 +1623,10 @@ impl UdpHub {
             existed
         };
         let direct_addr = {
+            let _guard = self
+                .relay_legs_write
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let mut legs = (**self.relay_legs.load()).clone();
             let entry = legs.remove(&peer);
             self.relay_legs_count.store(legs.len(), Ordering::Relaxed);
@@ -1472,12 +1635,14 @@ impl UdpHub {
             entry.and_then(|l| **l.direct.load())
         };
         if let Some(addr) = direct_addr {
-            let mut peers = (**self.peers.load()).clone();
+            let _guard = self.peers_write.lock().unwrap_or_else(|e| e.into_inner());
+            let cur = self.peers.load();
             // 只删仍指向本链路的那一条，避免误删同地址的普通链路。
-            if peers.get(&addr).is_some_and(|e| e.direct_seen.is_some()) {
+            if cur.get(&addr).is_some_and(|e| e.direct_seen.is_some()) {
+                let mut peers = (**cur).clone();
                 peers.remove(&addr);
+                self.peers.store(Arc::new(peers));
             }
-            self.peers.store(Arc::new(peers));
         }
         existed
     }
@@ -1494,7 +1659,15 @@ impl UdpHub {
         if self.known_relay_addrs.load().contains(&addr) {
             return;
         }
-        let mut next = (**self.known_relay_addrs.load()).clone();
+        let _guard = self
+            .known_relay_addrs_write
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cur = self.known_relay_addrs.load();
+        if cur.contains(&addr) {
+            return;
+        }
+        let mut next = (**cur).clone();
         next.insert(addr);
         self.known_relay_addrs.store(Arc::new(next));
     }
@@ -1523,22 +1696,30 @@ impl UdpHub {
     fn link_with_role(&self, peer: SocketAddr, transit: bool) -> HubLink {
         // K1：登记「该地址是直连对端」，让链路重建后重新出现的帧仍按直连归类。
         if !self.direct_addrs.load().contains(&peer) {
-            let mut next = (**self.direct_addrs.load()).clone();
-            while next.len() >= MAX_DIRECT_ADDRS {
-                if let Some(victim) = next.iter().next().copied() {
-                    next.remove(&victim);
-                } else {
-                    break;
+            let _guard = self
+                .direct_addrs_write
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let cur = self.direct_addrs.load();
+            if !cur.contains(&peer) {
+                let mut next = (**cur).clone();
+                while next.len() >= MAX_DIRECT_ADDRS {
+                    if let Some(victim) = next.iter().next().copied() {
+                        next.remove(&victim);
+                    } else {
+                        break;
+                    }
                 }
+                next.insert(peer);
+                self.direct_addrs.store(Arc::new(next));
             }
-            next.insert(peer);
-            self.direct_addrs.store(Arc::new(next));
         }
+        let _guard = self.peers_write.lock().unwrap_or_else(|e| e.into_inner());
         let peers = self.peers.load();
         if let Some(entry) = peers.get(&peer) {
             // K1：入站先到的地址（占位条目）在此补上「直连入口」标记 —— 否则这条链路
             // 一辈子按 `plain` 记账（F-1 的真机形态：占位条目被复用，标记永远补不上）。
-            let ingress = Self::promote_direct_ingress(self, peer, &entry.rx);
+            let ingress = Self::promote_direct_ingress_locked(self, peer, &entry.rx);
             let seen = entry
                 .direct_seen
                 .clone()
@@ -1549,6 +1730,7 @@ impl UdpHub {
                 socket_is_v6: self.socket_is_v6,
                 peer,
                 rx: entry.rx.clone(),
+                queued_bytes: entry.queued_bytes.clone(),
                 relayed: false,
                 transit,
                 direct: new_direct_slot(None),
@@ -1558,6 +1740,7 @@ impl UdpHub {
         }
         let (tx, rx) = mpsc::channel(PEER_CHANNEL_CAP);
         let rx = Arc::new(Mutex::new(rx));
+        let queued_bytes = Arc::new(AtomicUsize::new(0));
         let ingress = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let mut new_peers = (**peers).clone();
         new_peers.insert(
@@ -1565,6 +1748,7 @@ impl UdpHub {
             PeerEntry {
                 tx,
                 rx: rx.clone(),
+                queued_bytes: queued_bytes.clone(),
                 direct_seen: None,
                 ingress_direct: Some(ingress.clone()),
             },
@@ -1576,6 +1760,7 @@ impl UdpHub {
             socket_is_v6: self.socket_is_v6,
             peer,
             rx,
+            queued_bytes,
             relayed: false,
             transit,
             direct: new_direct_slot(None),
@@ -1586,10 +1771,8 @@ impl UdpHub {
 
     /// K1：确保 `addr` 的 peers 条目带「直连入口」标记，返回共享的入口原子量。
     ///
-    /// 只有**入站发现**刚建的占位条目会缺这个标记；建链时补上之后，该地址的入站帧
-    /// 才会被算作 `direct_rx` 而不是 `plain_rx`。`rx` 只用来核对「同一个地址的条目
-    /// 没有被别的链路顶替」（顶替时不能给新条目乱打标记）。
-    fn promote_direct_ingress(
+    /// 调用方必须持有 `peers_write` 锁。
+    fn promote_direct_ingress_locked(
         &self,
         addr: SocketAddr,
         rx: &Arc<Mutex<mpsc::Receiver<Bytes>>>,
@@ -1624,6 +1807,8 @@ pub struct HubLink {
     /// 发送目标：中继地址（双入口链路在直连失效时也用它）。
     peer: SocketAddr,
     rx: Arc<Mutex<mpsc::Receiver<Bytes>>>,
+    /// Phase 0：当前已入队估算字节数（与 demux / `PeerEntry` / `LegEntry` 共享）。
+    queued_bytes: Arc<AtomicUsize>,
     /// P1.5b：纯中继腿（从未升级为双入口）。
     relayed: bool,
     /// K1：对端是**中继节点**，帧由它代转（出口记 `egress_transit`，不记直连）。
@@ -1696,17 +1881,11 @@ fn sendmmsg_once(
             }
         }
     };
-    let mut iovs: Vec<libc::iovec> = frames[..n]
-        .iter()
-        .map(|frame| libc::iovec {
-            iov_base: frame.as_ptr() as *mut libc::c_void,
-            iov_len: frame.len(),
-        })
-        .collect();
-    let mut hdrs: Vec<libc::mmsghdr> = (0..n)
-        .map(|_| unsafe { std::mem::zeroed::<libc::mmsghdr>() })
-        .collect();
-    for i in 0..n {
+    let mut iovs: [libc::iovec; 64] = unsafe { std::mem::zeroed() };
+    let mut hdrs: [libc::mmsghdr; 64] = unsafe { std::mem::zeroed() };
+    for (i, frame) in frames[..n].iter().enumerate() {
+        iovs[i].iov_base = frame.as_ptr() as *mut libc::c_void;
+        iovs[i].iov_len = frame.len();
         hdrs[i].msg_hdr.msg_name = &mut storage as *mut _ as *mut libc::c_void;
         hdrs[i].msg_hdr.msg_namelen = addr_len;
         hdrs[i].msg_hdr.msg_iov = &mut iovs[i];
@@ -1727,7 +1906,7 @@ fn sendmmsg_once(
     }
 }
 
-async fn send_frames_to(
+pub(crate) async fn send_frames_to(
     socket: &tokio::net::UdpSocket,
     frames: &[Bytes],
     dst: std::net::SocketAddr,
@@ -1775,7 +1954,7 @@ impl PeerLink for HubLink {
             // 于是「自愈中的中继回退」被误记成直连出口，出口口径与真实路径矛盾。
             // 现在失败单独计入 `EGRESS_SEND_ERRORS`，出口桶只反映**真正发出去**的帧。
             if let Err(e) = send_frame_to(&self.socket, &frame, wire).await {
-                let n = EGRESS_SEND_ERRORS.fetch_add(1, Ordering::Relaxed) + 1;
+                let n = record_egress_send_error(&e, 1);
                 if n % 1000 == 1 {
                     tracing::warn!(errors = n, error = %e, %dst, "UDP 出口发送失败");
                 }
@@ -1812,6 +1991,13 @@ impl PeerLink for HubLink {
 
     /// PLAT-3：同目的地址批量发送（Linux 合并为 `sendmmsg`）。
     fn send_batch(&self, frames: Vec<Bytes>) -> BoxFuture<'_, Result<(), TransportError>> {
+        Box::pin(async move { self.send_batch_ref(&frames).await })
+    }
+
+    fn send_batch_ref<'a>(
+        &'a self,
+        frames: &'a [Bytes],
+    ) -> BoxFuture<'a, Result<(), TransportError>> {
         Box::pin(async move {
             if frames.is_empty() {
                 return Ok(());
@@ -1820,8 +2006,8 @@ impl PeerLink for HubLink {
             let direct = self.live_direct();
             let dst = direct.unwrap_or(self.peer);
             let wire = wire_dst(self.socket_is_v6, dst);
-            if let Err(e) = send_frames_to(&self.socket, &frames, wire).await {
-                let errors = EGRESS_SEND_ERRORS.fetch_add(n, Ordering::Relaxed) + n;
+            if let Err(e) = send_frames_to(&self.socket, frames, wire).await {
+                let errors = record_egress_send_error(&e, n);
                 if errors / n.max(1) % 1000 == 1 {
                     tracing::warn!(dst = %dst, sent = n, error = %e, "UDP 出口批量发送失败");
                 }
@@ -1860,7 +2046,7 @@ impl PeerLink for HubLink {
                     // ISS-P2-09：发送成功之后才计入出口桶（自愈探测发不出去时
                     // 不得虚增 `egress_direct`）。
                     if let Err(e) = send_frame_to(&self.socket, &frame, wire).await {
-                        let n = EGRESS_SEND_ERRORS.fetch_add(1, Ordering::Relaxed) + 1;
+                        let n = record_egress_send_error(&e, 1);
                         if n % 1000 == 1 {
                             tracing::warn!(errors = n, error = %e, %addr, "UDP 自愈探测发送失败");
                         }
@@ -1885,7 +2071,9 @@ impl PeerLink for HubLink {
     fn recv(&self) -> BoxFuture<'_, Result<Bytes, TransportError>> {
         Box::pin(async move {
             let mut rx = self.rx.lock().await;
-            rx.recv().await.ok_or(TransportError::Closed)
+            let frame = rx.recv().await.ok_or(TransportError::Closed)?;
+            note_peer_dequeue(&self.queued_bytes, frame.len());
+            Ok(frame)
         })
     }
 
@@ -1895,14 +2083,19 @@ impl PeerLink for HubLink {
             let max = max.max(1);
             let mut rx = self.rx.lock().await;
             let first = rx.recv().await.ok_or(TransportError::Closed)?;
+            let mut total_bytes = first.len();
             let mut out = Vec::with_capacity(max.min(32));
             out.push(first);
             while out.len() < max {
                 match rx.try_recv() {
-                    Ok(frame) => out.push(frame),
+                    Ok(frame) => {
+                        total_bytes += frame.len();
+                        out.push(frame);
+                    }
                     Err(_) => break,
                 }
             }
+            note_peer_dequeue(&self.queued_bytes, total_bytes);
             Ok(out)
         })
     }
@@ -2042,6 +2235,7 @@ mod tests {
             socket_is_v6: false,
             peer: relay_sock.local_addr().unwrap(),
             rx: Arc::new(Mutex::new(rx)),
+            queued_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             relayed: true,
             transit: false,
             direct: Arc::new(arc_swap::ArcSwap::from_pointee(Some(
@@ -2090,6 +2284,7 @@ mod tests {
             socket_is_v6: false,
             peer,
             rx: Arc::new(Mutex::new(rx)),
+            queued_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             relayed: false,
             transit: false,
             direct: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
@@ -2106,6 +2301,7 @@ mod tests {
             socket_is_v6: false,
             peer,
             rx: Arc::new(Mutex::new(rx)),
+            queued_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             relayed: true,
             transit: false,
             direct: Arc::new(arc_swap::ArcSwap::from_pointee(Some(direct))),
@@ -2113,5 +2309,58 @@ mod tests {
             ingress_direct: Arc::new(AtomicBool::new(true)),
         };
         assert_eq!(dual.peer_addr(), Some(direct), "双入口优先返回直连地址");
+    }
+}
+
+#[cfg(test)]
+mod phase0_tests {
+    #[tokio::test]
+    async fn emsgsize_detection_and_queue_high_water_tracking() {
+        #[cfg(unix)]
+        let raw_code = libc::EMSGSIZE;
+        #[cfg(windows)]
+        let raw_code = 10040;
+        assert!(super::is_emsgsize(&std::io::Error::from_raw_os_error(
+            raw_code
+        )));
+        assert!(!super::is_emsgsize(&std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "would block"
+        )));
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let queued = std::sync::atomic::AtomicUsize::new(0);
+        super::note_peer_enqueue(&tx, &queued, 1200);
+        let _ = tx.try_send(bytes::Bytes::from_static(b"x"));
+        super::note_peer_enqueue(&tx, &queued, 800);
+        let (hw_pkts, hw_bytes) = super::UdpHub::queue_high_water();
+        assert!(hw_pkts >= 1, "队列包高水位应更新");
+        assert!(hw_bytes >= 2000, "队列字节高水位应更新");
+        super::note_peer_dequeue(&queued, 2000);
+        assert_eq!(queued.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn concurrent_cow_mutations_do_not_lose_peers() {
+        let (hub, _incoming) = super::UdpHub::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let hub = std::sync::Arc::new(hub);
+        let tasks: Vec<_> = (0u16..16)
+            .map(|i| {
+                let hub = std::sync::Arc::clone(&hub);
+                tokio::spawn(async move {
+                    let addr: std::net::SocketAddr = format!("198.51.100.{}:{}", i + 1, 40000 + i)
+                        .parse()
+                        .unwrap();
+                    let _ = hub.link_to(addr).await;
+                })
+            })
+            .collect();
+        for t in tasks {
+            t.await.unwrap();
+        }
+        let peers = hub.peers.load();
+        assert_eq!(peers.len(), 16, "并发 COW 注册不得丢失任意对端条目");
     }
 }

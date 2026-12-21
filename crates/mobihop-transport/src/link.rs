@@ -58,6 +58,23 @@ pub trait PeerLink: Send + Sync {
         })
     }
 
+    /// 借用切片版的批量发送：避免调用方在主路径上预先克隆 `Vec<Bytes>`。
+    ///
+    /// 默认按切片逐帧克隆（仅引用计数）并委托 [`PeerLink::send_batch`]，
+    /// 保持现有自定义 `PeerLink` 实现的向后兼容；UDP 链路（`HubLink` /
+    /// `DedicatedUdpLink`）重写为直接借用切片执行 `sendmmsg`（零额外分配）。
+    fn send_batch_ref<'a>(
+        &'a self,
+        frames: &'a [Bytes],
+    ) -> BoxFuture<'a, Result<(), TransportError>> {
+        Box::pin(async move {
+            for frame in frames {
+                self.send(frame.clone()).await?;
+            }
+            Ok(())
+        })
+    }
+
     /// 向对端发送一个**探测帧**（P1.6b）：链路层可让它走「当前并不新鲜」的直连入口。
     ///
     /// 背景：双入口链路的出口按「直连入站新鲜度」自愈，而新鲜度**只由对端的直连入站刷新**。
