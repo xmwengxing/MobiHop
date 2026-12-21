@@ -47,6 +47,24 @@ let output;
 if (fromTag) {
   let raw = '';
   try {
+    // Some CI checkouts expose the pushed tag as a lightweight ref. Force-fetch
+    // the annotated tag object before reading its annotation body.
+    let kind = '';
+    try {
+      kind = execFileSync('git', ['-C', ROOT, 'cat-file', '-t', `refs/tags/${fromTag}`], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim();
+    } catch {
+      kind = '';
+    }
+    if (kind !== 'tag') {
+      execFileSync(
+        'git',
+        ['-C', ROOT, 'fetch', '--force', '--no-tags', 'origin', `+refs/tags/${fromTag}:refs/tags/${fromTag}`],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+    }
     raw = execFileSync('git', ['-C', ROOT, 'tag', '-l', fromTag, '--format=%(contents)'], {
       encoding: 'utf8',
     });
