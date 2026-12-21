@@ -104,20 +104,27 @@ pub(crate) async fn connect_tcp_host(host: &str, port: u16) -> std::io::Result<T
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn protector_receives_fd_and_clears_cleanly() {
-        let seen = Arc::new(AtomicI32::new(-1));
-        let seen_clone = seen.clone();
+        let saw_42 = Arc::new(AtomicBool::new(false));
+        let saw_99 = Arc::new(AtomicBool::new(false));
+        let saw_42_cb = saw_42.clone();
+        let saw_99_cb = saw_99.clone();
         set_android_socket_protector(Arc::new(move |fd| {
-            seen_clone.store(fd, Ordering::SeqCst);
+            // 并行单测可能同时创建真实 socket 并触发回调；仅记录本测试的哨兵 fd。
+            if fd == 42 {
+                saw_42_cb.store(true, Ordering::SeqCst);
+            } else if fd == 99 {
+                saw_99_cb.store(true, Ordering::SeqCst);
+            }
             true
         }));
         assert!(protect_raw_fd(42));
-        assert_eq!(seen.load(Ordering::SeqCst), 42);
+        assert!(saw_42.load(Ordering::SeqCst));
         clear_android_socket_protector();
         assert!(protect_raw_fd(99));
-        assert_eq!(seen.load(Ordering::SeqCst), 42);
+        assert!(!saw_99.load(Ordering::SeqCst));
     }
 }

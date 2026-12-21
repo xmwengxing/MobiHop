@@ -43,9 +43,17 @@ Linux nodes enable `recvmmsg` batching by default (`DEFAULT_BATCH=16`). Leave it
 - Tune downgrade/fallback thresholds under Transport policy, then watch RTT, loss, and `paths` to avoid flapping.
 - With public IPv6 and upstream inbound allowed, put the peer's IPv6 address in a seed to bypass NAT; otherwise rely on a relay.
 
-## Step 4: MTU and fragmentation
+## Step 4: MTU, DPLPMTUD, and MSS clamping
 
-The default MTU is 1380 to avoid fragmentation from common tunnel encapsulation. If small packets work but large ones stall across networks, run Doctor under Diagnostics & tuning and adjust MTU. Change one value at a time and verify from both ends with `ping -M do -s <size>` (or the platform equivalent).
+The default MTU avoids fragmentation from common tunnel encapsulation. Nodes enable per-path DPLPMTUD probing (`pmtu_probe_enabled = true`) and TCP SYN/SYN-ACK MSS clamping (`tcp_mss_clamp = true`) by default to adapt to constrained paths and emit ICMP Packet Too Big feedback. If large packets still stall across networks, inspect `pmtuStatus` under Diagnostics & tuning and verify with `ping -M do -s <size>` (or the platform equivalent).
+
+## Step 5: QoS scheduling, path preference, and Peer Relay
+
+- **End-to-end QoS scheduling**: v2 frame headers carry `qos_class` (control / interactive / bulk). Each peer inbox enforces a byte high-water quota with 2:1 weighted DRR scheduling so `Ping`, `AgentRpcStream`, ICMP/DNS, and TCP ACK frames are never starved by bulk transfers.
+- **Path preference and anti-flapping**: set `path_preference` to `"balanced"` (default), `"low_latency"`, or `"high_throughput"`. Production runtimes apply minimum dwell and confirmation sampling for proactive switches while keeping failure failover instant; sustained relay rate-limit rejections trigger automatic failover to an idle backup relay.
+- **Peer Relay (off by default)**: enable `peer_relay_enabled = true` (optionally with `peer_relay_max_kbps`) only on always-on nodes intended to assist peers. Mobile platforms automatically advertise a constrained hint to avoid unexpected battery or cellular usage.
+- **Experimental Linux UDP offload (off by default)**: high-PPS Linux hosts with kernel support can explicitly test `MH_UDP_GSO=1` / `MH_UDP_GRO=1`; unsupported kernels transparently fall back to `sendmmsg` / `recvmmsg`.
+- **Lightweight control plane**: periodic anti-entropy uses Digest-First comparison with greedy frame packing and dense-indexed route computation, exchanging only lightweight digest probes in steady state.
 
 ## Expected result and verification
 

@@ -43,9 +43,17 @@ Linux 节点默认已启用 `recvmmsg` 批量收包（`DEFAULT_BATCH=16`）。�
 - 传输策略页可以调整降级/回切阈值；改动后观察 RTT、丢包与 `paths` 记录，避免频繁抖动。
 - 有公网 IPv6 且上游放行入站时，可把对端 IPv6 地址写进 seed，绕过 NAT 直连；否则优先中继兜底。
 
-## 第四步：MTU 与分片
+## 第四步：MTU、DPLPMTUD 与 MSS 钳制
 
-默认 MTU 为 1380，避免常见隧道封装导致分片。跨不同网络时若发现大包卡住、小包正常，可在「网络体检与优化」运行体检并尝试调整 MTU；每次只改一个值，从两端同时验证 `ping -M do -s <size>`（或平台等价命令）。
+默认 MTU 避免常见隧道封装导致分片。节点默认启用每路径 DPLPMTUD 探测（`pmtu_probe_enabled = true`）与 TCP SYN/SYN-ACK MSS 钳制（`tcp_mss_clamp = true`），自动适配受限路径并生成 ICMP Packet Too Big 反馈。跨不同网络时若仍发现大包异常，可在「网络体检与优化」查看 `pmtuStatus` 并核验 `ping -M do -s <size>`（或平台等价命令）。
+
+## 第五步：QoS 公平调度、选路偏好与 Peer Relay
+
+- **端到端 QoS 调度**：v2 帧头携带 `qos_class`（控制 / 交互 / 大包），每对端收包队列按字节高水位配额与 2:1 加权 DRR 调度，确保高负载下 `Ping`、`AgentRpcStream`、ICMP/DNS 与 TCP ACK 不被大文件流饿死。
+- **选路偏好与防抖**：可通过 `path_preference` 设为 `"balanced"`（默认）、`"low_latency"` 或 `"high_throughput"`；生产运行时默认启用最小驻留与连续样本防抖，故障切换仍即时生效，中继限速拒绝率升高时自动切往空闲备用中继。
+- **Peer Relay（默认关闭）**：仅在明确需要让某台稳定在线的节点充当低负载 Peer Relay 时，显式设置 `peer_relay_enabled = true`（可选 `peer_relay_max_kbps` 限速）；移动设备会自动标记受限提示，避免意外耗电或耗流量。
+- **实验性 Linux 内核卸载（默认关闭）**：可在具备支持内核的 Linux 高 PPS 环境下显式尝试 `MH_UDP_GSO=1` / `MH_UDP_GRO=1`；不支持时自动回退至 `sendmmsg` / `recvmmsg`。
+- **控制面轻量化**：周期反熵采用 Digest-First 摘要比对并配合贪心合包与紧凑索引路由计算，稳态下仅交换轻量摘要帧。
 
 ## 预期结果与验证
 
