@@ -621,6 +621,10 @@ struct Inner {
     sync_state: Mutex<SyncState>,
     /// H0-5：Gossip 成功发出的帧数（分片后每帧计 1）。
     gossip_frames_sent: AtomicU64,
+    /// Phase 5A：Gossip 累计发出载荷字节数（不含 32B 帧头，用于控制面带宽基准）。
+    gossip_bytes_sent: AtomicU64,
+    /// Phase 5A：Digest-First 反熵命中一致并跳过快照传输的次数。
+    gossip_digest_matched: AtomicU64,
     /// H0-5：单条描述符序列化后超过 `MAX_FRAME`、无法放入任何帧而保留到下一轮的次数。
     gossip_descriptor_oversized: AtomicU64,
     /// 超大描述符**被整条丢弃**的次数（不可裁剪他方已签名描述符时的兜底计数）。
@@ -1011,6 +1015,8 @@ impl Router {
             udp_probes: Mutex::new(HashMap::new()),
             sync_state: Mutex::new(SyncState::default()),
             gossip_frames_sent: AtomicU64::new(0),
+            gossip_bytes_sent: AtomicU64::new(0),
+            gossip_digest_matched: AtomicU64::new(0),
             gossip_descriptor_oversized: AtomicU64::new(0),
             gossip_descriptor_dropped: AtomicU64::new(0),
             gossip_fragments_sent: AtomicU64::new(0),
@@ -1917,6 +1923,21 @@ impl Router {
         self.inner.gossip_frames_sent.load(Ordering::Relaxed)
     }
 
+    /// Phase 5A：Gossip 累计发送载荷字节数。
+    pub fn gossip_bytes_sent(&self) -> u64 {
+        self.inner.gossip_bytes_sent.load(Ordering::Relaxed)
+    }
+
+    /// Phase 5A：Digest-First 反熵摘要一致、跳过快照传输的累计次数。
+    pub fn gossip_digest_matched(&self) -> u64 {
+        self.inner.gossip_digest_matched.load(Ordering::Relaxed)
+    }
+
+    /// Phase 5A：主动发送一次 Digest-First 周期反熵探针（测试与维护循环共用）。
+    pub async fn send_digest_anti_entropy(&self) {
+        self.inner.send_digest_anti_entropy().await;
+    }
+
     /// H0-5：单条描述符序列化后超过 `MAX_FRAME`、无法放入任何帧而保留到下一轮的次数。
     pub fn gossip_descriptor_oversized(&self) -> u64 {
         self.inner
@@ -2708,6 +2729,33 @@ impl Inner {
         let Ok(msg) = decode_msg::<GossipMessage>(payload) else {
             return;
         };
+        // Phase 5A：Digest-First 反熵消息处理（无描述符/分片载荷）。
+        if msg.descriptors.is_empty() && msg.fragment.is_none() {
+            if let Some(remote_digest) = msg.digest {
+                let local_digest = { self.gossip.lock().await.digest() };
+                if remote_digest == local_digest {
+                    self.gossip_digest_matched.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                if msg.need_sync == Some(true) {
+                    let snapshot = {
+                        let blocked = self.blocked_snapshot();
+                        self.gossip
+                            .lock()
+                            .await
+                            .snapshot()
+                            .into_iter()
+                            .filter(|d| !blocked.contains(&d.node_id))
+                            .collect()
+                    };
+                    self.send_snapshot_to(from, snapshot).await;
+                } else {
+                    self.send_gossip_control(from, &GossipMessage::sync_request(local_digest))
+                        .await;
+                }
+            }
+            return;
+        }
         // 分片帧（超大描述符跨帧传输）：先重组，再走与普通描述符**完全相同**的
         // 摄入路径（验签 + seq 新鲜度由 LSDB 统一做）。
         let mut descriptors = msg.descriptors;
@@ -2862,6 +2910,8 @@ impl Inner {
             if encode_frame(&header, &payload, &mut buf).is_ok() {
                 let _ = link.send(Bytes::from(buf)).await;
                 self.gossip_frames_sent.fetch_add(1, Ordering::Relaxed);
+                self.gossip_bytes_sent
+                    .fetch_add(payload.len() as u64, Ordering::Relaxed);
             }
         }
         // 超大描述符：跨帧分片发给同一对端（接收端重组后签名仍可验）。
@@ -3213,6 +3263,8 @@ impl Inner {
             let msg = GossipMessage {
                 descriptors: Vec::new(),
                 fragment: Some(fragment),
+                digest: None,
+                need_sync: None,
             };
             let Ok(payload) = encode_msg(&msg) else {
                 continue;
@@ -3247,7 +3299,77 @@ impl Inner {
         }
     }
 
-    /// 向邻居扩散描述符（每描述符一帧，确保 ≤ MAX_FRAME）；`exclude` 为来源邻居（水平分割）。
+    /// Phase 5A：向单个邻居发送轻量 Gossip 控制帧（摘要探针 / 同步请求）。
+    async fn send_gossip_control(&self, peer: NodeId, msg: &GossipMessage) {
+        if self.is_blocked(peer) {
+            return;
+        }
+        let link = { self.links.lock().await.get(&peer).cloned() };
+        let Some(link) = link else { return };
+        let Ok(payload) = encode_msg(msg) else {
+            return;
+        };
+        if payload.len() > MAX_FRAME {
+            return;
+        }
+        let counter = self.counter.fetch_add(1, Ordering::Relaxed);
+        let header = Header::new(
+            MessageType::Gossip,
+            self.self_id,
+            peer,
+            counter,
+            payload.len() as u16,
+        )
+        .with_version(self.wire_version(peer));
+        let mut buf = Vec::with_capacity(HEADER_LEN + payload.len());
+        if encode_frame(&header, &payload, &mut buf).is_ok() {
+            let _ = link.send(Bytes::from(buf)).await;
+            self.gossip_frames_sent.fetch_add(1, Ordering::Relaxed);
+            self.gossip_bytes_sent
+                .fetch_add(payload.len() as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// Phase 5A：向全体活跃邻居发送 Digest-First 周期反熵摘要帧（单帧 ~45B）。
+    async fn send_digest_anti_entropy(&self) {
+        let blocked = self.blocked_snapshot();
+        let peers: Vec<(NodeId, Arc<dyn PeerLink>)> = {
+            let links = self.links.lock().await;
+            links
+                .iter()
+                .filter(|(id, _)| !blocked.contains(*id))
+                .map(|(id, link)| (*id, link.clone()))
+                .collect()
+        };
+        if peers.is_empty() {
+            return;
+        }
+        let digest = { self.gossip.lock().await.digest() };
+        let Ok(payload) = encode_msg(&GossipMessage::digest_only(digest)) else {
+            return;
+        };
+        for (peer, link) in &peers {
+            let counter = self.counter.fetch_add(1, Ordering::Relaxed);
+            let header = Header::new(
+                MessageType::Gossip,
+                self.self_id,
+                *peer,
+                counter,
+                payload.len() as u16,
+            )
+            .with_version(self.wire_version(*peer));
+            let mut buf = Vec::with_capacity(HEADER_LEN + payload.len());
+            if encode_frame(&header, &payload, &mut buf).is_ok() {
+                let _ = link.send(Bytes::from(buf)).await;
+                self.gossip_frames_sent.fetch_add(1, Ordering::Relaxed);
+                self.gossip_bytes_sent
+                    .fetch_add(payload.len() as u64, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// 向邻居扩散描述符（Phase 5A：按 `MAX_FRAME - 512` 字节预算贪心合包，单条超限走跨帧分片）；
+    /// `exclude` 为来源邻居（水平分割）。
     async fn flood(&self, descriptors: Vec<NodeDescriptor>, exclude: Option<NodeId>) {
         let blocked = self.blocked_snapshot();
         let descriptors: Vec<NodeDescriptor> = descriptors
@@ -3268,26 +3390,48 @@ impl Inner {
         if peers.is_empty() {
             return;
         }
-        for descriptor in descriptors {
-            let msg = GossipMessage {
-                descriptors: vec![descriptor.clone()],
-                fragment: None,
-            };
-            let payload = match encode_msg(&msg) {
-                Ok(payload) => payload,
-                Err(e) => {
-                    tracing::warn!(
-                        node_id = %descriptor.node_id,
-                        error = %e,
-                        "Gossip 描述符编码失败"
-                    );
-                    continue;
+        let budget = MAX_FRAME.saturating_sub(512);
+        let encode_batch = |descs: &[NodeDescriptor]| -> Option<Vec<u8>> {
+            encode_msg(&GossipBatchRef { descriptors: descs }).ok()
+        };
+        let mut payloads: Vec<Vec<u8>> = Vec::new();
+        let mut oversized: Vec<NodeDescriptor> = Vec::new();
+        let mut current: Vec<NodeDescriptor> = Vec::new();
+        for desc in descriptors {
+            current.push(desc);
+            let fits = encode_batch(&current)
+                .as_ref()
+                .is_some_and(|p| p.len() <= budget);
+            if fits {
+                continue;
+            }
+            let desc = current.pop().expect("刚 push 的描述符必定存在");
+            if !current.is_empty() {
+                if let Some(p) = encode_batch(&current) {
+                    payloads.push(p);
                 }
-            };
+                current.clear();
+            }
+            let single = encode_batch(std::slice::from_ref(&desc));
+            let single_len = single.as_ref().map(|p| p.len()).unwrap_or(usize::MAX);
+            if single_len <= budget {
+                current.push(desc);
+            } else if single_len <= MAX_FRAME {
+                if let Some(p) = single {
+                    payloads.push(p);
+                }
+            } else {
+                self.note_oversized_descriptor(&desc, "flood");
+                oversized.push(desc);
+            }
+        }
+        if !current.is_empty() {
+            if let Some(p) = encode_batch(&current) {
+                payloads.push(p);
+            }
+        }
+        for payload in payloads {
             if payload.len() > MAX_FRAME {
-                // 单条装不进一帧 ⇒ 跨帧分片（他方描述符已签名，本机无权裁剪）。
-                self.note_oversized_descriptor(&descriptor, "flood");
-                self.send_descriptor_fragments(&peers, &descriptor).await;
                 continue;
             }
             for (peer, link) in &peers {
@@ -3303,8 +3447,14 @@ impl Inner {
                 let mut buf = Vec::with_capacity(HEADER_LEN + payload.len());
                 if encode_frame(&header, &payload, &mut buf).is_ok() {
                     let _ = link.send(Bytes::from(buf)).await;
+                    self.gossip_frames_sent.fetch_add(1, Ordering::Relaxed);
+                    self.gossip_bytes_sent
+                        .fetch_add(payload.len() as u64, Ordering::Relaxed);
                 }
             }
+        }
+        for desc in &oversized {
+            self.send_descriptor_fragments(&peers, desc).await;
         }
     }
 
@@ -3731,10 +3881,9 @@ impl Inner {
                     self.flood(snapshot, None).await;
                 }
             }
-            // 全量反熵（周期 reconcile；触发泛洪已负责快速收敛）。
+            // Phase 5A：Digest-First 周期反熵（稳态仅发 ~45B 摘要，一致即跳过快照）。
             if ticks.is_multiple_of(ANTI_ENTROPY_TICKS) {
-                let snapshot = { self.gossip.lock().await.snapshot() };
-                self.flood(snapshot, None).await;
+                self.send_digest_anti_entropy().await;
             }
             // 活性超时摘除故障邻居。
             let dead: Vec<_> = {
@@ -4279,6 +4428,8 @@ mod tests {
         let via_msg = mobihop_proto::encode_msg(&super::GossipMessage {
             descriptors: batch.clone(),
             fragment: None,
+            digest: None,
+            need_sync: None,
         })
         .unwrap();
         assert_eq!(via_ref, via_msg);

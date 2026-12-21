@@ -801,6 +801,8 @@ fn pack_gossip_payloads(descriptors: Vec<mobihop_routing::NodeDescriptor>) -> Pa
         if let Ok(encoded) = encode_msg(&GossipMessage {
             descriptors: candidate,
             fragment: None,
+            digest: None,
+            need_sync: None,
         }) {
             if encoded.len() <= MAX_FRAME {
                 current.push(desc);
@@ -811,6 +813,8 @@ fn pack_gossip_payloads(descriptors: Vec<mobihop_routing::NodeDescriptor>) -> Pa
             if let Ok(encoded) = encode_msg(&GossipMessage {
                 descriptors: std::mem::take(&mut current),
                 fragment: None,
+                digest: None,
+                need_sync: None,
             }) {
                 if encoded.len() <= MAX_FRAME {
                     payloads.push(encoded);
@@ -820,6 +824,8 @@ fn pack_gossip_payloads(descriptors: Vec<mobihop_routing::NodeDescriptor>) -> Pa
         match encode_msg(&GossipMessage {
             descriptors: vec![desc.clone()],
             fragment: None,
+            digest: None,
+            need_sync: None,
         }) {
             Ok(encoded) if encoded.len() <= MAX_FRAME => {
                 current.push(desc);
@@ -838,6 +844,8 @@ fn pack_gossip_payloads(descriptors: Vec<mobihop_routing::NodeDescriptor>) -> Pa
         if let Ok(encoded) = encode_msg(&GossipMessage {
             descriptors: current,
             fragment: None,
+            digest: None,
+            need_sync: None,
         }) {
             if encoded.len() <= MAX_FRAME {
                 payloads.push(encoded);
@@ -867,6 +875,8 @@ fn pack_descriptor_fragments(desc: &mobihop_routing::NodeDescriptor, payloads: &
         let msg = GossipMessage {
             descriptors: Vec::new(),
             fragment: Some(fragment),
+            digest: None,
+            need_sync: None,
         };
         match encode_msg(&msg) {
             Ok(encoded) if encoded.len() <= MAX_FRAME => payloads.push(encoded),
@@ -1352,6 +1362,8 @@ mod tests {
         let whole = encode_msg(&GossipMessage {
             descriptors: descriptors.clone(),
             fragment: None,
+            digest: None,
+            need_sync: None,
         })
         .unwrap();
         assert!(

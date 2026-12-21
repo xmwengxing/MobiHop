@@ -352,6 +352,8 @@ mod tests {
         let payload = rmp_serde::to_vec_named(&crate::gossip::GossipMessage {
             descriptors: Vec::new(),
             fragment: Some(fragments[0].clone()),
+            digest: None,
+            need_sync: None,
         })
         .unwrap();
 
@@ -374,6 +376,8 @@ mod tests {
         let current = rmp_serde::to_vec_named(&crate::gossip::GossipMessage {
             descriptors: vec![desc.clone()],
             fragment: None,
+            digest: None,
+            need_sync: None,
         })
         .unwrap();
         let legacy = rmp_serde::to_vec_named(&LegacyGossipMessage {

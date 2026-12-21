@@ -33,6 +33,44 @@ pub struct GossipMessage {
     /// 超大描述符的**跨帧分片**（与 `descriptors` 二选一；同时出现时两者都处理）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fragment: Option<GossipFragment>,
+    /// Phase 5A：LSDB 摘要（32B BLAKE3，Digest-First 反熵；`None` 时不编码，与旧版逐字节一致）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<[u8; 32]>,
+    /// Phase 5A：摘要不一致时请求对端回送快照（`None`/`false` 时不编码）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub need_sync: Option<bool>,
+}
+
+impl GossipMessage {
+    /// 构造仅含描述符批次的消息（保持与旧版编码逐字节一致）。
+    pub fn descriptors(descriptors: Vec<NodeDescriptor>) -> Self {
+        Self {
+            descriptors,
+            fragment: None,
+            digest: None,
+            need_sync: None,
+        }
+    }
+
+    /// 构造 Digest-First 周期反熵探针帧。
+    pub fn digest_only(digest: [u8; 32]) -> Self {
+        Self {
+            descriptors: Vec::new(),
+            fragment: None,
+            digest: Some(digest),
+            need_sync: None,
+        }
+    }
+
+    /// 构造摘要不一致时的增量快照请求帧。
+    pub fn sync_request(digest: [u8; 32]) -> Self {
+        Self {
+            descriptors: Vec::new(),
+            fragment: None,
+            digest: Some(digest),
+            need_sync: Some(true),
+        }
+    }
 }
 
 /// Gossip 同步状态机。

@@ -65,6 +65,8 @@ async fn block_evict_drops_link_descriptor_and_frames() {
     let payload = encode_msg(&GossipMessage {
         descriptors: vec![desc],
         fragment: None,
+        digest: None,
+        need_sync: None,
     })
     .unwrap();
     let gossip = frame(b.id(), a.id(), MessageType::Gossip, &payload);

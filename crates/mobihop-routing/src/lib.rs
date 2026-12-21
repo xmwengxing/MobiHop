@@ -31,8 +31,8 @@ pub use gossip::{Gossip, GossipMessage};
 pub use ingress::{AllowAllIngress, IngressFilter, MessageTypeIngress};
 pub use lsdb::{Edge, Lsdb};
 pub use route::{
-    compute_forward_table, compute_routes, edge_cost, edge_cost_quality, RouteDecision,
-    LOSS_WEIGHT, RELAY_PENALTY_MS, W_JITTER, W_RTT_MIN, W_RTT_VAR,
+    compute_forward_table, compute_routes, compute_routes_reference, edge_cost, edge_cost_quality,
+    RouteDecision, LOSS_WEIGHT, RELAY_PENALTY_MS, W_JITTER, W_RTT_MIN, W_RTT_VAR,
 };
 pub use router::{
     adaptive_ping_interval_ticks, LinkQosSnapshot, Router, DEEP_IDLE_PING_THRESHOLD_MS,

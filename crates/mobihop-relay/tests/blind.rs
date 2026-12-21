@@ -647,6 +647,8 @@ async fn refresh_link(sock: &UdpSocket, node: NodeId, relay: NodeId, relay_addr:
     let payload = encode_msg(&mobihop_routing::GossipMessage {
         descriptors: Vec::new(),
         fragment: None,
+        digest: None,
+        need_sync: None,
     })
     .unwrap();
     let header = Header::new(MessageType::Gossip, node, relay, 0, payload.len() as u16);
