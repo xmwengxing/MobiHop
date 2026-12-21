@@ -2633,7 +2633,13 @@ pub(crate) async fn run_impl_scoped(
         config.pmtu_probe_enabled,
     );
 
-    // P4.1 修复：WSS 降级期经 UDP socket 直收的探针帧（含 Phase 1 `MPMT` 认证 PMTU 探针）。
+    // Phase 2：初始化认证 NAT 重绑定控制器（密钥由 `(network_id, psk)` 派生）。
+    let rebind_key = mobihop_transport::rebinding::derive_rebinding_key(&network_id, &psk);
+    let rebinding = std::sync::Arc::new(std::sync::Mutex::new(
+        mobihop_transport::rebinding::RebindingController::new(rebind_key),
+    ));
+
+    // P4.1 修复：WSS 降级期经 UDP socket 直收的探针帧（含 Phase 1 `MPMT` 认证 PMTU 与 Phase 2 `MRBD` NAT 重绑定探针）。
     //
     // 降级后 `forget(对端udp地址)` 拆掉了该地址的 peers 条目，对端的 UDP 探针
     // 落到“未知来源”分支；UdpHub 现在把它们单独上报，这里原路回显并记账 ——
@@ -2642,6 +2648,8 @@ pub(crate) async fn run_impl_scoped(
         let router = router.clone();
         let hub = hub.clone();
         let pmtu_table = pmtu_table.clone();
+        let rebinding = rebinding.clone();
+        let punch = punch.clone();
         let mut probes = hub.observe_probes();
         tokio::spawn(async move {
             while let Some((addr, frame)) = probes.recv().await {
@@ -2649,6 +2657,13 @@ pub(crate) async fn run_impl_scoped(
                     continue;
                 };
                 if header.msg_type != MessageType::UdpProbe {
+                    continue;
+                }
+                if crate::punch_runtime::handle_incoming_rebind_probe(
+                    &rebinding, node_id, &hub, &punch, addr, header.src, payload,
+                )
+                .await
+                {
                     continue;
                 }
                 if crate::pmtu_runtime::handle_incoming_probe(
@@ -3019,6 +3034,44 @@ pub(crate) async fn run_impl_scoped(
             .map(|d| std::sync::Arc::new(mobihop_dataplane::engine::UnifiedTunnel::new(d.clone()))),
         Some(pmtu_feedback),
     );
+    // Phase 2：挂接认证入站观察者 —— 仅在 AEAD 解密 + 防重放校验通过后才检查未知源地址提示并挑战迁移。
+    {
+        let hub = hub.clone();
+        let rebinding = rebinding.clone();
+        let punch = punch.clone();
+        sessions.set_auth_rx_observer(std::sync::Arc::new(move |peer, counter| {
+            let Some(observed) = hub.take_unauth_src(peer, counter) else {
+                return;
+            };
+            let current = punch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .direct_addr(peer);
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let (nonce, key) = {
+                let mut ctrl = rebinding.lock().unwrap_or_else(|e| e.into_inner());
+                let nonce = ctrl.on_authenticated_observation(peer, current, observed, now_ms);
+                (nonce, *ctrl.key())
+            };
+            if let Some(nonce) = nonce {
+                if let Some(frame) = mobihop_transport::rebinding::encode_rebind_frame(
+                    &key,
+                    mobihop_transport::rebinding::REBIND_KIND_CHALLENGE,
+                    node_id,
+                    peer,
+                    nonce,
+                ) {
+                    let hub = hub.clone();
+                    tokio::spawn(async move {
+                        let _ = hub.send_probe_to(observed, frame).await;
+                    });
+                }
+            }
+        }));
+    }
 
     // Phase G2：出口节点的入站准入 —— 目的不在 mesh 的入站包必须授权 + 配额通过
     // 才能写回 TUN（TUN 就是出口节点的出网口）。
@@ -3529,13 +3582,21 @@ pub(crate) async fn run_impl_scoped(
                             .await
                             .unwrap_or_default();
                             if !refreshed.is_empty() {
+                                let now_ms = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as u64)
+                                    .unwrap_or(0);
                                 let mut pc = punch_coord.lock().unwrap_or_else(|e| e.into_inner());
                                 pc.refresh_local_hosts(refreshed);
-                                pc.reset_non_direct_cooldowns();
+                                let _ = pc.on_network_change(now_ms);
                             }
                         } else {
+                            let now_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_millis() as u64)
+                                .unwrap_or(0);
                             let mut pc = punch_coord.lock().unwrap_or_else(|e| e.into_inner());
-                            pc.reset_non_direct_cooldowns();
+                            let _ = pc.on_network_change(now_ms);
                         }
                         punch_notify.notify_one();
                         let (pending, changed) = {

@@ -21,6 +21,7 @@ pub mod memory;
 pub mod nat;
 pub mod pmtu;
 pub mod protect;
+pub mod rebinding;
 pub mod socket_pool;
 pub mod stun;
 pub mod tcp;
@@ -47,6 +48,12 @@ pub use pmtu::{
 };
 pub use protect::{
     clear_android_socket_protector, protect_raw_fd, set_android_socket_protector, SocketProtector,
+};
+pub use rebinding::{
+    decode_rebind_msg, derive_rebinding_key, encode_rebind_frame, is_rebind_payload,
+    verify_rebind_msg, RebindMetricsSnapshot, RebindMigration, RebindMsg, RebindingController,
+    UnauthSrcHints, MAX_UNAUTH_HINTS, REBIND_DRAIN_MS, REBIND_KIND_CHALLENGE, REBIND_KIND_RESPONSE,
+    REBIND_MAGIC, REBIND_MIN_INTERVAL_MS, REBIND_PAYLOAD_LEN, REBIND_TIMEOUT_MS,
 };
 pub use socket_pool::{
     DedicatedUdpLink, PunchedSocket, UdpSocketPool, DEFAULT_BOTH_SYM_SOCKETS,

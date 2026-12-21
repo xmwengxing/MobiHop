@@ -480,14 +480,14 @@ fn clear_direct_if(slot: &DirectAddrSlot, addr: SocketAddr) -> bool {
 /// 用 `StdMutex<Option<Instant>>` 时两边会在同一把锁上互相争用（缓存行乒乓），
 /// 这里改为「距基准单调时钟的微秒偏移」原子量（0 = 从未入站）。
 #[derive(Debug)]
-struct DirectSeen {
+pub(crate) struct DirectSeen {
     base: Instant,
     /// 距 `base` 的微秒数 + 1；0 表示从未从直连入口入站（或已被清除）。
     since_base_us: AtomicU64,
 }
 
 impl DirectSeen {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::starting_at(Instant::now())
     }
 
@@ -499,7 +499,7 @@ impl DirectSeen {
     }
 
     /// 记录一次直连入站。
-    fn mark(&self, now: Instant) {
+    pub(crate) fn mark(&self, now: Instant) {
         let us = now.saturating_duration_since(self.base).as_micros() as u64 + 1;
         self.since_base_us.store(us, Ordering::Relaxed);
     }
@@ -510,12 +510,12 @@ impl DirectSeen {
     }
 
     /// 清除记录且不关心之前是否存在。
-    fn clear(&self) {
+    pub(crate) fn clear(&self) {
         self.since_base_us.store(0, Ordering::Relaxed);
     }
 
     /// 最近一次直连入站是否仍在 `window` 内。
-    fn is_fresh(&self, now: Instant, window: Duration) -> bool {
+    pub(crate) fn is_fresh(&self, now: Instant, window: Duration) -> bool {
         let seen = self.since_base_us.load(Ordering::Relaxed);
         if seen == 0 {
             return false;
@@ -644,6 +644,8 @@ pub struct UdpHub {
     known_relay_addrs: Arc<ArcSwap<std::collections::HashSet<SocketAddr>>>,
     /// Phase 0：串行化 `known_relay_addrs` 的 COW 写者。
     known_relay_addrs_write: Arc<StdMutex<()>>,
+    /// Phase 2：未认证未知源地址提示（按 `(NodeId, counter)` 暂存；仅在 AEAD 解密 + 防重放通过后消费）。
+    unauth_hints: Arc<StdMutex<crate::rebinding::UnauthSrcHints>>,
     /// M4：入站帧副本观察通道（带真实源地址，供 STUN-lite / HolePunch 使用）。
     observer: ObserverSlot,
     /// P4.1 修复：`UdpProbe` 专用入站通道。
@@ -714,6 +716,8 @@ impl UdpHub {
         let known_relay_addrs: Arc<ArcSwap<std::collections::HashSet<SocketAddr>>> =
             Arc::new(ArcSwap::from_pointee(std::collections::HashSet::new()));
         let known_relay_addrs_write = Arc::new(StdMutex::new(()));
+        let unauth_hints = Arc::new(StdMutex::new(crate::rebinding::UnauthSrcHints::default()));
+        let task_unauth_hints = unauth_hints.clone();
         let observer: ObserverSlot = Arc::new(ArcSwapOption::empty());
         let probe_tx: ProbeSink = Arc::new(StdMutex::new(None));
         let (incoming_tx, incoming_rx) = mpsc::channel(DISCOVERY_CAP);
@@ -1004,6 +1008,16 @@ impl UdpHub {
                     continue;
                 }
                 // P1.6c：从没登记过的地址收到可解帧 —— 可能是对端的映射端口与通告不一致。
+                // Phase 2：仅对 Data / AgentRpcStream 记录未认证源地址提示，等待会话层 AEAD + 防重放确认后再挑战迁移。
+                if matches!(
+                    header.msg_type,
+                    MessageType::Data | MessageType::AgentRpcStream
+                ) {
+                    task_unauth_hints
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record(header.src, header.counter, addr);
+                }
                 UNKNOWN_SRC.fetch_add(1, Ordering::Relaxed);
                 UNKNOWN_SRC_LAST.store(Self::pack_last_addr(addr), Ordering::Relaxed);
                 trace_direct(DirectTraceKind::RxUnknown, addr);
@@ -1104,6 +1118,7 @@ impl UdpHub {
                 direct_addrs_write,
                 known_relay_addrs,
                 known_relay_addrs_write,
+                unauth_hints,
                 observer,
                 probe_tx,
                 demux: lifetime,
@@ -1636,6 +1651,67 @@ impl UdpHub {
             direct_seen: seen,
             ingress_direct: path,
         })
+    }
+
+    /// Phase 2：消费已通过 AEAD 解密 + 防重放帧对应的未知源地址提示。
+    pub fn take_unauth_src(&self, peer: NodeId, counter: u64) -> Option<SocketAddr> {
+        self.unauth_hints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(peer, counter)
+    }
+
+    /// Phase 2：在认证 `PathChallenge`/`PathResponse` 通过后原地迁移双入口直连地址。
+    ///
+    /// 不拆链、不重握手；旧地址保留在 `validated` 集合中短暂排水，新地址立刻成为活跃直连出口。
+    pub async fn migrate_direct_addr(&self, peer: NodeId, new_addr: SocketAddr) -> bool {
+        let legs = self.relay_legs.load();
+        let Some(leg) = legs.get(&peer) else {
+            return false;
+        };
+        leg.direct.store(Arc::new(Some(new_addr)));
+        leg.direct_seen.mark(Instant::now());
+        {
+            let mut validated = leg.validated.lock().unwrap_or_else(|e| e.into_inner());
+            if !validated.contains(&new_addr) {
+                if validated.len() >= MAX_VALIDATED_DIRECT {
+                    validated.remove(0);
+                }
+                validated.push(new_addr);
+            }
+        }
+        let tx = leg.tx.clone();
+        let rx = leg.rx.clone();
+        let queued_bytes = leg.queued_bytes.clone();
+        let seen = leg.direct_seen.clone();
+        let path = leg.ingress_direct.clone();
+        drop(legs);
+
+        {
+            let _guard = self.peers_write.lock().unwrap_or_else(|e| e.into_inner());
+            let mut peers = (**self.peers.load()).clone();
+            peers.insert(
+                new_addr,
+                PeerEntry {
+                    tx,
+                    rx,
+                    queued_bytes,
+                    direct_seen: Some(seen),
+                    ingress_direct: Some(path),
+                },
+            );
+            self.peers.store(Arc::new(peers));
+        }
+        {
+            let _guard = self
+                .direct_addrs_write
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut set = (**self.direct_addrs.load()).clone();
+            set.insert(new_addr);
+            self.direct_addrs.store(Arc::new(set));
+        }
+        true
     }
 
     /// 该对端是否已有中继 / 双入口链路（出口自愈已覆盖回退，无需再建链）。
@@ -2391,5 +2467,26 @@ mod phase0_tests {
         }
         let peers = hub.peers.load();
         assert_eq!(peers.len(), 16, "并发 COW 注册不得丢失任意对端条目");
+    }
+
+    #[tokio::test]
+    async fn migrate_direct_addr_updates_slot_in_place_without_dropping_relay_leg() {
+        use mobihop_proto::NodeId;
+        let (hub, _incoming) = super::UdpHub::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let peer = NodeId([0x77; 8]);
+        let relay: std::net::SocketAddr = "198.51.100.10:51820".parse().unwrap();
+        let old_direct: std::net::SocketAddr = "198.51.100.11:41001".parse().unwrap();
+        let new_direct: std::net::SocketAddr = "198.51.100.12:41002".parse().unwrap();
+
+        let _ = hub.link_relayed_via(peer, relay).await;
+        let link = hub.upgrade_to_dual(peer, old_direct).await.unwrap();
+        assert_eq!(crate::link::PeerLink::peer_addr(&link), Some(old_direct));
+
+        assert!(hub.migrate_direct_addr(peer, new_direct).await);
+        assert_eq!(crate::link::PeerLink::peer_addr(&link), Some(new_direct));
+        assert!(hub.has_relay_leg(peer).await, "迁移不得拆除原有中继腿");
+        assert!(hub.peers.load().contains_key(&new_direct));
     }
 }

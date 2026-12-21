@@ -1148,6 +1148,16 @@ fn spawn_initiator(
             Duration::from_secs(10),
             retry_interval.max(Duration::from_secs(10)),
         ];
+        // Phase 2：并发调度上限 + 两级 Token Bucket 预算 + 在途对端去重。
+        const MAX_CONCURRENT_PUNCHES: usize = 4;
+        const STAGE0_ROUND_MAX_PROBES: u32 = 120;
+        const STAGE2_ROUND_MAX_PROBES: u32 = 400;
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PUNCHES));
+        let in_flight: Arc<StdMutex<HashSet<NodeId>>> = Arc::new(StdMutex::new(HashSet::new()));
+        let budget = Arc::new(StdMutex::new(crate::punch::PunchBudget::default_desktop(
+            unix_now_ms(),
+        )));
+
         let mut backoff_idx = 0usize;
         loop {
             if backoff_idx > 0 {
@@ -1176,12 +1186,23 @@ fn spawn_initiator(
             }
             let descriptors = router.descriptors().await;
             let local_profile = current_nat_profile(&stun_status, &coordinator);
+            let local_is_sym = local_profile
+                .as_ref()
+                .is_some_and(|p| p.is_symmetric_mapping());
+
+            // Phase 2：先筛出本轮待打洞对端，并按 Stage 0 → Stage 1 → Stage 2 优先级排序，
+            // 确保同 LAN / IPv6 / 固定映射快路径永远先于难穿透对称 NAT 启动且不被其阻塞。
+            let mut candidates: Vec<(crate::punch::PunchStage, NodeId, bool, bool)> = Vec::new();
+            let now_tick = unix_now_ms();
+            {
+                let mut pc = coordinator.lock().unwrap_or_else(|e| e.into_inner());
+                pc.sync_now(now_tick);
+            }
             for desc in descriptors {
                 let peer = desc.node_id;
                 if peer == self_id {
                     continue;
                 }
-                // 利用对端 Ed25519 签名描述符里预分发的端点与对称 NAT 步长。
                 if let Some(peer_profile) = desc.nat_profile.as_ref() {
                     let mut pc = coordinator.lock().unwrap_or_else(|e| e.into_inner());
                     if !peer_profile.endpoints.is_empty() {
@@ -1191,224 +1212,299 @@ fn spawn_initiator(
                         pc.set_peer_port_step(peer, peer_profile.port_step);
                     }
                 }
-                // 只打「经中继」的对端：有路由但下一跳不是目的节点自身。
                 let next = router.tables().next_hop(peer);
-                // P1.5b：`next == peer` 还要看**链路类型** —— 经中继的腿同样是 `next == peer`，
-                // 那种状态正是要继续打洞升级的目标；
                 let has_link = router.has_link(peer).await;
                 let direct = has_link && next == Some(peer) && !router.is_relayed_link(peer).await;
                 if !direct {
-                    // 陈旧 Direct 会让本端永远跳过打洞；若角色规则又恰好是“对方不主动”，
-                    // 对端重启后就会永久困在中继。以路由器的真实链路状态为准降级。
                     let mut pc = coordinator.lock().unwrap_or_else(|e| e.into_inner());
                     pc.note_link_not_direct(peer);
                 }
-                // P1：角色决策。对称侧主动打向锥形侧；锥形侧不反向硬打对称侧，
-                // 避免把 APDF 过滤掉的探测当成「打洞失败」反复重试。
                 if !should_initiate_to(local_profile.as_ref(), desc.nat_profile.as_ref()) {
                     continue;
                 }
-                let local_is_sym = local_profile
-                    .as_ref()
-                    .is_some_and(|p| p.is_symmetric_mapping());
-                let peer_is_sym = should_spray_hard_sym(desc.nat_profile.as_ref());
-                // ③ 硬对称洗牌扫描只在**目标对端**是每目的独立映射（APDM/对称）时启用：
-                // 对称侧打锥形侧时，锥形端口固定，对称侧绝不能喷洒 2048 个端口（会把自己 NAT 映射表打爆）；
-                // 应由对称侧干净地打向锥形固定端口（并辅以 Phase B 多 socket 池），再由锥形侧（响应方）执行限速扫描。
-                let hard_sym = peer_is_sym;
                 if next.is_none() || direct {
                     continue;
                 }
-                let allowed = {
+                let peer_is_sym = should_spray_hard_sym(desc.nat_profile.as_ref());
+                let (allowed, stage) = {
                     let pc = coordinator.lock().unwrap_or_else(|e| e.into_inner());
-                    pc.punch_allowed(peer) && !pc.is_direct(peer)
+                    (
+                        pc.punch_allowed(peer) && !pc.is_direct(peer),
+                        pc.classify_stage(peer, local_is_sym, peer_is_sym),
+                    )
                 };
                 if !allowed {
                     continue;
                 }
-                record_peer_attempt(peer);
-                let rtt_sample = relay_rtt_ms
-                    .as_ref()
-                    .map(|r| r.load(Ordering::Relaxed))
-                    .filter(|r| *r > 0);
-                let (req, punch_at, cfg, warmup_targets) = {
-                    let mut pc = coordinator.lock().unwrap_or_else(|e| e.into_inner());
-                    pc.sync_now(unix_now_ms());
-                    let delay_ms = compute_sync_delay_ms(rtt_sample, pc.config().sync_delay_ms);
-                    let req = pc.start_punch_with_delay(peer, delay_ms);
-                    let punch_at = pc.punch_at_ms(peer).unwrap_or_else(unix_now_ms);
-                    let cfg = pc.config().clone();
-                    let warmup = pc.fast_warmup_targets(peer);
-                    (req, punch_at, cfg, warmup)
-                };
-                if send_via_router(&router, self_id, peer, &req).await {
-                    metrics().requests_sent.fetch_add(1, Ordering::Relaxed);
-                }
-                tracing::info!(%peer, "经中继发起 PunchRequest");
+                candidates.push((stage, peer, local_is_sym, peer_is_sym));
+            }
+            candidates.sort_by_key(|(stage, peer, _, _)| (*stage, peer.0));
 
-                let nonce = match &req {
-                    PunchMessage::PunchRequest { nonce, .. } => *nonce,
-                    _ => 0,
-                };
-                // 预热快路径：若已从对端签名描述符拿到直连候选，发 PunchRequest 时同步发一轮预热探测，
-                // 提前打开本端 NAT 映射并允许同 LAN / 固定公网 / IPv6 在 1 RTT 内直接升级。
-                if !warmup_targets.is_empty() {
-                    let probe = {
-                        let pc = coordinator.lock().unwrap_or_else(|e| e.into_inner());
-                        pc.build_probe(nonce)
-                    };
-                    for target in warmup_targets {
-                        if send_probe_to(&hub, target, self_id, peer, &probe).await {
-                            record_peer_probe_sent(peer);
-                        }
+            for (stage, peer, local_is_sym, peer_is_sym) in candidates {
+                {
+                    let mut set = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                    if !set.insert(peer) {
+                        continue;
                     }
                 }
-
-                let now = unix_now_ms();
-                if punch_at > now {
-                    tokio::time::sleep(Duration::from_millis(punch_at - now)).await;
-                }
-
-                // Phase B：本端为对称 NAT 时，额外并发启动多 socket 生日悖论打洞池：
-                // - Sym → Cone：64 个临时 IPv4 socket 向对端固定端口持续保活，与对端限速全区间扫描碰撞；
-                // - Sym ↔ Sym：32 个临时 IPv4 socket 瞄准对端观测端口簇 ±16 做确定性交汇。
-                // 获胜 socket 经真实 PunchProbe/PunchAck 双向验证后封装为 DedicatedUdpLink 移交 Router。
-                let multi_socket_task = if local_is_sym {
-                    let pool_size = if peer_is_sym {
-                        DEFAULT_BOTH_SYM_SOCKETS
-                    } else {
-                        DEFAULT_SYM_TO_CONE_SOCKETS
-                    };
-                    let coord_clone = coordinator.clone();
-                    let router_clone = router.clone();
-                    let decisions_clone = decisions.clone();
-                    Some(tokio::spawn(async move {
-                        // 等待本轮 `PunchReply(nonce)` 回来（最多 2.5s），确认对端已收到本轮
-                        // `PunchRequest` 且切到同一 `nonce` 并开始响应扫描，再打开多 socket 池。
-                        let wait_start = tokio::time::Instant::now();
-                        let reply_wait = Duration::from_millis(MULTI_SOCKET_REPLY_WAIT_MS);
-                        let replied = loop {
-                            let (direct, got_reply) = {
-                                let pc = coord_clone.lock().unwrap_or_else(|e| e.into_inner());
-                                (pc.is_direct(peer), pc.has_punch_reply(peer, nonce))
-                            };
-                            if direct {
-                                return false;
-                            }
-                            if got_reply {
-                                break true;
-                            }
-                            if wait_start.elapsed() >= reply_wait {
-                                break false;
-                            }
-                            tokio::time::sleep(Duration::from_millis(50)).await;
-                        };
-                        if !replied {
-                            tracing::debug!(
-                                %peer,
-                                nonce,
-                                "未在同步窗口内收到 PunchReply，跳过本轮多 socket 池以避免空耗对称 NAT 端口"
-                            );
-                            return false;
-                        }
-                        let targets = {
-                            let pc = coord_clone.lock().unwrap_or_else(|e| e.into_inner());
-                            if pc.is_direct(peer) {
-                                return false;
-                            }
-                            if peer_is_sym {
-                                pc.both_sym_target_ports(peer)
-                            } else {
-                                pc.cone_ipv4_targets(peer)
-                            }
-                        };
-                        if targets.is_empty() {
-                            return false;
-                        }
-                        run_multi_socket_punch(
-                            self_id,
-                            peer,
-                            nonce,
-                            pool_size,
-                            targets,
-                            Duration::from_millis(MULTI_SOCKET_PUNCH_WINDOW_MS),
-                            coord_clone,
-                            router_clone,
-                            decisions_clone,
-                        )
-                        .await
-                    }))
-                } else {
-                    None
+                let Ok(permit) = semaphore.clone().try_acquire_owned() else {
+                    in_flight
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&peer);
+                    break;
                 };
-
-                let effective_window_ms = if local_is_sym {
-                    cfg.window_ms
-                        .max(MULTI_SOCKET_PUNCH_WINDOW_MS + MULTI_SOCKET_REPLY_WAIT_MS)
-                } else {
-                    cfg.window_ms
-                };
-                let window_start = unix_now_ms();
-                loop {
-                    let already_direct = {
-                        let pc = coordinator.lock().unwrap_or_else(|e| e.into_inner());
-                        pc.is_direct(peer)
+                let hub = hub.clone();
+                let router = router.clone();
+                let coordinator = coordinator.clone();
+                let decisions = decisions.clone();
+                let relay_rtt_ms = relay_rtt_ms.clone();
+                let budget = budget.clone();
+                let in_flight = in_flight.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let hard_sym = peer_is_sym;
+                    let round_max_probes = match stage {
+                        crate::punch::PunchStage::Stage2Symmetric => STAGE2_ROUND_MAX_PROBES,
+                        _ => STAGE0_ROUND_MAX_PROBES,
                     };
-                    if already_direct {
-                        break;
+                    let mut round_probes = 0u32;
+                    let reply_before = peer_metrics_snapshot(peer)
+                        .map(|s| s.acks_received)
+                        .unwrap_or(0);
+
+                    // Stage 1/2 做轻量确定性错峰抖动，平滑突发而不拖慢快路径。
+                    if stage != crate::punch::PunchStage::Stage0FastPath {
+                        let jitter_ms = u64::from(peer.0[7] % 4) * 15;
+                        if jitter_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
+                        }
                     }
-                    if multi_socket_task
+
+                    record_peer_attempt(peer);
+                    let rtt_sample = relay_rtt_ms
                         .as_ref()
-                        .is_some_and(|task| task.is_finished())
-                    {
-                        break;
-                    }
-                    let targets = {
-                        let pc = coordinator.lock().unwrap_or_else(|e| e.into_inner());
-                        pc.probe_targets(peer)
+                        .map(|r| r.load(Ordering::Relaxed))
+                        .filter(|r| *r > 0);
+                    let (req, punch_at, cfg, warmup_targets) = {
+                        let mut pc = coordinator.lock().unwrap_or_else(|e| e.into_inner());
+                        pc.sync_now(unix_now_ms());
+                        let delay_ms = compute_sync_delay_ms(rtt_sample, pc.config().sync_delay_ms);
+                        let req = pc.start_punch_with_delay(peer, delay_ms);
+                        let punch_at = pc.punch_at_ms(peer).unwrap_or_else(unix_now_ms);
+                        let cfg = pc.config().clone();
+                        let warmup = pc.fast_warmup_targets(peer);
+                        (req, punch_at, cfg, warmup)
                     };
-                    if targets.is_empty() {
-                        // 尚未收到 PunchReply（对端候选未知），稍等再试。
-                        tokio::time::sleep(Duration::from_millis(cfg.probe_interval_ms)).await;
-                    } else {
+                    if send_via_router(&router, self_id, peer, &req).await {
+                        metrics().requests_sent.fetch_add(1, Ordering::Relaxed);
+                    }
+                    tracing::info!(%peer, ?stage, "经中继发起并发 PunchRequest");
+
+                    let nonce = match &req {
+                        PunchMessage::PunchRequest { nonce, .. } => *nonce,
+                        _ => 0,
+                    };
+                    if !warmup_targets.is_empty() {
                         let probe = {
                             let pc = coordinator.lock().unwrap_or_else(|e| e.into_inner());
                             pc.build_probe(nonce)
                         };
-                        for target in targets {
+                        for target in warmup_targets {
+                            if round_probes >= round_max_probes {
+                                break;
+                            }
+                            let ok_budget = budget
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .try_acquire(peer, 1, unix_now_ms());
+                            if !ok_budget {
+                                break;
+                            }
                             if send_probe_to(&hub, target, self_id, peer, &probe).await {
+                                round_probes += 1;
                                 record_peer_probe_sent(peer);
                             }
                         }
-                        // ③ 硬对称洗牌扫描：仅在目标为对称 NAT 且未走纯多 socket 池时在主 socket 辅助扫描。
-                        if hard_sym && !local_is_sym {
-                            let sweep = {
-                                let mut pc = coordinator.lock().unwrap_or_else(|e| e.into_inner());
-                                pc.hard_sym_targets(peer, cfg.hard_sym_batch)
+                    }
+
+                    let now = unix_now_ms();
+                    if punch_at > now {
+                        tokio::time::sleep(Duration::from_millis(punch_at - now)).await;
+                    }
+
+                    let multi_socket_task = if local_is_sym {
+                        let pool_size = if peer_is_sym {
+                            DEFAULT_BOTH_SYM_SOCKETS
+                        } else {
+                            DEFAULT_SYM_TO_CONE_SOCKETS
+                        };
+                        let coord_clone = coordinator.clone();
+                        let router_clone = router.clone();
+                        let decisions_clone = decisions.clone();
+                        Some(tokio::spawn(async move {
+                            let wait_start = tokio::time::Instant::now();
+                            let reply_wait = Duration::from_millis(MULTI_SOCKET_REPLY_WAIT_MS);
+                            let replied = loop {
+                                let (direct, got_reply) = {
+                                    let pc = coord_clone.lock().unwrap_or_else(|e| e.into_inner());
+                                    (pc.is_direct(peer), pc.has_punch_reply(peer, nonce))
+                                };
+                                if direct {
+                                    return false;
+                                }
+                                if got_reply {
+                                    break true;
+                                }
+                                if wait_start.elapsed() >= reply_wait {
+                                    break false;
+                                }
+                                tokio::time::sleep(Duration::from_millis(50)).await;
                             };
-                            for target in sweep {
+                            if !replied {
+                                tracing::debug!(
+                                    %peer,
+                                    nonce,
+                                    "未在同步窗口内收到 PunchReply，跳过本轮多 socket 池以避免空耗对称 NAT 端口"
+                                );
+                                return false;
+                            }
+                            let targets = {
+                                let pc = coord_clone.lock().unwrap_or_else(|e| e.into_inner());
+                                if pc.is_direct(peer) {
+                                    return false;
+                                }
+                                if peer_is_sym {
+                                    pc.both_sym_target_ports(peer)
+                                } else {
+                                    pc.cone_ipv4_targets(peer)
+                                }
+                            };
+                            if targets.is_empty() {
+                                return false;
+                            }
+                            run_multi_socket_punch(
+                                self_id,
+                                peer,
+                                nonce,
+                                pool_size,
+                                targets,
+                                Duration::from_millis(MULTI_SOCKET_PUNCH_WINDOW_MS),
+                                coord_clone,
+                                router_clone,
+                                decisions_clone,
+                            )
+                            .await
+                        }))
+                    } else {
+                        None
+                    };
+
+                    let effective_window_ms = if local_is_sym {
+                        cfg.window_ms
+                            .max(MULTI_SOCKET_PUNCH_WINDOW_MS + MULTI_SOCKET_REPLY_WAIT_MS)
+                    } else {
+                        cfg.window_ms
+                    };
+                    let window_start = unix_now_ms();
+                    loop {
+                        let already_direct = {
+                            let pc = coordinator.lock().unwrap_or_else(|e| e.into_inner());
+                            pc.is_direct(peer)
+                        };
+                        if already_direct {
+                            break;
+                        }
+                        if multi_socket_task
+                            .as_ref()
+                            .is_some_and(|task| task.is_finished())
+                        {
+                            break;
+                        }
+                        let targets = {
+                            let pc = coordinator.lock().unwrap_or_else(|e| e.into_inner());
+                            pc.probe_targets(peer)
+                        };
+                        if targets.is_empty() {
+                            tokio::time::sleep(Duration::from_millis(cfg.probe_interval_ms)).await;
+                        } else {
+                            let probe = {
+                                let pc = coordinator.lock().unwrap_or_else(|e| e.into_inner());
+                                pc.build_probe(nonce)
+                            };
+                            for target in targets {
+                                if round_probes >= round_max_probes {
+                                    break;
+                                }
+                                let ok_budget = budget
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .try_acquire(peer, 1, unix_now_ms());
+                                if !ok_budget {
+                                    break;
+                                }
                                 if send_probe_to(&hub, target, self_id, peer, &probe).await {
+                                    round_probes += 1;
                                     record_peer_probe_sent(peer);
                                 }
                             }
+                            if hard_sym && !local_is_sym && round_probes < round_max_probes {
+                                let sweep = {
+                                    let mut pc =
+                                        coordinator.lock().unwrap_or_else(|e| e.into_inner());
+                                    pc.hard_sym_targets(peer, cfg.hard_sym_batch)
+                                };
+                                for target in sweep {
+                                    if round_probes >= round_max_probes {
+                                        break;
+                                    }
+                                    let ok_budget = budget
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .try_acquire(peer, 1, unix_now_ms());
+                                    if !ok_budget {
+                                        break;
+                                    }
+                                    if send_probe_to(&hub, target, self_id, peer, &probe).await {
+                                        round_probes += 1;
+                                        record_peer_probe_sent(peer);
+                                    }
+                                }
+                            }
+                            tokio::time::sleep(Duration::from_millis(cfg.probe_interval_ms)).await;
                         }
-                        tokio::time::sleep(Duration::from_millis(cfg.probe_interval_ms)).await;
+                        if unix_now_ms().saturating_sub(window_start) > effective_window_ms
+                            || round_probes >= round_max_probes
+                        {
+                            break;
+                        }
                     }
-                    if unix_now_ms().saturating_sub(window_start) > effective_window_ms {
-                        break;
+                    if let Some(task) = multi_socket_task {
+                        let _ = tokio::time::timeout(Duration::from_millis(500), task).await;
                     }
-                }
-                if let Some(task) = multi_socket_task {
-                    let _ = tokio::time::timeout(Duration::from_millis(500), task).await;
-                }
-                let direct = {
-                    let pc = coordinator.lock().unwrap_or_else(|e| e.into_inner());
-                    pc.is_direct(peer)
-                };
-                if !direct {
-                    record_peer_failure(peer);
-                    tracing::info!(%peer, "同步打洞窗口结束未验证直连，保持中继");
-                }
+                    let (direct, got_reply) = {
+                        let pc = coordinator.lock().unwrap_or_else(|e| e.into_inner());
+                        let acks_after = peer_metrics_snapshot(peer)
+                            .map(|s| s.acks_received)
+                            .unwrap_or(0);
+                        (
+                            pc.is_direct(peer),
+                            acks_after > reply_before || pc.has_punch_reply(peer, nonce),
+                        )
+                    };
+                    {
+                        let mut pc = coordinator.lock().unwrap_or_else(|e| e.into_inner());
+                        pc.record_round_result(peer, got_reply, direct, unix_now_ms());
+                    }
+                    if !direct {
+                        record_peer_failure(peer);
+                        tracing::info!(%peer, ?stage, probes = round_probes, got_reply, "同步打洞窗口结束未验证直连，保持中继");
+                    }
+                    in_flight
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&peer);
+                });
             }
             backoff_idx = backoff_idx.saturating_add(1);
         }
@@ -2142,7 +2238,17 @@ async fn run_multi_socket_punch(
 
         if validated {
             pool.shutdown();
-            let link = DedicatedUdpLink::new(winning_socket, remote);
+            // Phase 2：若当前存在中继/双入口回退腿，则包装为双入口热备 `DedicatedUdpLink`，
+            // 共享 2s `DIRECT_LIVENESS` 自愈窗口与 `send_probe` 破冰能力，消除闪断 15s 黑洞。
+            let existing_fallback = router
+                .current_link(peer)
+                .await
+                .filter(|l| l.is_relayed() || l.has_fallback());
+            let has_fallback = existing_fallback.is_some();
+            let link = match existing_fallback {
+                Some(fb) => DedicatedUdpLink::with_fallback(winning_socket, remote, fb),
+                None => DedicatedUdpLink::new(winning_socket, remote),
+            };
             match router.replace_link(peer, Arc::new(link)).await {
                 Ok(()) => {
                     record_peer_upgrade(peer);
@@ -2150,6 +2256,7 @@ async fn run_multi_socket_punch(
                         %peer,
                         local = %hit.local_addr,
                         remote = %remote,
+                        dual_entry = has_fallback,
                         "Phase B 多 socket 生日悖论直连升级完成"
                     );
                     if let Some(log) = decisions.as_ref() {
@@ -2159,10 +2266,15 @@ async fn run_multi_socket_punch(
                             from: "relay".into(),
                             to: "direct".into(),
                             code: "punch_upgrade_multisocket".into(),
-                            detail: "打洞确认：多 socket 生日悖论直连升级完成".into(),
+                            detail: if has_fallback {
+                                "打洞确认：多 socket 生日悖论双入口热备升级完成（保留中继腿）"
+                                    .into()
+                            } else {
+                                "打洞确认：多 socket 生日悖论直连升级完成".into()
+                            },
                             evidence: mhop_rpc::PathEvidence {
                                 candidate: Some(remote.to_string()),
-                                dual_entry: Some(false),
+                                dual_entry: Some(has_fallback),
                                 ..Default::default()
                             },
                         });
@@ -2176,6 +2288,71 @@ async fn run_multi_socket_punch(
             }
         }
     }
+}
+
+/// Phase 2：处理入站 `MRBD` 认证 NAT 重绑定挑战/应答帧。
+///
+/// 返回 `true` 表示该帧为 `MRBD` 帧（已消费）；返回 `false` 表示非重绑定帧。
+pub(crate) async fn handle_incoming_rebind_probe(
+    controller: &Arc<StdMutex<mobihop_transport::rebinding::RebindingController>>,
+    self_id: NodeId,
+    hub: &UdpHub,
+    coordinator: &Arc<StdMutex<PunchCoordinator>>,
+    addr: SocketAddr,
+    header_src: NodeId,
+    payload: &[u8],
+) -> bool {
+    use mobihop_transport::rebinding::{
+        decode_rebind_msg, encode_rebind_frame, verify_rebind_msg, REBIND_KIND_CHALLENGE,
+        REBIND_KIND_RESPONSE,
+    };
+    let Some(msg) = decode_rebind_msg(payload) else {
+        return false;
+    };
+    let key = *controller.lock().unwrap_or_else(|e| e.into_inner()).key();
+    if !verify_rebind_msg(&key, header_src, self_id, &msg) {
+        controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_forged();
+        tracing::debug!(%header_src, %addr, "拒绝未认证的 NAT 重绑定探针");
+        return true;
+    }
+    match msg.kind {
+        REBIND_KIND_CHALLENGE => {
+            if let Some(reply) =
+                encode_rebind_frame(&key, REBIND_KIND_RESPONSE, self_id, header_src, msg.nonce)
+            {
+                if let Err(e) = hub.send_probe_to(addr, reply).await {
+                    tracing::debug!(error = %e, %addr, "NAT 重绑定应答发送失败");
+                }
+            }
+        }
+        REBIND_KIND_RESPONSE => {
+            let now_ms = unix_now_ms();
+            let mig = controller
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .on_challenge_response(header_src, msg.nonce, addr, now_ms);
+            if let Some(mig) = mig {
+                let migrated = hub.migrate_direct_addr(mig.peer, mig.new_addr).await;
+                if migrated {
+                    coordinator
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .update_direct_addr(mig.peer, mig.new_addr);
+                    tracing::info!(
+                        peer = %mig.peer,
+                        new_addr = %mig.new_addr,
+                        old_addr = ?mig.old_addr,
+                        "认证 NAT 重绑定完成：已原地平滑迁移直连地址（零拆链/零重握手）"
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+    true
 }
 
 /// 用同一 UDP socket 向指定地址发一条 HolePunch 帧（不经 Router 转发表）。
@@ -3061,5 +3238,93 @@ mod tests {
         assert!(snap.last_duration_ms.is_some());
         assert!((0.0..=1.0).contains(&snap.reply_rate));
         assert!(all_peer_metrics().iter().any(|(id, _)| *id == peer));
+    }
+
+    #[tokio::test]
+    async fn authenticated_nat_rebinding_migrates_in_place_and_rejects_forgery() {
+        use mobihop_transport::rebinding::{
+            derive_rebinding_key, encode_rebind_frame, RebindingController, REBIND_KIND_CHALLENGE,
+            REBIND_KIND_RESPONSE,
+        };
+        let a_id = NodeId([0x11; 8]);
+        let b_id = NodeId([0x22; 8]);
+        let key = derive_rebinding_key(&[0x33; 32], &[0x44; 32]);
+        let bad_key = derive_rebinding_key(&[0x33; 32], &[0x55; 32]);
+
+        let (hub_a, _in_a) = UdpHub::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let (hub_b, _in_b) = UdpHub::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let relay: SocketAddr = "198.51.100.10:51820".parse().unwrap();
+        let old_direct: SocketAddr = "198.51.100.11:41001".parse().unwrap();
+        let new_direct = hub_b.local_addr().unwrap();
+
+        let _ = hub_a.link_relayed_via(b_id, relay).await;
+        let dual_link = hub_a.upgrade_to_dual(b_id, old_direct).await.unwrap();
+        let coord_a = Arc::new(StdMutex::new(PunchCoordinator::new(
+            a_id,
+            Vec::new(),
+            1_000,
+        )));
+        let coord_b = Arc::new(StdMutex::new(PunchCoordinator::new(
+            b_id,
+            Vec::new(),
+            1_000,
+        )));
+        let ctrl_a = Arc::new(StdMutex::new(RebindingController::new(key)));
+        let ctrl_b = Arc::new(StdMutex::new(RebindingController::new(key)));
+
+        let mut probes_a = hub_a.observe_probes();
+        let nonce = ctrl_a
+            .lock()
+            .unwrap()
+            .on_authenticated_observation(b_id, Some(old_direct), new_direct, unix_now_ms())
+            .unwrap();
+
+        // 伪造挑战必须被拒绝并计数
+        let forged =
+            encode_rebind_frame(&bad_key, REBIND_KIND_RESPONSE, b_id, a_id, nonce).unwrap();
+        let (fhdr, fpl) = decode_frame(&forged).unwrap();
+        assert!(
+            handle_incoming_rebind_probe(
+                &ctrl_a, a_id, &hub_a, &coord_a, new_direct, fhdr.src, fpl
+            )
+            .await
+        );
+        assert_eq!(ctrl_a.lock().unwrap().metrics().forged_rejected, 1);
+        assert_eq!(
+            mobihop_transport::PeerLink::peer_addr(&dual_link),
+            Some(old_direct)
+        );
+
+        // 合法挑战由 B 回显到 A，A 验证后原地迁移
+        let chal = encode_rebind_frame(&key, REBIND_KIND_CHALLENGE, a_id, b_id, nonce).unwrap();
+        let (chdr, cpl) = decode_frame(&chal).unwrap();
+        assert!(
+            handle_incoming_rebind_probe(
+                &ctrl_b,
+                b_id,
+                &hub_b,
+                &coord_b,
+                hub_a.local_addr().unwrap(),
+                chdr.src,
+                cpl
+            )
+            .await
+        );
+        let (src_a, resp_frame) = tokio::time::timeout(Duration::from_secs(2), probes_a.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(src_a, new_direct);
+        let (rhdr, rpl) = decode_frame(&resp_frame).unwrap();
+        assert!(
+            handle_incoming_rebind_probe(&ctrl_a, a_id, &hub_a, &coord_a, src_a, rhdr.src, rpl)
+                .await
+        );
+        assert_eq!(
+            mobihop_transport::PeerLink::peer_addr(&dual_link),
+            Some(new_direct)
+        );
+        assert!(hub_a.has_relay_leg(b_id).await, "迁移不得拆除原有中继腿");
+        assert_eq!(ctrl_a.lock().unwrap().metrics().migrations_succeeded, 1);
     }
 }

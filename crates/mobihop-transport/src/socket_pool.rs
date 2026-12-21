@@ -183,22 +183,70 @@ impl Drop for UdpSocketPool {
 ///
 /// 仅接受来自已验证 `remote` 地址且满足最小帧头的入站数据报，防止其它来源干扰；
 /// 发送/接收均同步计入 `UdpHub` 共享的直连分账指标（`directRx` / `directTx` / `egressDirect`）。
-#[derive(Clone, Debug)]
+///
+/// Phase 2：支持可选 `fallback`（原中继腿）双入口热备模式，共享与 `HubLink` 相同的
+/// [`crate::hub::DIRECT_LIVENESS`]（2s）活性窗口与 `send_probe` 破冰自愈能力。
+#[derive(Clone)]
 pub struct DedicatedUdpLink {
     socket: Arc<UdpSocket>,
     remote: SocketAddr,
     /// 复用接收缓冲：若每包现场分配 64 KiB，直连每帧都要多一次大块堆分配。
     recv_buf: Arc<tokio::sync::Mutex<Vec<u8>>>,
+    /// 可选中继回退腿（Phase 2 双入口统一承载）。
+    fallback: Option<Arc<dyn PeerLink>>,
+    /// 最近一次直连入站时刻（无锁原子量，用于 2s 自动回退）。
+    direct_seen: Arc<crate::hub::DirectSeen>,
+    /// 最近一帧的入口路径（true = 直连，false = 中继回退）。
+    ingress_direct: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl std::fmt::Debug for DedicatedUdpLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DedicatedUdpLink")
+            .field("remote", &self.remote)
+            .field("has_fallback", &self.fallback.is_some())
+            .finish()
+    }
 }
 
 impl DedicatedUdpLink {
-    /// 由获胜 socket 与对端已验证直连地址构造专用链路。
+    /// 由获胜 socket 与对端已验证直连地址构造专用链路（无回退腿）。
     pub fn new(socket: Arc<UdpSocket>, remote: SocketAddr) -> Self {
+        Self::new_inner(socket, remote, None)
+    }
+
+    /// 由获胜 socket、对端直连地址与原中继回退腿构造**双入口热备**链路。
+    pub fn with_fallback(
+        socket: Arc<UdpSocket>,
+        remote: SocketAddr,
+        fallback: Arc<dyn PeerLink>,
+    ) -> Self {
+        Self::new_inner(socket, remote, Some(fallback))
+    }
+
+    fn new_inner(
+        socket: Arc<UdpSocket>,
+        remote: SocketAddr,
+        fallback: Option<Arc<dyn PeerLink>>,
+    ) -> Self {
         Self {
             socket,
             remote,
             recv_buf: Arc::new(tokio::sync::Mutex::new(vec![0u8; MAX_DATAGRAM])),
+            fallback,
+            direct_seen: Arc::new(crate::hub::DirectSeen::new()),
+            ingress_direct: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }
+    }
+
+    /// 直连是否仍在 2s 活性窗口内（无回退腿时恒视为可用）。
+    #[inline]
+    fn is_direct_fresh(&self) -> bool {
+        if self.fallback.is_none() {
+            return true;
+        }
+        self.direct_seen
+            .is_fresh(std::time::Instant::now(), crate::hub::DIRECT_LIVENESS)
     }
 
     /// 本端绑定地址。
@@ -219,7 +267,15 @@ impl PeerLink for DedicatedUdpLink {
 
     fn send(&self, frame: Bytes) -> BoxFuture<'_, Result<(), TransportError>> {
         Box::pin(async move {
-            // 与 `HubLink::send` 同一快路径：先 `try_send_to`，只有 WouldBlock 才等可写。
+            if self.is_direct_fresh() {
+                // 与 `HubLink::send` 同一快路径：先 `try_send_to`，只有 WouldBlock 才等可写。
+                crate::hub::send_frame_to(&self.socket, &frame, self.remote).await?;
+                record_dedicated_direct_tx(self.remote);
+                return Ok(());
+            }
+            if let Some(fb) = &self.fallback {
+                return fb.send(frame).await;
+            }
             crate::hub::send_frame_to(&self.socket, &frame, self.remote).await?;
             record_dedicated_direct_tx(self.remote);
             Ok(())
@@ -238,6 +294,16 @@ impl PeerLink for DedicatedUdpLink {
             if frames.is_empty() {
                 return Ok(());
             }
+            if self.is_direct_fresh() {
+                crate::hub::send_frames_to(&self.socket, frames, self.remote).await?;
+                for _ in frames {
+                    record_dedicated_direct_tx(self.remote);
+                }
+                return Ok(());
+            }
+            if let Some(fb) = &self.fallback {
+                return fb.send_batch_ref(frames).await;
+            }
             crate::hub::send_frames_to(&self.socket, frames, self.remote).await?;
             for _ in frames {
                 record_dedicated_direct_tx(self.remote);
@@ -246,14 +312,47 @@ impl PeerLink for DedicatedUdpLink {
         })
     }
 
+    fn send_probe(&self, frame: Bytes) -> BoxFuture<'_, Result<(), TransportError>> {
+        Box::pin(async move {
+            // 探测始终走直连 socket，保证直连闪断回退中继后仍能破冰自愈。
+            crate::hub::send_frame_to(&self.socket, &frame, self.remote).await?;
+            record_dedicated_direct_tx(self.remote);
+            Ok(())
+        })
+    }
+
     fn recv(&self) -> BoxFuture<'_, Result<Bytes, TransportError>> {
         Box::pin(async move {
             let mut buf = self.recv_buf.lock().await;
+            if let Some(fb) = &self.fallback {
+                loop {
+                    tokio::select! {
+                        r = self.socket.recv_from(&mut buf[..]) => {
+                            let (len, src) = r?;
+                            if src != self.remote || len < HEADER_LEN {
+                                continue;
+                            }
+                            self.direct_seen.mark(std::time::Instant::now());
+                            self.ingress_direct.store(true, std::sync::atomic::Ordering::Relaxed);
+                            record_dedicated_direct_rx(src);
+                            return Ok(Bytes::copy_from_slice(&buf[..len]));
+                        }
+                        r = fb.recv() => {
+                            let frame = r?;
+                            self.ingress_direct.store(false, std::sync::atomic::Ordering::Relaxed);
+                            return Ok(frame);
+                        }
+                    }
+                }
+            }
             loop {
                 let (len, src) = self.socket.recv_from(&mut buf[..]).await?;
                 if src != self.remote || len < HEADER_LEN {
                     continue;
                 }
+                self.direct_seen.mark(std::time::Instant::now());
+                self.ingress_direct
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 record_dedicated_direct_rx(src);
                 return Ok(Bytes::copy_from_slice(&buf[..len]));
             }
@@ -265,15 +364,41 @@ impl PeerLink for DedicatedUdpLink {
             let max = max.max(1);
             let mut buf = self.recv_buf.lock().await;
             let mut out = Vec::with_capacity(max.min(16));
-            // 首次阻塞等待至少一个有效帧，随后非阻塞排空同源有效帧，减少唤醒与锁往返。
-            loop {
-                let (len, src) = self.socket.recv_from(&mut buf[..]).await?;
-                if src != self.remote || len < HEADER_LEN {
-                    continue;
+            if let Some(fb) = &self.fallback {
+                loop {
+                    tokio::select! {
+                        r = self.socket.recv_from(&mut buf[..]) => {
+                            let (len, src) = r?;
+                            if src != self.remote || len < HEADER_LEN {
+                                continue;
+                            }
+                            self.direct_seen.mark(std::time::Instant::now());
+                            self.ingress_direct.store(true, std::sync::atomic::Ordering::Relaxed);
+                            record_dedicated_direct_rx(src);
+                            out.push(Bytes::copy_from_slice(&buf[..len]));
+                            break;
+                        }
+                        r = fb.recv_batch(max) => {
+                            let frames = r?;
+                            self.ingress_direct.store(false, std::sync::atomic::Ordering::Relaxed);
+                            return Ok(frames);
+                        }
+                    }
                 }
-                record_dedicated_direct_rx(src);
-                out.push(Bytes::copy_from_slice(&buf[..len]));
-                break;
+            } else {
+                // 首次阻塞等待至少一个有效帧，随后非阻塞排空同源有效帧，减少唤醒与锁往返。
+                loop {
+                    let (len, src) = self.socket.recv_from(&mut buf[..]).await?;
+                    if src != self.remote || len < HEADER_LEN {
+                        continue;
+                    }
+                    self.direct_seen.mark(std::time::Instant::now());
+                    self.ingress_direct
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    record_dedicated_direct_rx(src);
+                    out.push(Bytes::copy_from_slice(&buf[..len]));
+                    break;
+                }
             }
             while out.len() < max {
                 match self.socket.try_recv_from(&mut buf[..]) {
@@ -281,6 +406,9 @@ impl PeerLink for DedicatedUdpLink {
                         if src != self.remote || len < HEADER_LEN {
                             continue;
                         }
+                        self.direct_seen.mark(std::time::Instant::now());
+                        self.ingress_direct
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
                         record_dedicated_direct_rx(src);
                         out.push(Bytes::copy_from_slice(&buf[..len]));
                     }
@@ -296,10 +424,23 @@ impl PeerLink for DedicatedUdpLink {
     }
 
     fn is_relayed(&self) -> bool {
-        false
+        self.fallback.is_some() && !self.is_direct_fresh()
+    }
+
+    fn has_fallback(&self) -> bool {
+        self.fallback.is_some()
     }
 
     fn last_ingress_direct(&self) -> bool {
+        self.ingress_direct
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn demote_direct(&self) -> bool {
+        if self.fallback.is_none() {
+            return false;
+        }
+        self.direct_seen.clear();
         true
     }
 }
@@ -430,5 +571,54 @@ mod tests {
             received.extend(chunk);
         }
         assert_eq!(received, frames);
+    }
+
+    #[tokio::test]
+    async fn dedicated_udp_link_with_fallback_demotes_to_relay_and_probes_direct() {
+        let sock_a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let sock_b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr_b = sock_b.local_addr().unwrap();
+
+        let (fb_a, fb_b) = crate::memory::MemoryNetwork::new(0).add_link(
+            NodeId([1; 8]),
+            NodeId([2; 8]),
+            crate::memory::LinkConfig::default(),
+        );
+        let link = DedicatedUdpLink::with_fallback(sock_a, addr_b, Arc::new(fb_a));
+        assert!(link.has_fallback());
+
+        let frame = Bytes::from_static(&[0x4d; HEADER_LEN]);
+        // 初始未收到直连入站时直接走中继回退腿。
+        link.send(frame.clone()).await.unwrap();
+        let via_fb = tokio::time::timeout(Duration::from_secs(1), fb_b.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(via_fb, frame);
+
+        // 破冰探测必须仍走直连 socket。
+        link.send_probe(frame.clone()).await.unwrap();
+        let mut buf = [0u8; 128];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(1), sock_b.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], &frame[..]);
+
+        // 对端经直连回帧后切回直连模式，demote_direct 立即回退中继。
+        sock_b
+            .send_to(&frame, link.local_addr().unwrap())
+            .await
+            .unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(1), link.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, frame);
+        assert!(link.last_ingress_direct());
+        assert!(!link.is_relayed());
+
+        assert!(link.demote_direct());
+        assert!(link.is_relayed());
     }
 }

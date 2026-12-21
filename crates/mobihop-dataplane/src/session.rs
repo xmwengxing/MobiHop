@@ -570,6 +570,9 @@ impl SessionKeys {
     }
 }
 
+/// Phase 2：已通过 AEAD 解密 + 防重放校验的入站帧回调（携带 `(peer, header_counter)`）。
+pub type AuthRxObserver = Arc<dyn Fn(NodeId, u64) + Send + Sync>;
+
 /// 会话管理句柄（克隆共享同一 actor）。
 #[derive(Clone)]
 pub struct SessionManager {
@@ -586,6 +589,8 @@ pub struct SessionManager {
     peer_tags: Arc<RwLock<HashMap<NodeId, Vec<String>>>>,
     /// Phase G2：入站准入钩子（None = 不启用；出口节点侧装配）。
     gate: Arc<RwLock<Option<Arc<dyn InboundGate>>>>,
+    /// Phase 2：认证入站观察者（仅在 AEAD 解密 + 防重放通过后触发，用于 NAT 重绑定挑战）。
+    auth_rx_observer: Arc<RwLock<Option<AuthRxObserver>>>,
 }
 
 impl SessionManager {
@@ -667,6 +672,7 @@ impl SessionManager {
         let peer_tags: Arc<RwLock<HashMap<NodeId, Vec<String>>>> =
             Arc::new(RwLock::new(HashMap::new()));
         let gate: Arc<RwLock<Option<Arc<dyn InboundGate>>>> = Arc::new(RwLock::new(None));
+        let auth_rx_observer: Arc<RwLock<Option<AuthRxObserver>>> = Arc::new(RwLock::new(None));
         let actor = Actor {
             self_id,
             tunnel,
@@ -684,6 +690,7 @@ impl SessionManager {
             acl: acl.clone(),
             peer_tags: peer_tags.clone(),
             gate: gate.clone(),
+            auth_rx_observer: auth_rx_observer.clone(),
             agent_rx: agent_requests.clone(),
             agent_responses: agent_responses.clone(),
         };
@@ -706,6 +713,7 @@ impl SessionManager {
             keys,
             peer_tags,
             gate,
+            auth_rx_observer,
             // 默认 PERMISSIVE（不改变既有调用方语义）；节点侧启动时用 `set_acl_ceiling` 覆盖。
             acl_ceiling: Arc::new(std::sync::RwLock::new(AclCeiling::PERMISSIVE)),
         }
@@ -736,6 +744,14 @@ impl SessionManager {
     /// 拒绝的包不会写回 TUN。
     pub fn set_inbound_gate(&self, gate: Arc<dyn InboundGate>) {
         *self.gate.write().unwrap_or_else(|e| e.into_inner()) = Some(gate);
+    }
+
+    /// Phase 2：装配认证入站观察者（仅在 AEAD 解密与防重放校验通过后回调 `(peer, counter)`）。
+    pub fn set_auth_rx_observer(&self, observer: AuthRxObserver) {
+        *self
+            .auth_rx_observer
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(observer);
     }
 
     /// P5.1：更新对端标签缓存（节点侧从 Gossip 描述符刷新）。
@@ -1129,6 +1145,8 @@ struct Actor {
     peer_tags: Arc<RwLock<HashMap<NodeId, Vec<String>>>>,
     /// Phase G2：入站准入钩子（与 `SessionManager` 共享）。
     gate: Arc<RwLock<Option<Arc<dyn InboundGate>>>>,
+    /// Phase 2：认证入站观察者（与 `SessionManager` 共享）。
+    auth_rx_observer: Arc<RwLock<Option<AuthRxObserver>>>,
     /// Harmony H1：入站智能体 RPC **请求**帧的交付通道（解密后投递）。
     agent_rx: Option<FrameSink<InboundAgentRpc>>,
     /// Harmony H1：入站智能体 RPC **响应**帧的交付通道（解密后投递）。
@@ -1136,6 +1154,20 @@ struct Actor {
 }
 
 impl Actor {
+    /// Phase 2：在 AEAD 解密 + 防重放通过后通知认证入站观察者。
+    #[inline]
+    fn notify_auth_rx(&self, peer: NodeId, counter: u64) {
+        if let Some(cb) = self
+            .auth_rx_observer
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .cloned()
+        {
+            cb(peer, counter);
+        }
+    }
+
     /// 记账一次出站（使用本地缓存的计数桶，热路径不碰共享表锁）。
     fn record_tx(&mut self, peer: NodeId, len: usize) {
         let counters = &self.counters;
@@ -1635,6 +1667,7 @@ impl Actor {
         };
         self.learn_peer_version(header);
         self.record_rx(peer, payload.len());
+        self.notify_auth_rx(peer, header.counter);
         let item = InboundAgentRpc {
             peer,
             self_id: self.self_id,
@@ -1689,6 +1722,7 @@ impl Actor {
         {
             self.learn_peer_version(header);
             self.record_rx(peer, packet.len());
+            self.notify_auth_rx(peer, header.counter);
             // M7：版本化签名 ACL 在数据面真实执行（解密后、写 TUN 前）。
             // 未安装 ACL 时直通以兼容 M0–M6；安装后 Deny 包被真实丢弃并计数，
             // 绝不是「只在界面展示」。中继节点不解密，故 ACL 只在隧道两端执行。
@@ -2432,6 +2466,7 @@ mod h0_4_tests {
             acl: Arc::new(RwLock::new(None)),
             peer_tags: Arc::new(RwLock::new(HashMap::new())),
             gate: Arc::new(RwLock::new(None)),
+            auth_rx_observer: Arc::new(RwLock::new(None)),
             agent_rx: None,
             agent_responses: None,
         }

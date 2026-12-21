@@ -85,6 +85,161 @@ const HARD_SYM_STEP: u16 = 1021;
 /// 回环风暴，不需要长期保存。
 const MAX_PROBE_BACK_TRACKED: usize = 256;
 
+/// Phase 2：网络变化防抖合并窗口（ms），避免接口抖动瞬间触发多次全量扫描。
+pub const DEFAULT_NET_CHANGE_DEBOUNCE_MS: u64 = 300;
+/// Phase 2：连续零回包轮数达到该值后进入长冷却（指数退避 60s → 120s → 240s → 300s）。
+pub const LONG_COOLDOWN_FAILURE_THRESHOLD: u32 = 2;
+pub const INITIAL_LONG_COOLDOWN_MS: u64 = 60_000;
+pub const MAX_LONG_COOLDOWN_MS: u64 = 300_000;
+/// Phase 2：两级 Token Bucket 默认全局发包速率上限（pkt/s）。
+pub const DEFAULT_GLOBAL_PUNCH_PPS: f64 = 600.0;
+/// Phase 2：移动端/省电模式全局发包速率上限（pkt/s）。
+pub const POWER_SAVE_GLOBAL_PUNCH_PPS: f64 = 120.0;
+/// Phase 2：单对端默认子预算速率上限（pkt/s），防止单难穿透对端饿死其余对端。
+pub const DEFAULT_PEER_PUNCH_PPS: f64 = 200.0;
+/// Phase 2：候选默认 TTL（ms）。
+pub const DEFAULT_CANDIDATE_TTL_MS: u64 = 300_000;
+
+/// Phase 2：ICE-like 候选来源分类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CandidateSource {
+    Host,
+    Static,
+    PortMap,
+    Stun,
+    RelayObserved,
+    PeerReflexive,
+}
+
+/// Phase 2：候选生命周期元数据。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CandidateMeta {
+    pub generation: u64,
+    pub source: CandidateSource,
+    pub created_ms: u64,
+    pub ttl_ms: u64,
+    /// 置信度（0..=100，高置信度候选优先调度）。
+    pub confidence: u8,
+    pub last_check_ms: u64,
+}
+
+impl CandidateMeta {
+    pub fn new(generation: u64, source: CandidateSource, now_ms: u64) -> Self {
+        let confidence = match source {
+            CandidateSource::Static | CandidateSource::PortMap => 95,
+            CandidateSource::Host => 90,
+            CandidateSource::PeerReflexive => 85,
+            CandidateSource::Stun => 70,
+            CandidateSource::RelayObserved => 65,
+        };
+        Self {
+            generation,
+            source,
+            created_ms: now_ms,
+            ttl_ms: DEFAULT_CANDIDATE_TTL_MS,
+            confidence,
+            last_check_ms: now_ms,
+        }
+    }
+
+    pub fn is_stale(&self, current_generation: u64, now_ms: u64) -> bool {
+        self.generation != current_generation
+            || now_ms.saturating_sub(self.created_ms) > self.ttl_ms
+    }
+}
+
+/// Phase 2：分阶段探测优先级（数字越小越优先，低成本快路径绝不被对称 NAT 阻塞）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PunchStage {
+    /// 已验证 / 同 LAN Host / 全局 IPv6 / 固定映射 / UPnP-PCP 映射。
+    Stage0FastPath = 0,
+    /// 常规锥形 NAT（STUN 反射 + 校准 `skip` 小窗口）。
+    Stage1RegularNat = 1,
+    /// 难穿透对称 NAT（受预算约束的多 socket 生日悖论池 + 洗牌扫描）。
+    Stage2Symmetric = 2,
+}
+
+/// Phase 2：两级 Token Bucket 打洞预算（全局节点桶 + per-peer 公平子桶）。
+#[derive(Clone, Debug)]
+pub struct PunchBudget {
+    global_rate_pps: f64,
+    global_burst: f64,
+    global_tokens: f64,
+    peer_rate_pps: f64,
+    peer_burst: f64,
+    last_refill_ms: u64,
+    peer_tokens: HashMap<NodeId, f64>,
+}
+
+impl PunchBudget {
+    pub fn new(global_rate_pps: f64, peer_rate_pps: f64, now_ms: u64) -> Self {
+        let g = global_rate_pps.max(10.0);
+        let p = peer_rate_pps.max(5.0).min(g);
+        Self {
+            global_rate_pps: g,
+            global_burst: g.max(16.0),
+            global_tokens: g.max(16.0),
+            peer_rate_pps: p,
+            peer_burst: p.max(8.0),
+            last_refill_ms: now_ms,
+            peer_tokens: HashMap::new(),
+        }
+    }
+
+    pub fn default_desktop(now_ms: u64) -> Self {
+        Self::new(DEFAULT_GLOBAL_PUNCH_PPS, DEFAULT_PEER_PUNCH_PPS, now_ms)
+    }
+
+    pub fn power_save(now_ms: u64) -> Self {
+        Self::new(POWER_SAVE_GLOBAL_PUNCH_PPS, 40.0, now_ms)
+    }
+
+    fn refill(&mut self, now_ms: u64) {
+        if now_ms <= self.last_refill_ms {
+            return;
+        }
+        let elapsed_s = (now_ms - self.last_refill_ms) as f64 / 1000.0;
+        self.last_refill_ms = now_ms;
+        self.global_tokens =
+            (self.global_tokens + elapsed_s * self.global_rate_pps).min(self.global_burst);
+        for tok in self.peer_tokens.values_mut() {
+            *tok = (*tok + elapsed_s * self.peer_rate_pps).min(self.peer_burst);
+        }
+    }
+
+    /// 尝试为 `peer` 扣减 `count` 个探测包令牌；全局或单对端任一不足则拒绝。
+    pub fn try_acquire(&mut self, peer: NodeId, count: u32, now_ms: u64) -> bool {
+        self.refill(now_ms);
+        let need = count as f64;
+        if self.global_tokens < need {
+            return false;
+        }
+        let ptok = self.peer_tokens.entry(peer).or_insert(self.peer_burst);
+        if *ptok < need {
+            return false;
+        }
+        *ptok -= need;
+        self.global_tokens -= need;
+        true
+    }
+
+    /// 查询某对端当前立即可用的最小令牌数。
+    pub fn remaining_for(&mut self, peer: NodeId, now_ms: u64) -> u32 {
+        self.refill(now_ms);
+        let ptok = self
+            .peer_tokens
+            .get(&peer)
+            .copied()
+            .unwrap_or(self.peer_burst);
+        self.global_tokens.min(ptok).floor().max(0.0) as u32
+    }
+
+    /// 清理已移除对端的子桶状态。
+    pub fn forget_peer(&mut self, peer: NodeId) {
+        self.peer_tokens.remove(&peer);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PunchConfig {
     pub window_ms: u64,
@@ -125,6 +280,10 @@ struct PeerPunch {
     started_ms: u64,
     acked: bool,
     reply_received: bool,
+    /// Phase 2：连续零回包失败轮数（用于指数长冷却）。
+    consecutive_zero_reply_rounds: u32,
+    /// Phase 2：长冷却截止时间（ms，`0` 表示无长冷却）。
+    long_cooldown_until_ms: u64,
 }
 
 impl PeerPunch {
@@ -140,6 +299,8 @@ impl PeerPunch {
             started_ms: now_ms,
             acked: false,
             reply_received: false,
+            consecutive_zero_reply_rounds: 0,
+            long_cooldown_until_ms: 0,
         }
     }
 }
@@ -183,6 +344,13 @@ pub struct PunchCoordinator {
     stun_nonces: Vec<u64>,
     peers: HashMap<NodeId, PeerPunch>,
     next_nonce: u64,
+    /// Phase 2：当前网络代次（网络切换递增，旧候选标记为 stale）。
+    network_generation: u64,
+    /// Phase 2：最近一次已生效网络变化时刻（用于 300ms 防抖合并）。
+    last_net_change_ms: Option<u64>,
+    /// Phase 2：候选元数据索引（本地/远端地址 → 元数据）。
+    local_meta: HashMap<SocketAddr, CandidateMeta>,
+    remote_meta: HashMap<(NodeId, SocketAddr), CandidateMeta>,
 }
 
 impl PunchCoordinator {
@@ -218,6 +386,115 @@ impl PunchCoordinator {
             stun_nonces: Vec::new(),
             peers: HashMap::new(),
             next_nonce: 1,
+            network_generation: 0,
+            last_net_change_ms: None,
+            local_meta: HashMap::new(),
+            remote_meta: HashMap::new(),
+        }
+    }
+
+    /// Phase 2：当前网络代次。
+    pub fn network_generation(&self) -> u64 {
+        self.network_generation
+    }
+
+    /// Phase 2：记录网络变化事件（300ms 防抖合并），生效时递增 `network_generation` 并重置非直连冷却。
+    pub fn on_network_change(&mut self, now_ms: u64) -> bool {
+        if let Some(last) = self.last_net_change_ms {
+            if now_ms.saturating_sub(last) < DEFAULT_NET_CHANGE_DEBOUNCE_MS {
+                return false;
+            }
+        }
+        self.last_net_change_ms = Some(now_ms);
+        self.network_generation = self.network_generation.wrapping_add(1);
+        self.reset_non_direct_cooldowns();
+        true
+    }
+
+    /// Phase 2：查询指定本机候选的生命周期元数据。
+    pub fn local_candidate_meta(&self, addr: SocketAddr) -> Option<CandidateMeta> {
+        self.local_meta.get(&addr).copied()
+    }
+
+    /// Phase 2：读取候选是否已过期（代次不匹配或超 TTL）。
+    pub fn is_candidate_stale(&self, meta: &CandidateMeta, now_ms: u64) -> bool {
+        meta.is_stale(self.network_generation, now_ms)
+    }
+
+    /// Phase 2：按候选与 NAT 先验划分探测阶段（NAT 标签仅为先验，不永久禁直连）。
+    pub fn classify_stage(
+        &self,
+        peer: NodeId,
+        local_is_sym: bool,
+        peer_is_sym: bool,
+    ) -> PunchStage {
+        if let Some(entry) = self.peers.get(&peer) {
+            let has_fast_candidate = entry.remote.iter().any(|c| {
+                c.kind == CandidateKind::Host
+                    || c.addr.is_v6()
+                    || self
+                        .remote_meta
+                        .get(&(peer, SocketAddr::from(c.addr)))
+                        .is_some_and(|m| {
+                            matches!(
+                                m.source,
+                                CandidateSource::Static
+                                    | CandidateSource::PortMap
+                                    | CandidateSource::Host
+                            )
+                        })
+            });
+            if has_fast_candidate {
+                return PunchStage::Stage0FastPath;
+            }
+        }
+        if local_is_sym || peer_is_sym {
+            PunchStage::Stage2Symmetric
+        } else {
+            PunchStage::Stage1RegularNat
+        }
+    }
+
+    /// Phase 2：记录一轮打洞结束结果（连续零回包 ≥ 2 轮进入指数长冷却 60s–300s）。
+    pub fn record_round_result(
+        &mut self,
+        peer: NodeId,
+        got_any_reply: bool,
+        is_direct: bool,
+        now_ms: u64,
+    ) {
+        let Some(entry) = self.peers.get_mut(&peer) else {
+            return;
+        };
+        if is_direct || got_any_reply {
+            entry.consecutive_zero_reply_rounds = 0;
+            entry.long_cooldown_until_ms = 0;
+            return;
+        }
+        entry.consecutive_zero_reply_rounds = entry.consecutive_zero_reply_rounds.saturating_add(1);
+        if entry.consecutive_zero_reply_rounds >= LONG_COOLDOWN_FAILURE_THRESHOLD {
+            let shift =
+                (entry.consecutive_zero_reply_rounds - LONG_COOLDOWN_FAILURE_THRESHOLD).min(4);
+            let wait = INITIAL_LONG_COOLDOWN_MS
+                .saturating_mul(1u64 << shift)
+                .min(MAX_LONG_COOLDOWN_MS);
+            entry.long_cooldown_until_ms = now_ms.saturating_add(wait);
+        }
+    }
+
+    /// Phase 2：认证 NAT 重绑定迁移成功后原地更新协调器记录的已验证直连地址（不重置会话）。
+    pub fn update_direct_addr(&mut self, peer: NodeId, new_addr: SocketAddr) {
+        let now = self.now_ms;
+        let gen = self.network_generation;
+        if let Some(entry) = self.peers.get_mut(&peer) {
+            entry.direct_addr = Some(new_addr);
+            entry.acked = true;
+            entry.consecutive_zero_reply_rounds = 0;
+            entry.long_cooldown_until_ms = 0;
+            self.remote_meta.insert(
+                (peer, new_addr),
+                CandidateMeta::new(gen, CandidateSource::PeerReflexive, now),
+            );
         }
     }
 
@@ -613,12 +890,15 @@ impl PunchCoordinator {
 
     /// 网络接口地址变化时刷新本机 Host 候选（保留既有反射/中继候选与对端状态）。
     pub fn refresh_local_hosts(&mut self, local_hosts: Vec<CandidateAddr>) {
-        let mut rebuilt = CandidateCollector::from_hosts(
-            local_hosts
-                .into_iter()
-                .map(SocketAddr::from)
-                .collect::<Vec<_>>(),
-        );
+        let now = self.now_ms;
+        let gen = self.network_generation;
+        let host_addrs: Vec<SocketAddr> = local_hosts.into_iter().map(SocketAddr::from).collect();
+        self.local_meta.retain(|addr, _| host_addrs.contains(addr));
+        for addr in &host_addrs {
+            self.local_meta
+                .insert(*addr, CandidateMeta::new(gen, CandidateSource::Host, now));
+        }
+        let mut rebuilt = CandidateCollector::from_hosts(host_addrs);
         for c in self.local.candidates() {
             if c.kind == CandidateKind::Relayed {
                 rebuilt.add_relayed(c.addr);
@@ -650,11 +930,26 @@ impl PunchCoordinator {
             .entry(peer)
             .or_insert_with(|| PeerPunch::new(now, cooldown, window));
         let mut added = false;
+        let gen = self.network_generation;
         for candidate in non_relayed {
+            let source = match candidate.kind {
+                CandidateKind::Host => CandidateSource::Host,
+                CandidateKind::ServerReflexive => CandidateSource::Stun,
+                CandidateKind::Relayed => CandidateSource::RelayObserved,
+            };
+            self.remote_meta.insert(
+                (peer, SocketAddr::from(candidate.addr)),
+                CandidateMeta::new(gen, source, now),
+            );
             if !entry.remote.iter().any(|c| c.addr == candidate.addr) {
                 entry.remote.push(candidate);
                 added = true;
             }
+        }
+        if added {
+            // 新端点出现时立即解除长冷却，允许重新验证直连。
+            entry.consecutive_zero_reply_rounds = 0;
+            entry.long_cooldown_until_ms = 0;
         }
         added
     }
@@ -681,6 +976,8 @@ impl PunchCoordinator {
     pub fn reset_non_direct_cooldowns(&mut self) {
         let cooldown = self.cfg.cooldown_ms;
         for entry in self.peers.values_mut() {
+            entry.consecutive_zero_reply_rounds = 0;
+            entry.long_cooldown_until_ms = 0;
             if entry.sm.state() == ConnState::Relay {
                 entry.sm = ConnectionStateMachine::new(cooldown);
                 entry.sm.on(ConnEvent::StartDiscovery);
@@ -1403,11 +1700,11 @@ impl PunchCoordinator {
         out
     }
 
-    /// 是否允许对该对端发起新一轮打洞（滞回冷却）。
+    /// 是否允许对该对端发起新一轮打洞（滞回冷却 + Phase 2 指数长冷却）。
     pub fn punch_allowed(&self, peer: NodeId) -> bool {
         self.peers
             .get(&peer)
-            .map(|e| e.sm.punch_allowed(self.now_ms))
+            .map(|e| self.now_ms >= e.long_cooldown_until_ms && e.sm.punch_allowed(self.now_ms))
             .unwrap_or(true)
     }
 }
@@ -2226,5 +2523,98 @@ mod tests {
         c.reset_for_network_change();
         assert!(!c.peers.contains_key(&peer));
         assert_eq!(c.state(peer), ConnState::Disconnected);
+    }
+
+    #[test]
+    fn network_change_debounces_and_marks_old_candidates_stale() {
+        let mut c = PunchCoordinator::new(nid(1), vec![], 1_000);
+        assert_eq!(c.network_generation(), 0);
+        let meta = CandidateMeta::new(0, CandidateSource::Stun, 1_000);
+        assert!(!c.is_candidate_stale(&meta, 1_500));
+
+        assert!(c.on_network_change(1_000));
+        assert_eq!(c.network_generation(), 1);
+        assert!(
+            c.is_candidate_stale(&meta, 1_500),
+            "代次递增后旧候选应为 stale"
+        );
+
+        // 300ms 防抖窗口内重复变化被合并
+        assert!(!c.on_network_change(1_200));
+        assert_eq!(c.network_generation(), 1);
+        assert!(c.on_network_change(1_301));
+        assert_eq!(c.network_generation(), 2);
+    }
+
+    #[test]
+    fn two_level_punch_budget_enforces_fairness_and_power_save() {
+        let peer_a = nid(0xaa);
+        let peer_b = nid(0xbb);
+        let mut budget = PunchBudget::new(300.0, 100.0, 0);
+        // 单对端打满子桶后不得继续消耗全局桶，另一对端仍能正常发包。
+        assert!(budget.try_acquire(peer_a, 100, 0));
+        assert!(
+            !budget.try_acquire(peer_a, 1, 0),
+            "单对端超子预算必须被限流"
+        );
+        assert!(
+            budget.try_acquire(peer_b, 100, 0),
+            "peer_a 打满子预算不得饿死 peer_b"
+        );
+        // 省电档速率低于桌面档
+        let mut ps = PunchBudget::power_save(0);
+        assert!(ps.remaining_for(peer_a, 0) < budget.remaining_for(peer_b, 0) + 100);
+        assert!(ps.try_acquire(peer_a, 40, 0));
+        assert!(!ps.try_acquire(peer_a, 1, 0));
+    }
+
+    #[test]
+    fn stage_classification_prioritizes_fast_path_and_long_cooldown_resets() {
+        let mut c = PunchCoordinator::new(nid(1), vec![], 1_000);
+        let fast = nid(2);
+        let sym = nid(3);
+
+        // 带 IPv6 / Host 候选的对端即使 NAT 标为对称也优先走 Stage 0 快路径
+        c.seed_remote_candidates(
+            fast,
+            &[Candidate {
+                addr: CandidateAddr::from(sa("[2001:db8::2]:51820")),
+                kind: CandidateKind::Host,
+                priority: PRIORITY_HOST,
+            }],
+        );
+        assert_eq!(
+            c.classify_stage(fast, true, true),
+            PunchStage::Stage0FastPath
+        );
+        c.seed_remote_candidates(
+            sym,
+            &[Candidate {
+                addr: CandidateAddr::from(sa("198.51.100.5:51820")),
+                kind: CandidateKind::ServerReflexive,
+                priority: PRIORITY_REFLEXIVE,
+            }],
+        );
+        assert_eq!(
+            c.classify_stage(sym, true, true),
+            PunchStage::Stage2Symmetric
+        );
+
+        // 连续 2 轮零回包进入 60s 长冷却
+        c.record_round_result(sym, false, false, 1_000);
+        assert!(c.punch_allowed(sym));
+        c.record_round_result(sym, false, false, 2_000);
+        assert!(!c.punch_allowed(sym), "连续 2 轮零回包应进入长冷却");
+
+        // 新端点注入立即解除长冷却
+        c.seed_remote_candidates(
+            sym,
+            &[Candidate {
+                addr: CandidateAddr::from(sa("198.51.100.6:51820")),
+                kind: CandidateKind::ServerReflexive,
+                priority: PRIORITY_REFLEXIVE,
+            }],
+        );
+        assert!(c.punch_allowed(sym), "新候选出现应立即解除长冷却");
     }
 }
