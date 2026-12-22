@@ -1485,6 +1485,7 @@ impl mhop_rpc::approvals::ApprovalControl for HotControl {
             pending: 0,
             total: 0,
             approvals: Vec::new(),
+            leases: Vec::new(),
             policy_active: true,
             note: "test".into(),
         }
@@ -1674,6 +1675,7 @@ impl mhop_rpc::approvals::ApprovalControl for PolicyGate {
             pending: 0,
             total: 0,
             approvals: Vec::new(),
+            leases: Vec::new(),
             policy_active: true,
             note: "test".into(),
         }
@@ -1720,6 +1722,7 @@ impl mhop_rpc::approvals::ApprovalControl for PendingGate {
             pending: 1,
             total: 0,
             approvals: Vec::new(),
+            leases: Vec::new(),
             policy_active: true,
             note: "test".into(),
         }
@@ -2413,11 +2416,11 @@ async fn mesh_session_gateway_and_local_bridge_e2e_tui_and_replay() {
         .unwrap();
 
     // 在回环地址模拟被控端 Mesh 虚拟 IP 启动独立 Mesh Session 网关。
-    let gw_state = Arc::new(MeshSessionGatewayState::new(
-        target_host.clone(),
-        None,
-        None,
-    ));
+    let gw_state = Arc::new(
+        MeshSessionGatewayState::new(target_host.clone(), None, None).with_peer_resolver(Arc::new(
+            |ip| ip.is_loopback().then(|| "controller-laptop".to_string()),
+        )),
+    );
     let gw_handle = start_mesh_session_gateway(
         std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
         0,
@@ -2553,6 +2556,8 @@ async fn mesh_session_gateway_and_local_bridge_e2e_tui_and_replay() {
                 mesh_gateway_port: Some(self.gw_port),
                 proxy_id: None,
                 launch_path: None,
+                session_token: None,
+                session_token_expires_in_ms: None,
             })
         }
 
@@ -2845,11 +2850,11 @@ async fn remote_web_bridge_cookie_isolation_dsh_flow_and_revocation() {
         .await
         .unwrap();
 
-    let gw_state = Arc::new(MeshSessionGatewayState::new(
-        target_host.clone(),
-        None,
-        None,
-    ));
+    let gw_state = Arc::new(
+        MeshSessionGatewayState::new(target_host.clone(), None, None).with_peer_resolver(Arc::new(
+            |ip| ip.is_loopback().then(|| "controller-laptop".to_string()),
+        )),
+    );
     let gw_handle = start_mesh_session_gateway(
         std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
         0,

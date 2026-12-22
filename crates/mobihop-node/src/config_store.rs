@@ -266,6 +266,12 @@ pub type CallersHandle = mobihop_agent::remote::LiveCallers;
 #[cfg(not(feature = "agent"))]
 pub type CallersHandle = ();
 
+/// Phase 2：三档组网信任模式热更新句柄（与 [`SandboxHandle`] 同样的退化策略）。
+#[cfg(feature = "agent")]
+pub type TrustHandle = Arc<mobihop_agent::trust::TrustState>;
+#[cfg(not(feature = "agent"))]
+pub type TrustHandle = ();
+
 /// B-7：能力宣告热改入口。
 ///
 /// 节点侧实现把新宣告（`None` = 撤销宣告）写进签名描述符并全网扩散；实现必须
@@ -285,6 +291,8 @@ pub struct FileConfigStore {
     sandbox: Option<SandboxHandle>,
     /// B-6：入站调用方白名单热改句柄（未注入时改白名单仍写盘，但需重启）。
     callers: Option<CallersHandle>,
+    /// Phase 2：组网信任模式热更新句柄（配置/白名单保存后同步刷新）。
+    trust: Option<TrustHandle>,
     /// B-7：能力宣告热改入口（`None` = 未注入，写盘后需重启才对外生效）。
     capabilities: Option<CapabilitiesApplier>,
     /// 已知已占用的虚拟 IP（生成邀请时避免重复分配）。
@@ -318,6 +326,7 @@ impl FileConfigStore {
             live: None,
             sandbox: None,
             callers: None,
+            trust: None,
             capabilities: None,
             peers: None,
             last_apply: Mutex::new(None),
@@ -370,6 +379,12 @@ impl FileConfigStore {
     /// B-6：注入入站调用方白名单句柄（保存后热生效，不必重启节点）。
     pub fn with_callers(mut self, callers: Option<CallersHandle>) -> Self {
         self.callers = callers;
+        self
+    }
+
+    /// Phase 2：注入组网信任模式热更新句柄（白名单/策略变化后保持迁移规则一致）。
+    pub fn with_trust(mut self, trust: Option<TrustHandle>) -> Self {
+        self.trust = trust;
         self
     }
 
@@ -2083,6 +2098,17 @@ impl NodeConfigStore for FileConfigStore {
                     }
                 }
                 handle.replace(ids);
+            }
+            // Phase 2：白名单/信任相关配置变化后同步刷新信任模式热句柄（保留迁移规则）。
+            #[cfg(feature = "agent")]
+            if let Some(trust) = &self.trust {
+                trust.replace(mobihop_agent::trust::trust_settings_from_config(
+                    next.mesh_trust_mode.as_deref(),
+                    &next.agent_trusted_devices,
+                    &next.agent_allowed_callers,
+                    next.data_dir.join("agent-policy.json").exists(),
+                    next.control_issuer_pubkey.is_some() || next.trusted_issuer_pubkey.is_some(),
+                ));
             }
             // B-7：能力宣告热生效（未注入入口时写盘成功，下次重启才对外生效）。
             if cfg.advertise_builtin_tools.is_some() {

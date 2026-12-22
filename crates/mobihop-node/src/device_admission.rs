@@ -580,18 +580,22 @@ impl DeviceAdmission {
         }
         let text = fs::read_to_string(&self.path)
             .with_context(|| format!("read {}", self.path.display()))?;
-        let file: LedgerFile = serde_json::from_str(&text)
-            .with_context(|| format!("parse {}", self.path.display()))?;
+        let file: LedgerFile = serde_json::from_str(&text).map_err(|e| {
+            anyhow::anyhow!(
+                "吊销账本 {} 解析失败，拒绝启动（fail-closed，避免篡改后静默解除吊销）: {e}",
+                self.path.display()
+            )
+        })?;
         let Some(list) = file.list else {
             return Ok(());
         };
         // 落盘内容也要重新验签：文件被篡改不能换来「解除吊销」。
-        if accept_revocation_list(&list, &self.trusted_issuer, &self.network_id).is_err() {
-            tracing::warn!(
-                path = %self.path.display(),
-                "吊销账本验签失败（签发者已变更或文件被篡改）；按未吊销处理，请重新签发"
+        // Phase 2：验签失败改为 fail-closed（直接拒绝启动），不再按未吊销处理。
+        if let Err(e) = accept_revocation_list(&list, &self.trusted_issuer, &self.network_id) {
+            anyhow::bail!(
+                "吊销账本 {} 验签失败（文件被篡改或签发者已变更），拒绝启动（fail-closed）: {e}",
+                self.path.display()
             );
-            return Ok(());
         }
         let set: BTreeSet<NodeId> = list.revoked.iter().copied().collect();
         *self.revoked.lock().unwrap_or_else(|e| e.into_inner()) = set;
@@ -654,6 +658,8 @@ impl DeviceAdmission {
 pub struct LocalDeviceAdmission {
     admission: std::sync::Arc<DeviceAdmission>,
     router: mobihop_routing::Router,
+    /// Phase 2：吊销后同时清掉该设备的端到端数据面会话。
+    sessions: Option<mobihop_dataplane::SessionManager>,
 }
 
 impl LocalDeviceAdmission {
@@ -661,7 +667,17 @@ impl LocalDeviceAdmission {
         admission: std::sync::Arc<DeviceAdmission>,
         router: mobihop_routing::Router,
     ) -> Self {
-        Self { admission, router }
+        Self {
+            admission,
+            router,
+            sessions: None,
+        }
+    }
+
+    /// Phase 2：接入数据面会话管理器，吊销时 `drop_session`。
+    pub fn with_sessions(mut self, sessions: mobihop_dataplane::SessionManager) -> Self {
+        self.sessions = Some(sessions);
+        self
     }
 }
 
@@ -696,8 +712,11 @@ impl mhop_rpc::NodeDeviceAdmission for LocalDeviceAdmission {
             .admission
             .revoke(id)
             .map_err(|e| mhop_rpc::ConfigStoreError::Internal(e.to_string()))?;
-        // 本机立即生效：拒绝 + 摘除（其余节点经 Gossip 扩散采纳）。
+        // 本机立即生效：拒绝 + 摘除 + 清数据面会话（其余节点经 Gossip 扩散采纳）。
         self.admission.enforce_on(&self.router).await;
+        if let Some(sessions) = &self.sessions {
+            sessions.drop_session(id).await;
+        }
         // **必须广播**：否则只有本机知道，别的节点仍会接受它 ——
         // 「定点止血」会退化成「只断本机」。
         self.broadcast(&list).await;
@@ -1056,10 +1075,11 @@ mod tests {
         file.list.as_mut().unwrap().revoked.clear();
         fs::write(&path, serde_json::to_string(&file).unwrap()).unwrap();
 
-        let reloaded = admission(&dir);
+        // Phase 2：fail-closed —— 篡改后的账本验签失败必须拒绝启动，而不是静默解除吊销。
+        let reloaded = DeviceAdmission::new_self_issued(&dir, kdf::network_id(NET));
         assert!(
-            !reloaded.is_revoked(device.node_id()),
-            "篡改后的账本验签失败 ⇒ 按未吊销处理并告警（不会静默保持旧名单）"
+            reloaded.is_err(),
+            "篡改后的账本验签失败 ⇒ 必须 fail-closed 拒绝启动，不得按未吊销处理"
         );
     }
 

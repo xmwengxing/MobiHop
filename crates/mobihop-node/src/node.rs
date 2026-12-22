@@ -1052,12 +1052,16 @@ fn inbound_candidate_trusted(
 ) -> bool {
     configured_addrs.contains(&addr) || probe_targets.contains(&addr) || !has_link
 }
-/// Phase D / C-2：加载 `agent-policy.json`（失败关闭），供远端工具与插件 Host
-/// 操作共用。返回值同时注入控制面审批队列与远端端点，确保是同一个队列。
+/// Phase D / Phase 2：加载/构造**常驻统一审批运行时**（策略 + 审批队列 + 租约 + 持久化）。
+///
+/// 返回 `(runtime, policy_configured)`：即使没有 `agent-policy.json` 也会有一个
+/// 常驻运行时（默认策略 = 拒绝，但可承接信任模式触发的审批与时效租约）；只有
+/// 存在策略文件（或文件损坏失败关闭）时 `policy_configured = true`，远端端点才
+/// 额外启用策略规则评估，旧部署不引入隐式默认拒绝。
 #[cfg(feature = "agent")]
 fn load_agent_authorization(
     config: &Config,
-) -> Option<Arc<mobihop_agent::authorization::ApprovalRuntime>> {
+) -> (Arc<mobihop_agent::authorization::ApprovalRuntime>, bool) {
     // 先迁走旧版本误写进该文件的调度策略，否则本次启动就会按默认拒绝运行。
     match crate::agent_schedule::migrate_legacy_schedule_policy(&config.data_dir) {
         Ok(crate::agent_schedule::LegacyMigration::Migrated) => tracing::warn!(
@@ -1066,28 +1070,51 @@ fn load_agent_authorization(
         Ok(crate::agent_schedule::LegacyMigration::NotNeeded) => {}
         Err(e) => tracing::warn!(error = %e, "迁移旧版调度策略文件失败"),
     }
+    let state_path = config.data_dir.join("approvals-state.json");
+    let build = |policy: mobihop_agent::authorization::AuthorizationPolicy| {
+        match mobihop_agent::authorization::ApprovalRuntime::with_persistence(
+            policy,
+            state_path.clone(),
+        ) {
+            Ok(rt) => rt,
+            Err(e) => {
+                tracing::warn!(error = %e, "审批/租约持久化状态恢复失败：以内存态启动");
+                mobihop_agent::authorization::ApprovalRuntime::new(
+                    mobihop_agent::authorization::AuthorizationPolicy::default(),
+                )
+            }
+        }
+    };
     match mobihop_agent::authorization::ApprovalRuntime::load(
         config.data_dir.join(AGENT_POLICY_FILE),
     ) {
-        Ok(Some(rt)) => {
+        Ok(Some(loaded)) => {
+            let policy = loaded.policy();
+            let rt = build(policy);
             tracing::info!(
                 policy = %rt.policy().name,
                 rules = rt.policy().rules.len(),
-                "智能体授权策略已启用（高危调用与插件 Host 操作需审批）"
+                "智能体授权策略已启用（常驻统一审批/租约运行时）"
             );
-            Some(Arc::new(rt))
+            (Arc::new(rt), true)
         }
-        Ok(None) => None,
+        Ok(None) => (
+            Arc::new(build(
+                mobihop_agent::authorization::AuthorizationPolicy::default(),
+            )),
+            false,
+        ),
         Err(e) => {
             tracing::error!(
                 error = %e,
                 "智能体授权策略文件解析失败：按**默认拒绝**运行（修好后需重启节点）"
             );
-            Some(Arc::new(
-                mobihop_agent::authorization::ApprovalRuntime::new(
+            (
+                Arc::new(build(
                     mobihop_agent::authorization::AuthorizationPolicy::default(),
-                ),
-            ))
+                )),
+                true,
+            )
         }
     }
 }
@@ -1641,7 +1668,26 @@ pub(crate) async fn run_impl_scoped(
     // 远程开机（WoL）服务在关闭 `agent` feature 的构建（如 Android 宿主）里也要用。
     let self_alias = config.agent_self_alias(&node_id.to_string());
     #[cfg(feature = "agent")]
-    let agent_authz = load_agent_authorization(&config);
+    let (agent_runtime, agent_policy_configured) = load_agent_authorization(&config);
+    #[cfg(feature = "agent")]
+    let agent_authz = agent_policy_configured.then(|| agent_runtime.clone());
+    // Phase 2：三档组网信任模式（默认个人同网互信；旧白名单/策略自动迁移为团队受控）。
+    #[cfg(feature = "agent")]
+    let trust_state = Arc::new(mobihop_agent::trust::TrustState::new(
+        mobihop_agent::trust::trust_settings_from_config(
+            config.mesh_trust_mode.as_deref(),
+            &config.agent_trusted_devices,
+            &config.agent_allowed_callers,
+            agent_policy_configured,
+            config.control_issuer_pubkey.is_some() || config.trusted_issuer_pubkey.is_some(),
+        ),
+    ));
+    #[cfg(feature = "agent")]
+    tracing::info!(
+        mode = %trust_state.mode().as_str(),
+        migrated = trust_state.settings().migrated_from_legacy,
+        "组网信任模式已加载"
+    );
     #[cfg(feature = "agent")]
     let agent_audit = Arc::new(mobihop_agent::audit::AuditLog::new(
         config.data_dir.join("agent-audit.jsonl"),
@@ -2028,6 +2074,8 @@ pub(crate) async fn run_impl_scoped(
     // 身份密钥副本供控制面客户端自签名注册请求使用（IdentityKey 不实现 Clone）。
     let identity_for_control =
         mobihop_crypto::identity::IdentityKey::from_bytes(&identity.to_bytes());
+    // Phase 2：纯 P2P 模式本机自签 ACL 使用节点身份密钥副本。
+    let identity_bytes_for_local_acl = identity.to_bytes();
     // ADR-0019：WSS 链路认证用身份副本（与控制面副本同模式）。
     let identity_for_wss = Arc::new(mobihop_crypto::identity::IdentityKey::from_bytes(
         &identity.to_bytes(),
@@ -3324,7 +3372,11 @@ pub(crate) async fn run_impl_scoped(
             let base = base.with_tool_schemas(std::sync::Arc::new(NodeToolSchemas {
                 bridge: bridge_slot.clone(),
             }));
-            // Phase D（P5.1b）：配置了 `agent-policy.json` 才启用授权运行时；
+            // Phase 2：三档信任模式 + 常驻统一审批/租约运行时（即使无策略文件也可挂起审批）。
+            let base = base
+                .with_trust_state(trust_state.clone())
+                .with_approval_runtime(agent_runtime.clone());
+            // Phase D（P5.1b）：配置了 `agent-policy.json` 才启用授权策略规则评估；
             // 文件损坏时**失败关闭**（默认拒绝一切），不会静默退化成“全部放行”。
             // 加载已在插件宿主之前完成（同一个 Arc 同时供插件 Host 操作使用）。
             match &agent_authz {
@@ -3839,6 +3891,29 @@ pub(crate) async fn run_impl_scoped(
             sessions.clone(),
         );
         tracing::info!(endpoint = %endpoint, "M7 控制面客户端已启动（独立任务）");
+        // P1-5：控制面吊销必须真正驱动本机下线（此前只改内存标志，数据面照常跑）。
+        let watch_handle = handle.clone();
+        let watch_router = router.clone();
+        let watch_sessions = sessions.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+            let mut applied = false;
+            loop {
+                tick.tick().await;
+                if applied || !watch_handle.snapshot().revoked {
+                    continue;
+                }
+                applied = true;
+                watch_router.set_dataplane_enabled(false);
+                for peer in watch_router.descriptors().await {
+                    watch_router.evict(peer.node_id).await;
+                    watch_sessions.drop_session(peer.node_id).await;
+                }
+                tracing::error!(
+                    "控制面已撤销本设备：已暂停数据面并清理全部对端会话（需管理员恢复后重启/重新入网）"
+                );
+            }
+        });
         handle
     });
 
@@ -3981,20 +4056,37 @@ pub(crate) async fn run_impl_scoped(
                 api_state.attach_acl_simulator(std::sync::Arc::new(
                     crate::acl_view::SessionAclView::new(sessions.clone()),
                 ));
-                // Phase D：审批队列与远端智能体端点共用同一个运行时；
-                // 未配置策略文件时不注入（端点 503，而不是假空队列）。
+                // Phase 2：纯 P2P 本机自签 ACL（接控制面后只读 + 本机 Ceiling）。
+                api_state.attach_acl_control(std::sync::Arc::new(
+                    crate::local_acl::LocalAclControl::new(
+                        sessions.clone(),
+                        identity_bytes_for_local_acl,
+                        network_id,
+                        config.data_dir.clone(),
+                        config.control_endpoint.is_some(),
+                        config.acl_ceiling(),
+                    ),
+                ));
+                // Phase 2：审批队列常驻（统一审批/租约运行时），与远端端点共用同一个实例。
                 #[cfg(feature = "agent")]
                 {
-                    if let Some(rt) = &agent_authz {
-                        api_state.attach_approvals(std::sync::Arc::new(
-                            crate::approvals::LocalApprovalControl::new(rt.clone())
-                                .with_node_id(node_id)
-                                // E-5：保存授权策略时原子写回同一个文件并热加载。
-                                .with_policy_path(config.data_dir.join(AGENT_POLICY_FILE)),
-                        ));
-                    }
-                    // E-5 补：路径始终注入 —— 未启用策略时控制台据此**创建首份策略**
-                    // （只写盘 + 明确要求重启，不制造"策略已生效"的假安全感）。
+                    api_state.attach_approvals(std::sync::Arc::new(
+                        crate::approvals::LocalApprovalControl::new(agent_runtime.clone())
+                            .with_node_id(node_id)
+                            // E-5：保存授权策略时原子写回同一个文件并热加载。
+                            .with_policy_path(config.data_dir.join(AGENT_POLICY_FILE)),
+                    ));
+                    // Phase 2：三档组网信任模式（热切换 + 写回 node.toml）。
+                    let trust_config_path = config_path
+                        .clone()
+                        .unwrap_or_else(|| config.data_dir.join("node.toml"));
+                    api_state.attach_trust_control(std::sync::Arc::new(
+                        crate::trust_api::NodeTrustControl::new(
+                            trust_state.clone(),
+                            trust_config_path,
+                        ),
+                    ));
+                    // E-5 补：路径始终注入 —— 未启用策略时控制台据此**创建首份策略**。
                     api_state.attach_agent_policy_path(config.data_dir.join(AGENT_POLICY_FILE));
                 }
                 // Phase G1 + Phase R-2：智能体 Host 端点 + Mesh Session 网关（仅绑定 Mesh 虚拟 IP）。
@@ -4002,12 +4094,23 @@ pub(crate) async fn run_impl_scoped(
                 if let Some(runtime) = &host_runtime {
                     api_state.attach_host_runtime(runtime.clone());
                     if let Some(vip) = config.virtual_ipv4.map(|net| net.addr()) {
-                        let gw_state =
-                            std::sync::Arc::new(mhop_rpc::host_mesh::MeshSessionGatewayState::new(
+                        let resolver_router = router.clone();
+                        let peer_resolver = std::sync::Arc::new(
+                            move |source_ip: std::net::IpAddr| -> Option<String> {
+                                resolver_router
+                                    .tables()
+                                    .resolve_ip(source_ip)
+                                    .map(|node_id| node_id.to_string())
+                            },
+                        );
+                        let gw_state = std::sync::Arc::new(
+                            mhop_rpc::host_mesh::MeshSessionGatewayState::new(
                                 runtime.clone(),
                                 Some(agent_audit.clone()),
                                 Some(event_log.clone()),
-                            ));
+                            )
+                            .with_peer_resolver(peer_resolver),
+                        );
                         match mhop_rpc::host_mesh::start_mesh_session_gateway(vip, 0, gw_state)
                             .await
                         {
@@ -4090,22 +4193,16 @@ pub(crate) async fn run_impl_scoped(
                             router.clone(),
                         ))))
                         .with_node_id(node_id);
+                    #[cfg(feature = "agent")]
+                    {
+                        base_store = base_store.with_trust(Some(trust_state.clone()));
+                    }
                     if let Some(provider) = host_subnets_fn.clone() {
                         base_store = base_store.with_host_subnets_provider(provider);
                     }
                     let file_store = std::sync::Arc::new(base_store);
                     let store: std::sync::Arc<dyn mhop_rpc::NodeConfigStore> = file_store.clone();
                     api_state.attach_config_store(store.clone());
-                    // N3：临时协助的会话账本 + 「只断开这一台」控制面。
-                    api_state.attach_invite_control(std::sync::Arc::new(
-                        crate::invite_control::LocalInviteControl::new(
-                            file_store,
-                            invite_sessions,
-                            router.clone(),
-                            sessions.clone(),
-                            node_id,
-                        ),
-                    ));
                     // ADR-0022：按设备凭据与定点吊销。
                     // P0-2：创建网络的设备使用自签签发者；通过邀请入网的节点必须信任
                     // 邀请里持久化的网络创建者公钥（`trusted_issuer_pubkey`），否则创建者
@@ -4130,9 +4227,25 @@ pub(crate) async fn run_impl_scoped(
                     match admission_result {
                         Ok(admission) => {
                             let admission = std::sync::Arc::new(admission);
-                            // 启动即把落盘的吊销名单同步到 Router：
+                            // P1-5：单一 PeerAdmissionGuard —— 吊销/封禁统一落盘 + 禁路由 + drop_session。
+                            let guard = std::sync::Arc::new(
+                                crate::admission_guard::PeerAdmissionGuard::new(
+                                    admission.clone(),
+                                    router.clone(),
+                                    sessions.clone(),
+                                ),
+                            );
+                            // 启动即把落盘的吊销名单同步到 Router 与数据面会话：
                             // 否则重启等于「吊销被撤销」。
-                            admission.enforce_on(&router).await;
+                            guard.enforce_all().await;
+                            // P1-5：已踢出的邀请访客重启后不得静默解封。
+                            let restored_blocked = guard.sync_invite_blocks(&invite_sessions);
+                            if restored_blocked > 0 {
+                                tracing::info!(
+                                    count = restored_blocked,
+                                    "已恢复邀请访客封禁名单（重启后仍然生效）"
+                                );
+                            }
                             let revoked = admission.revoked_peers();
                             if !revoked.is_empty() {
                                 tracing::info!(
@@ -4145,7 +4258,19 @@ pub(crate) async fn run_impl_scoped(
                                 crate::device_admission::LocalDeviceAdmission::new(
                                     admission.clone(),
                                     router.clone(),
-                                ),
+                                )
+                                .with_sessions(sessions.clone()),
+                            ));
+                            // N3：临时协助的会话账本 + 「只断开这一台」控制面（接入统一守卫）。
+                            api_state.attach_invite_control(std::sync::Arc::new(
+                                crate::invite_control::LocalInviteControl::new(
+                                    file_store.clone(),
+                                    invite_sessions.clone(),
+                                    router.clone(),
+                                    sessions.clone(),
+                                    node_id,
+                                )
+                                .with_admission_guard(guard.clone()),
                             ));
                             // 入站吊销列表：验签采纳 + 本机强制执行 + 继续扩散。
                             tokio::spawn(admission_control_loop(
@@ -4153,20 +4278,33 @@ pub(crate) async fn run_impl_scoped(
                                 admission_rx,
                                 admission.clone(),
                                 node_id,
+                                guard.clone(),
                             ));
-                            // P1-2（B 方案）：本机入网审批闸门。
-                            // 策略为 `manual` 时，新发现的设备先 `block_peer` 挡住，
-                            // 签发者在 WebUI 批准后 `unblock_peer` 放行。
-                            // 策略为 `auto`（默认）时本循环**不写账本、不挡任何设备**，
-                            // 「两台设备 3 分钟互通」路径不受影响。
+                            // P1-2（B 方案）：本机入网审批闸门（与统一守卫共用封禁/放行语义）。
                             tokio::spawn(approval_gate_loop(
                                 router.clone(),
                                 admission.clone(),
                                 node_id,
+                                guard.clone(),
                             ));
                         }
                         Err(e) => {
-                            tracing::warn!(error = %e, "设备准入不可用（按设备吊销不可用，不影响组网）");
+                            // P1-5 fail-closed：吊销账本损坏/验签失败时拒绝继续组网，
+                            // 不允许节点带着未知吊销状态对上其他成员。
+                            router.set_dataplane_enabled(false);
+                            tracing::error!(
+                                error = %e,
+                                "设备准入不可用（吊销账本 fail-closed）：已暂停数据面，请修复后重启"
+                            );
+                            api_state.attach_invite_control(std::sync::Arc::new(
+                                crate::invite_control::LocalInviteControl::new(
+                                    file_store.clone(),
+                                    invite_sessions.clone(),
+                                    router.clone(),
+                                    sessions.clone(),
+                                    node_id,
+                                ),
+                            ));
                         }
                     }
                     // 迭代 3 + Phase 2：网络体检读取同一份配置与数据目录，并接入运行态观测/免重启重打洞钩子；报告保存在 data_dir/doctor。
@@ -6865,9 +7003,11 @@ async fn approval_gate_loop(
     router: Router,
     admission: std::sync::Arc<crate::device_admission::DeviceAdmission>,
     self_id: NodeId,
+    guard: std::sync::Arc<crate::admission_guard::PeerAdmissionGuard>,
 ) {
     use crate::device_admission::ApprovalState;
-    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(2));
+    // Phase 2：把轮询间隔从 2s 收到 100ms，尽量压缩新设备待批准到被封禁的窗口。
+    let mut ticker = tokio::time::interval(std::time::Duration::from_millis(100));
     // 已挡过的设备（避免每轮重复 evict 造成抖动）。
     let mut gated: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
     loop {
@@ -6892,13 +7032,12 @@ async fn approval_gate_loop(
             if allowed {
                 // 已批准（可能是刚在 WebUI 点的）：放行并移出已挡集合。
                 if gated.remove(&id) {
-                    router.unblock_peer(id);
+                    guard.unblock_if_not_revoked(id);
                     tracing::info!(peer = %id, "设备已获批准，本机闸门放行");
                 }
             } else if gated.insert(id) {
                 // 新发现且未批准：挡住（判据是链路身份，建链期与收帧期都会拒绝）。
-                router.block_peer(id);
-                router.evict(id).await;
+                guard.block_and_cut(id).await;
                 tracing::info!(
                     peer = %id,
                     "新设备待批准：本机闸门已挡住，请在 WebUI「网络管理 → 邀请与临时协助」批准"
@@ -6912,7 +7051,7 @@ async fn approval_gate_loop(
             }
             if let Ok(id) = crate::config::parse_node_id(&entry.node_id) {
                 if gated.remove(&id) {
-                    router.unblock_peer(id);
+                    guard.unblock_if_not_revoked(id);
                 }
             }
         }
@@ -6930,6 +7069,7 @@ async fn admission_control_loop(
     mut rx: mpsc::Receiver<Bytes>,
     admission: std::sync::Arc<crate::device_admission::DeviceAdmission>,
     self_id: NodeId,
+    guard: std::sync::Arc<crate::admission_guard::PeerAdmissionGuard>,
 ) {
     while let Some(frame) = rx.recv().await {
         let Ok((header, payload)) = mobihop_proto::decode_frame(&frame) else {
@@ -6967,7 +7107,7 @@ async fn admission_control_loop(
         };
         match admission.adopt(&list) {
             Ok(true) => {
-                admission.enforce_on(&router).await;
+                guard.enforce_all().await;
                 tracing::info!(
                     version = list.version,
                     revoked = list.revoked.len(),

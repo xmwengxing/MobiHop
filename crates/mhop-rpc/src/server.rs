@@ -21,13 +21,15 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use tokio::sync::broadcast;
 
+use crate::acl_control::{AclControl, LocalAclUpdateRequest, LocalAclView};
 use crate::acl_sim::{self, AclSimRequest, AclSimResponse, AclSimulator};
 use crate::agent::{
     AgentControl, AgentControlError, AgentInventory, AgentPolicy, AgentPolicyUpdate, AgentTask,
     AgentTaskAction, AgentTaskActionRequest, AgentTaskList, AgentTaskRequest,
 };
 use crate::approvals::{
-    ApprovalControl, ApprovalDecisionRequest, ApprovalError, ApprovalList, ApprovalView,
+    ApprovalControl, ApprovalDecisionRequest, ApprovalError, ApprovalLeaseList, ApprovalList,
+    ApprovalView,
 };
 use crate::auth::TokenAuth;
 use crate::config::{
@@ -71,6 +73,7 @@ use crate::system::{
     NodeRuntimeRequest, NodeRuntimeStatus, NodeSystemControl, ServiceActionRequest,
     ServiceActionResult, SystemError, SystemInfo,
 };
+use crate::trust_control::{TrustControl, TrustUpdateRequest, TrustView};
 use mobihop_agent::McpBridge;
 
 /// 查找内嵌资源。
@@ -616,6 +619,10 @@ pub struct ApiState {
     policy: OnceLock<Arc<PolicyState>>,
     /// Phase D：ACL 模拟器的策略来源（未注入时按“未安装策略”回答）。
     acl_simulator: OnceLock<Arc<dyn AclSimulator>>,
+    /// Phase 2：本机 ACL 管理与只读状态（未注入时返回 503）。
+    acl_control: OnceLock<Arc<dyn AclControl>>,
+    /// Phase 2：三档组网信任模式（未注入时返回 503）。
+    trust_control: OnceLock<Arc<dyn TrustControl>>,
     /// Phase D：审批运行时（未注入时审批端点返回 503，不伪造队列）。
     approvals: OnceLock<Arc<dyn ApprovalControl>>,
     /// Phase G1：智能体 Host 运行时（会话 / PTY / 租约 / token / Web 反代）。
@@ -778,6 +785,8 @@ impl ApiState {
             events_log: OnceLock::new(),
             policy: OnceLock::new(),
             acl_simulator: OnceLock::new(),
+            acl_control: OnceLock::new(),
+            trust_control: OnceLock::new(),
             approvals: OnceLock::new(),
             host: OnceLock::new(),
             remote_host: OnceLock::new(),
@@ -855,6 +864,16 @@ impl ApiState {
     /// Phase D：注入 ACL 策略来源（节点侧读数据面已安装策略）。
     pub fn attach_acl_simulator(&self, simulator: Arc<dyn AclSimulator>) {
         let _ = self.acl_simulator.set(simulator);
+    }
+
+    /// Phase 2：注入本机 ACL 管理后端（纯 P2P 可写、接控制面只读）。
+    pub fn attach_acl_control(&self, control: Arc<dyn AclControl>) {
+        let _ = self.acl_control.set(control);
+    }
+
+    /// Phase 2：注入三档组网信任模式控制（热更新）。
+    pub fn attach_trust_control(&self, control: Arc<dyn TrustControl>) {
+        let _ = self.trust_control.set(control);
     }
 
     /// Phase D：注入审批运行时（节点侧与远端智能体端点共用同一实例）。
@@ -1365,6 +1384,13 @@ pub fn build_router(state: Arc<ApiState>) -> Router {
             get(get_transport_policy).put(put_transport_policy),
         )
         .route("/api/v1/acl/simulate", post(acl_simulate))
+        .route(
+            "/api/v1/acl/local",
+            get(acl_local_get)
+                .put(acl_local_put)
+                .delete(acl_local_delete),
+        )
+        .route("/api/v1/trust", get(trust_get).put(trust_put))
         .route("/api/v1/stun/probe", post(stun_probe))
         .route("/api/v1/routes", get(routes).post(add_route))
         .route("/api/v1/routes/{prefix}", delete(delete_route))
@@ -1407,6 +1433,11 @@ pub fn build_router(state: Arc<ApiState>) -> Router {
         .route("/api/v1/agent/remote-token", post(agent_remote_token))
         .route("/api/v1/agent/approvals", get(agent_approvals))
         .route("/api/v1/agent/approvals/{id}", post(decide_agent_approval))
+        .route("/api/v1/agent/approvals/leases", get(agent_approval_leases))
+        .route(
+            "/api/v1/agent/approvals/leases/{id}",
+            delete(revoke_agent_approval_lease),
+        )
         .route(
             "/api/v1/agent/authorization-policy",
             get(get_authorization_policy).put(put_authorization_policy),
@@ -4720,6 +4751,127 @@ async fn acl_simulate(
         .map_err(ApiError::BadRequest)
 }
 
+/// `GET /api/v1/acl/local`（Phase 2）：当前数据面 ACL + 本机是否可写。
+async fn acl_local_get(
+    State(state): State<Arc<ApiState>>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<LocalAclView>, ApiError> {
+    authorize(&state, &headers, None)?;
+    let control = state
+        .acl_control
+        .get()
+        .cloned()
+        .ok_or_else(|| ApiError::Unavailable("当前节点未启用本机 ACL 管理后端".into()))?;
+    Ok(Json(control.view()))
+}
+
+/// `PUT /api/v1/acl/local`（Phase 2）：纯 P2P 模式下签发并热安装本机 ACL。
+async fn acl_local_put(
+    State(state): State<Arc<ApiState>>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<LocalAclUpdateRequest>,
+) -> Result<Json<LocalAclView>, ApiError> {
+    authorize(&state, &headers, None)?;
+    let control = state
+        .acl_control
+        .get()
+        .cloned()
+        .ok_or_else(|| ApiError::Unavailable("当前节点未启用本机 ACL 管理后端".into()))?;
+    let view = control
+        .update_local(req)
+        .await
+        .map_err(classify_acl_control_error)?;
+    state.record_event(
+        crate::events::EventKind::Config,
+        crate::events::Severity::Info,
+        format!(
+            "本机 ACL 已更新（version={}）",
+            view.version.unwrap_or_default()
+        ),
+        None,
+    );
+    Ok(Json(view))
+}
+
+/// `DELETE /api/v1/acl/local`（Phase 2）：纯 P2P 模式下移除本机 ACL（恢复直通）。
+async fn acl_local_delete(
+    State(state): State<Arc<ApiState>>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<LocalAclView>, ApiError> {
+    authorize(&state, &headers, None)?;
+    let control = state
+        .acl_control
+        .get()
+        .cloned()
+        .ok_or_else(|| ApiError::Unavailable("当前节点未启用本机 ACL 管理后端".into()))?;
+    let view = control
+        .clear_local()
+        .await
+        .map_err(classify_acl_control_error)?;
+    state.record_event(
+        crate::events::EventKind::Config,
+        crate::events::Severity::Warn,
+        "本机 ACL 已移除：数据面恢复直通".to_string(),
+        None,
+    );
+    Ok(Json(view))
+}
+
+/// `GET /api/v1/trust`（Phase 2）：当前组网信任模式与迁移/白名单状态。
+async fn trust_get(
+    State(state): State<Arc<ApiState>>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<TrustView>, ApiError> {
+    authorize(&state, &headers, None)?;
+    let control = state
+        .trust_control
+        .get()
+        .cloned()
+        .ok_or_else(|| ApiError::Unavailable("当前节点未启用组网信任模式控制".into()))?;
+    Ok(Json(control.view()))
+}
+
+/// `PUT /api/v1/trust`（Phase 2）：热切换三档信任模式并持久化配置。
+async fn trust_put(
+    State(state): State<Arc<ApiState>>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<TrustUpdateRequest>,
+) -> Result<Json<TrustView>, ApiError> {
+    authorize(&state, &headers, None)?;
+    let control = state
+        .trust_control
+        .get()
+        .cloned()
+        .ok_or_else(|| ApiError::Unavailable("当前节点未启用组网信任模式控制".into()))?;
+    let view = control
+        .update(req)
+        .await
+        .map_err(classify_trust_control_error)?;
+    state.record_event(
+        crate::events::EventKind::Config,
+        crate::events::Severity::Info,
+        format!("组网信任模式已热切换为 {}（{}）", view.mode, view.label),
+        None,
+    );
+    Ok(Json(view))
+}
+
+fn classify_trust_control_error(msg: String) -> ApiError {
+    if msg.contains("不存在") || msg.contains("不支持") {
+        ApiError::BadRequest(msg)
+    } else {
+        ApiError::Conflict(msg)
+    }
+}
+
+fn classify_acl_control_error(msg: String) -> ApiError {
+    if msg.contains("只读") || msg.contains("控制面") {
+        ApiError::Conflict(msg)
+    } else {
+        ApiError::BadRequest(msg)
+    }
+}
+
 /// 审批列表的查询参数。
 #[derive(Debug, Default, Deserialize)]
 struct ApprovalQuery {
@@ -4755,11 +4907,13 @@ async fn decide_agent_approval(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("local-console");
-    let view = control.decide(&id, req.approve, by).map_err(|e| match e {
-        ApprovalError::NotFound(m) => ApiError::NotFound(m),
-        ApprovalError::Conflict(m) => ApiError::Conflict(m),
-        ApprovalError::Invalid(m) => ApiError::BadRequest(m),
-    })?;
+    let view = control
+        .decide_with_lease(&id, req.approve, by, req.lease_ms)
+        .map_err(|e| match e {
+            ApprovalError::NotFound(m) => ApiError::NotFound(m),
+            ApprovalError::Conflict(m) => ApiError::Conflict(m),
+            ApprovalError::Invalid(m) => ApiError::BadRequest(m),
+        })?;
     state.record_event(
         crate::events::EventKind::Agent,
         crate::events::Severity::Info,
@@ -4775,11 +4929,50 @@ async fn decide_agent_approval(
                 "action": view.action,
                 "callerAgent": view.caller_agent,
                 "state": view.state,
+                "leaseMs": req.lease_ms,
             })
             .to_string(),
         ),
     );
     Ok(Json(view))
+}
+
+/// `GET /api/v1/agent/approvals/leases`：列出当前有效的时效租约。
+async fn agent_approval_leases(
+    State(state): State<Arc<ApiState>>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<ApprovalLeaseList>, ApiError> {
+    authorize(&state, &headers, None)?;
+    let control = state.approval_control()?;
+    Ok(Json(ApprovalLeaseList {
+        leases: control.leases(),
+        note: "租约在有效期内对匹配的来源设备/智能体/目标/动作免重审；可随时撤销。".into(),
+    }))
+}
+
+/// `DELETE /api/v1/agent/approvals/leases/{id}`：撤销一份租约。
+async fn revoke_agent_approval_lease(
+    State(state): State<Arc<ApiState>>,
+    headers: axum::http::HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    authorize(&state, &headers, None)?;
+    let control = state.approval_control()?;
+    let removed = control.revoke_lease(&id).map_err(|e| match e {
+        ApprovalError::NotFound(m) => ApiError::NotFound(m),
+        ApprovalError::Conflict(m) => ApiError::Conflict(m),
+        ApprovalError::Invalid(m) => ApiError::BadRequest(m),
+    })?;
+    if !removed {
+        return Err(ApiError::NotFound(format!("找不到租约 {id}")));
+    }
+    state.record_event(
+        crate::events::EventKind::Agent,
+        crate::events::Severity::Info,
+        format!("审批租约 {id} 已撤销"),
+        Some(serde_json::json!({ "leaseId": id }).to_string()),
+    );
+    Ok(Json(serde_json::json!({ "id": id, "revoked": true })))
 }
 
 async fn agent_audit(

@@ -2847,6 +2847,7 @@ async fn acl_simulation_and_approval_queue_are_authenticated_and_truthful() {
                 pending: self.0.pending_count(),
                 total: records.len(),
                 approvals: records.iter().map(ApprovalView::from).collect(),
+                leases: vec![],
                 policy_active: true,
                 note: mhop_rpc::approvals::APPROVAL_NOTE.into(),
             }

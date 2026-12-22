@@ -7,7 +7,9 @@
 //! - 只在内存中比对，不落盘、不进日志；拒绝原因以稳定错误码返回给审计。
 //! - 默认 TTL 10 分钟，上限 60 分钟（`MAX_TTL_MS`），过期即失效。
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -113,6 +115,8 @@ pub enum TokenError {
     WrongDevice,
     #[error("Token 缺少所需权限")]
     MissingPermission,
+    #[error("Token 已被撤销")]
+    Revoked,
 }
 
 impl TokenError {
@@ -125,7 +129,98 @@ impl TokenError {
             TokenError::Expired => "token_expired",
             TokenError::WrongDevice => "token_wrong_device",
             TokenError::MissingPermission => "token_missing_permission",
+            TokenError::Revoked => "token_revoked",
         }
+    }
+}
+
+/// Phase 2：进程内共享的 token 撤销表（按整会话与按 nonce）。
+///
+/// 只存在内存中；节点重启后旧 token 仍受短 TTL 上限约束（≤60 分钟）。
+#[derive(Debug, Default)]
+pub struct TokenRevocationStore {
+    revoked_sessions: RwLock<HashSet<String>>,
+    revoked_nonces: RwLock<HashSet<String>>,
+    /// 每个会话已签发的 nonce 集合：整会话撤销时逐个搬进 `revoked_nonces`，
+    /// 这样之后即使解除会话撤销，旧 token 也永远不会复活（只允许重新签发新 token）。
+    session_nonces: RwLock<HashMap<String, HashSet<String>>>,
+}
+
+impl TokenRevocationStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn register_issued(&self, session_id: &str, nonce: &str) {
+        if session_id.is_empty() || nonce.is_empty() {
+            return;
+        }
+        self.session_nonces
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(session_id.to_string())
+            .or_default()
+            .insert(nonce.to_string());
+    }
+
+    /// 撤销某个会话的全部 Session Token。
+    pub fn revoke_session(&self, session_id: &str) {
+        if session_id.is_empty() {
+            return;
+        }
+        self.revoked_sessions
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session_id.to_string());
+        if let Some(nonces) = self
+            .session_nonces
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id)
+        {
+            self.revoked_nonces
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(nonces);
+        }
+    }
+
+    /// 解除会话撤销（旧 token 已逐个撤销，不会复活；允许重新签发新 token）。
+    pub fn unrevoke_session(&self, session_id: &str) -> bool {
+        self.revoked_sessions
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id)
+    }
+
+    /// 会话是否处于撤销态（新签发应被拒绝）。
+    pub fn is_session_revoked(&self, session_id: &str) -> bool {
+        self.revoked_sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(session_id)
+    }
+
+    /// 按 token 的 nonce 精确撤销单个 token。
+    pub fn revoke_nonce(&self, nonce: &str) {
+        if nonce.is_empty() {
+            return;
+        }
+        self.revoked_nonces
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(nonce.to_string());
+    }
+
+    pub fn is_nonce_revoked(&self, nonce: &str) -> bool {
+        self.revoked_nonces
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(nonce)
+    }
+
+    pub fn is_revoked(&self, claims: &SessionTokenClaims) -> bool {
+        self.is_session_revoked(&claims.session_id) || self.is_nonce_revoked(&claims.nonce)
     }
 }
 
@@ -133,6 +228,7 @@ impl TokenError {
 pub struct SessionTokenIssuer {
     key: IdentityKey,
     instance_id: String,
+    revocations: Arc<TokenRevocationStore>,
 }
 
 impl std::fmt::Debug for SessionTokenIssuer {
@@ -154,7 +250,11 @@ impl SessionTokenIssuer {
         if instance_id.trim().is_empty() {
             return Err(HostError::Invalid("instance_id 不能为空".into()));
         }
-        Ok(Self { key, instance_id })
+        Ok(Self {
+            key,
+            instance_id,
+            revocations: Arc::new(TokenRevocationStore::new()),
+        })
     }
 
     /// 从 data_dir 载入密钥；不存在则生成并安全落盘（0600，尽力）。
@@ -181,6 +281,11 @@ impl SessionTokenIssuer {
                 "permissions 不能为空（最小权限：至少 terminal_read）".into(),
             ));
         }
+        if self.revocations.is_session_revoked(&scope.session_id) {
+            return Err(HostError::Invalid(
+                "该会话的 Session Token 已被撤销，需先解除撤销后才能重新签发".into(),
+            ));
+        }
         let ttl_ms = ttl_ms.clamp(1, MAX_TTL_MS);
         let claims = SessionTokenClaims {
             session_id: scope.session_id.clone(),
@@ -195,6 +300,8 @@ impl SessionTokenIssuer {
         let payload = serde_json::to_vec(&claims)?;
         let encoded = URL_SAFE_NO_PAD.encode(payload);
         let signature = self.key.sign(signing_message(&encoded).as_bytes());
+        self.revocations
+            .register_issued(&claims.session_id, &claims.nonce);
         Ok(format!(
             "{TOKEN_VERSION}.{encoded}.{}",
             URL_SAFE_NO_PAD.encode(signature.to_bytes())
@@ -211,7 +318,23 @@ impl SessionTokenIssuer {
         SessionTokenVerifier {
             public: self.key.public(),
             instance_id: self.instance_id.clone(),
+            revocations: self.revocations.clone(),
         }
+    }
+
+    /// Phase 2：共享撤销表的句柄（撤销后已导出的校验器立即生效）。
+    pub fn revocations(&self) -> Arc<TokenRevocationStore> {
+        self.revocations.clone()
+    }
+
+    /// 撤销某会话已签发的全部 token。
+    pub fn revoke_session(&self, session_id: &str) {
+        self.revocations.revoke_session(session_id);
+    }
+
+    /// 按 nonce 撤销单个 token。
+    pub fn revoke_nonce(&self, nonce: &str) {
+        self.revocations.revoke_nonce(nonce);
     }
 }
 
@@ -220,6 +343,7 @@ impl SessionTokenIssuer {
 pub struct SessionTokenVerifier {
     public: IdentityPublicKey,
     instance_id: String,
+    revocations: Arc<TokenRevocationStore>,
 }
 
 impl SessionTokenVerifier {
@@ -270,10 +394,34 @@ impl SessionTokenVerifier {
         if claims.expired(now_ms) {
             return Err(TokenError::Expired);
         }
+        if self.revocations.is_revoked(&claims) {
+            return Err(TokenError::Revoked);
+        }
         Ok(claims)
     }
 
-    /// 校验并检查设备绑定（`device` 为空时不比对）。
+    /// 复查一份已解析 claims 是否仍然有效（过期 / 已撤销）。
+    pub fn verify_claims_live(
+        &self,
+        claims: &SessionTokenClaims,
+        now_ms: u64,
+    ) -> Result<(), TokenError> {
+        if claims.instance_id != self.instance_id {
+            return Err(TokenError::WrongInstance);
+        }
+        if claims.expired(now_ms) {
+            return Err(TokenError::Expired);
+        }
+        if self.revocations.is_revoked(claims) {
+            return Err(TokenError::Revoked);
+        }
+        Ok(())
+    }
+
+    /// 校验并检查设备绑定。
+    ///
+    /// Phase 2：token 若绑定了设备，调用方**必须**提供实际设备 id 且完全一致；
+    /// `device = None` 不再绕过绑定（原实现会放行）。
     pub fn verify_for_device(
         &self,
         token: &str,
@@ -282,10 +430,27 @@ impl SessionTokenVerifier {
         now_ms: u64,
     ) -> Result<SessionTokenClaims, TokenError> {
         let claims = self.verify(token, expected_session, now_ms)?;
-        if let (Some(bound), Some(actual)) = (claims.device_id.as_deref(), device) {
-            if bound != actual {
-                return Err(TokenError::WrongDevice);
+        if let Some(bound) = claims.device_id.as_deref() {
+            match device {
+                Some(actual) if bound == actual => {}
+                _ => return Err(TokenError::WrongDevice),
             }
+        }
+        Ok(claims)
+    }
+
+    /// 校验 + 设备绑定 + 权限位。
+    pub fn verify_for_device_permission(
+        &self,
+        token: &str,
+        expected_session: &str,
+        device: Option<&str>,
+        permission: HostPermission,
+        now_ms: u64,
+    ) -> Result<SessionTokenClaims, TokenError> {
+        let claims = self.verify_for_device(token, expected_session, device, now_ms)?;
+        if !claims.permits(permission) {
+            return Err(TokenError::MissingPermission);
         }
         Ok(claims)
     }
@@ -649,6 +814,62 @@ mod tests {
                 .verify_webproxy(&huge, HostPermission::WebProxy, 1_000)
                 .unwrap_err(),
             TokenError::Malformed
+        );
+    }
+
+    #[test]
+    fn bound_token_rejects_missing_or_mismatched_device() {
+        let issuer = issuer();
+        let verifier = issuer.verifier();
+        let mut bound = scope("s1");
+        bound.device_id = Some("dev-a".into());
+        let token = issuer.issue_default(&bound, 1_000).unwrap();
+        // Phase 2：绑定设备后，调用方不提供实际设备（None）也必须拒绝，不能绕过绑定。
+        assert_eq!(
+            verifier
+                .verify_for_device(&token, "s1", None, 1_000)
+                .unwrap_err(),
+            TokenError::WrongDevice
+        );
+        assert_eq!(
+            verifier
+                .verify_for_device(&token, "s1", Some("dev-b"), 1_000)
+                .unwrap_err(),
+            TokenError::WrongDevice
+        );
+        let claims = verifier
+            .verify_for_device(&token, "s1", Some("dev-a"), 1_000)
+            .unwrap();
+        assert_eq!(claims.device_id.as_deref(), Some("dev-a"));
+    }
+
+    #[test]
+    fn revoked_tokens_are_rejected_and_never_resurrect() {
+        let issuer = issuer();
+        let verifier = issuer.verifier();
+        let token1 = issuer.issue_default(&scope("s1"), 1_000).unwrap();
+        issuer.revoke_session("s1");
+        assert_eq!(
+            verifier.verify(&token1, "s1", 1_000).unwrap_err(),
+            TokenError::Revoked
+        );
+        assert!(issuer.issue_default(&scope("s1"), 1_000).is_err());
+        // 解除会话撤销后旧 token 仍然无效（已逐个撤销），但允许签发新 token。
+        assert!(issuer.revocations().unrevoke_session("s1"));
+        assert_eq!(
+            verifier.verify(&token1, "s1", 1_000).unwrap_err(),
+            TokenError::Revoked
+        );
+        let token2 = issuer.issue_default(&scope("s1"), 1_000).unwrap();
+        let claims = verifier.verify(&token2, "s1", 1_000).unwrap();
+        issuer.revoke_nonce(&claims.nonce);
+        assert_eq!(
+            verifier.verify(&token2, "s1", 1_000).unwrap_err(),
+            TokenError::Revoked
+        );
+        assert_eq!(
+            verifier.verify_claims_live(&claims, 1_000).unwrap_err(),
+            TokenError::Revoked
         );
     }
 }

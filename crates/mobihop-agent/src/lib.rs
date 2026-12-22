@@ -27,6 +27,7 @@ pub mod remote;
 pub mod sandbox;
 pub mod tools;
 pub mod transport;
+pub mod trust;
 
 pub use audit::{summarize_args, AuditEntry, AuditLog};
 pub use authorization::{

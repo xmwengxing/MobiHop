@@ -30,6 +30,8 @@ pub struct LocalInviteControl {
     router: Router,
     sessions: SessionManager,
     self_id: NodeId,
+    /// Phase 2：统一准入守卫；存在时密码学吊销优先于一切本地解封操作。
+    admission_guard: Option<Arc<crate::admission_guard::PeerAdmissionGuard>>,
 }
 
 impl LocalInviteControl {
@@ -46,7 +48,17 @@ impl LocalInviteControl {
             router,
             sessions,
             self_id,
+            admission_guard: None,
         }
+    }
+
+    /// Phase 2：接入统一准入守卫（密码学吊销优先）。
+    pub fn with_admission_guard(
+        mut self,
+        guard: Arc<crate::admission_guard::PeerAdmissionGuard>,
+    ) -> Self {
+        self.admission_guard = Some(guard);
+        self
     }
 
     /// 当前在线节点快照 `(node_id, alias, virtual_ipv4)`。
@@ -125,6 +137,10 @@ impl LocalInviteControl {
 
     /// 真正断开一台：先拒绝入口，再摘链路 / 路由，最后清会话。
     async fn cut_peer(&self, node_id: NodeId) {
+        if let Some(guard) = &self.admission_guard {
+            guard.block_and_cut(node_id).await;
+            return;
+        }
         self.router.block_peer(node_id);
         self.router.evict(node_id).await;
         self.sessions.drop_session(node_id).await;
@@ -214,7 +230,25 @@ impl NodeInviteControl for LocalInviteControl {
             .map_err(ConfigStoreError::Unavailable)?
             .ok_or_else(|| ConfigStoreError::NotFound(format!("邀请会话不存在：{id}")))?;
         self.ensure_current_network(&session)?;
-        self.router.unblock_peer(peer);
+        // Phase 2：密码学吊销是最高优先级封禁，邀请控制不能把它解除。
+        if self
+            .admission_guard
+            .as_ref()
+            .is_some_and(|g| g.is_revoked(peer))
+        {
+            return Err(ConfigStoreError::Invalid(format!(
+                "设备 {peer} 已被密码学吊销，不能解除封禁"
+            )));
+        }
+        if let Some(guard) = &self.admission_guard {
+            if !guard.unblock_if_not_revoked(peer) {
+                return Err(ConfigStoreError::Invalid(format!(
+                    "设备 {peer} 已被密码学吊销，不能解除封禁"
+                )));
+            }
+        } else {
+            self.router.unblock_peer(peer);
+        }
         let session = self
             .invites
             .set_blocked(id, &peer.to_string(), false)
@@ -240,6 +274,14 @@ impl NodeInviteControl for LocalInviteControl {
         // 若 live apply 失败（运行态仍是旧密钥），保留拒绝名单，避免被断开的成员立刻回来。
         if result.applied {
             for peer in self.router.blocked_peers() {
+                // Phase 2：密码学吊销的设备不因轮换密钥而解封。
+                if self
+                    .admission_guard
+                    .as_ref()
+                    .is_some_and(|g| g.is_revoked(peer))
+                {
+                    continue;
+                }
                 self.router.unblock_peer(peer);
             }
         }

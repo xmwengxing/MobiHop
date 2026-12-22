@@ -263,12 +263,44 @@ impl ControlService {
             record.virtual_ipv6 = None;
             record.revoked_at_ms = Some(now);
             Self::record_audit(state, actor, AuditAction::Revoke, Some(node_id), reason);
-            // 撤销必须让存量节点尽快感知：递增 ACL 版本并重新签发（规则不变）。
-            let rules = state
+            // P1-5：吊销必须同步生成最高优先级 Deny 规则（双向），
+            // 只靠节点自己看到 revoked 不够——其它成员继续与它互通就是绕过。
+            let mut rules = state
                 .acl
                 .as_ref()
                 .map(|a| a.rules.clone())
                 .unwrap_or_default();
+            rules.retain(|r| {
+                !(r.priority == 0
+                    && r.action == AclAction::Deny
+                    && (r.src == mobihop_proto::AclEndpoint::Node(node_id)
+                        || r.dst == mobihop_proto::AclEndpoint::Node(node_id)))
+            });
+            let deny_rule = |src: mobihop_proto::AclEndpoint, dst: mobihop_proto::AclEndpoint| {
+                mobihop_proto::AclRule {
+                    priority: 0,
+                    action: AclAction::Deny,
+                    src,
+                    dst,
+                    protocol: mobihop_proto::AclProtocol::Any,
+                    dst_port: None,
+                    src_tags: Vec::new(),
+                }
+            };
+            rules.insert(
+                0,
+                deny_rule(
+                    mobihop_proto::AclEndpoint::Node(node_id),
+                    mobihop_proto::AclEndpoint::Any,
+                ),
+            );
+            rules.insert(
+                1,
+                deny_rule(
+                    mobihop_proto::AclEndpoint::Any,
+                    mobihop_proto::AclEndpoint::Node(node_id),
+                ),
+            );
             let default = state
                 .acl
                 .as_ref()

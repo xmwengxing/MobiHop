@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path as AxumPath, Query, Request, State};
+use axum::extract::{ConnectInfo, Path as AxumPath, Query, Request, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use axum::routing::{any, delete, get, post};
@@ -46,6 +46,8 @@ pub struct MeshSessionGatewayState {
     pub host: Arc<HostRuntime>,
     pub audit: Option<Arc<AuditLog>>,
     pub events: Option<Arc<EventLog>>,
+    /// Phase 2：来源虚拟 IP → 归属节点 NodeId（hex）解析器；未注入时拒绝所有网关请求。
+    pub peer_resolver: Option<Arc<dyn Fn(IpAddr) -> Option<String> + Send + Sync>>,
 }
 
 impl MeshSessionGatewayState {
@@ -58,7 +60,30 @@ impl MeshSessionGatewayState {
             host,
             audit,
             events,
+            peer_resolver: None,
         }
+    }
+
+    /// Phase 2：注入来源虚拟 IP → 节点 NodeId 解析器（强制 SessionToken 设备绑定校验）。
+    pub fn with_peer_resolver(
+        mut self,
+        resolver: Arc<dyn Fn(IpAddr) -> Option<String> + Send + Sync>,
+    ) -> Self {
+        self.peer_resolver = Some(resolver);
+        self
+    }
+
+    fn expected_device(&self, source_ip: IpAddr) -> Result<String, ApiError> {
+        let Some(resolver) = &self.peer_resolver else {
+            return Err(ApiError::Forbidden(
+                "Mesh Session 网关未配置来源虚拟 IP 归属校验，拒绝访问".into(),
+            ));
+        };
+        resolver(source_ip).ok_or_else(|| {
+            ApiError::Forbidden(format!(
+                "来源虚拟 IP {source_ip} 不属于任何已入网设备，拒绝访问"
+            ))
+        })
     }
 
     fn record_event(&self, severity: Severity, message: String, detail: Option<String>) {
@@ -194,7 +219,11 @@ pub async fn start_mesh_session_gateway(
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let router = build_mesh_session_router(state);
     tokio::spawn(async move {
-        let serve = axum::serve(listener, router).with_graceful_shutdown(async move {
+        let serve = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
             let _ = shutdown_rx.wait_for(|v| *v).await;
         });
         if let Err(err) = serve.await {
@@ -209,6 +238,7 @@ pub async fn start_mesh_session_gateway(
 
 async fn mesh_terminal_ws(
     State(state): State<Arc<MeshSessionGatewayState>>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     AxumPath(id): AxumPath<String>,
     Query(query): Query<MeshTokenQuery>,
     ws: WebSocketUpgrade,
@@ -219,9 +249,33 @@ async fn mesh_terminal_ws(
         .as_deref()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ApiError::Unauthorized("Mesh 终端缺少 sessionToken".into()))?;
+    let expected_device = state.expected_device(peer_addr.ip()).inspect_err(|err| {
+        state.record_event(
+            Severity::Warn,
+            "Mesh 终端来源虚拟 IP 校验失败".into(),
+            Some(
+                serde_json::json!({ "sessionId": id, "source": peer_addr.ip().to_string() })
+                    .to_string(),
+            ),
+        );
+        state.record_audit(
+            "mesh.session.terminal",
+            "denied",
+            Some(&id),
+            None,
+            Some(err.to_string()),
+            started.elapsed().as_millis() as u64,
+        );
+    })?;
     let claims = state
         .host
-        .verify_token(session_token, &id, HostPermission::TerminalRead, now_ms())
+        .verify_token_for_device(
+            session_token,
+            &id,
+            Some(&expected_device),
+            HostPermission::TerminalRead,
+            now_ms(),
+        )
         .map_err(|err| {
             state.record_event(
                 Severity::Warn,
@@ -255,20 +309,22 @@ async fn mesh_terminal_ws(
 
 async fn mesh_webproxy_base(
     State(state): State<Arc<MeshSessionGatewayState>>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     AxumPath(id): AxumPath<String>,
     Query(query): Query<MeshTokenQuery>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    mesh_webproxy_inner(state, id, String::new(), query, request).await
+    mesh_webproxy_inner(state, id, String::new(), query, request, peer_addr.ip()).await
 }
 
 async fn mesh_webproxy_rest(
     State(state): State<Arc<MeshSessionGatewayState>>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     AxumPath((id, rest)): AxumPath<(String, String)>,
     Query(query): Query<MeshTokenQuery>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    mesh_webproxy_inner(state, id, rest, query, request).await
+    mesh_webproxy_inner(state, id, rest, query, request, peer_addr.ip()).await
 }
 
 async fn mesh_webproxy_inner(
@@ -277,6 +333,7 @@ async fn mesh_webproxy_inner(
     rest: String,
     query: MeshTokenQuery,
     request: Request,
+    source_ip: IpAddr,
 ) -> Result<Response, ApiError> {
     let started = Instant::now();
     let session_token = query
@@ -284,6 +341,13 @@ async fn mesh_webproxy_inner(
         .as_deref()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ApiError::Unauthorized("Mesh Web 网关缺少 sessionToken".into()))?;
+    let expected_device = state.expected_device(source_ip).inspect_err(|_| {
+        state.record_event(
+            Severity::Warn,
+            "Mesh WebProxy 网关来源虚拟 IP 校验失败".into(),
+            Some(serde_json::json!({ "proxyId": id, "source": source_ip.to_string() }).to_string()),
+        );
+    })?;
     let audit_state = state.clone();
     crate::host_gateway::forward_with_session_token(
         &state.host,
@@ -292,6 +356,7 @@ async fn mesh_webproxy_inner(
         session_token,
         request,
         true,
+        Some(&expected_device),
         Some(Arc::new(
             move |claims: &SessionTokenClaims, proxy_id: &str, outcome: &str| {
                 let sev = if outcome == "ok" || outcome == "ws_ok" {
@@ -435,6 +500,14 @@ pub trait RemoteHostBackend: Send + Sync {
         _params: RemoteWebOpenParams,
     ) -> Result<RemoteWebOpenResolved, String> {
         Err("当前节点后端未实现远程 WebUI 打开能力".into())
+    }
+    /// Phase 2：为长开远程 WebUI 后台静默续签 `web_proxy` SessionToken。
+    async fn renew_remote_web_token(
+        &self,
+        _peer: &str,
+        _session_id: &str,
+    ) -> Result<(String, u64), String> {
+        Err("当前节点后端未实现远程 WebUI 令牌续签".into())
     }
 }
 
@@ -614,6 +687,15 @@ async fn open_remote_web_session(
                 percent_encoding::NON_ALPHANUMERIC,
             )
             .to_string();
+            let renew_backend = backend.clone();
+            let renew_peer = peer.clone();
+            let renew_session = session_id.clone();
+            let renewer: crate::remote_web_bridge::RemoteWebTokenRenewer = Arc::new(move || {
+                let backend = renew_backend.clone();
+                let peer = renew_peer.clone();
+                let session = renew_session.clone();
+                Box::pin(async move { backend.renew_remote_web_token(&peer, &session).await })
+            });
             let view = state
                 .remote_web_bridge()
                 .create_grant(crate::remote_web_bridge::CreateRemoteWebGrantSpec {
@@ -627,6 +709,7 @@ async fn open_remote_web_session(
                     launch_path,
                     allow_host_only_cookies: cookie_isolated,
                     expires_at_ms,
+                    renewer: Some(renewer),
                 })
                 .await
                 .map_err(ApiError::BadRequest)?;

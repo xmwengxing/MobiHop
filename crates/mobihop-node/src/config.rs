@@ -394,6 +394,15 @@ pub struct Config {
     /// 自动获得访问所有 Agent 与文件的能力。）
     #[serde(default)]
     pub agent_allowed_callers: Vec<String>,
+    /// Phase 2：三档组网信任模式（`personal_mutual` / `team_governed` /
+    /// `strict_zero_trust`）。缺省时自动迁移：存在非空 `agent_allowed_callers`
+    /// 或 `agent-policy.json` ⇒ `team_governed`（旧白名单进入可信设备），
+    /// 否则全新配置默认 `personal_mutual`。支持热生效。
+    #[serde(default)]
+    pub mesh_trust_mode: Option<String>,
+    /// Phase 2：团队受控共享模式的**可信设备名单**（NodeId 十六进制）。
+    #[serde(default)]
+    pub agent_trusted_devices: Vec<String>,
     /// 本机 Agent 工具的**授权目录**（路径 → 模式）。
     ///
     /// 为空 ⇒ 远端 Agent 的 `fs_*` 工具**全部被拒**（只读模式默认）。

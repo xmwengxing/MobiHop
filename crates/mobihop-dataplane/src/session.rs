@@ -902,6 +902,11 @@ impl SessionManager {
             .map(|e| e.version())
     }
 
+    /// Phase 2：移除已安装 ACL（纯 P2P 模式清空本机策略后恢复直通）。
+    pub fn clear_acl(&self) {
+        *self.acl.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     /// 已安装 ACL 的**只读副本**（Phase D：策略模拟器用）。
     ///
     /// 只克隆策略（规则 + 版本 + 默认动作），不暴露引擎内部状态；未安装时 `None`。

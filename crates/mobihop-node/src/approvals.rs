@@ -9,7 +9,9 @@
 
 use std::sync::Arc;
 
-use mhop_rpc::approvals::{ApprovalControl, ApprovalError, ApprovalList, ApprovalView};
+use mhop_rpc::approvals::{
+    ApprovalControl, ApprovalError, ApprovalLeaseView, ApprovalList, ApprovalView,
+};
 use mobihop_agent::authorization::{ApprovalRuntime, AuthorizationPolicy, PolicyError};
 
 /// 节点侧审批控制。
@@ -50,29 +52,62 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+fn map_policy_error(e: PolicyError) -> ApprovalError {
+    match e {
+        PolicyError::NotFound(m) => ApprovalError::NotFound(m),
+        PolicyError::NotPending(m) => ApprovalError::Conflict(m),
+        other => ApprovalError::Invalid(other.to_string()),
+    }
+}
+
 #[async_trait::async_trait]
 impl ApprovalControl for LocalApprovalControl {
     fn approvals(&self, limit: usize) -> ApprovalList {
         let records = self.runtime.records(limit);
         let pending = self.runtime.pending_count();
+        let leases = self
+            .runtime
+            .leases(now_ms())
+            .iter()
+            .map(ApprovalLeaseView::from)
+            .collect();
         ApprovalList {
             pending,
             total: records.len(),
             approvals: records.iter().map(ApprovalView::from).collect(),
+            leases,
             policy_active: true,
             note: mhop_rpc::approvals::APPROVAL_NOTE.into(),
         }
     }
 
     fn decide(&self, id: &str, approve: bool, by: &str) -> Result<ApprovalView, ApprovalError> {
+        self.decide_with_lease(id, approve, by, None)
+    }
+
+    fn decide_with_lease(
+        &self,
+        id: &str,
+        approve: bool,
+        by: &str,
+        lease_ms: Option<u64>,
+    ) -> Result<ApprovalView, ApprovalError> {
         self.runtime
-            .decide(id, approve, by, now_ms())
+            .decide_with_lease(id, approve, by, lease_ms, now_ms())
             .map(|record| ApprovalView::from(&record))
-            .map_err(|e| match e {
-                PolicyError::NotFound(m) => ApprovalError::NotFound(m),
-                PolicyError::NotPending(m) => ApprovalError::Conflict(m),
-                other => ApprovalError::Invalid(other.to_string()),
-            })
+            .map_err(map_policy_error)
+    }
+
+    fn leases(&self) -> Vec<ApprovalLeaseView> {
+        self.runtime
+            .leases(now_ms())
+            .iter()
+            .map(ApprovalLeaseView::from)
+            .collect()
+    }
+
+    fn revoke_lease(&self, id: &str) -> Result<bool, ApprovalError> {
+        Ok(self.runtime.revoke_lease(id, now_ms()))
     }
 
     fn policy(&self) -> Option<AuthorizationPolicy> {
@@ -90,10 +125,21 @@ impl ApprovalControl for LocalApprovalControl {
         if let Some(path) = &self.policy_path {
             let text = serde_json::to_string_pretty(&policy)
                 .map_err(|e| ApprovalError::Invalid(format!("序列化策略失败: {e}")))?;
-            let tmp = path.with_extension("json.tmp");
-            std::fs::write(&tmp, text.as_bytes())
-                .and_then(|_| std::fs::rename(&tmp, path))
-                .map_err(|e| ApprovalError::Invalid(format!("写入策略文件失败: {e}")))?;
+            static POLICY_TMP_SEQ: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let tmp = path.with_extension(format!(
+                "json.tmp-{}-{}",
+                std::process::id(),
+                POLICY_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            if let Err(e) = std::fs::write(&tmp, text.as_bytes()) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(ApprovalError::Invalid(format!("写入策略文件失败: {e}")));
+            }
+            if let Err(e) = std::fs::rename(&tmp, path) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(ApprovalError::Invalid(format!("替换策略文件失败: {e}")));
+            }
         }
         self.runtime.replace_policy(policy.clone());
         Ok(policy)

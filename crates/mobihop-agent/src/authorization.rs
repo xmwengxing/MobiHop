@@ -5,9 +5,12 @@
 //! 必须经过人工审批，除非策略显式关闭该保护。
 
 use crate::identity::{AgentPrincipal, ResourcePrincipal};
+use crate::trust::ApprovalLease;
 use mobihop_proto::agent::ToolPermission;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// 授权动作（比工具权限更宽，覆盖服务/资源访问）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -203,10 +206,11 @@ impl AuthorizationPolicy {
             };
         }
 
-        // 收集匹配规则，按优先级降序。
+        // 收集匹配规则，按优先级降序；**同优先级 Deny 优先**（fail-closed，
+        // 与数据面 ACL「首条命中」不同，授权策略中同级冲突必须偏向拒绝）。
         let mut candidates: Vec<&PolicyRule> =
             self.rules.iter().filter(|r| r.matches(ctx)).collect();
-        candidates.sort_by_key(|r| std::cmp::Reverse(r.priority));
+        sort_candidates(&mut candidates);
         let matched = candidates.first().copied().cloned();
         let candidate_count = candidates.len();
 
@@ -252,6 +256,94 @@ impl AuthorizationPolicy {
             default_action: self.default_action,
         }
     }
+
+    /// Phase 2：**gated 操作**（如远程会话创建 / Host 高危操作）的统一裁决。
+    ///
+    /// 与 [`Self::evaluate_detailed`] 的唯一差别：策略没有显式 Allow 时，不直接
+    /// Deny，而是要求人工审批（显式 Deny 仍拒绝；`allow_admin_without_approval`
+    /// 为 true 时放行）。运行时与策略模拟器共用本函数，杜绝两套口径漂移。
+    pub fn evaluate_gated_detailed(
+        &self,
+        ctx: &AuthorizationContext,
+        gated_reason: &str,
+    ) -> DetailedDecision {
+        if ctx.caller.validate().is_err() || ctx.target.validate().is_err() {
+            return DetailedDecision {
+                decision: AuthorizationDecision::Deny {
+                    reason: "invalid principal".into(),
+                },
+                matched_rule: None,
+                candidates: 0,
+                compared_rules: self.rules.len(),
+                default_action: self.default_action,
+            };
+        }
+        let mut candidates: Vec<&PolicyRule> =
+            self.rules.iter().filter(|r| r.matches(ctx)).collect();
+        sort_candidates(&mut candidates);
+        let matched = candidates.first().copied().cloned();
+        let candidate_count = candidates.len();
+        let decision = match candidates.first() {
+            Some(rule) if rule.effect == Effect::Deny => AuthorizationDecision::Deny {
+                reason: format!("rule {} denied", rule.id),
+            },
+            Some(rule) if !rule.requires_approval => AuthorizationDecision::Allow,
+            _ => {
+                if self.allow_admin_without_approval {
+                    AuthorizationDecision::Allow
+                } else {
+                    let reason = match candidates.first() {
+                        Some(rule) => format!("rule {} requires approval", rule.id),
+                        None => gated_reason.to_string(),
+                    };
+                    AuthorizationDecision::RequireApproval {
+                        request: Box::new(ApprovalRequest {
+                            id: format!("appr-{}-{}", ctx.caller.agent_id, ctx.now_ms),
+                            caller: ctx.caller.clone(),
+                            target: ctx.target.clone(),
+                            action: ctx.action,
+                            requested_at_ms: ctx.now_ms,
+                            expires_at_ms: ctx.now_ms.saturating_add(5 * 60 * 1000),
+                            reason: Some(reason),
+                            params_digest: ctx.params_digest(),
+                        }),
+                    }
+                }
+            }
+        };
+        DetailedDecision {
+            decision,
+            matched_rule: matched,
+            candidates: candidate_count,
+            compared_rules: self.rules.len(),
+            default_action: self.default_action,
+        }
+    }
+}
+
+fn action_key(action: AuthAction) -> &'static str {
+    match action {
+        AuthAction::Read => "read",
+        AuthAction::Write => "write",
+        AuthAction::Execute => "execute",
+        AuthAction::Admin => "admin",
+        AuthAction::Manage => "manage",
+    }
+}
+
+fn effect_rank(effect: Effect) -> u8 {
+    match effect {
+        Effect::Deny => 0,
+        Effect::Allow => 1,
+    }
+}
+
+fn sort_candidates(rules: &mut Vec<&PolicyRule>) {
+    rules.sort_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| effect_rank(a.effect).cmp(&effect_rank(b.effect)))
+    });
 }
 
 /// 策略模拟器用的**带解释**裁决（`evaluate_detailed` 的返回）。
@@ -397,6 +489,18 @@ impl ApprovalStore {
         }
     }
 
+    /// Phase 2：从持久化状态恢复审批记录。
+    pub fn from_records(records: Vec<ApprovalRecord>) -> Self {
+        let mut store = Self { records };
+        store.enforce_capacity();
+        store
+    }
+
+    /// 全部记录快照（持久化用）。
+    pub fn snapshot_records(&self) -> Vec<ApprovalRecord> {
+        self.records.clone()
+    }
+
     pub fn submit(&mut self, request: ApprovalRequest) -> String {
         let id = request.id.clone();
         self.records.push(ApprovalRecord {
@@ -505,6 +609,18 @@ impl ApprovalStore {
             r.state = ApprovalState::Consumed;
             r.decided_at_ms = Some(ctx.now_ms);
             return true;
+        }
+        false
+    }
+
+    /// 把已批准记录标记为已消费（转为租约时避免租约过期后还残留一次免审）。
+    pub fn mark_consumed(&mut self, id: &str, now_ms: u64) -> bool {
+        if let Some(r) = self.records.iter_mut().rev().find(|r| r.request.id == id) {
+            if r.state == ApprovalState::Approved {
+                r.state = ApprovalState::Consumed;
+                r.decided_at_ms = Some(now_ms);
+                return true;
+            }
         }
         false
     }
@@ -894,6 +1010,30 @@ pub type ApprovalListener = std::sync::Arc<dyn Fn(&ApprovalEvent) + Send + Sync>
 /// - `AuthorizationPolicy::evaluate` 只给「Allow / Deny / 需审批」；
 /// - 运行时把「需审批」变成**可排队的请求**，并在下一次相同调用时**消费**已批准的记录
 ///   （批准一次只放行一次，避免“批准一次=永久放行”）。
+///
+/// Phase 2：审批/租约持久化结构（`<data_dir>/approvals-state.json`）。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PersistedApprovalState {
+    #[serde(default)]
+    records: Vec<ApprovalRecord>,
+    #[serde(default)]
+    leases: Vec<ApprovalLease>,
+}
+
+/// Phase 2：挂起审批等待者表 `(序列号, 结果通知器)`。
+type ApprovalWaiters =
+    std::sync::Mutex<HashMap<String, Vec<(u64, tokio::sync::oneshot::Sender<bool>)>>>;
+
+/// 租约默认/上限与容量。
+pub const DEFAULT_LEASE_MS: u64 = 30 * 60 * 1000;
+pub const MAX_LEASE_MS: u64 = 24 * 60 * 60 * 1000;
+pub const MAX_APPROVAL_LEASES: usize = 256;
+
+/// Phase 2：常驻热加载的统一审批/租约运行时。
+///
+/// 语义与 [`ApprovalRuntime`] 完全一致；类型别名用于新代码与文档对齐。
+pub type UnifiedApprovalRuntime = ApprovalRuntime;
+
 pub struct ApprovalRuntime {
     /// E-5：策略可热替换（控制台保存后立即生效，不必重启节点）。
     policy: std::sync::RwLock<AuthorizationPolicy>,
@@ -902,6 +1042,16 @@ pub struct ApprovalRuntime {
     ttl_ms: u64,
     /// A-7：可选事件回调（节点侧注入）。
     listener: std::sync::OnceLock<ApprovalListener>,
+    /// Phase 2：已批准操作的时效租约。
+    leases: std::sync::RwLock<Vec<ApprovalLease>>,
+    /// Phase 2：持久化状态文件（None = 纯内存，兼容测试）。
+    state_path: std::sync::RwLock<Option<std::path::PathBuf>>,
+    /// Phase 2：串行化落盘，避免并发 rename 竞态。
+    persist_lock: std::sync::Mutex<()>,
+    /// Phase 2：等待挂起审批结果的异步唤醒表（`approval_id` → 等待者）。
+    waiters: ApprovalWaiters,
+    waiter_seq: AtomicU64,
+    lease_seq: AtomicU64,
 }
 
 impl std::fmt::Debug for ApprovalRuntime {
@@ -924,6 +1074,100 @@ impl ApprovalRuntime {
             store: std::sync::Mutex::new(ApprovalStore::new()),
             ttl_ms: Self::DEFAULT_TTL_MS,
             listener: std::sync::OnceLock::new(),
+            leases: std::sync::RwLock::new(Vec::new()),
+            state_path: std::sync::RwLock::new(None),
+            persist_lock: std::sync::Mutex::new(()),
+            waiters: std::sync::Mutex::new(HashMap::new()),
+            waiter_seq: AtomicU64::new(0),
+            lease_seq: AtomicU64::new(0),
+        }
+    }
+
+    /// Phase 2：挂上持久化状态文件并恢复审批记录 / 租约（文件不存在则从空白开始）。
+    pub fn attach_persistence(
+        &self,
+        path: impl Into<std::path::PathBuf>,
+    ) -> Result<(), PolicyError> {
+        let path = path.into();
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let state: PersistedApprovalState = serde_json::from_slice(&bytes)
+                    .map_err(|e| PolicyError::InvalidPolicy(format!("审批状态文件非法: {e}")))?;
+                let now = crate::mcp::now_millis();
+                let leases: Vec<ApprovalLease> = state
+                    .leases
+                    .into_iter()
+                    .filter(|l| l.expires_at_ms > now)
+                    .take(MAX_APPROVAL_LEASES)
+                    .collect();
+                {
+                    let mut store = self.store();
+                    *store = ApprovalStore::from_records(state.records);
+                }
+                *self.leases.write().unwrap_or_else(|e| e.into_inner()) = leases;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(PolicyError::InvalidPolicy(format!(
+                    "读取审批状态文件失败: {e}"
+                )))
+            }
+        }
+        *self.state_path.write().unwrap_or_else(|e| e.into_inner()) = Some(path);
+        Ok(())
+    }
+
+    /// 便捷构造：新建运行时并挂载持久化（节点常驻启动用）。
+    pub fn with_persistence(
+        policy: AuthorizationPolicy,
+        path: impl Into<std::path::PathBuf>,
+    ) -> Result<Self, PolicyError> {
+        let rt = Self::new(policy);
+        rt.attach_persistence(path)?;
+        Ok(rt)
+    }
+
+    fn persist(&self) {
+        let path = self
+            .state_path
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(path) = path else {
+            return;
+        };
+        let _guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let state = PersistedApprovalState {
+            records: self.store().snapshot_records(),
+            leases: self
+                .leases
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        };
+        let bytes = match serde_json::to_vec_pretty(&state) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                tracing::warn!(error = %e, "序列化审批持久化状态失败");
+                return;
+            }
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        static PERSIST_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let tmp = path.with_extension(format!(
+            "json.tmp-{}-{}",
+            std::process::id(),
+            PERSIST_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        if let Err(e) = std::fs::write(&tmp, &bytes) {
+            tracing::warn!(error = %e, path = %tmp.display(), "写入审批持久化临时文件失败");
+            return;
+        }
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            tracing::warn!(error = %e, path = %path.display(), "替换审批持久化文件失败");
         }
     }
 
@@ -978,14 +1222,183 @@ impl ApprovalRuntime {
         self.store.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn purge_expired_leases(&self, now_ms: u64) {
+        let mut leases = self.leases.write().unwrap_or_else(|e| e.into_inner());
+        let before = leases.len();
+        leases.retain(|l| l.expires_at_ms > now_ms);
+        if leases.len() != before {
+            drop(leases);
+            self.persist();
+        }
+    }
+
+    /// 是否存在覆盖本上下文的有效租约（非消耗性）。
+    pub fn lease_matches(&self, ctx: &AuthorizationContext) -> bool {
+        self.purge_expired_leases(ctx.now_ms);
+        let leases = self.leases.read().unwrap_or_else(|e| e.into_inner());
+        let action = action_key(ctx.action);
+        leases.iter().any(|l| {
+            l.matches(
+                &ctx.caller.device.to_string(),
+                &ctx.caller.agent_id,
+                &ctx.target.resource_id,
+                action,
+                ctx.now_ms,
+            )
+        })
+    }
+
+    /// 当前有效租约（按过期时间升序，先过期的在前）。
+    pub fn leases(&self, now_ms: u64) -> Vec<ApprovalLease> {
+        self.purge_expired_leases(now_ms);
+        let mut out = self
+            .leases
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        out.sort_by_key(|l| l.expires_at_ms);
+        out
+    }
+
+    /// 直接授予一份租约（批准并选择“租约”时使用；也会被 REST 手动授予）。
+    pub fn grant_lease(&self, mut lease: ApprovalLease, now_ms: u64) -> ApprovalLease {
+        if lease.id.trim().is_empty() {
+            let seq = self.lease_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            lease.id = format!("lease-{}-{}-{}", now_ms, std::process::id(), seq);
+        }
+        if lease.expires_at_ms <= lease.granted_at_ms {
+            lease.granted_at_ms = now_ms;
+            lease.expires_at_ms = now_ms.saturating_add(DEFAULT_LEASE_MS);
+        }
+        let max_exp = lease.granted_at_ms.saturating_add(MAX_LEASE_MS);
+        if lease.expires_at_ms > max_exp {
+            lease.expires_at_ms = max_exp;
+        }
+        {
+            let mut leases = self.leases.write().unwrap_or_else(|e| e.into_inner());
+            leases.retain(|l| l.expires_at_ms > now_ms && l.id != lease.id);
+            leases.push(lease.clone());
+            while leases.len() > MAX_APPROVAL_LEASES {
+                // 淘汰最早过期的（保留刚授予的）。
+                if let Some(pos) = leases
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, l)| l.id != lease.id)
+                    .min_by_key(|(_, l)| l.expires_at_ms)
+                    .map(|(i, _)| i)
+                {
+                    leases.remove(pos);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.persist();
+        lease
+    }
+
+    /// 撤销租约（返回是否确实移除了一个）。
+    pub fn revoke_lease(&self, id: &str, _now_ms: u64) -> bool {
+        let removed = {
+            let mut leases = self.leases.write().unwrap_or_else(|e| e.into_inner());
+            let before = leases.len();
+            leases.retain(|l| l.id != id);
+            leases.len() != before
+        };
+        if removed {
+            self.persist();
+        }
+        removed
+    }
+
+    fn remove_waiter(&self, approval_id: &str, seq: u64) {
+        let mut waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(list) = waiters.get_mut(approval_id) {
+            list.retain(|(s, _)| *s != seq);
+            if list.is_empty() {
+                waiters.remove(approval_id);
+            }
+        }
+    }
+
+    fn wake_waiters(&self, approval_id: &str, approved: bool) {
+        let list = self
+            .waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(approval_id)
+            .unwrap_or_default();
+        for (_, tx) in list {
+            let _ = tx.send(approved);
+        }
+    }
+
+    /// Phase 2：等待挂起审批被决定（`Some(true/false)`；超时/未找到返回 `None`）。
+    ///
+    /// 使用 `oneshot` 挂起当前异步任务，**不占用** `spawn_blocking` 线程或并发信号量。
+    pub async fn wait_for_decision(
+        &self,
+        approval_id: &str,
+        timeout: std::time::Duration,
+    ) -> Option<bool> {
+        let now = crate::mcp::now_millis();
+        {
+            let mut store = self.store();
+            store.expire(now);
+            match store.get(approval_id).map(|r| r.state) {
+                Some(ApprovalState::Approved) => return Some(true),
+                Some(ApprovalState::Denied) | Some(ApprovalState::Expired) => return Some(false),
+                Some(ApprovalState::Pending) => {}
+                _ => return None,
+            }
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let seq = self.waiter_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        self.waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(approval_id.to_string())
+            .or_default()
+            .push((seq, tx));
+        // 注册等待者后复查，避免与 decide 之间的竞态丢失唤醒。
+        {
+            let store = self.store();
+            match store.get(approval_id).map(|r| r.state) {
+                Some(ApprovalState::Approved) => {
+                    self.remove_waiter(approval_id, seq);
+                    return Some(true);
+                }
+                Some(ApprovalState::Denied) | Some(ApprovalState::Expired) => {
+                    self.remove_waiter(approval_id, seq);
+                    return Some(false);
+                }
+                _ => {}
+            }
+        }
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(v)) => Some(v),
+            Ok(Err(_)) => None,
+            Err(_) => {
+                self.remove_waiter(approval_id, seq);
+                None
+            }
+        }
+    }
+
     /// 运行时裁决：
-    /// 1. 先消费**已批准且未过期**的匹配记录（一次性）；
-    /// 2. 否则按策略评估；需审批时复用相同的挂起请求，避免刷屏。
+    /// 1. 先看是否有覆盖本次调用的**有效租约**（非消耗性）；
+    /// 2. 再消费**已批准且未过期**的匹配记录（一次性）；
+    /// 3. 否则按策略评估；需审批时复用相同的挂起请求，避免刷屏。
     pub fn authorize(&self, ctx: &AuthorizationContext) -> RuntimeDecision {
+        if self.lease_matches(ctx) {
+            return RuntimeDecision::Allow;
+        }
         {
             let mut store = self.store();
             store.expire(ctx.now_ms);
             if store.consume_matching(ctx) {
+                drop(store);
+                self.persist();
                 return RuntimeDecision::Allow;
             }
         }
@@ -1020,6 +1433,7 @@ impl ApprovalRuntime {
             }
         };
         if let Some(request) = created {
+            self.persist();
             self.emit(ApprovalEvent::Pending(request));
         }
         decision
@@ -1027,41 +1441,86 @@ impl ApprovalRuntime {
 
     /// 插件 Host 高危操作：策略未显式 Allow 也要人工审批（而不是直接拒绝）。
     ///
-    /// 与 [`Self::authorize`] 共用同一个审批存储 / 队列：显式 Deny 仍拒绝；
-    /// 只有 `allow_admin_without_approval` 为 true（用户明确关闭保护）才直接放行。
+    /// 与 [`Self::authorize`] 共用同一个审批存储 / 队列 / 租约 / 统一裁决函数：
+    /// 显式 Deny 仍拒绝；同优先级 Deny 优先；只有 `allow_admin_without_approval`
+    /// 为 true（用户明确关闭保护）才直接放行。
     pub fn authorize_gated_operation(
         &self,
         ctx: &AuthorizationContext,
         reason: &str,
     ) -> RuntimeDecision {
+        if self.lease_matches(ctx) {
+            return RuntimeDecision::Allow;
+        }
         {
             let mut store = self.store();
             store.expire(ctx.now_ms);
             if store.consume_matching(ctx) {
+                drop(store);
+                self.persist();
                 return RuntimeDecision::Allow;
             }
         }
         let policy = self.policy();
-        let mut candidates: Vec<&PolicyRule> = policy
-            .rules
-            .iter()
-            .filter(|rule| rule.matches(ctx))
-            .collect();
-        candidates.sort_by_key(|rule| std::cmp::Reverse(rule.priority));
-        if let Some(rule) = candidates.first() {
-            match rule.effect {
-                Effect::Deny => {
-                    return RuntimeDecision::Deny {
-                        reason: format!("rule {} denied", rule.id),
-                    };
-                }
-                // 显式 Allow 且未要求审批，就是“这个插件操作被策略放行”。
-                Effect::Allow if !rule.requires_approval => return RuntimeDecision::Allow,
-                _ => {}
+        let detailed = policy.evaluate_gated_detailed(ctx, reason);
+        let request_template = match detailed.decision {
+            AuthorizationDecision::Allow => return RuntimeDecision::Allow,
+            AuthorizationDecision::Deny { reason } => {
+                return RuntimeDecision::Deny { reason };
+            }
+            AuthorizationDecision::RequireApproval { request } => *request,
+        };
+        let (approval_id, created) = {
+            let mut store = self.store();
+            if let Some(existing) = store.pending_matching(ctx) {
+                return RuntimeDecision::Pending {
+                    approval_id: existing.request.id.clone(),
+                };
+            }
+            let mut request = request_template;
+            let mut id = request.id.clone();
+            let mut seq = 1u32;
+            while store.get(&id).is_some() {
+                seq += 1;
+                id = format!("appr-{}-{}-{}", ctx.caller.agent_id, ctx.now_ms, seq);
+            }
+            request.id = id.clone();
+            request.expires_at_ms = ctx.now_ms.saturating_add(self.ttl_ms);
+            request.reason = Some(reason.to_string());
+            let id = store.submit(request.clone());
+            (id, request)
+        };
+        self.persist();
+        self.emit(ApprovalEvent::Pending(created));
+        RuntimeDecision::Pending { approval_id }
+    }
+
+    /// Phase 2：信任模式要求的人工审批（例如团队模式首次建会话、严格模式逐次审批）。
+    ///
+    /// 即使策略里有显式 Allow 规则，也必须经过人工审批；但显式 Deny 仍然拒绝，
+    /// 已授予的有效租约与已批准的一次性记录照常放行，`allow_admin_without_approval`
+    /// 不能绕过信任模式（安全边界不降级）。
+    pub fn authorize_trust_approval(
+        &self,
+        ctx: &AuthorizationContext,
+        reason: &str,
+    ) -> RuntimeDecision {
+        if self.lease_matches(ctx) {
+            return RuntimeDecision::Allow;
+        }
+        {
+            let mut store = self.store();
+            store.expire(ctx.now_ms);
+            if store.consume_matching(ctx) {
+                drop(store);
+                self.persist();
+                return RuntimeDecision::Allow;
             }
         }
-        if policy.allow_admin_without_approval {
-            return RuntimeDecision::Allow;
+        let policy = self.policy();
+        let detailed = policy.evaluate_detailed(ctx);
+        if let AuthorizationDecision::Deny { reason } = detailed.decision {
+            return RuntimeDecision::Deny { reason };
         }
         let (approval_id, created) = {
             let mut store = self.store();
@@ -1070,8 +1529,6 @@ impl ApprovalRuntime {
                     approval_id: existing.request.id.clone(),
                 };
             }
-            // id 需要唯一：同一毫秒内不同目标/参数的多次 gated 操作不能撞 id
-            // （否则 `decide` 会命中错误的挂起记录），与 `authorize` 同样的去重循环。
             let mut id = format!("appr-{}-{}", ctx.caller.agent_id, ctx.now_ms);
             let mut seq = 1u32;
             while store.get(&id).is_some() {
@@ -1091,11 +1548,12 @@ impl ApprovalRuntime {
             let id = store.submit(request.clone());
             (id, request)
         };
+        self.persist();
         self.emit(ApprovalEvent::Pending(created));
         RuntimeDecision::Pending { approval_id }
     }
 
-    /// 批准 / 拒绝一条挂起审批；成功返回最新记录。
+    /// 批准 / 拒绝一条挂起审批（一次性；不授予租约）。
     pub fn decide(
         &self,
         id: &str,
@@ -1103,21 +1561,77 @@ impl ApprovalRuntime {
         by: impl Into<String>,
         now_ms: u64,
     ) -> Result<ApprovalRecord, PolicyError> {
+        self.decide_with_lease(id, approve, by, None, now_ms)
+    }
+
+    /// Phase 2：批准/拒绝挂起审批；批准时可同时授予 `lease_ms` 时效租约
+    /// （`None` 或 `0` = 一次性，与旧行为一致）。
+    pub fn decide_with_lease(
+        &self,
+        id: &str,
+        approve: bool,
+        by: impl Into<String>,
+        lease_ms: Option<u64>,
+        now_ms: u64,
+    ) -> Result<ApprovalRecord, PolicyError> {
+        let by = by.into();
+        let lease_ms = lease_ms.filter(|ms| *ms > 0);
         let record = {
             let mut store = self.store();
             store.expire(now_ms);
             if store.get(id).is_none() {
                 return Err(PolicyError::NotFound(format!("找不到审批 {id}")));
             }
-            if !store.decide(id, approve, by, now_ms) {
+            if !store.decide(id, approve, &by, now_ms) {
                 return Err(PolicyError::NotPending(id.to_string()));
+            }
+            // 批准并授予租约时，把一次性批准标记为已消费：租约本身才是通行证，
+            // 租约过期/撤销后必须重新审批，不能多出一次「免费放行」。
+            if approve && lease_ms.is_some() {
+                store.mark_consumed(id, now_ms);
             }
             store
                 .get(id)
                 .cloned()
                 .ok_or_else(|| PolicyError::NotFound(format!("找不到审批 {id}")))?
         };
-        self.emit(ApprovalEvent::Decided(record.clone()));
+        if approve {
+            if let Some(ms) = lease_ms {
+                let req = &record.request;
+                let lease_target = match req.target.resource_id.as_str() {
+                    "host.session.create"
+                    | "host.session.control"
+                    | "host.webproxy.open"
+                    | "host.tokens.request" => "session:*".to_string(),
+                    other => other.to_string(),
+                };
+                let lease = ApprovalLease {
+                    id: String::new(),
+                    caller_device: req.caller.device.to_string(),
+                    caller_agent: Some(req.caller.agent_id.clone()),
+                    target: lease_target,
+                    action: action_key(req.action).to_string(),
+                    granted_by: by.clone(),
+                    granted_at_ms: now_ms,
+                    expires_at_ms: now_ms.saturating_add(ms.min(MAX_LEASE_MS)),
+                    reason: req.reason.clone(),
+                };
+                let lease = self.grant_lease(lease, now_ms);
+                tracing::info!(
+                    approval = %id,
+                    lease = %lease.id,
+                    expires_at_ms = lease.expires_at_ms,
+                    "审批已批准并授予时效租约"
+                );
+            }
+            self.persist();
+            self.wake_waiters(id, true);
+            self.emit(ApprovalEvent::Decided(record.clone()));
+        } else {
+            self.persist();
+            self.wake_waiters(id, false);
+            self.emit(ApprovalEvent::Decided(record.clone()));
+        }
         Ok(record)
     }
 
@@ -1503,5 +2017,44 @@ mod runtime_tests {
         };
         assert_ne!(id_one, id_two, "同一毫秒不同目标的挂起审批不能撞 id");
         assert_eq!(rt.pending_count(), 2);
+    }
+
+    /// Phase 2：批准后可授予时效租约，租约期内免重审；过期或撤销后重新挂起。
+    #[test]
+    fn approval_lease_allows_within_window_and_stops_after_expiry_or_revoke() {
+        let rt = runtime_with_rule(AuthAction::Admin, false);
+        let id = match rt.authorize(&ctx(AuthAction::Admin)) {
+            RuntimeDecision::Pending { approval_id } => approval_id,
+            other => panic!("应挂起，实际 {other:?}"),
+        };
+        rt.decide_with_lease(&id, true, "ops", Some(60_000), 2_000)
+            .unwrap();
+        assert_eq!(rt.leases(2_001).len(), 1);
+        let mut c = ctx(AuthAction::Admin);
+        c.now_ms = 3_000;
+        assert_eq!(rt.authorize(&c), RuntimeDecision::Allow, "租约期内应免重审");
+        // 过期后租约不再命中，重新挂起审批。
+        c.now_ms = 62_001;
+        assert!(
+            matches!(rt.authorize(&c), RuntimeDecision::Pending { .. }),
+            "租约过期后必须重新挂起"
+        );
+        assert!(rt.leases(62_001).is_empty());
+
+        // 重新批准租约后显式撤销，同样回到挂起。
+        let pending = match rt.authorize(&c) {
+            RuntimeDecision::Pending { approval_id } => approval_id,
+            other => panic!("应挂起，实际 {other:?}"),
+        };
+        rt.decide_with_lease(&pending, true, "ops", Some(60_000), 70_000)
+            .unwrap();
+        let leases = rt.leases(70_001);
+        assert_eq!(leases.len(), 1);
+        assert!(rt.revoke_lease(&leases[0].id, 70_002));
+        c.now_ms = 70_003;
+        assert!(
+            matches!(rt.authorize(&c), RuntimeDecision::Pending { .. }),
+            "撤销租约后必须重新挂起"
+        );
     }
 }

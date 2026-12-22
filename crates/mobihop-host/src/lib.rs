@@ -393,9 +393,65 @@ impl HostRuntime {
         self.verifier.verify_webproxy(token, permission, now_ms)
     }
 
-    /// 会话终止 / 删除时清空租约（避免残留持有者）。
+    /// Phase 2：WebProxy 网关校验并强制设备绑定（Mesh 网关按来源虚拟 IP 反查）。
+    pub fn verify_webproxy_token_for_device(
+        &self,
+        token: &str,
+        permission: HostPermission,
+        device: Option<&str>,
+        now_ms: u64,
+    ) -> Result<SessionTokenClaims, TokenError> {
+        let session_id = self.verifier.peek_session_id(token)?;
+        self.verifier
+            .verify_for_device_permission(token, &session_id, device, permission, now_ms)
+    }
+
+    /// 会话终止 / 删除时清空租约并撤销该会话已签发的 Session Token。
     pub fn forget_session(&self, session_id: &str) {
         self.leases.drop_session(session_id);
+        self.issuer.revoke_session(session_id);
+    }
+
+    /// Phase 2：立即撤销某会话全部 Session Token（不终止会话）。
+    pub fn revoke_session_tokens(&self, session_id: &str) {
+        self.issuer.revoke_session(session_id);
+    }
+
+    /// Phase 2：解除会话级撤销（已签发 nonce 仍保持撤销）。
+    pub fn unrevoke_session_tokens(&self, session_id: &str) -> bool {
+        self.issuer.revocations().unrevoke_session(session_id)
+    }
+
+    /// Phase 2：按 nonce 撤销单个 Session Token。
+    pub fn revoke_token_nonce(&self, nonce: &str) {
+        self.issuer.revoke_nonce(nonce);
+    }
+
+    /// Phase 2：会话是否处于撤销态。
+    pub fn is_session_tokens_revoked(&self, session_id: &str) -> bool {
+        self.issuer.revocations().is_session_revoked(session_id)
+    }
+
+    /// Phase 2：复查既有 claims 是否仍有效（过期 / 撤销）。
+    pub fn verify_claims_live(
+        &self,
+        claims: &SessionTokenClaims,
+        now_ms: u64,
+    ) -> Result<(), TokenError> {
+        self.verifier.verify_claims_live(claims, now_ms)
+    }
+
+    /// Phase 2：校验 token + 设备绑定 + 权限位。
+    pub fn verify_token_for_device(
+        &self,
+        token: &str,
+        session_id: &str,
+        device: Option<&str>,
+        permission: HostPermission,
+        now_ms: u64,
+    ) -> Result<SessionTokenClaims, TokenError> {
+        self.verifier
+            .verify_for_device_permission(token, session_id, device, permission, now_ms)
     }
 }
 

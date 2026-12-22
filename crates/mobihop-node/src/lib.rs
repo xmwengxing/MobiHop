@@ -4,6 +4,9 @@
 //! 完整 Path Manager / 网络变化监听 / Exit Node 策略见 M6；控制面客户端见 M7。
 
 pub mod acl_view;
+pub mod admission_guard;
+pub mod local_acl;
+pub mod trust_api;
 // Harmony H1 智能体协同（远端工具执行 / MCP 桥接 / 审批）：`agent` feature
 // 关闭时不编入，NAS 等最小部署只需组网核心。
 #[cfg(feature = "agent")]

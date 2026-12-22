@@ -131,6 +131,13 @@ pub struct IssuedToken {
     pub permissions: Vec<HostPermission>,
 }
 
+/// Phase 2：按 nonce 精确撤销单个 Session Token。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RevokeTokenRequest {
+    pub nonce: String,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WebProxyStartRequest {
@@ -266,6 +273,11 @@ pub fn router() -> Router<Arc<ApiState>> {
             "/api/v1/host/sessions/{id}/actions/{action}",
             post(session_action),
         )
+        .route(
+            "/api/v1/host/sessions/{id}/tokens/revoke",
+            post(revoke_session_tokens).delete(unrevoke_session_tokens),
+        )
+        .route("/api/v1/host/tokens/revoke", post(revoke_token_nonce))
         .route("/api/v1/host/sessions/{id}/input", post(session_input))
         .route("/api/v1/host/sessions/{id}/resize", post(session_resize))
         .route("/api/v1/host/sessions/{id}/prompt", post(session_prompt))
@@ -713,6 +725,7 @@ async fn open_local_harness_web_session(
                 launch_path,
                 allow_host_only_cookies: cookie_isolated,
                 expires_at_ms: now_ms() + crate::remote_web_bridge::MAX_REMOTE_WEB_TTL_MS,
+                renewer: None,
             })
             .await
             .map_err(ApiError::BadRequest)?;
@@ -837,6 +850,7 @@ async fn open_local_harness_web_session(
             launch_path,
             allow_host_only_cookies: cookie_isolated,
             expires_at_ms: now_ms() + crate::remote_web_bridge::MAX_REMOTE_WEB_TTL_MS,
+            renewer: None,
         })
         .await
         .map_err(ApiError::BadRequest)?;
@@ -1331,6 +1345,12 @@ async fn issue_token(
     let host = host(&state)?;
     // 会话必须真实存在，避免为不存在的会话签发凭据。
     host.sessions().get(&body.session_id)?;
+    if host.is_session_tokens_revoked(&body.session_id) {
+        return Err(ApiError::Conflict(format!(
+            "会话 {} 的 Session Token 已被撤销，需先解除撤销后才能重新签发",
+            body.session_id
+        )));
+    }
     let scope = SessionScope {
         session_id: body.session_id.clone(),
         device_id: body.device_id,
@@ -1356,6 +1376,75 @@ async fn issue_token(
         expires_in_ms: ttl_ms,
         permissions: scope.permissions,
     }))
+}
+
+/// Phase 2：`POST /api/v1/host/sessions/{id}/tokens/revoke` —— 立即撤销该会话全部 Session Token。
+async fn revoke_session_tokens(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    authorize(&state, &headers, None)?;
+    let started = Instant::now();
+    let host = host(&state)?;
+    host.sessions().get(&id)?;
+    host.revoke_session_tokens(&id);
+    audit_op_timed(
+        &state,
+        "host.session.tokens.revoke",
+        "done",
+        Some(&id),
+        bearer_principal(),
+        None,
+        started,
+    );
+    state.record_event(
+        EventKind::Agent,
+        Severity::Warn,
+        format!("会话 {id} 的全部 Session Token 已撤销"),
+        None,
+    );
+    Ok(Json(
+        serde_json::json!({ "ok": true, "sessionId": id, "revoked": true }),
+    ))
+}
+
+/// Phase 2：`DELETE /api/v1/host/sessions/{id}/tokens/revoke` —— 解除会话级撤销。
+async fn unrevoke_session_tokens(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    authorize(&state, &headers, None)?;
+    let host = host(&state)?;
+    let removed = host.unrevoke_session_tokens(&id);
+    Ok(Json(
+        serde_json::json!({ "ok": true, "sessionId": id, "revoked": false, "changed": removed }),
+    ))
+}
+
+/// Phase 2：`POST /api/v1/host/tokens/revoke` —— 按 nonce 精确撤销单个 Session Token。
+async fn revoke_token_nonce(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+    Json(body): Json<RevokeTokenRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    authorize(&state, &headers, None)?;
+    let host = host(&state)?;
+    let nonce = body.nonce.trim();
+    if nonce.is_empty() {
+        return Err(ApiError::BadRequest("nonce 不能为空".into()));
+    }
+    host.revoke_token_nonce(nonce);
+    state.record_event(
+        EventKind::Agent,
+        Severity::Warn,
+        format!("Session Token（nonce={nonce}）已撤销"),
+        None,
+    );
+    Ok(Json(
+        serde_json::json!({ "ok": true, "nonce": nonce, "revoked": true }),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1532,6 +1621,15 @@ async fn terminal_loop(
         tokio::select! {
             _ = heartbeat.tick() => {
                 let now = now_ms();
+                // Phase 2：15s 心跳复查 token 过期 / 撤销，避免长连接把 10 分钟令牌变成永久权限。
+                if let Err(err) = host.verify_claims_live(&claims, now) {
+                    let frame = PtyFrame::error(
+                        "token_invalid",
+                        format!("Session Token 已失效: {err}（{}）", err.code()),
+                    );
+                    let _ = socket.send(Message::Text(frame.to_json().into())).await;
+                    break;
+                }
                 // 存活的终端控制者随 15s 心跳幂等续租，防止 60s 后无故失锁。
                 if claims.permits(HostPermission::TerminalWrite)
                     && host.leases().view(&session_id, now).controller.as_deref()
@@ -1650,6 +1748,13 @@ async fn handle_terminal_frame(
             }
         }
         PtyFrame::Resize { cols, rows } => {
+            // Phase 2：只有持有 terminal_write 的控制者才能调整终端尺寸。
+            if !claims.permits(HostPermission::TerminalWrite) {
+                return Some(PtyFrame::error(
+                    "permission_denied",
+                    "该 Session Token 没有 terminal_write 权限（只读观察者不能调整终端尺寸）",
+                ));
+            }
             // 同尺寸重复 resize 直接幂等忽略，避免重复 SIGWINCH 触发 TUI 反复重绘抖动。
             if host
                 .sessions()

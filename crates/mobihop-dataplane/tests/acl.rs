@@ -339,3 +339,72 @@ fn version_and_default_action_exposed() {
     assert_eq!(engine.version(), 42);
     assert_eq!(engine.default_action(), AclAction::Allow);
 }
+
+fn ipv6_with_payload(next_header: u8, payload: &[u8]) -> Vec<u8> {
+    let mut p = vec![0u8; 40 + payload.len()];
+    p[0] = 0x60;
+    p[4..6].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+    p[6] = next_header;
+    p[7] = 64;
+    p[8..24].copy_from_slice(&[0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    p[24..40].copy_from_slice(&[0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+    p[40..].copy_from_slice(payload);
+    p
+}
+
+#[test]
+fn ipv4_non_first_fragment_never_exposes_ports() {
+    // 非首分片：fragment offset != 0，载荷前 4 字节伪造为 443 端口也不能被当作端口。
+    let mut p = ipv4([10, 0, 0, 1], [10, 0, 0, 2], 6, 443, 443);
+    let frag = 0x0010u16; // offset = 2 (16 字节)
+    p[6..8].copy_from_slice(&frag.to_be_bytes());
+    let m = parse_packet(&p).unwrap();
+    assert_eq!(m.protocol, AclProtocol::Tcp);
+    assert_eq!(m.src_port, None);
+    assert_eq!(m.dst_port, None);
+
+    // 首分片：offset == 0，端口仍可正常解析。
+    let mut first = ipv4([10, 0, 0, 1], [10, 0, 0, 2], 6, 1234, 443);
+    first[6..8].copy_from_slice(&0x2000u16.to_be_bytes()); // MF 位
+    let m = parse_packet(&first).unwrap();
+    assert_eq!(m.dst_port, Some(443));
+}
+
+#[test]
+fn ipv6_extension_headers_and_icmpv6_are_parsed() {
+    // Hop-by-Hop(0) → Fragment(44, offset 0) → TCP(6)，端口位于扩展头之后。
+    let mut payload = Vec::new();
+    payload.push(44u8); // 下一个头：Fragment
+    payload.push(0); // hdr ext len -> (0 + 1) * 8 = 8 字节
+    payload.extend_from_slice(&[0u8; 6]);
+    payload.push(6u8); // Fragment 后下一个头：TCP
+    payload.push(0);
+    payload.extend_from_slice(&0u16.to_be_bytes()); // offset=0 + M=0
+    payload.extend_from_slice(&[0, 0, 0, 1]); // identification
+    payload.extend_from_slice(&1234u16.to_be_bytes());
+    payload.extend_from_slice(&443u16.to_be_bytes());
+    let pkt = ipv6_with_payload(0, &payload);
+    let m = parse_packet(&pkt).unwrap();
+    assert_eq!(m.protocol, AclProtocol::Tcp);
+    assert_eq!(m.src_port, Some(1234));
+    assert_eq!(m.dst_port, Some(443));
+
+    // 非首分片：offset != 0，不得读取端口。
+    let mut non_first = Vec::new();
+    non_first.push(6u8);
+    non_first.push(0);
+    non_first.extend_from_slice(&(2u16 << 3).to_be_bytes());
+    non_first.extend_from_slice(&[0, 0, 0, 1]);
+    non_first.extend_from_slice(&443u16.to_be_bytes());
+    non_first.extend_from_slice(&443u16.to_be_bytes());
+    let pkt = ipv6_with_payload(44, &non_first);
+    let m = parse_packet(&pkt).unwrap();
+    assert_eq!(m.protocol, AclProtocol::Tcp);
+    assert_eq!(m.dst_port, None);
+
+    // ICMPv6(58) 映射为 Icmp，可被 ICMP 规则命中。
+    let icmpv6 = ipv6_with_payload(58, &[128, 0, 0, 0, 0, 0, 0, 1]);
+    let m = parse_packet(&icmpv6).unwrap();
+    assert_eq!(m.protocol, AclProtocol::Icmp);
+    assert_eq!(m.src_port, None);
+}

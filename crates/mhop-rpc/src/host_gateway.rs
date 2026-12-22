@@ -108,6 +108,7 @@ async fn gateway_inner(
         session_token,
         request,
         false,
+        None,
         Some(Arc::new(
             move |claims: &mobihop_host::SessionTokenClaims, proxy_id: &str, outcome: &str| {
                 audit(&state, claims, proxy_id, outcome);
@@ -123,7 +124,7 @@ async fn gateway_inner(
 /// 目标只取自已登记反代视图（IP 字面量连接，零 SSRF / 零 DNS rebinding）。
 /// `forward_cookies = false` 保留本地控制面网关的严格剥离；Mesh 网关传 `true` 配合
 /// 控制端 `rh-*.localhost` 独立子域 host-only Cookie 隔离。
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(crate) async fn forward_with_session_token(
     host: &Arc<HostRuntime>,
     id: String,
@@ -131,6 +132,7 @@ pub(crate) async fn forward_with_session_token(
     session_token: &str,
     request: Request,
     forward_cookies: bool,
+    expected_device: Option<&str>,
     on_audit: Option<Arc<dyn Fn(&mobihop_host::SessionTokenClaims, &str, &str) + Send + Sync>>,
 ) -> Result<Response, ApiError> {
     let headers = request.headers().clone();
@@ -138,7 +140,7 @@ pub(crate) async fn forward_with_session_token(
     let uri = request.uri().clone();
 
     // web_proxy token 绑定到一个会话；用通配会话校验签名/过期/权限位。
-    let claims = verify_webproxy_token(host, session_token)?;
+    let claims = verify_webproxy_token(host, session_token, expected_device)?;
 
     let view = host
         .webproxies()
@@ -616,13 +618,25 @@ async fn ws_bridge(
 fn verify_webproxy_token(
     host: &Arc<HostRuntime>,
     token: &str,
+    expected_device: Option<&str>,
 ) -> Result<mobihop_host::SessionTokenClaims, ApiError> {
-    host.verify_webproxy_token(
-        token,
-        HostPermission::WebProxy,
-        mobihop_host::error::now_ms(),
-    )
-    .map_err(|err| {
+    let result = if let Some(device) = expected_device {
+        // Phase 2：Mesh 网关按来源虚拟 IP 反查设备并强制比对绑定。
+        host.verify_webproxy_token_for_device(
+            token,
+            HostPermission::WebProxy,
+            Some(device),
+            mobihop_host::error::now_ms(),
+        )
+    } else {
+        // 本地回环网关：无法从回环地址反查设备身份，仅校验 token 自身签名/会话/权限。
+        host.verify_webproxy_token(
+            token,
+            HostPermission::WebProxy,
+            mobihop_host::error::now_ms(),
+        )
+    };
+    result.map_err(|err| {
         ApiError::Unauthorized(format!(
             "WebProxy Session Token 被拒绝: {err}（{}）",
             err.code()

@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -45,8 +45,13 @@ pub const MAX_REMOTE_WEB_STREAMS: usize = 64;
 
 type StopSignal = Pin<Box<dyn Future<Output = ()> + Send + Sync>>;
 
+/// Phase 2：后台静默续签 SessionToken 的回调（返回新 token 与 TTL 毫秒）。
+pub type RemoteWebTokenRenewer = Arc<
+    dyn Fn() -> Pin<Box<dyn Future<Output = Result<(String, u64), String>> + Send>> + Send + Sync,
+>;
+
 /// 创建本机独立子域桥接授权的参数。
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CreateRemoteWebGrantSpec {
     pub peer: String,
     pub harness_id: String,
@@ -64,6 +69,8 @@ pub struct CreateRemoteWebGrantSpec {
     pub allow_host_only_cookies: bool,
     /// 令牌过期时间戳（毫秒）。
     pub expires_at_ms: u64,
+    /// Phase 2：可选自动续签回调；接近过期且近期有流量时静默换新。
+    pub renewer: Option<RemoteWebTokenRenewer>,
 }
 
 /// 返回给前端的远程 WebUI 授权视图（不含任何 SessionToken）。
@@ -86,34 +93,111 @@ struct RemoteWebGrant {
     id: String,
     gateway_addr: SocketAddr,
     gateway_path_prefix: String,
-    session_token: String,
+    /// 当前内部 sessionToken（续签后原地替换，不进浏览器）。
+    session_token: Mutex<String>,
+    token_expires_at_ms: AtomicU64,
+    token_ttl_ms: AtomicU64,
+    last_used_ms: AtomicU64,
+    last_renew_ms: AtomicU64,
+    renewer: Option<RemoteWebTokenRenewer>,
+    renew_lock: AsyncMutex<()>,
     allow_host_only_cookies: bool,
-    expires_at_ms: u64,
+    expires_at_ms: AtomicU64,
     revoke: watch::Sender<bool>,
     active: Arc<AtomicUsize>,
 }
 
 impl RemoteWebGrant {
     fn live(&self) -> bool {
-        !*self.revoke.borrow() && now_ms() < self.expires_at_ms
+        !*self.revoke.borrow() && now_ms() < self.expires_at_ms.load(Ordering::Relaxed)
     }
 
     fn revoke(&self) {
         self.revoke.send_replace(true);
     }
 
-    fn stop_signal(&self) -> StopSignal {
+    fn session_token(&self) -> String {
+        self.session_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 记录一次流量；若 Token 剩余寿命 <25% 且过去 5 分钟内有流量，则静默续签。
+    async fn on_traffic(&self) {
+        let now = now_ms();
+        let prev_used = self.last_used_ms.swap(now, Ordering::Relaxed);
+        self.maybe_renew_token(now, prev_used).await;
+    }
+
+    async fn maybe_renew_token(&self, now: u64, prev_used: u64) {
+        let Some(_) = self.renewer else { return };
+        if !self.live() {
+            return;
+        }
+        let recent = prev_used != 0 && now.saturating_sub(prev_used) <= 5 * 60 * 1000;
+        if !recent {
+            return;
+        }
+        let token_exp = self.token_expires_at_ms.load(Ordering::Relaxed);
+        let ttl = self.token_ttl_ms.load(Ordering::Relaxed).max(1);
+        let remaining = token_exp.saturating_sub(now);
+        if remaining.saturating_mul(4) > ttl {
+            return;
+        }
+        // 避免并发请求同时续签 / 过于频繁续签。
+        if now.saturating_sub(self.last_renew_ms.load(Ordering::Relaxed)) < 15_000 {
+            return;
+        }
+        let _guard = self.renew_lock.lock().await;
+        let now2 = now_ms();
+        let token_exp = self.token_expires_at_ms.load(Ordering::Relaxed);
+        let ttl = self.token_ttl_ms.load(Ordering::Relaxed).max(1);
+        if token_exp.saturating_sub(now2).saturating_mul(4) > ttl
+            || now2.saturating_sub(self.last_renew_ms.load(Ordering::Relaxed)) < 15_000
+            || !self.live()
+        {
+            return;
+        }
+        let Some(renewer) = &self.renewer else {
+            return;
+        };
+        match renewer().await {
+            Ok((new_token, expires_in_ms)) => {
+                let expires_in_ms = expires_in_ms.max(1);
+                let new_exp = now2.saturating_add(expires_in_ms);
+                *self.session_token.lock().unwrap_or_else(|e| e.into_inner()) = new_token;
+                self.token_expires_at_ms.store(new_exp, Ordering::Relaxed);
+                self.token_ttl_ms.store(expires_in_ms, Ordering::Relaxed);
+                self.last_renew_ms.store(now2, Ordering::Relaxed);
+                let grant_exp = now2.saturating_add(MAX_REMOTE_WEB_TTL_MS).min(new_exp);
+                let current = self.expires_at_ms.load(Ordering::Relaxed);
+                if grant_exp > current {
+                    self.expires_at_ms.store(grant_exp, Ordering::Relaxed);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, grant = %self.id, "远程 WebUI SessionToken 自动续签失败");
+            }
+        }
+    }
+
+    fn stop_signal(self: &Arc<Self>) -> StopSignal {
+        let this = Arc::clone(self);
         let mut rx = self.revoke.subscribe();
-        let remaining = Duration::from_millis(self.expires_at_ms.saturating_sub(now_ms()));
         Box::pin(async move {
-            let sleep = tokio::time::sleep(remaining);
-            tokio::pin!(sleep);
             loop {
-                if *rx.borrow() {
+                if *rx.borrow() || !this.live() {
                     return;
                 }
+                let remaining = this
+                    .expires_at_ms
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(now_ms());
+                let sleep = tokio::time::sleep(Duration::from_millis(remaining.min(1000)));
+                tokio::pin!(sleep);
                 tokio::select! {
-                    _ = &mut sleep => return,
+                    _ = &mut sleep => {}
                     changed = rx.changed() => if changed.is_err() { return },
                 }
             }
@@ -206,6 +290,7 @@ impl RemoteWebBridgeManager {
         if expires_at_ms <= now {
             return Err("远程会话令牌已过期".into());
         }
+        let token_ttl_ms = expires_at_ms.saturating_sub(now).max(1);
         let port = self.ensure_listener().await?;
 
         let label = format!("rh-{}", random_hex(16));
@@ -215,9 +300,15 @@ impl RemoteWebBridgeManager {
             id: grant_id.clone(),
             gateway_addr: spec.gateway_addr,
             gateway_path_prefix: spec.gateway_path_prefix.trim_end_matches('/').to_string(),
-            session_token: spec.session_token,
+            session_token: Mutex::new(spec.session_token),
+            token_expires_at_ms: AtomicU64::new(expires_at_ms),
+            token_ttl_ms: AtomicU64::new(token_ttl_ms),
+            last_used_ms: AtomicU64::new(0),
+            last_renew_ms: AtomicU64::new(0),
+            renewer: spec.renewer,
+            renew_lock: AsyncMutex::new(()),
             allow_host_only_cookies: spec.allow_host_only_cookies,
-            expires_at_ms,
+            expires_at_ms: AtomicU64::new(expires_at_ms),
             revoke,
             active: Arc::new(AtomicUsize::new(0)),
         });
@@ -388,6 +479,8 @@ async fn handle_bridge_request(
             "远程 WebUI 授权已过期或已被撤销，请回到控制台重新打开",
         );
     };
+    // Phase 2：记录流量并在 Token 剩余寿命 <25% 时静默续签。
+    grant.on_traffic().await;
     if host_port != Some(state.port) {
         return deny(StatusCode::MISDIRECTED_REQUEST, "来源端口不匹配");
     }
@@ -428,7 +521,7 @@ async fn handle_bridge_request(
     } else {
         format!("{}{}", grant.gateway_path_prefix, path)
     };
-    let upstream_query = if grant.session_token.is_empty() {
+    let upstream_query = if grant.session_token().is_empty() {
         if raw_query.is_empty() {
             String::new()
         } else {
@@ -436,7 +529,7 @@ async fn handle_bridge_request(
         }
     } else {
         let encoded_token = percent_encoding::utf8_percent_encode(
-            &grant.session_token,
+            &grant.session_token(),
             percent_encoding::NON_ALPHANUMERIC,
         )
         .to_string();

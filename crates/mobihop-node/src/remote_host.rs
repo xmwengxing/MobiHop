@@ -199,6 +199,8 @@ impl RemoteHarnessHost for NodeHarnessHost {
             mesh_gateway_port: self.active_gateway_port(),
             proxy_id: None,
             launch_path: None,
+            session_token: None,
+            session_token_expires_in_ms: None,
         })
     }
 
@@ -343,6 +345,8 @@ impl RemoteHarnessHost for NodeHarnessHost {
                     direct_port: Some(direct_port),
                     launch_path,
                     cookie_isolated: false,
+                    session_token: None,
+                    session_token_expires_in_ms: None,
                 });
             }
             // P0-3（SSRF）：Tunnel 反代目标必须是回环地址，且端口落在 harness 默认端口白名单内。
@@ -360,6 +364,8 @@ impl RemoteHarnessHost for NodeHarnessHost {
                 direct_port: None,
                 launch_path,
                 cookie_isolated,
+                session_token: None,
+                session_token_expires_in_ms: None,
             });
         }
 
@@ -388,6 +394,8 @@ impl RemoteHarnessHost for NodeHarnessHost {
                 direct_port: None,
                 launch_path: params.launch_path.clone().unwrap_or_else(|| "/".into()),
                 cookie_isolated,
+                session_token: None,
+                session_token_expires_in_ms: None,
             });
         }
 
@@ -423,6 +431,8 @@ impl RemoteHarnessHost for NodeHarnessHost {
                 direct_port: None,
                 launch_path: params.launch_path.clone().unwrap_or_else(|| "/".into()),
                 cookie_isolated,
+                session_token: None,
+                session_token_expires_in_ms: None,
             });
         }
 
@@ -514,6 +524,8 @@ impl RemoteHarnessHost for NodeHarnessHost {
             direct_port: None,
             launch_path: params.launch_path.clone().unwrap_or(captured.launch_path),
             cookie_isolated,
+            session_token: None,
+            session_token_expires_in_ms: None,
         })
     }
 }
@@ -741,6 +753,14 @@ pub struct NodeRemoteHostBackend {
     transport: DataPlaneTransport,
     view: Arc<dyn NodeView>,
     self_id: String,
+    /// Phase 2：缓存 `sessions/create` 合并签发的 SessionToken，避免终端连接再走一次 tokens/request。
+    token_cache: std::sync::Mutex<std::collections::HashMap<String, CachedSessionToken>>,
+}
+
+struct CachedSessionToken {
+    token: String,
+    expires_at_ms: u64,
+    ttl_ms: u64,
 }
 
 impl NodeRemoteHostBackend {
@@ -749,7 +769,52 @@ impl NodeRemoteHostBackend {
             transport,
             view,
             self_id,
+            token_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
+    }
+
+    fn token_cache_key(node_id: &str, session_id: &str, permissions: &[String]) -> String {
+        format!("{node_id}|{session_id}|{}", permissions.join(","))
+    }
+
+    fn cache_token(
+        &self,
+        node_id: &str,
+        session_id: &str,
+        permissions: &[String],
+        token: String,
+        expires_in_ms: u64,
+    ) {
+        let now = now_ms();
+        let key = Self::token_cache_key(node_id, session_id, permissions);
+        let mut cache = self.token_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.retain(|_, v| v.expires_at_ms > now);
+        cache.insert(
+            key,
+            CachedSessionToken {
+                token,
+                expires_at_ms: now.saturating_add(expires_in_ms),
+                ttl_ms: expires_in_ms.max(1),
+            },
+        );
+    }
+
+    fn cached_token(
+        &self,
+        node_id: &str,
+        session_id: &str,
+        permissions: &[String],
+    ) -> Option<(String, u64)> {
+        let now = now_ms();
+        let key = Self::token_cache_key(node_id, session_id, permissions);
+        let cache = self.token_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = cache.get(&key)?;
+        let remaining = entry.expires_at_ms.saturating_sub(now);
+        // 剩余寿命不足 25% 时重新申请，避免刚好在连接过程中过期。
+        if remaining.saturating_mul(4) <= entry.ttl_ms {
+            return None;
+        }
+        Some((entry.token.clone(), remaining))
     }
 
     async fn resolve_peer(&self, peer: &str) -> Result<ResolvedPeer, String> {
@@ -871,14 +936,40 @@ impl RemoteHostBackend for NodeRemoteHostBackend {
         params: RemoteSessionCreateParams,
     ) -> Result<RemoteCreatedSession, String> {
         let resolved = self.resolve_peer(peer).await?;
-        self.transport
+        let created = self
+            .transport
             .create_remote_session_async(
                 &resolved.node_id,
                 &self.self_id,
                 &params,
                 Some("web-console"),
             )
-            .await
+            .await?;
+        if let (Some(token), Some(expires_in_ms)) = (
+            created.session_token.as_ref(),
+            created.session_token_expires_in_ms,
+        ) {
+            let permissions = if params.mode.eq_ignore_ascii_case("web") {
+                vec!["terminal_read".to_string()]
+            } else {
+                vec!["terminal_read".to_string(), "terminal_write".to_string()]
+            };
+            self.cache_token(
+                &resolved.node_id,
+                &created.session.id,
+                &permissions,
+                token.clone(),
+                expires_in_ms,
+            );
+            self.cache_token(
+                &resolved.node_id,
+                &created.session.id,
+                &[],
+                token.clone(),
+                expires_in_ms,
+            );
+        }
+        Ok(created)
     }
 
     async fn act_remote_session(
@@ -917,22 +1008,37 @@ impl RemoteHostBackend for NodeRemoteHostBackend {
         let mesh_gateway_port = dir.mesh_gateway_port.ok_or_else(|| {
             format!("对端设备 `{peer}` 的 Mesh Session 网关未启动（可能运行在无 TUN 模式）")
         })?;
-        let issued = self
-            .transport
-            .request_remote_token_async(
+        // Phase 2：优先复用 sessions/create 合并签发的 SessionToken（省一次 RTT / 双审批）。
+        let session_token = if let Some((token, _)) =
+            self.cached_token(&resolved.node_id, session_id, permissions)
+        {
+            token
+        } else {
+            let issued = self
+                .transport
+                .request_remote_token_async(
+                    &resolved.node_id,
+                    &self.self_id,
+                    session_id,
+                    permissions,
+                    Some("web-console"),
+                )
+                .await?;
+            self.cache_token(
                 &resolved.node_id,
-                &self.self_id,
                 session_id,
                 permissions,
-                Some("web-console"),
-            )
-            .await?;
+                issued.token.clone(),
+                issued.expires_in_ms,
+            );
+            issued.token
+        };
         Ok(RemoteGatewayTarget {
             node_id: resolved.node_id,
             alias: resolved.alias,
             virtual_ip,
             mesh_gateway_port,
-            session_token: issued.token,
+            session_token,
         })
     }
 
@@ -983,16 +1089,29 @@ impl RemoteHostBackend for NodeRemoteHostBackend {
         let mesh_gateway_port = opened
             .mesh_gateway_port
             .ok_or_else(|| "对端 Mesh Session 网关端口缺失".to_string())?;
-        let issued = self
-            .transport
-            .request_remote_token_async(
-                &resolved.node_id,
-                &self.self_id,
-                &opened.session_id,
-                &["web_proxy".to_string()],
-                Some("web-console"),
-            )
-            .await?;
+        // Phase 2：优先使用 web/open 合并签发的 web_proxy SessionToken；旧对端未返回时回退 tokens/request。
+        let (session_token, expires_at_ms) = match (
+            opened.session_token.clone(),
+            opened.session_token_expires_in_ms,
+        ) {
+            (Some(token), expires_in_ms) => {
+                let ttl = expires_in_ms.unwrap_or(10 * 60 * 1000);
+                (token, now_ms() + ttl)
+            }
+            _ => {
+                let issued = self
+                    .transport
+                    .request_remote_token_async(
+                        &resolved.node_id,
+                        &self.self_id,
+                        &opened.session_id,
+                        &["web_proxy".to_string()],
+                        Some("web-console"),
+                    )
+                    .await?;
+                (issued.token, now_ms() + issued.expires_in_ms)
+            }
+        };
         Ok(RemoteWebOpenResolved::Tunnel {
             node_id: resolved.node_id,
             alias: resolved.alias,
@@ -1001,11 +1120,30 @@ impl RemoteHostBackend for NodeRemoteHostBackend {
             proxy_id,
             virtual_ip,
             mesh_gateway_port,
-            session_token: issued.token,
-            expires_at_ms: now_ms() + issued.expires_in_ms,
+            session_token,
+            expires_at_ms,
             launch_path: opened.launch_path,
             cookie_isolated: opened.cookie_isolated,
         })
+    }
+
+    async fn renew_remote_web_token(
+        &self,
+        peer: &str,
+        session_id: &str,
+    ) -> Result<(String, u64), String> {
+        let resolved = self.resolve_peer(peer).await?;
+        let issued = self
+            .transport
+            .request_remote_token_async(
+                &resolved.node_id,
+                &self.self_id,
+                session_id,
+                &["web_proxy".to_string()],
+                Some("web-console"),
+            )
+            .await?;
+        Ok((issued.token, issued.expires_in_ms))
     }
 }
 

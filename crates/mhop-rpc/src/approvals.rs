@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use mobihop_agent::authorization::{
     ApprovalRecord, ApprovalState, AuthAction, AuthorizationPolicy,
 };
+use mobihop_agent::trust::ApprovalLease;
 use serde::{Deserialize, Serialize};
 
 /// 审批记录的安全视图（camelCase，控制台直接渲染）。
@@ -72,6 +73,47 @@ pub fn state_str(state: ApprovalState) -> &'static str {
     }
 }
 
+/// Phase 2：时效租约的安全视图。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalLeaseView {
+    pub id: String,
+    pub caller_device: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caller_agent: Option<String>,
+    pub target: String,
+    pub action: String,
+    pub granted_by: String,
+    pub granted_at_ms: u64,
+    pub expires_at_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl From<&ApprovalLease> for ApprovalLeaseView {
+    fn from(l: &ApprovalLease) -> Self {
+        Self {
+            id: l.id.clone(),
+            caller_device: l.caller_device.clone(),
+            caller_agent: l.caller_agent.clone(),
+            target: l.target.clone(),
+            action: l.action.clone(),
+            granted_by: l.granted_by.clone(),
+            granted_at_ms: l.granted_at_ms,
+            expires_at_ms: l.expires_at_ms,
+            reason: l.reason.clone(),
+        }
+    }
+}
+
+/// `GET /api/v1/agent/approvals/leases` 响应。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalLeaseList {
+    pub leases: Vec<ApprovalLeaseView>,
+    pub note: String,
+}
+
 /// `GET /api/v1/agent/approvals` 响应。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -81,13 +123,16 @@ pub struct ApprovalList {
     /// 返回的记录总数（受 `limit` 限制）。
     pub total: usize,
     pub approvals: Vec<ApprovalView>,
+    /// Phase 2：当前有效时效租约。
+    #[serde(default)]
+    pub leases: Vec<ApprovalLeaseView>,
     /// 策略是否已启用（未配置策略文件时为 `false`，远端调用按原有白名单口径）。
     pub policy_active: bool,
     pub note: String,
 }
 
 /// 固定提示语。
-pub const APPROVAL_NOTE: &str = "审批只对「已启用授权策略」的节点生效：策略文件存在时，高危/需审批的远端工具调用会挂起并等待批准；批准只放行一次。";
+pub const APPROVAL_NOTE: &str = "统一审批/租约运行时：挂起请求可批准一次、授予 15/30 分钟或本次会话租约；租约在有效期内免重审；批准只放行一次。";
 
 /// `POST /api/v1/agent/approvals/{id}` 请求。
 #[derive(Clone, Debug, Deserialize)]
@@ -97,6 +142,9 @@ pub struct ApprovalDecisionRequest {
     /// 决定人标识（写入审计）；缺省 `local-console`。
     #[serde(default)]
     pub by: Option<String>,
+    /// Phase 2：批准时同时授予的租约时长（毫秒；`None`/0 = 一次性）。
+    #[serde(default)]
+    pub lease_ms: Option<u64>,
 }
 
 /// E-5：`PUT /api/v1/agent/authorization-policy` 请求。
@@ -127,6 +175,29 @@ pub trait ApprovalControl: Send + Sync {
     fn approvals(&self, limit: usize) -> ApprovalList;
     /// 批准 / 拒绝一条挂起审批。
     fn decide(&self, id: &str, approve: bool, by: &str) -> Result<ApprovalView, ApprovalError>;
+
+    /// Phase 2：批准/拒绝并可同时授予时效租约（默认退回一次性 `decide`）。
+    fn decide_with_lease(
+        &self,
+        id: &str,
+        approve: bool,
+        by: &str,
+        lease_ms: Option<u64>,
+    ) -> Result<ApprovalView, ApprovalError> {
+        let _ = (lease_ms, id, approve, by);
+        self.decide(id, approve, by)
+    }
+
+    /// Phase 2：当前有效租约列表（默认不支持，返回空）。
+    fn leases(&self) -> Vec<ApprovalLeaseView> {
+        Vec::new()
+    }
+
+    /// Phase 2：撤销一份租约；返回是否确实移除。
+    fn revoke_lease(&self, _id: &str) -> Result<bool, ApprovalError> {
+        Err(ApprovalError::Invalid("当前节点不支持审批租约管理".into()))
+    }
+
     /// 当前生效的授权策略（未启用时为 `None`）。
     fn policy(&self) -> Option<AuthorizationPolicy>;
 

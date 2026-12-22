@@ -123,7 +123,7 @@ pub struct PacketMeta {
 /// 意外放行它们；放行未知协议必须显式写 `protocol = Other`。
 fn protocol_from_v4(n: u8) -> AclProtocol {
     match n {
-        1 => AclProtocol::Icmp,
+        1 | 58 => AclProtocol::Icmp,
         6 => AclProtocol::Tcp,
         17 => AclProtocol::Udp,
         _ => AclProtocol::Other,
@@ -158,14 +158,19 @@ pub fn parse_packet(packet: &[u8]) -> Option<PacketMeta> {
                 packet[16], packet[17], packet[18], packet[19],
             ));
             let protocol = protocol_from_v4(packet[9]);
-            let (src_port, dst_port) = if packet.len() >= ihl + 4 && has_l4_ports(protocol) {
-                (
-                    Some(u16::from_be_bytes([packet[ihl], packet[ihl + 1]])),
-                    Some(u16::from_be_bytes([packet[ihl + 2], packet[ihl + 3]])),
-                )
-            } else {
-                (None, None)
-            };
+            // Phase 2：IPv4 分片 —— 只有首个分片（fragment offset == 0）才含 L4 头。
+            // 非首分片若仍去读载荷开头当端口，攻击者可用伪造的「端口字节」绕过端口 ACL。
+            let frag_field = u16::from_be_bytes([packet[6], packet[7]]);
+            let is_non_first_fragment = (frag_field & 0x1fff) != 0;
+            let (src_port, dst_port) =
+                if !is_non_first_fragment && packet.len() >= ihl + 4 && has_l4_ports(protocol) {
+                    (
+                        Some(u16::from_be_bytes([packet[ihl], packet[ihl + 1]])),
+                        Some(u16::from_be_bytes([packet[ihl + 2], packet[ihl + 3]])),
+                    )
+                } else {
+                    (None, None)
+                };
             Some(PacketMeta {
                 src,
                 dst,
@@ -182,15 +187,65 @@ pub fn parse_packet(packet: &[u8]) -> Option<PacketMeta> {
             let mut d = [0u8; 16];
             s.copy_from_slice(&packet[8..24]);
             d.copy_from_slice(&packet[24..40]);
-            let protocol = protocol_from_v4(packet[6]);
-            let (src_port, dst_port) = if packet.len() >= 44 && has_l4_ports(protocol) {
-                (
-                    Some(u16::from_be_bytes([packet[40], packet[41]])),
-                    Some(u16::from_be_bytes([packet[42], packet[43]])),
-                )
-            } else {
-                (None, None)
-            };
+            // Phase 2：遍历 IPv6 扩展头（Hop-by-Hop / Routing / Destination Options /
+            // Fragment / AH），不能直接把 `packet[6]` 当作上层协议，否则
+            // 「分片首片 + 扩展头」可让端口落在错误偏移、绕过端口 ACL。
+            let mut next = packet[6];
+            let mut offset = 40usize;
+            let mut non_first_fragment = false;
+            let mut ext_count = 0usize;
+            loop {
+                match next {
+                    // Hop-by-Hop(0) / Routing(43) / Destination Options(60)
+                    0 | 43 | 60 => {
+                        if offset + 2 > packet.len() || ext_count >= 8 {
+                            return None;
+                        }
+                        let hdr_len = (packet[offset + 1] as usize + 1) * 8;
+                        if hdr_len == 0 || offset + hdr_len > packet.len() {
+                            return None;
+                        }
+                        next = packet[offset];
+                        offset += hdr_len;
+                    }
+                    // Fragment(44)：next(1) reserved(1) offset+flags(2) id(4)
+                    44 => {
+                        if offset + 8 > packet.len() || ext_count >= 8 {
+                            return None;
+                        }
+                        let frag = u16::from_be_bytes([packet[offset + 2], packet[offset + 3]]);
+                        if (frag >> 3) != 0 {
+                            non_first_fragment = true;
+                        }
+                        next = packet[offset];
+                        offset += 8;
+                    }
+                    // Authentication Header(51)：length 以 32-bit 字计且不含首 8 字节
+                    51 => {
+                        if offset + 2 > packet.len() || ext_count >= 8 {
+                            return None;
+                        }
+                        let hdr_len = (packet[offset + 1] as usize + 2) * 4;
+                        if hdr_len < 8 || offset + hdr_len > packet.len() {
+                            return None;
+                        }
+                        next = packet[offset];
+                        offset += hdr_len;
+                    }
+                    _ => break,
+                }
+                ext_count += 1;
+            }
+            let protocol = protocol_from_v4(next);
+            let (src_port, dst_port) =
+                if !non_first_fragment && packet.len() >= offset + 4 && has_l4_ports(protocol) {
+                    (
+                        Some(u16::from_be_bytes([packet[offset], packet[offset + 1]])),
+                        Some(u16::from_be_bytes([packet[offset + 2], packet[offset + 3]])),
+                    )
+                } else {
+                    (None, None)
+                };
             Some(PacketMeta {
                 src: IpAddr::V6(Ipv6Addr::from(s)),
                 dst: IpAddr::V6(Ipv6Addr::from(d)),

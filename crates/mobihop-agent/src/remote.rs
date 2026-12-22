@@ -33,6 +33,7 @@ use crate::registry::ToolRegistry;
 use crate::sandbox::SandboxPolicy;
 use crate::tools::{CancelFlag, ToolArgs, ToolExecutor};
 use crate::transport::AgentInbox;
+use crate::trust::{TrustClass, TrustGate, TrustState};
 
 /// 远程开机（WoL）辅助设备服务入口（由节点侧 `LocalWol` 实现）。
 ///
@@ -162,6 +163,11 @@ pub struct RemoteCreatedSession {
     pub proxy_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_path: Option<String>,
+    /// Phase 2：合并签发的短期 SessionToken（已绑定经 Noise 认证的调用方 NodeId）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_token_expires_in_ms: Option<u64>,
 }
 
 /// Phase R-2：`sessions/action` RPC 请求。
@@ -206,6 +212,11 @@ pub struct RemoteWebOpened {
     pub direct_port: Option<u16>,
     pub launch_path: String,
     pub cookie_isolated: bool,
+    /// Phase 2：隧道模式下合并签发的 `web_proxy` SessionToken（已绑定调用方 NodeId）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_token_expires_in_ms: Option<u64>,
 }
 
 /// Phase R-2/R-3（ADR-0025）：被控端提供的跨设备 Harness 发现与受控会话管理接口。
@@ -250,6 +261,10 @@ pub struct RemoteAgentEndpoint {
     allowed_callers: LiveCallers,
     /// Phase D：授权策略运行时（未配置策略文件时为 `None`，沿用白名单口径）。
     authz: Option<AuthzGuard>,
+    /// Phase 2：三档组网信任模式（热更新句柄；None = 沿用旧白名单语义）。
+    trust: Option<Arc<TrustState>>,
+    /// Phase 2：统一审批/租约运行时（即便未配置策略文件也可挂起信任模式审批）。
+    approval: Option<Arc<ApprovalRuntime>>,
     /// D-P1-09：request_id 幂等缓存（见 `RemoteAgentEndpoint::handle`）。
     dedup: Arc<Mutex<HashMap<(NodeId, String), DedupEntry>>>,
     /// D-3：进行中的调用（`(调用方, request_id)` → 取消标志），供 `tools/cancel` 置位。
@@ -402,6 +417,8 @@ impl RemoteAgentEndpoint {
             audit,
             allowed_callers: LiveCallers::new(allowed_callers),
             authz: None,
+            trust: None,
+            approval: None,
             dedup: Arc::new(Mutex::new(HashMap::new())),
             inflight: Arc::new(Mutex::new(HashMap::new())),
             sessions: None,
@@ -485,9 +502,132 @@ impl RemoteAgentEndpoint {
         self
     }
 
-    /// 某来源是否被允许调用。
+    /// Phase 2：挂上三档组网信任模式（热更新）。
+    pub fn with_trust_state(mut self, trust: Arc<TrustState>) -> Self {
+        self.trust = Some(trust);
+        self
+    }
+
+    /// Phase 2：挂上统一审批/租约运行时（与授权策略/控制台共用同一实例）。
+    pub fn with_approval_runtime(mut self, runtime: Arc<ApprovalRuntime>) -> Self {
+        self.approval = Some(runtime);
+        self
+    }
+
+    /// 当前审批运行时（优先显式注入；否则复用授权策略 guard 的运行时）。
+    pub fn approval_runtime(&self) -> Option<Arc<ApprovalRuntime>> {
+        self.approval
+            .clone()
+            .or_else(|| self.authz.as_ref().map(|g| g.runtime.clone()))
+    }
+
+    /// 某来源是否被允许调用（信任模式 > 旧白名单）。
     pub fn is_allowed(&self, caller: &NodeId) -> bool {
+        if let Some(trust) = &self.trust {
+            return match trust.mode() {
+                crate::trust::MeshTrustMode::PersonalMutual => true,
+                _ => !matches!(
+                    trust.check(&caller.to_string(), TrustClass::Discover),
+                    TrustGate::Deny(_)
+                ),
+            };
+        }
         self.allowed_callers.contains(caller)
+    }
+
+    fn trust_gate(&self, caller: &NodeId, class: TrustClass) -> TrustGate {
+        match &self.trust {
+            Some(trust) => trust.check(&caller.to_string(), class),
+            None => TrustGate::Allow,
+        }
+    }
+
+    /// Phase 2：统一裁决入口（信任模式 + 策略 + 审批/租约共用一套逻辑）。
+    fn adjudicate_remote(
+        &self,
+        ctx: &AuthorizationContext,
+        policy_enforced: bool,
+        gated: bool,
+        trust_gate: TrustGate,
+        operation_reason: &str,
+    ) -> RuntimeDecision {
+        let forced_reason = match trust_gate {
+            TrustGate::Deny(reason) => return RuntimeDecision::Deny { reason },
+            TrustGate::RequireApproval { reason } => Some(reason),
+            TrustGate::Allow => None,
+        };
+        let Some(runtime) = self.approval_runtime() else {
+            return match forced_reason {
+                Some(_) => RuntimeDecision::Deny {
+                    reason: "节点未启用统一审批运行时，无法挂起人工审批".into(),
+                },
+                None if policy_enforced && gated => RuntimeDecision::Deny {
+                    reason: "节点未启用统一审批运行时".into(),
+                },
+                None => RuntimeDecision::Allow,
+            };
+        };
+        if let Some(reason) = forced_reason {
+            return runtime.authorize_trust_approval(ctx, &reason);
+        }
+        if !policy_enforced {
+            return RuntimeDecision::Allow;
+        }
+        if gated {
+            runtime.authorize_gated_operation(ctx, operation_reason)
+        } else {
+            runtime.authorize(ctx)
+        }
+    }
+
+    /// 把运行时裁决转成 RPC 错误并写审计（Allow 返回 None）。
+    fn gate_error(
+        &self,
+        decision: RuntimeDecision,
+        caller: &NodeId,
+        tool_name: &str,
+        args_summary: &str,
+        call_id: &str,
+    ) -> Option<(i64, String)> {
+        match decision {
+            RuntimeDecision::Allow => None,
+            RuntimeDecision::Deny { reason } => {
+                self.audit.record(AuditEntry {
+                    at_ms: crate::mcp::now_millis(),
+                    caller_node_id: caller.to_string(),
+                    caller_alias: caller.to_string(),
+                    tool_name: tool_name.to_string(),
+                    args_summary: args_summary.to_string(),
+                    outcome: "denied".into(),
+                    reason: Some(format!("授权策略：{reason}")),
+                    call_id: Some(call_id.to_string()),
+                    principal: Some(Principal::device(caller.to_string())),
+                    ..Default::default()
+                });
+                Some((
+                    error_codes::PERMISSION_DENIED,
+                    format!("授权策略拒绝：{reason}"),
+                ))
+            }
+            RuntimeDecision::Pending { approval_id } => {
+                self.audit.record(AuditEntry {
+                    at_ms: crate::mcp::now_millis(),
+                    caller_node_id: caller.to_string(),
+                    caller_alias: caller.to_string(),
+                    tool_name: tool_name.to_string(),
+                    args_summary: args_summary.to_string(),
+                    outcome: "pending-approval".into(),
+                    reason: Some(format!("等待审批 {approval_id}")),
+                    call_id: Some(call_id.to_string()),
+                    principal: Some(Principal::device(caller.to_string())),
+                    ..Default::default()
+                });
+                Some((
+                    error_codes::PERMISSION_DENIED,
+                    format!("需要人工审批：{approval_id}（在控制台批准后重试一次）"),
+                ))
+            }
+        }
     }
 
     /// D-3：置位某次进行中调用的取消标志（找不到返回 `false`）。
@@ -816,60 +956,73 @@ impl RemoteAgentEndpoint {
                         format!("sessions/create 参数无效: {err}"),
                     )),
                     (Some(host), Ok(create_params)) => {
-                        let mut denied: Option<(i64, String)> = None;
-                        if let Some(guard) = &self.authz {
-                            let ctx = AuthorizationContext {
-                                caller: AgentPrincipal::new(
-                                    sanitize_agent_id(
-                                        params_val.get("agent").and_then(|v| v.as_str()),
-                                    ),
-                                    peer,
-                                ),
-                                target: ResourcePrincipal::new("host.session.create", "host"),
-                                action: AuthAction::Admin,
-                                now_ms: crate::mcp::now_millis(),
-                                params: Some(
-                                    serde_json::to_value(&create_params).unwrap_or(Value::Null),
-                                ),
-                            };
-                            match guard
-                                .runtime
-                                .authorize_gated_operation(&ctx, "远端设备请求在本机创建智能体会话")
-                            {
-                                RuntimeDecision::Allow => {}
-                                RuntimeDecision::Deny { reason } => {
-                                    denied = Some((
-                                        error_codes::PERMISSION_DENIED,
-                                        format!("授权策略拒绝创建会话：{reason}"),
-                                    ));
-                                }
-                                RuntimeDecision::Pending { approval_id } => {
-                                    denied = Some((
-                                        error_codes::PERMISSION_DENIED,
-                                        format!(
-                                            "需要人工审批：{approval_id}（在目标节点控制台批准后重试一次）"
-                                        ),
-                                    ));
-                                }
-                            }
-                        }
-                        if let Some((code, message)) = denied {
-                            self.audit.record(AuditEntry {
-                                at_ms: crate::mcp::now_millis(),
-                                caller_node_id: peer.to_string(),
-                                caller_alias: peer.to_string(),
-                                tool_name: "sessions/create".into(),
-                                args_summary: format!("harness={}", create_params.harness_id),
-                                outcome: "denied".into(),
-                                reason: Some(message.clone()),
-                                call_id: Some(req.id.as_str().to_string()),
-                                principal: Some(Principal::device(peer.to_string())),
-                                ..Default::default()
-                            });
+                        let self_alias = self
+                            .authz
+                            .as_ref()
+                            .map(|g| g.self_alias.clone())
+                            .unwrap_or_else(|| "local".into());
+                        let ctx = AuthorizationContext {
+                            caller: AgentPrincipal::new(
+                                sanitize_agent_id(params_val.get("agent").and_then(|v| v.as_str())),
+                                peer,
+                            ),
+                            target: ResourcePrincipal::new("host.session.create", "host"),
+                            action: AuthAction::Admin,
+                            now_ms: crate::mcp::now_millis(),
+                            params: Some(
+                                serde_json::to_value(&create_params).unwrap_or(Value::Null),
+                            ),
+                        };
+                        let _ = self_alias;
+                        let trust_gate = self.trust_gate(&peer, TrustClass::Session);
+                        let decision = self.adjudicate_remote(
+                            &ctx,
+                            self.authz.is_some(),
+                            true,
+                            trust_gate,
+                            "远端设备请求在本机创建智能体会话",
+                        );
+                        if let Some((code, message)) = self.gate_error(
+                            decision,
+                            &peer,
+                            "sessions/create",
+                            &format!("harness={}", create_params.harness_id),
+                            &req.id.as_str(),
+                        ) {
                             Err((code, message))
                         } else {
                             match host.create_session(&peer.to_string(), &create_params) {
                                 Ok(created) => {
+                                    // Phase 2：合并签发绑定调用方的 SessionToken，省去额外一次 tokens/request RTT 与双审批。
+                                    let (session_token, session_token_expires_in_ms) =
+                                        if let Some(issuer) = self.tokens.as_ref() {
+                                            let permissions =
+                                                if create_params.mode.eq_ignore_ascii_case("web") {
+                                                    vec!["terminal_read".to_string()]
+                                                } else {
+                                                    vec![
+                                                        "terminal_read".to_string(),
+                                                        "terminal_write".to_string(),
+                                                    ]
+                                                };
+                                            match issuer.issue(
+                                                &created.session.id,
+                                                Some(&peer.to_string()),
+                                                &permissions,
+                                            ) {
+                                                Ok(issued) => {
+                                                    (Some(issued.token), Some(issued.expires_in_ms))
+                                                }
+                                                Err(_) => (None, None),
+                                            }
+                                        } else {
+                                            (None, None)
+                                        };
+                                    let created = RemoteCreatedSession {
+                                        session_token,
+                                        session_token_expires_in_ms,
+                                        ..created
+                                    };
                                     self.audit.record(AuditEntry {
                                         at_ms: crate::mcp::now_millis(),
                                         caller_node_id: peer.to_string(),
@@ -926,60 +1079,36 @@ impl RemoteAgentEndpoint {
                         format!("sessions/action 参数无效: {err}"),
                     )),
                     (Some(host), Ok(action_params)) => {
-                        let mut denied: Option<(i64, String)> = None;
-                        if let Some(guard) = &self.authz {
-                            let ctx = AuthorizationContext {
-                                caller: AgentPrincipal::new(
-                                    sanitize_agent_id(
-                                        params_val.get("agent").and_then(|v| v.as_str()),
-                                    ),
-                                    peer,
-                                ),
-                                target: ResourcePrincipal::new("host.session.control", "host"),
-                                action: AuthAction::Admin,
-                                now_ms: crate::mcp::now_millis(),
-                                params: Some(
-                                    serde_json::to_value(&action_params).unwrap_or(Value::Null),
-                                ),
-                            };
-                            match guard
-                                .runtime
-                                .authorize_gated_operation(&ctx, "远端设备请求控制本机智能体会话")
-                            {
-                                RuntimeDecision::Allow => {}
-                                RuntimeDecision::Deny { reason } => {
-                                    denied = Some((
-                                        error_codes::PERMISSION_DENIED,
-                                        format!("授权策略拒绝控制会话：{reason}"),
-                                    ));
-                                }
-                                RuntimeDecision::Pending { approval_id } => {
-                                    denied = Some((
-                                        error_codes::PERMISSION_DENIED,
-                                        format!(
-                                            "需要人工审批：{approval_id}（在目标节点控制台批准后重试一次）"
-                                        ),
-                                    ));
-                                }
-                            }
-                        }
-                        if let Some((code, message)) = denied {
-                            self.audit.record(AuditEntry {
-                                at_ms: crate::mcp::now_millis(),
-                                caller_node_id: peer.to_string(),
-                                caller_alias: peer.to_string(),
-                                tool_name: "sessions/action".into(),
-                                args_summary: format!(
-                                    "session={} action={}",
-                                    action_params.session_id, action_params.action
-                                ),
-                                outcome: "denied".into(),
-                                reason: Some(message.clone()),
-                                call_id: Some(req.id.as_str().to_string()),
-                                session_id: Some(action_params.session_id.clone()),
-                                principal: Some(Principal::device(peer.to_string())),
-                                ..Default::default()
-                            });
+                        let ctx = AuthorizationContext {
+                            caller: AgentPrincipal::new(
+                                sanitize_agent_id(params_val.get("agent").and_then(|v| v.as_str())),
+                                peer,
+                            ),
+                            target: ResourcePrincipal::new("host.session.control", "host"),
+                            action: AuthAction::Admin,
+                            now_ms: crate::mcp::now_millis(),
+                            params: Some(
+                                serde_json::to_value(&action_params).unwrap_or(Value::Null),
+                            ),
+                        };
+                        let trust_gate = self.trust_gate(&peer, TrustClass::Session);
+                        let decision = self.adjudicate_remote(
+                            &ctx,
+                            self.authz.is_some(),
+                            true,
+                            trust_gate,
+                            "远端设备请求控制本机智能体会话",
+                        );
+                        if let Some((code, message)) = self.gate_error(
+                            decision,
+                            &peer,
+                            "sessions/action",
+                            &format!(
+                                "session={} action={}",
+                                action_params.session_id, action_params.action
+                            ),
+                            &req.id.as_str(),
+                        ) {
                             Err((code, message))
                         } else {
                             match host.session_action(&peer.to_string(), &action_params) {
@@ -1041,60 +1170,58 @@ impl RemoteAgentEndpoint {
                         format!("web/open 参数无效: {err}"),
                     )),
                     (Some(host), Ok(open_params)) => {
-                        let mut denied: Option<(i64, String)> = None;
-                        if let Some(guard) = &self.authz {
-                            let ctx = AuthorizationContext {
-                                caller: AgentPrincipal::new(
-                                    sanitize_agent_id(
-                                        params_val.get("agent").and_then(|v| v.as_str()),
-                                    ),
-                                    peer,
-                                ),
-                                target: ResourcePrincipal::new("host.webproxy.open", "host"),
-                                action: AuthAction::Admin,
-                                now_ms: crate::mcp::now_millis(),
-                                params: Some(
-                                    serde_json::to_value(&open_params).unwrap_or(Value::Null),
-                                ),
-                            };
-                            match guard.runtime.authorize_gated_operation(
-                                &ctx,
-                                "远端设备请求打开本机智能体 WebUI 入口",
-                            ) {
-                                RuntimeDecision::Allow => {}
-                                RuntimeDecision::Deny { reason } => {
-                                    denied = Some((
-                                        error_codes::PERMISSION_DENIED,
-                                        format!("授权策略拒绝打开 WebUI：{reason}"),
-                                    ));
-                                }
-                                RuntimeDecision::Pending { approval_id } => {
-                                    denied = Some((
-                                        error_codes::PERMISSION_DENIED,
-                                        format!(
-                                            "需要人工审批：{approval_id}（在目标节点控制台批准后重试一次）"
-                                        ),
-                                    ));
-                                }
-                            }
-                        }
-                        if let Some((code, message)) = denied {
-                            self.audit.record(AuditEntry {
-                                at_ms: crate::mcp::now_millis(),
-                                caller_node_id: peer.to_string(),
-                                caller_alias: peer.to_string(),
-                                tool_name: "web/open".into(),
-                                args_summary: format!("harness={}", open_params.harness_id),
-                                outcome: "denied".into(),
-                                reason: Some(message.clone()),
-                                call_id: Some(req.id.as_str().to_string()),
-                                principal: Some(Principal::device(peer.to_string())),
-                                ..Default::default()
-                            });
+                        let ctx = AuthorizationContext {
+                            caller: AgentPrincipal::new(
+                                sanitize_agent_id(params_val.get("agent").and_then(|v| v.as_str())),
+                                peer,
+                            ),
+                            target: ResourcePrincipal::new("host.webproxy.open", "host"),
+                            action: AuthAction::Admin,
+                            now_ms: crate::mcp::now_millis(),
+                            params: Some(serde_json::to_value(&open_params).unwrap_or(Value::Null)),
+                        };
+                        let trust_gate = self.trust_gate(&peer, TrustClass::Session);
+                        let decision = self.adjudicate_remote(
+                            &ctx,
+                            self.authz.is_some(),
+                            true,
+                            trust_gate,
+                            "远端设备请求打开本机智能体 WebUI 入口",
+                        );
+                        if let Some((code, message)) = self.gate_error(
+                            decision,
+                            &peer,
+                            "web/open",
+                            &format!("harness={}", open_params.harness_id),
+                            &req.id.as_str(),
+                        ) {
                             Err((code, message))
                         } else {
                             match host.open_web(&peer.to_string(), &open_params) {
                                 Ok(opened) => {
+                                    // Phase 2：隧道模式合并签发绑定调用方的 web_proxy SessionToken。
+                                    let opened = if opened.access_mode == "tunnel" {
+                                        if let Some(issuer) = self.tokens.as_ref() {
+                                            match issuer.issue(
+                                                &opened.session_id,
+                                                Some(&peer.to_string()),
+                                                &["web_proxy".to_string()],
+                                            ) {
+                                                Ok(issued) => RemoteWebOpened {
+                                                    session_token: Some(issued.token),
+                                                    session_token_expires_in_ms: Some(
+                                                        issued.expires_in_ms,
+                                                    ),
+                                                    ..opened
+                                                },
+                                                Err(_) => opened,
+                                            }
+                                        } else {
+                                            opened
+                                        }
+                                    } else {
+                                        opened
+                                    };
                                     // 严禁把 launch_path（可能含 DSH 一次性 token）写进审计。
                                     self.audit.record(AuditEntry {
                                         at_ms: crate::mcp::now_millis(),
@@ -1217,15 +1344,12 @@ impl RemoteAgentEndpoint {
                     .unwrap_or_else(|| vec!["terminal_read".into()]);
                 let issuer = self.tokens.clone();
                 // 审批闸门：未配置授权策略时不设闸门（与 REST 侧同口径）。
-                let mut denied: Option<(i64, String)> = None;
-                if issuer.is_none() {
-                    denied = Some((
+                let denied: Option<(i64, String)> = if issuer.is_none() {
+                    Some((
                         error_codes::METHOD_NOT_FOUND,
                         "本节点未接入令牌签发（E-2 未启用）".into(),
-                    ));
-                } else if let Some(guard) = &self.authz {
-                    use crate::authorization::{AuthAction, AuthorizationContext, RuntimeDecision};
-                    use crate::identity::{AgentPrincipal, ResourcePrincipal};
+                    ))
+                } else {
                     let ctx = AuthorizationContext {
                         caller: AgentPrincipal::new(
                             sanitize_agent_id(params.get("agent").and_then(|v| v.as_str())),
@@ -1241,27 +1365,22 @@ impl RemoteAgentEndpoint {
                             "permissions": permissions,
                         })),
                     };
-                    match guard
-                        .runtime
-                        .authorize_gated_operation(&ctx, "远端设备请求签发本机会话令牌")
-                    {
-                        RuntimeDecision::Allow => {}
-                        RuntimeDecision::Deny { reason } => {
-                            denied = Some((
-                                error_codes::PERMISSION_DENIED,
-                                format!("授权策略拒绝签发令牌：{reason}"),
-                            ));
-                        }
-                        RuntimeDecision::Pending { approval_id } => {
-                            denied = Some((
-                                error_codes::PERMISSION_DENIED,
-                                format!(
-                                    "需要人工审批：{approval_id}（在目标节点控制台批准后重试一次）"
-                                ),
-                            ));
-                        }
-                    }
-                }
+                    let trust_gate = self.trust_gate(&peer, TrustClass::Session);
+                    let decision = self.adjudicate_remote(
+                        &ctx,
+                        self.authz.is_some(),
+                        true,
+                        trust_gate,
+                        "远端设备请求签发本机会话令牌",
+                    );
+                    self.gate_error(
+                        decision,
+                        &peer,
+                        "tokens/request",
+                        &format!("session={session_id}"),
+                        &req.id.as_str(),
+                    )
+                };
                 match (issuer, denied) {
                     (Some(issuer), None) => {
                         match issuer.issue(&session_id, device_id.as_deref(), &permissions) {
@@ -1461,66 +1580,42 @@ impl RemoteAgentEndpoint {
             }
         };
 
-        // Phase D（P5.1b）：策略裁决 —— 高危/需审批的调用在这里被拦住。
-        //
-        // 只在节点配置了策略文件时生效（`authz` 为 `Some`）。设备以 `peer` NodeId 为准，
-        // Agent 维度在带证书时是**已验签**的（E-8），否则是调用方自报值。
-        if let Some(guard) = &self.authz {
-            let permission = self
-                .registry
-                .tools()
-                .iter()
-                .find(|t| t.name == name)
-                .map(|t| t.permission)
-                .unwrap_or(ToolPermission::Read);
-            let ctx = AuthorizationContext {
-                caller: AgentPrincipal::new(agent_id.clone(), *caller),
-                target: ResourcePrincipal::new(format!("{}__{}", guard.self_alias, name), "tool"),
-                action: AuthAction::from(permission),
-                now_ms: crate::mcp::now_millis(),
-                params: Some(args.clone()),
-            };
-            match guard.runtime.authorize(&ctx) {
-                RuntimeDecision::Allow => {}
-                RuntimeDecision::Deny { reason } => {
-                    self.audit.record(AuditEntry {
-                        at_ms: crate::mcp::now_millis(),
-                        caller_node_id: caller.to_string(),
-                        caller_alias: caller.to_string(),
-                        tool_name: name.clone(),
-                        args_summary: summarize_args(&args),
-                        outcome: "denied".into(),
-                        reason: Some(format!("授权策略：{reason}")),
-                        call_id: Some(call_id.to_string()),
-                        duration_ms: Some(started.elapsed().as_millis() as u64),
-                        principal: Some(Principal::device(caller.to_string())),
-                        ..Default::default()
-                    });
-                    return Err((
-                        error_codes::PERMISSION_DENIED,
-                        format!("授权策略拒绝：{reason}"),
-                    ));
-                }
-                RuntimeDecision::Pending { approval_id } => {
-                    self.audit.record(AuditEntry {
-                        at_ms: crate::mcp::now_millis(),
-                        caller_node_id: caller.to_string(),
-                        caller_alias: caller.to_string(),
-                        tool_name: name.clone(),
-                        args_summary: summarize_args(&args),
-                        outcome: "pending-approval".into(),
-                        reason: Some(format!("等待审批 {approval_id}")),
-                        call_id: Some(call_id.to_string()),
-                        duration_ms: Some(started.elapsed().as_millis() as u64),
-                        principal: Some(Principal::device(caller.to_string())),
-                        ..Default::default()
-                    });
-                    return Err((
-                        error_codes::PERMISSION_DENIED,
-                        format!("需要人工审批：{approval_id}（在控制台批准后重试一次）"),
-                    ));
-                }
-            }
+        // Phase 2：单轨分级裁决（信任模式 + 策略 + 审批/租约统一入口）。
+        let permission = self
+            .registry
+            .tools()
+            .iter()
+            .find(|t| t.name == name)
+            .map(|t| t.permission)
+            .unwrap_or(ToolPermission::Read);
+        let self_alias = self
+            .authz
+            .as_ref()
+            .map(|g| g.self_alias.clone())
+            .unwrap_or_else(|| "local".into());
+        let ctx = AuthorizationContext {
+            caller: AgentPrincipal::new(agent_id.clone(), *caller),
+            target: ResourcePrincipal::new(format!("{self_alias}__{name}"), "tool"),
+            action: AuthAction::from(permission),
+            now_ms: crate::mcp::now_millis(),
+            params: Some(args.clone()),
+        };
+        let trust_class = match permission {
+            ToolPermission::Read => TrustClass::ReadTool,
+            _ => TrustClass::Write,
+        };
+        let trust_gate = self.trust_gate(caller, trust_class);
+        let decision = self.adjudicate_remote(
+            &ctx,
+            self.authz.is_some(),
+            false,
+            trust_gate,
+            "远端工具调用需要审批",
+        );
+        if let Some((code, message)) =
+            self.gate_error(decision, caller, &name, &summarize_args(&args), call_id)
+        {
+            return Err((code, message));
         }
 
         // 沙箱执行。
@@ -1597,17 +1692,82 @@ impl RemoteAgentEndpoint {
 /// 饱和时接收循环在 acquire 处等待 → 自然背压（有界并发，而不是无界 spawn）。
 pub const MAX_CONCURRENT_TOOL_CALLS: usize = 8;
 
+/// 从错误帧中解析挂起审批 id（`需要人工审批：<id>（…）`）。
+fn pending_approval_id(frame: &AgentRpcFrame) -> Option<String> {
+    let AgentRpcFrame::Error(err) = frame else {
+        return None;
+    };
+    if err.code != error_codes::PERMISSION_DENIED {
+        return None;
+    }
+    let rest = err.message.strip_prefix("需要人工审批：")?;
+    let id: String = rest
+        .chars()
+        .take_while(|c| !c.is_whitespace() && *c != '（' && *c != '(')
+        .collect();
+    (!id.is_empty()).then_some(id)
+}
+
+/// 读取请求帧里的 `waitApprovalMs`（缺省 55 秒；上限 120 秒）。
+fn requested_wait_ms(inbound: &InboundAgentRpc) -> u64 {
+    const DEFAULT_WAIT_MS: u64 = 55_000;
+    const MAX_WAIT_MS: u64 = 120_000;
+    let Ok(AgentRpcFrame::Request(req)) = serde_json::from_slice::<AgentRpcFrame>(&inbound.payload)
+    else {
+        return DEFAULT_WAIT_MS;
+    };
+    req.params
+        .as_ref()
+        .and_then(|p| p.get("waitApprovalMs"))
+        .and_then(|v| v.as_u64())
+        .map(|ms| ms.min(MAX_WAIT_MS))
+        .unwrap_or(DEFAULT_WAIT_MS)
+}
+
 /// 把一条请求帧异步派发给端点执行（回包经 `reply` 出口）。
+///
+/// Phase 2：若策略/信任模式返回“需要人工审批”，**先释放并发许可**再以
+/// `oneshot` 等待（最长 `waitApprovalMs`，默认 55s）；批准后自动重放一次，
+/// 不占用 `spawn_blocking` 线程池或工具并发信号量。
 fn spawn_handle(
     endpoint: Arc<RemoteAgentEndpoint>,
     inbound: InboundAgentRpc,
     reply: Arc<dyn Fn(AgentRpcFrame) + Send + Sync + 'static>,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) {
-    tokio::task::spawn_blocking(move || {
-        // 持有 permit 直到执行结束，封顶并发工具数。
-        let _permit = permit;
-        endpoint.handle(&inbound, |frame| reply(frame));
+    let wait_ms = requested_wait_ms(&inbound);
+    tokio::spawn(async move {
+        let mut permit = Some(permit);
+        let mut attempt = 0u8;
+        loop {
+            let ep = endpoint.clone();
+            let frame = inbound.clone();
+            let frames = tokio::task::spawn_blocking(move || {
+                let mut out = Vec::new();
+                ep.handle(&frame, |f| out.push(f));
+                out
+            })
+            .await
+            .unwrap_or_default();
+            // 端点执行已结束：立即归还并发许可，再决定是否等待审批。
+            drop(permit.take());
+            if attempt == 0 && wait_ms > 0 {
+                let pending_id = frames.iter().find_map(pending_approval_id);
+                if let (Some(id), Some(runtime)) = (pending_id, endpoint.approval_runtime()) {
+                    if let Some(true) = runtime
+                        .wait_for_decision(&id, Duration::from_millis(wait_ms))
+                        .await
+                    {
+                        attempt += 1;
+                        continue;
+                    }
+                }
+            }
+            for frame in frames {
+                reply(frame);
+            }
+            break;
+        }
     });
 }
 
@@ -2929,6 +3089,8 @@ mod tests {
                     mesh_gateway_port: Some(41234),
                     proxy_id: None,
                     launch_path: None,
+                    session_token: None,
+                    session_token_expires_in_ms: None,
                 })
             }
 

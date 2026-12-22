@@ -15,6 +15,7 @@
 // 放行 dead_code，避免非 agent 构建被 `-D warnings` 卡住。
 #![cfg_attr(not(feature = "agent"), allow(dead_code))]
 
+pub mod acl_control;
 pub mod acl_sim;
 pub mod agent;
 pub mod agent_health;
@@ -56,6 +57,7 @@ pub mod profiles;
 pub mod relay_deploy;
 pub mod server;
 pub mod system;
+pub mod trust_control;
 pub mod tunnel;
 pub mod webhook;
 pub mod wol;

@@ -213,6 +213,8 @@ fn base_config(psk: &str, network_name: &str) -> Config {
         seed_verify_timeout_ms: None,
         // Harmony H1：默认**拒绝一切远端智能体调用**（零信任默认）。
         agent_allowed_callers: Vec::new(),
+        mesh_trust_mode: None,
+        agent_trusted_devices: Vec::new(),
         agent_allowed_dirs: Vec::new(),
         agent_read_only_dirs: Vec::new(),
         agent_blocked_commands: Vec::new(),
