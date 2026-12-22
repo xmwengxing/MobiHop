@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Bot, Home, MoreHorizontal, Network, Puzzle, ScrollText, Stethoscope, TerminalSquare, type LucideIcon } from 'lucide-react';
 import { getApiBase, getToken } from './api/config';
-import { AppHeader, BackendOfflineBanner, Modal, TokenDialog, WindowResizeHandles } from './components';
+import { AppHeader, ApprovalNotifier, BackendOfflineBanner, Modal, TokenDialog, WindowResizeHandles, useApprovalInbox } from './components';
 import { SurfaceLink } from './components/SurfaceLink';
 import { shellInfo } from './desktop/shell';
 import { useBackendStatus } from './hooks/useBackendStatus';
@@ -38,6 +38,7 @@ export default function GuiApp() {
   const [tokenOpen, setTokenOpen] = useState(false);
   const theme = useTheme();
   const socket = useWebSocket();
+  const approvalInbox = useApprovalInbox(socket.approvals);
   const backend = useBackendStatus();
   const main = useRef<HTMLElement | null>(null);
 
@@ -70,7 +71,7 @@ export default function GuiApp() {
     <a href="#quick-content" className="console-skip" onClick={(event) => { event.preventDefault(); main.current?.focus(); }}>{t('common.skipToContent')}</a>
     <div className="console-gui" data-desktop={shellInfo() !== null}>
       <WindowResizeHandles />
-      <AppHeader surface="gui" status={socket.status} />
+      <AppHeader surface="gui" status={socket.status} approvalCount={approvalInbox.pending.length} />
       <main className="console-gui-main" id="quick-content" tabIndex={-1} ref={main}>
         <BackendOfflineBanner status={backend} className="mb-3" onOpenToken={() => setTokenOpen(true)} onOpenLogs={() => { location.hash = 'logs-runtime'; }} />
         <h1 tabIndex={-1} className="mb-2 w-fit text-[19px] font-semibold">{label}</h1>
@@ -134,5 +135,6 @@ export default function GuiApp() {
       </div> : null}
     </Modal>
     <TokenDialog open={tokenOpen} onClose={() => setTokenOpen(false)} onSaved={() => { backend.retry(); socket.reconnect(); }} />
+    <ApprovalNotifier inbox={approvalInbox} surface="gui" />
   </div>;
 }

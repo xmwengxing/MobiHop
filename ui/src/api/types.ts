@@ -1881,11 +1881,20 @@ export interface TopologyNode {
  * - `callId`：Host 请求 ID 或智能体请求 ID，用于跨设备调用链；
  * - `durationMs`：节点侧处理耗时，仅用于排障，不纳入审计哈希链，也不含网络 RTT。
  */
+/** 调用主体（与后端统一 Principal 契约一致）。 */
+export interface AuditPrincipal {
+  kind: string;
+  id: string;
+  deviceId?: string | null;
+}
+
 export interface AuditEntry {
   /** 事件时间戳（epoch 毫秒）。 */
   atMs: number;
   /** 发起方节点 ID（可选；旧服务端不返回）。 */
   callerNodeId?: string;
+  /** 统一调用主体（可选；旧审计条目没有）。 */
+  principal?: AuditPrincipal | null;
   /** 发起方节点别名。 */
   nodeAlias: string;
   /** 工具名或命令名。 */
@@ -2123,13 +2132,109 @@ export interface ApprovalView {
   decidedBy?: string;
 }
 
+export interface ApprovalLeaseView {
+  id: string;
+  callerDevice: string;
+  callerAgent?: string;
+  target: string;
+  action: string;
+  grantedBy: string;
+  grantedAtMs: number;
+  expiresAtMs: number;
+  reason?: string;
+}
+
 /** 审批列表。 */
 export interface ApprovalList {
   pending: number;
   total: number;
   approvals: ApprovalView[];
+  /** Phase 2：当前有效时效租约。 */
+  leases?: ApprovalLeaseView[];
   policyActive: boolean;
   note: string;
+}
+
+/** Phase 2：三档组网信任模式。 */
+export interface TrustModeOption {
+  id: string;
+  label: string;
+  description: string;
+}
+
+export interface TrustView {
+  mode: string;
+  label: string;
+  description: string;
+  modes: TrustModeOption[];
+  trustedDevices: string[];
+  explicitAllowlist: string[];
+  migratedFromLegacy: boolean;
+  hasControlAnchor: boolean;
+  editable: boolean;
+  note: string;
+}
+
+export interface TrustUpdateRequest {
+  mode: string;
+  trustedDevices?: string[];
+  explicitAllowlist?: string[];
+}
+
+/** Phase 2：本机数据面 ACL 管理。 */
+export interface LocalAclRuleView {
+  priority: number;
+  action: string;
+  src: string;
+  dst: string;
+  protocol: string;
+  dstPort?: number | null;
+  srcTags: string[];
+}
+
+export interface LocalAclRuleInput {
+  priority?: number;
+  action: string;
+  src?: string | null;
+  dst?: string | null;
+  protocol: string;
+  dstPort?: number | null;
+  srcTags?: string[];
+}
+
+export interface LocalAclUpdateRequest {
+  defaultAction: string;
+  rules: LocalAclRuleInput[];
+}
+
+export interface LocalAclView {
+  installed: boolean;
+  source: string;
+  editable: boolean;
+  controlManaged: boolean;
+  version?: number | null;
+  defaultAction?: string | null;
+  rules: LocalAclRuleView[];
+  forbidAnyAllow: boolean;
+  requireDefaultDeny: boolean;
+  maxAllowRules?: number | null;
+  note: string;
+}
+
+/** Phase 4：审计哈希链校验报告。 */
+export interface AuditChainReport {
+  entries: number;
+  chained: number;
+  legacy: number;
+  ok: boolean;
+  head: string;
+  error?: string;
+}
+
+export interface AuditExportBundle {
+  filename: string;
+  auditLog: string;
+  manifest: Record<string, unknown>;
 }
 
 /* ------------------------------------------------------------------ */

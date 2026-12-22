@@ -13,6 +13,10 @@ export { EventStream } from './EventStream';
 export { EventTimeline } from './EventTimeline';
 export { TransportPolicyCard } from './TransportPolicyCard';
 export { AclSimulatorCard } from './AclSimulatorCard';
+export { TrustModeCard } from './TrustModeCard';
+export { LocalAclEditorCard } from './LocalAclEditorCard';
+export { AuditIntegrityCard } from './AuditIntegrityCard';
+export { ApprovalNotifier, useApprovalInbox } from './ApprovalNotifier';
 export { ApprovalQueueCard } from './ApprovalQueueCard';
 export { AuthorizationPolicyCard } from './AuthorizationPolicyCard';
 export {

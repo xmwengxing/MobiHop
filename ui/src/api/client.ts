@@ -14,6 +14,12 @@ import { apiUrl, getToken, isMockEnabled } from './config';
 import type {
   AclSimRequest,
   AclSimResponse,
+  AuditChainReport,
+  AuditExportBundle,
+  LocalAclUpdateRequest,
+  LocalAclView,
+  TrustUpdateRequest,
+  TrustView,
   AgentToolsResponse,
   ApprovalList,
   ApprovalView,
@@ -214,6 +220,10 @@ const CONTRACT_ENDPOINTS = [
   '/api/v1/agent/tools',
   '/api/v1/agent/mcp-config',
   '/api/v1/agent/audit',
+  '/api/v1/agent/audit/verify',
+  '/api/v1/agent/audit/export',
+  '/api/v1/acl/local',
+  '/api/v1/trust',
   '/api/v1/agent/fuse',
   '/api/v1/plugins/trust',
   '/api/v1/plugin-index',
@@ -1223,6 +1233,47 @@ export function fetchAuditLog(): Promise<AuditLogResponse> {
   return apiGet<AuditLogResponse>('/api/v1/agent/audit');
 }
 
+/** Phase 4：一键校验审计 JSONL 的 SHA-256 哈希链。 */
+export function verifyAuditHashChain(): Promise<AuditChainReport> {
+  return apiGet<AuditChainReport>('/api/v1/agent/audit/verify');
+}
+
+/** Phase 4：导出并用节点身份签名审计包。 */
+export function exportSignedAudit(): Promise<AuditExportBundle> {
+  return apiGet<AuditExportBundle>('/api/v1/agent/audit/export', undefined, 30_000);
+}
+
+/** Phase 2：三档组网信任模式。 */
+export function fetchTrust(): Promise<TrustView> {
+  return apiGet<TrustView>('/api/v1/trust');
+}
+
+export function saveTrust(req: TrustUpdateRequest): Promise<TrustView> {
+  return apiPut<TrustView>('/api/v1/trust', req);
+}
+
+/** Phase 2：本机 ACL 状态与 P2P 编辑。 */
+export function fetchLocalAcl(): Promise<LocalAclView> {
+  return apiGet<LocalAclView>('/api/v1/acl/local');
+}
+
+export function saveLocalAcl(req: LocalAclUpdateRequest): Promise<LocalAclView> {
+  return apiPut<LocalAclView>('/api/v1/acl/local', req);
+}
+
+export function clearLocalAcl(): Promise<LocalAclView> {
+  return apiDelete<LocalAclView>('/api/v1/acl/local');
+}
+
+/** Phase 2：带时效租约的审批决定 / 租约管理。 */
+export function fetchApprovalLeases(): Promise<{ leases: import('./types').ApprovalLeaseView[]; note: string }> {
+  return apiGet('/api/v1/agent/approvals/leases');
+}
+
+export function revokeApprovalLease(id: string): Promise<{ id: string; revoked: boolean }> {
+  return apiDelete(`/api/v1/agent/approvals/leases/${encodeURIComponent(id)}`);
+}
+
 /**
  * 一键熔断正在执行的远程任务。
  *
@@ -1284,10 +1335,12 @@ export function decideApproval(
   id: string,
   approve: boolean,
   by?: string,
+  leaseMs?: number,
 ): Promise<ApprovalView> {
   return apiPost<ApprovalView>(`/api/v1/agent/approvals/${encodeURIComponent(id)}`, {
     approve,
     by,
+    ...(leaseMs ? { leaseMs } : {}),
   });
 }
 

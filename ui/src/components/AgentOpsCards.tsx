@@ -9,7 +9,7 @@
  * 纪律：全部**只读**；结果完全来自后端（同一套匹配 / 同一份审计），前端不本地推断。
  */
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Activity, BarChart3, ScanSearch, Search, Stethoscope, Users } from 'lucide-react';
 import {
   discoverMcpClients,
@@ -382,21 +382,29 @@ export function AgentStatsCard() {
 }
 
 /** F-4：调用时间线。 */
+function readCallIdFromHash(): string {
+  if (typeof location === 'undefined') return '';
+  const query = location.hash.split('&').slice(1).join('&');
+  if (!query) return '';
+  const value = new URLSearchParams(query).get('callId');
+  return value?.trim() ?? '';
+}
+
 export function AgentCallTimelineCard() {
   const { locale } = useI18n();
   const ta = (key: AgentsMessageKey, params?: MessageParams) => tAgents(key, params, locale);
-  const [callId, setCallId] = useState('');
+  const [callId, setCallId] = useState(() => readCallIdFromHash());
   const [remote, setRemote] = useState('');
   const [timeline, setTimeline] = useState<AgentCallTimeline | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  async function run() {
-    if (!callId.trim()) return;
+  async function run(target = callId) {
+    if (!target.trim()) return;
     setBusy(true);
     setError(null);
     try {
-      setTimeline(await fetchAgentCallTimeline(callId.trim(), remote.trim() || undefined));
+      setTimeline(await fetchAgentCallTimeline(target.trim(), remote.trim() || undefined));
     } catch (e) {
       setTimeline(null);
       setError(e instanceof Error ? e.message : String(e));
@@ -405,6 +413,12 @@ export function AgentCallTimelineCard() {
     }
   }
 
+  // 从安全审计的 callId 深链（#agents-tasks&callId=...）进入时自动查询一次。
+  useEffect(() => {
+    if (readCallIdFromHash()) void run(readCallIdFromHash());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   return (
     <Section
       title={ta('agentOps.timeline.title')}
@@ -412,7 +426,7 @@ export function AgentCallTimelineCard() {
       actions={
         <button
           type="button"
-          onClick={run}
+          onClick={() => void run()}
           disabled={busy || !callId.trim()}
           className="inline-flex items-center gap-1.5 rounded-md border border-cyan-500/40 bg-cyan-500/10 px-3 py-1.5 text-xs text-cyan-200 hover:bg-cyan-500/20 disabled:opacity-60"
         >

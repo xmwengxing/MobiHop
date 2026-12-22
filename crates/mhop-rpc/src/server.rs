@@ -31,6 +31,7 @@ use crate::approvals::{
     ApprovalControl, ApprovalDecisionRequest, ApprovalError, ApprovalLeaseList, ApprovalList,
     ApprovalView,
 };
+use crate::audit_control::AuditExportControl;
 use crate::auth::TokenAuth;
 use crate::config::{
     ApprovalInfo, ApprovalPolicyRequest, ApprovalPolicyResult, ConfigStoreError,
@@ -625,6 +626,8 @@ pub struct ApiState {
     trust_control: OnceLock<Arc<dyn TrustControl>>,
     /// Phase D：审批运行时（未注入时审批端点返回 503，不伪造队列）。
     approvals: OnceLock<Arc<dyn ApprovalControl>>,
+    /// Phase 4：审计签名导出（需要节点身份私钥；未注入时导出端点返回 503）。
+    audit_export: OnceLock<Arc<dyn AuditExportControl>>,
     /// Phase G1：智能体 Host 运行时（会话 / PTY / 租约 / token / Web 反代）。
     host: OnceLock<Arc<mobihop_host::HostRuntime>>,
     /// Phase R-2（ADR-0025）：跨设备远程智能体后端（未注入时 `/host/remote/*` 返回 503）。
@@ -788,6 +791,7 @@ impl ApiState {
             acl_control: OnceLock::new(),
             trust_control: OnceLock::new(),
             approvals: OnceLock::new(),
+            audit_export: OnceLock::new(),
             host: OnceLock::new(),
             remote_host: OnceLock::new(),
             remote_web_bridge: Arc::new(crate::remote_web_bridge::RemoteWebBridgeManager::new()),
@@ -919,6 +923,11 @@ impl ApiState {
     /// 统一审计日志句柄（未注入时为 None）。
     pub fn audit_log(&self) -> Option<Arc<mobihop_agent::audit::AuditLog>> {
         self.audit_log.get().cloned()
+    }
+
+    /// Phase 4：注入审计签名导出后端（节点侧提供身份私钥）。
+    pub fn attach_audit_export(&self, control: Arc<dyn AuditExportControl>) {
+        let _ = self.audit_export.set(control);
     }
 
     /// 写一条统一审计（未注入时静默忽略；链字段由 AuditLog 填写）。
@@ -1412,6 +1421,8 @@ pub fn build_router(state: Arc<ApiState>) -> Router {
         .route("/api/v1/agent/mcp", post(agent_mcp))
         .route("/api/v1/agent/mcp-config", get(mcp_config))
         .route("/api/v1/agent/audit", get(agent_audit))
+        .route("/api/v1/agent/audit/verify", get(agent_audit_verify))
+        .route("/api/v1/agent/audit/export", get(agent_audit_export))
         .route("/api/v1/agent/health", get(agent_health))
         .route("/api/v1/agent/mcp/clients", get(agent_mcp_clients))
         .route("/api/v1/agent/mcp-clients", get(agent_mcp_client_discovery))
@@ -4990,6 +5001,38 @@ async fn revoke_agent_approval_lease(
     Ok(Json(serde_json::json!({ "id": id, "revoked": true })))
 }
 
+/// Phase 4：校验当前审计 JSONL 的 SHA-256 哈希链。
+async fn agent_audit_verify(
+    State(state): State<Arc<ApiState>>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<mobihop_agent::audit::AuditChainReport>, ApiError> {
+    authorize(&state, &headers, None)?;
+    let log = state
+        .audit_log()
+        .ok_or_else(|| ApiError::Unavailable("当前节点未挂载智能体审计日志".into()))?;
+    log.verify()
+        .map(Json)
+        .map_err(|e| ApiError::Internal(format!("校验审计哈希链失败: {e}")))
+}
+
+/// Phase 4：校验哈希链后用节点身份私钥签名导出审计包。
+async fn agent_audit_export(
+    State(state): State<Arc<ApiState>>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<crate::audit_control::AuditExportBundle>, ApiError> {
+    authorize(&state, &headers, None)?;
+    let control = state
+        .audit_export
+        .get()
+        .cloned()
+        .ok_or_else(|| ApiError::Unavailable("当前节点未启用审计签名导出".into()))?;
+    control
+        .export_signed()
+        .await
+        .map(Json)
+        .map_err(ApiError::Conflict)
+}
+
 async fn agent_audit(
     State(state): State<Arc<ApiState>>,
     headers: axum::http::HeaderMap,
@@ -5002,7 +5045,7 @@ async fn agent_audit(
         // （nodeAlias/summary）不同，这里显式映射，避免前端表格丢行。
         Some(bridge) => serde_json::Value::Array(
             bridge
-                .recent_audit(200)
+                .recent_audit(500)
                 .into_iter()
                 .map(|entry| {
                     serde_json::json!({
@@ -5016,6 +5059,7 @@ async fn agent_audit(
                         "callId": entry.call_id,
                         "sessionId": entry.session_id,
                         "durationMs": entry.duration_ms,
+                        "principal": entry.principal,
                     })
                 })
                 .collect(),

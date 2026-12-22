@@ -9,13 +9,21 @@
  */
 
 import { useCallback, useEffect, useState } from 'react';
-import { Check, RefreshCw, ShieldQuestion, X } from 'lucide-react';
-import { decideApproval, fetchApprovals } from '../api/client';
+import { Check, RefreshCw, ShieldQuestion, TimerReset, X } from 'lucide-react';
+import { decideApproval, fetchApprovals, revokeApprovalLease } from '../api/client';
 import type { ApprovalList, ApprovalStateView } from '../api/types';
 import { Section } from './Section';
+import { useConfirm } from './Modal';
 import { useCapabilities } from '../hooks/useCapabilities';
 import { useI18n, type MessageParams } from '../i18n';
 import { tAgents, type AgentsMessageKey } from '../i18n/agents';
+
+const LEASE_OPTIONS: { id: 'once' | '15' | '30' | 'session'; ms?: number }[] = [
+  { id: 'once' },
+  { id: '15', ms: 15 * 60 * 1000 },
+  { id: '30', ms: 30 * 60 * 1000 },
+  { id: 'session', ms: 8 * 60 * 60 * 1000 },
+];
 
 const STATE_META: Record<ApprovalStateView, { labelKey: AgentsMessageKey; className: string }> = {
   pending: {
@@ -48,6 +56,8 @@ export function ApprovalQueueCard() {
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [leaseChoice, setLeaseChoice] = useState<'once' | '15' | '30' | 'session'>('once');
+  const [confirm, confirmDialog] = useConfirm();
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -64,6 +74,10 @@ export function ApprovalQueueCard() {
 
   useEffect(() => {
     void load();
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void load();
+    }, 5_000);
+    return () => window.clearInterval(timer);
   }, [load]);
 
   async function decide(id: string, approve: boolean) {
@@ -71,7 +85,29 @@ export function ApprovalQueueCard() {
     setBusyId(id);
     setError(null);
     try {
-      await decideApproval(id, approve, 'webui');
+      const leaseMs = LEASE_OPTIONS.find((item) => item.id === leaseChoice)?.ms;
+      await decideApproval(id, approve, 'webui', leaseMs);
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function revokeLease(id: string) {
+    if (!canWrite || busyId) return;
+    const ok = await confirm({
+      title: ta('approval.revokeLease'),
+      message: id,
+      confirmText: ta('approval.revokeLease'),
+      tone: 'danger',
+    });
+    if (!ok) return;
+    setBusyId(id);
+    setError(null);
+    try {
+      await revokeApprovalLease(id);
       await load();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -125,6 +161,21 @@ export function ApprovalQueueCard() {
             </span>
             <span>{ta('approval.totalCount', { count: data.total })}</span>
             <span>{data.policyActive ? ta('approval.policyActive') : ta('approval.policyInactive')}</span>
+            <label className="ml-auto inline-flex items-center gap-1.5 text-[11px] text-slate-400">
+              <TimerReset aria-hidden="true" className="h-3.5 w-3.5" />
+              {ta('approval.leaseSelect')}
+              <select
+                value={leaseChoice}
+                onChange={(event) => setLeaseChoice(event.target.value as typeof leaseChoice)}
+                disabled={!canWrite}
+                className="rounded border border-slate-700 bg-slate-900 px-1.5 py-1 text-[11px] text-slate-200 disabled:opacity-60"
+              >
+                <option value="once">{ta('approval.leaseOnce')}</option>
+                <option value="15">{ta('approval.lease15')}</option>
+                <option value="30">{ta('approval.lease30')}</option>
+                <option value="session">{ta('approval.leaseSession')}</option>
+              </select>
+            </label>
           </div>
 
           {data.approvals.length === 0 ? (
@@ -199,9 +250,50 @@ export function ApprovalQueueCard() {
               })}
             </ul>
           )}
+          <div className="mt-4 space-y-2 border-t border-slate-800 pt-3">
+            <div>
+              <p className="text-xs font-medium text-slate-200">{ta('approval.leasesTitle')}</p>
+              <p className="text-[11px] text-slate-500">{ta('approval.leasesDesc')}</p>
+            </div>
+            {(data.leases ?? []).length === 0 ? (
+              <p className="rounded-md border border-dashed border-slate-800 px-3 py-2 text-center text-[11px] text-slate-500">
+                {ta('approval.leaseEmpty')}
+              </p>
+            ) : (
+              <ul className="space-y-1.5">
+                {(data.leases ?? []).map((lease) => (
+                  <li
+                    key={lease.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-700/60 bg-slate-900/40 px-2.5 py-1.5 text-[11px]"
+                  >
+                    <div className="min-w-0">
+                      <p className="truncate text-slate-200">
+                        {lease.callerAgent ? `${lease.callerAgent} @ ` : ''}
+                        {lease.callerDevice} → {lease.target}
+                        <span className="ml-2 text-slate-500">{lease.action}</span>
+                      </p>
+                      <p className="mt-0.5 text-[10px] text-slate-500">
+                        {ta('approval.leaseGrantedBy')}: {lease.grantedBy} · {ta('approval.leaseExpires')}:{' '}
+                        {new Date(lease.expiresAtMs).toLocaleString()}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={!canWrite || busyId !== null}
+                      onClick={() => void revokeLease(lease.id)}
+                      className="rounded border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[11px] text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
+                    >
+                      {ta('approval.revokeLease')}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
           <p className="mt-2 text-[11px] text-slate-500">{data.note}</p>
         </>
       )}
+      {confirmDialog}
     </Section>
   );
 }

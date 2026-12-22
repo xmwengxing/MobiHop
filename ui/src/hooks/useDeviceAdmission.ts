@@ -20,6 +20,9 @@ function messageOf(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/** 入网审批 + 定点吊销的控制状态（可由页面共享给多张卡片，避免重复轮询）。 */
+export type DeviceAdmissionController = ReturnType<typeof useDeviceAdmission>;
+
 export function useDeviceAdmission(poll = true) {
   const caps = useCapabilities();
   const [data, setData] = useState<RevocationInfo | null>(null);

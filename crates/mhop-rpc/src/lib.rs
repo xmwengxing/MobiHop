@@ -22,6 +22,7 @@ pub mod agent_health;
 pub mod agent_sim;
 pub mod agent_stats;
 pub mod approvals;
+pub mod audit_control;
 pub mod auth;
 pub mod capabilities;
 pub mod config;

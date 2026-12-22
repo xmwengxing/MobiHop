@@ -1232,7 +1232,8 @@ async fn safe_detached_max_runtime_terminates_even_with_live_controller() {
             &long_running(),
             "headless",
             "SAFE_DETACHED",
-            Some(2_000),
+            // 留出并行测试负载下的 shell 启动时间；轮询上限仍远小于 20s 截止。
+            Some(5_000),
         )),
     )
     .await;

@@ -89,6 +89,8 @@ import type {
   StunProbeResult,
   ApprovalList,
   ApprovalView,
+  LocalAclView,
+  TrustView,
   SystemInfo,
   TransportPolicySnapshot,
   TransportThresholds,
@@ -724,6 +726,42 @@ const mockApprovals: ApprovalView[] = [
   },
 ];
 
+let mockLeases: import('../api/types').ApprovalLeaseView[] = [];
+
+let mockTrust: TrustView = {
+  mode: 'personal_mutual',
+  label: '个人同网互信',
+  description: '已加密且未吊销的同网设备可直接访问显式共享的 Harness 与沙箱内只读工具。',
+  modes: [
+    { id: 'personal_mutual', label: '个人同网互信', description: '同网设备可访问显式共享的只读工具。' },
+    { id: 'team_governed', label: '团队受控共享', description: '仅可信设备名单可访问，写入/执行首次审批。' },
+    { id: 'strict_zero_trust', label: '严格零信任', description: '仅显式白名单可访问，写入/执行逐次审批。' },
+  ],
+  trustedDevices: [],
+  explicitAllowlist: [],
+  migratedFromLegacy: false,
+  hasControlAnchor: false,
+  editable: true,
+  note: 'Mock 信任模式：仅用于界面演示，不改变真实网络行为。',
+};
+
+let mockLocalAcl: LocalAclView = {
+  installed: true,
+  source: 'local',
+  editable: true,
+  controlManaged: false,
+  version: 1,
+  defaultAction: 'deny',
+  rules: [
+    { priority: 0, action: 'deny', src: 'any', dst: 'any', protocol: 'tcp', dstPort: 22, srcTags: [] },
+    { priority: 10, action: 'allow', src: 'any', dst: 'any', protocol: 'tcp', dstPort: 443, srcTags: [] },
+  ],
+  forbidAnyAllow: false,
+  requireDefaultDeny: true,
+  maxAllowRules: 64,
+  note: '纯 P2P 模式：ACL 由本机身份密钥签发并落盘，保存后立即在数据面生效。',
+};
+
 /** 演示用 ACL：与 `acl_sim` 的口径一致（命中即停 + 默认拒绝）。 */
 function mockAclSimulate(body: AclSimRequest | null): AclSimResponse {
   const protocol = (body?.protocol ?? 'tcp').toLowerCase();
@@ -1124,6 +1162,61 @@ export async function handleMockRequest(path: string, init: RequestInit): Promis
     return updated;
   }
 
+  // Phase 2/4：信任模式与本机 ACL
+  if (method === 'GET' && clean === '/api/v1/trust') return mockTrust;
+  if (method === 'PUT' && clean === '/api/v1/trust') {
+    const body = await parseBody<{ mode?: string; trustedDevices?: string[]; explicitAllowlist?: string[] }>(init);
+    const option = mockTrust.modes.find((item) => item.id === body?.mode);
+    if (!option) throw new Error(`不支持的信任模式: ${body?.mode ?? '(空)'}`);
+    mockTrust = {
+      ...mockTrust,
+      mode: option.id,
+      label: option.label,
+      description: option.description,
+      trustedDevices: body?.trustedDevices ?? mockTrust.trustedDevices,
+      explicitAllowlist: body?.explicitAllowlist ?? mockTrust.explicitAllowlist,
+    };
+    return mockTrust;
+  }
+  if (method === 'GET' && clean === '/api/v1/acl/local') return mockLocalAcl;
+  if (method === 'PUT' && clean === '/api/v1/acl/local') {
+    const body = await parseBody<{ defaultAction?: string; rules?: LocalAclView['rules'] }>(init);
+    mockLocalAcl = {
+      ...mockLocalAcl,
+      installed: true,
+      source: 'local',
+      version: (mockLocalAcl.version ?? 0) + 1,
+      defaultAction: body?.defaultAction === 'allow' ? 'allow' : 'deny',
+      rules: body?.rules ?? [],
+    };
+    return mockLocalAcl;
+  }
+  if (method === 'DELETE' && clean === '/api/v1/acl/local') {
+    mockLocalAcl = {
+      ...mockLocalAcl,
+      installed: false,
+      source: 'none',
+      version: null,
+      defaultAction: null,
+      rules: [],
+    };
+    return mockLocalAcl;
+  }
+
+  // Phase 4：审计校验与签名导出（Mock 显式标注演示，不伪造真实签名）
+  if (method === 'GET' && clean === '/api/v1/agent/audit/verify') {
+    return {
+      entries: MOCK_AUDIT_LOG.length,
+      chained: 0,
+      legacy: MOCK_AUDIT_LOG.length,
+      ok: true,
+      head: '',
+    };
+  }
+  if (method === 'GET' && clean === '/api/v1/agent/audit/export') {
+    throw new Error('Mock 模式未挂载节点身份私钥，不能生成真实签名审计包');
+  }
+
   // Phase D：ACL 模拟（只读）
   if (method === 'POST' && clean === '/api/v1/acl/simulate') {
     const body = await parseBody<AclSimRequest>(init);
@@ -1137,14 +1230,23 @@ export async function handleMockRequest(path: string, init: RequestInit): Promis
       pending: mockApprovals.filter((a) => a.state === 'pending').length,
       total: mockApprovals.length,
       approvals: [...mockApprovals],
+      leases: mockLeases.filter((lease) => lease.expiresAtMs > Date.now()),
       policyActive: true,
       note: '审批只对「已启用授权策略」的节点生效：策略文件存在时，高危/需审批的远端工具调用会挂起并等待批准；批准只放行一次。',
     };
     return res;
   }
+  if (method === 'GET' && clean === '/api/v1/agent/approvals/leases') {
+    return { leases: mockLeases.filter((lease) => lease.expiresAtMs > Date.now()), note: 'Mock 租约：仅用于界面演示。' };
+  }
+  if (method === 'DELETE' && clean.startsWith('/api/v1/agent/approvals/leases/')) {
+    const id = decodeURIComponent(clean.slice('/api/v1/agent/approvals/leases/'.length));
+    mockLeases = mockLeases.filter((lease) => lease.id !== id);
+    return { id, revoked: true };
+  }
   if (method === 'POST' && clean.startsWith('/api/v1/agent/approvals/')) {
     const id = decodeURIComponent(clean.slice('/api/v1/agent/approvals/'.length));
-    const body = await parseBody<{ approve?: boolean; by?: string }>(init);
+    const body = await parseBody<{ approve?: boolean; by?: string; leaseMs?: number }>(init);
     const index = mockApprovals.findIndex((a) => a.id === id);
     if (index < 0) throw new Error(`找不到审批 ${id}`);
     if (mockApprovals[index].state !== 'pending') {
@@ -1157,6 +1259,20 @@ export async function handleMockRequest(path: string, init: RequestInit): Promis
       decidedBy: body?.by ?? 'local-console',
     };
     mockApprovals[index] = updated;
+    if (body?.approve && body.leaseMs && body.leaseMs > 0) {
+      const now = Date.now();
+      mockLeases.push({
+        id: `lease-${now}`,
+        callerDevice: updated.callerDevice,
+        callerAgent: updated.callerAgent,
+        target: updated.target,
+        action: updated.action,
+        grantedBy: updated.decidedBy ?? 'local-console',
+        grantedAtMs: now,
+        expiresAtMs: now + body.leaseMs,
+        reason: updated.reason,
+      });
+    }
     return updated;
   }
 

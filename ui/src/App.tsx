@@ -4,7 +4,7 @@ import {
   Route, Server, Settings, ShieldCheck, Stethoscope, TerminalSquare,
   type LucideIcon,
 } from 'lucide-react';
-import { AppHeader, BackendOfflineBanner, Modal, TokenDialog, WindowResizeHandles } from './components';
+import { AppHeader, ApprovalNotifier, BackendOfflineBanner, Modal, TokenDialog, WindowResizeHandles, useApprovalInbox } from './components';
 import { ConsoleBrand } from './components/AppHeader';
 import { SurfaceLink } from './components/SurfaceLink';
 import { useBackendStatus } from './hooks/useBackendStatus';
@@ -71,6 +71,7 @@ export default function App() {
   const [keyword, setKeyword] = useState('');
   const [tokenOpen, setTokenOpen] = useState(false);
   const socket = useWebSocket();
+  const approvalInbox = useApprovalInbox(socket.approvals);
   const backend = useBackendStatus();
   const caps = useCapabilities();
   const main = useRef<HTMLElement | null>(null);
@@ -152,7 +153,7 @@ export default function App() {
         <SurfaceLink surface="gui" className="console-link"><ExternalLink size={15} aria-hidden="true" />{t('common.surface.openGui')}</SurfaceLink>
       </aside>
       <div className="console-workspace">
-        <AppHeader surface="webui" status={socket.status} breadcrumb={`${groupLabel} / ${pageLabel}`} onMenu={() => setMenuOpen(true)} onSearch={showSearch} />
+        <AppHeader surface="webui" status={socket.status} breadcrumb={`${groupLabel} / ${pageLabel}`} onMenu={() => setMenuOpen(true)} onSearch={showSearch} approvalCount={approvalInbox.pending.length} />
         <main className="console-work" id="console-content" tabIndex={-1} ref={main}>
           <div className="console-content">
             <BackendOfflineBanner status={backend} className="mb-4" onOpenToken={openToken} onOpenLogs={() => { location.hash = 'diagnostics-logs'; }} />
@@ -195,6 +196,7 @@ export default function App() {
       }}>{t('common.unsaved.discardAndLeave')}</button>
     </>}>{t('common.unsaved.body')}</Modal>
     <TokenDialog open={tokenOpen} onClose={() => setTokenOpen(false)} onSaved={() => { backend.retry(); socket.reconnect(); }} />
+    <ApprovalNotifier inbox={approvalInbox} surface="webui" />
   </ConsoleDrafts.Provider>;
 }
 

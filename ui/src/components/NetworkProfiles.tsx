@@ -8,6 +8,7 @@ import { PROFILE_COLORS, PROFILE_ICONS, profileIcon } from '../data/profileIcons
 import { useApi } from '../hooks/useApi';
 import { useBackendStatus } from '../hooks/useBackendStatus';
 import { useCapabilities } from '../hooks/useCapabilities';
+import { useDeviceAdmission } from '../hooks/useDeviceAdmission';
 import { useNetworkProfiles } from '../hooks/useNetworkProfiles';
 import { useNodeRuntime } from '../hooks/useNodeRuntime';
 import { CopyText } from './CopyText';
@@ -518,6 +519,8 @@ export function NetworkPanel({ surface, tab = 'overview', blocked = false, openC
   const mutation = useRef(false);
   const createRequested = useRef(false);
   const runtime = useNodeRuntime();
+  // Phase 4：吊销与入网审批共享同一份轮询状态，避免两张卡片各发 2 个请求 / 8s。
+  const deviceAdmission = useDeviceAdmission(surface !== 'gui' && tab === 'invites');
   const config = configQuery.error || !backend.online ? null : configQuery.data;
   // 目录读取失败/后端离线时保留上次成功的目录（useApi 不清旧数据）：
   // 创建/切换网络触发控制面重启的窗口里，列表应留着并提示「切换中」，
@@ -907,9 +910,9 @@ export function NetworkPanel({ surface, tab = 'overview', blocked = false, openC
       </div>
       {gui ? null : <NetworkKeyRotation configured={ready && !blocked && !restarting && !pendingRestart} />}
       {/* ADR-0022：按设备吊销只进完整 WebUI（专业开关纪律；快速面板不重复入口）。 */}
-      {gui ? null : <DeviceRevocationCard />}
+      {gui ? null : <DeviceRevocationCard admission={deviceAdmission} />}
       {/* P1-2：入网审批队列只进完整 WebUI（专业开关纪律；快速面板不重复入口）。 */}
-      {gui ? null : <DeviceApprovalCard />}
+      {gui ? null : <DeviceApprovalCard admission={deviceAdmission} />}
       {pendingRestart && !restarting ? restart : null}
     </> : null}
 

@@ -1,4 +1,4 @@
-import { ExternalLink, Menu, Search } from 'lucide-react';
+import { Bell, ExternalLink, Menu, Search } from 'lucide-react';
 import { isMockEnabled } from '../api/config';
 import { shellInfo } from '../desktop/shell';
 import { useBackendStatus } from '../hooks/useBackendStatus';
@@ -26,9 +26,10 @@ interface AppHeaderProps {
   breadcrumb?: string;
   onMenu?: () => void;
   onSearch?: () => void;
+  approvalCount?: number;
 }
 
-export function AppHeader({ surface, status, breadcrumb, onMenu, onSearch }: AppHeaderProps) {
+export function AppHeader({ surface, status, breadcrumb, onMenu, onSearch, approvalCount = 0 }: AppHeaderProps) {
   const { t } = useI18n();
   const shell = shellInfo();
   const caps = useCapabilities();
@@ -66,6 +67,19 @@ export function AppHeader({ surface, status, breadcrumb, onMenu, onSearch }: App
       <span aria-hidden="true" />{stateLabel}{backend.online && !mock && status !== 'open' ? ` · ${streamLabel}` : null}
     </span>
     {gui ? <RefreshButton /> : null}
+    {approvalCount > 0 ? (
+      gui ? (
+        <SurfaceLink surface="webui" to="security-approvals" className="console-button relative" aria-label={`${approvalCount}`}>
+          <Bell size={15} aria-hidden="true" />
+          <span className="absolute -right-1 -top-1 min-w-4 rounded-full bg-amber-500 px-1 text-center text-[10px] font-semibold text-slate-950">{approvalCount}</span>
+        </SurfaceLink>
+      ) : (
+        <a href="#security-approvals" className="console-button relative" aria-label={`${approvalCount}`}>
+          <Bell size={15} aria-hidden="true" />
+          <span className="absolute -right-1 -top-1 min-w-4 rounded-full bg-amber-500 px-1 text-center text-[10px] font-semibold text-slate-950">{approvalCount}</span>
+        </a>
+      )
+    ) : null}
     {gui ? <SurfaceLink surface="webui" className="console-button"><ExternalLink size={15} aria-hidden="true" />{t('common.surface.openWebui')}</SurfaceLink> : null}
     {shell?.frameless ? <WindowControls mode={gui ? 'panel' : 'full'} /> : null}
   </header>;

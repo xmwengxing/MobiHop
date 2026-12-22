@@ -80,6 +80,62 @@ pub fn export_signed(
     Ok(mpath)
 }
 
+/// Phase 4：控制 API 的审计签名导出后端（节点侧持有审计路径与身份私钥）。
+pub struct NodeAuditExportControl {
+    audit_path: PathBuf,
+    export_dir: PathBuf,
+    identity: std::sync::Arc<IdentityKey>,
+}
+
+impl NodeAuditExportControl {
+    pub fn new(
+        audit_path: PathBuf,
+        export_dir: PathBuf,
+        identity: std::sync::Arc<IdentityKey>,
+    ) -> Self {
+        Self {
+            audit_path,
+            export_dir,
+            identity,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl mhop_rpc::audit_control::AuditExportControl for NodeAuditExportControl {
+    async fn export_signed(&self) -> Result<mhop_rpc::audit_control::AuditExportBundle, String> {
+        let audit_path = self.audit_path.clone();
+        let export_dir = self.export_dir.clone();
+        let identity = self.identity.clone();
+        tokio::task::spawn_blocking(move || -> Result<_, String> {
+            std::fs::create_dir_all(&export_dir)
+                .map_err(|e| format!("创建审计导出目录失败：{e}"))?;
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let stem = format!("agent-audit-{}-{stamp}", std::process::id());
+            let out = export_dir.join(format!("{stem}.jsonl"));
+            let manifest_path = export_signed(&audit_path, &out, &identity)
+                .map_err(|e| format!("审计签名导出失败：{e:#}"))?;
+            let audit_bytes = std::fs::read(&out).map_err(|e| format!("读取导出文件失败：{e}"))?;
+            let manifest_bytes =
+                std::fs::read(&manifest_path).map_err(|e| format!("读取导出清单失败：{e}"))?;
+            let _ = std::fs::remove_file(&out);
+            let _ = std::fs::remove_file(&manifest_path);
+            let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes)
+                .map_err(|e| format!("解析导出清单失败：{e}"))?;
+            Ok(mhop_rpc::audit_control::AuditExportBundle {
+                filename: format!("{stem}.bundle.json"),
+                audit_log: String::from_utf8_lossy(&audit_bytes).into_owned(),
+                manifest,
+            })
+        })
+        .await
+        .map_err(|e| format!("审计导出任务失败：{e}"))?
+    }
+}
+
 /// 校验一份导出：验签 + 公钥与 `node_id` 绑定 + 长度一致 + 清单链状态核对 + 重算哈希链。
 pub fn verify_export(out: &Path, manifest: &ExportManifest) -> Result<(), String> {
     let bytes = std::fs::read(out).map_err(|e| format!("读取导出失败：{e}"))?;

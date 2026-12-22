@@ -445,7 +445,7 @@ test('入网审批只在完整控制台出现，且如实声明「本机闸门�
   // 专业操作只进 WebUI：快速面板不得出现该入口。
   const gui = read('src/GuiApp.tsx') + read('src/views/gui/GuiPages.tsx');
   assert.doesNotMatch(gui, /DeviceApprovalCard|入网审批/);
-  assert.match(read('src/components/NetworkProfiles.tsx'), /gui \? null : <DeviceApprovalCard \/>/);
+  assert.match(read('src/components/NetworkProfiles.tsx'), /gui \? null : <DeviceApprovalCard admission=\{deviceAdmission\} \/>/);
   // 客户端端点必须在契约白名单里，否则 SPA 回退会把 HTML 当 JSON。
   const client = read('src/api/client.ts');
   for (const endpoint of [
@@ -964,4 +964,46 @@ test('P8 前端回归约束：画布主题缓存、轮询防重入、过期响�
 
   const sdk = read('src/plugin-sdk/index.ts');
   assert.equal(sdk.match(/取 `window\.location\.ancestorOrigins\[0\]`/g)?.length, 1, '重复 JSDoc 已清理');
+});
+
+test('Phase 4 安全前端：信任/本机 ACL、审批租约与全局通知、审计校验导出', () => {
+  const client = read('src/api/client.ts');
+  for (const endpoint of [
+    '/api/v1/trust',
+    '/api/v1/acl/local',
+    '/api/v1/agent/approvals/leases',
+    '/api/v1/agent/audit/verify',
+    '/api/v1/agent/audit/export',
+  ]) {
+    assert.match(client, new RegExp(endpoint.replaceAll('/', '\\/')), `缺少端点 ${endpoint}`);
+  }
+  const security = read('src/views/webui/SecurityView.tsx');
+  for (const component of ['TrustModeCard', 'LocalAclEditorCard', 'AuditIntegrityCard']) {
+    assert.match(security, new RegExp(`<${component} />`), `安全页缺少 ${component}`);
+  }
+  const queue = read('src/components/ApprovalQueueCard.tsx');
+  assert.match(queue, /15 \* 60 \* 1000/);
+  assert.match(queue, /30 \* 60 \* 1000/);
+  assert.match(queue, /8 \* 60 \* 60 \* 1000/);
+  assert.match(queue, /revokeApprovalLease/);
+  assert.match(queue, /setInterval\(\(\) => \{/, '审批队列需要轮询兜底');
+  const notifier = read('src/components/ApprovalNotifier.tsx');
+  assert.match(notifier, /POLL_MS = 4_000/);
+  assert.match(notifier, /latestWsKey/);
+  assert.match(read('src/App.tsx'), /<ApprovalNotifier inbox=\{approvalInbox\} surface="webui" \/>/);
+  assert.match(read('src/GuiApp.tsx'), /<ApprovalNotifier inbox=\{approvalInbox\} surface="gui" \/>/);
+  const network = read('src/components/NetworkProfiles.tsx');
+  assert.match(network, /useDeviceAdmission\(surface !== 'gui' && tab === 'invites'\)/, '两张准入卡片应共享同一份轮询状态');
+  const revoke = read('src/components/DeviceRevocationCard.tsx');
+  assert.match(revoke, /candidates\.some\(\(peer\) => peer\.nodeId === nodeId\)/);
+  const input = read('src/components/DeviceRevocationCard.tsx');
+  assert.doesNotMatch(input, /deviceRevoke\.idLabel/, '吊销目标应使用对端下拉而非自由输入');
+  const audit = read('src/components/HostCallAuditCard.tsx');
+  for (const key of ['hostAudit.filters.device', 'hostAudit.filters.agent', 'hostAudit.filters.action', 'hostAudit.filters.outcome', 'hostAudit.pageInfo']) {
+    assert.match(audit, new RegExp(key.replace('.', '\\.')), `审计页缺少筛选/分页 ${key}`);
+  }
+  assert.match(read('src/api/types.ts'), /principal\?: AuditPrincipal \| null/);
+  assert.match(audit, /#agents-tasks&callId=/);
+  assert.match(read('src/components/AgentOpsCards.tsx'), /readCallIdFromHash\(\)/);
+  assert.match(read('../crates/mhop-rpc/src/server.rs'), /"principal": entry\.principal/, '审计接口需要返回调用主体供按智能体筛选');
 });

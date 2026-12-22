@@ -11,18 +11,21 @@
  * 快速面板不重复入口）。
  */
 
-import { useState } from 'react';
-import { ShieldBan } from 'lucide-react';
-import { useDeviceAdmission } from '../hooks/useDeviceAdmission';
+import { useEffect, useMemo, useState } from 'react';
+import { RefreshCw, ShieldBan } from 'lucide-react';
+import { useDeviceAdmission, type DeviceAdmissionController } from '../hooks/useDeviceAdmission';
+import { usePeersOverview } from '../hooks/usePeersOverview';
 import { useI18n, type MessageParams } from '../i18n';
 import { tAgents, type AgentsMessageKey } from '../i18n/agents';
 import { InfoTip } from './InfoTip';
 import { useConfirm } from './Modal';
 
-export function DeviceRevocationCard() {
+export function DeviceRevocationCard({ admission: shared }: { admission?: DeviceAdmissionController } = {}) {
   const { locale } = useI18n();
   const ta = (key: AgentsMessageKey, params?: MessageParams) => tAgents(key, params, locale);
-  const admission = useDeviceAdmission();
+  const own = useDeviceAdmission(shared === undefined);
+  const admission = shared ?? own;
+  const peers = usePeersOverview();
   const [confirm, confirmDialog] = useConfirm();
   const [target, setTarget] = useState('');
   const [localError, setLocalError] = useState<string | null>(null);
@@ -30,11 +33,27 @@ export function DeviceRevocationCard() {
   const info = admission.revocations;
   const isIssuer = info?.isIssuer ?? false;
   const canRevoke = admission.canWrite && isIssuer && !admission.pending;
+  const revoked = useMemo(() => new Set(info?.revoked ?? []), [info?.revoked]);
+  const candidates = useMemo(() => {
+    const local = peers.localPeer?.nodeId;
+    return peers.peers.filter((peer) => peer.nodeId !== local && !revoked.has(peer.nodeId));
+  }, [peers.peers, peers.localPeer, revoked]);
+
+  useEffect(() => {
+    // 目标对端下线/被移出网络/已吊销时清理失效选择。
+    if (target && !candidates.some((peer) => peer.nodeId === target)) {
+      setTarget('');
+    }
+  }, [target, candidates]);
 
   async function submit() {
     const nodeId = target.trim();
     if (!nodeId) {
-      setLocalError(ta('deviceRevoke.missingId'));
+      setLocalError(ta('deviceRevoke.invalidTarget'));
+      return;
+    }
+    if (!candidates.some((peer) => peer.nodeId === nodeId)) {
+      setLocalError(ta('deviceRevoke.invalidTarget'));
       return;
     }
     setLocalError(null);
@@ -98,16 +117,34 @@ export function DeviceRevocationCard() {
 
       <div className="flex flex-wrap items-end gap-2">
         <label className="min-w-0 flex-1">
-          <span className="text-[10px] uppercase tracking-wider text-slate-500">{ta('deviceRevoke.idLabel')}</span>
-          <input
+          <span className="text-[10px] uppercase tracking-wider text-slate-500">{ta('deviceRevoke.selectLabel')}</span>
+          <select
             value={target}
-            onChange={(event) => setTarget(event.target.value)}
-            placeholder={ta('deviceRevoke.idPh')}
-            aria-label={ta('deviceRevoke.idAria')}
-            disabled={!canRevoke}
-            className="mt-1 w-full rounded-lg border border-slate-800 bg-slate-950/70 px-2.5 py-2 font-mono text-xs text-slate-200 placeholder:text-slate-600 disabled:cursor-not-allowed disabled:opacity-60"
-          />
+            onChange={(event) => {
+              setTarget(event.target.value);
+              setLocalError(null);
+            }}
+            aria-label={ta('deviceRevoke.selectAria')}
+            disabled={!canRevoke || candidates.length === 0}
+            className="mt-1 w-full rounded-lg border border-slate-800 bg-slate-950/70 px-2.5 py-2 font-mono text-xs text-slate-200 disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            <option value="">—</option>
+            {candidates.map((peer) => (
+              <option key={peer.nodeId} value={peer.nodeId}>
+                {peer.alias || peer.hostname || peer.nodeId} · {peer.nodeId}
+              </option>
+            ))}
+          </select>
         </label>
+        <button
+          type="button"
+          onClick={() => void peers.query.reload()}
+          disabled={peers.query.loading}
+          className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-2 text-xs text-slate-300 hover:border-cyan-500/50 disabled:opacity-60"
+        >
+          <RefreshCw aria-hidden="true" className="h-3.5 w-3.5" />
+          {ta('deviceRevoke.reload')}
+        </button>
         <button
           type="button"
           onClick={() => void submit()}
@@ -129,6 +166,10 @@ export function DeviceRevocationCard() {
           {admission.pending ? ta('deviceRevoke.busy') : ta('deviceRevoke.confirmText')}
         </button>
       </div>
+
+      {candidates.length === 0 ? (
+        <p className="text-[11px] text-slate-500">{ta('deviceRevoke.noCandidates')}</p>
+      ) : null}
 
       {!isIssuer && info ? (
         <p className="text-[11px] text-slate-500">

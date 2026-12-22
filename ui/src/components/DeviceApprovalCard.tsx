@@ -14,18 +14,20 @@
 
 import { useState } from 'react';
 import { ShieldCheck, ShieldQuestion } from 'lucide-react';
-import { useDeviceAdmission } from '../hooks/useDeviceAdmission';
+import { useDeviceAdmission, type DeviceAdmissionController } from '../hooks/useDeviceAdmission';
 import { useI18n, type MessageParams } from '../i18n';
 import { tAgents, type AgentsMessageKey } from '../i18n/agents';
 import { InfoTip } from './InfoTip';
 import { useConfirm } from './Modal';
 
-export function DeviceApprovalCard() {
+export function DeviceApprovalCard({ admission: shared }: { admission?: DeviceAdmissionController } = {}) {
   const { locale } = useI18n();
   const ta = (key: AgentsMessageKey, params?: MessageParams) => tAgents(key, params, locale);
-  const admission = useDeviceAdmission();
+  const own = useDeviceAdmission(shared === undefined);
+  const admission = shared ?? own;
   const [confirm, confirmDialog] = useConfirm();
   const [localError, setLocalError] = useState<string | null>(null);
+  const [filter, setFilter] = useState('');
 
   const info = admission.approvals;
   const isIssuer = info?.isIssuer ?? false;
@@ -33,8 +35,11 @@ export function DeviceApprovalCard() {
   const isManual = policy === 'manual';
   const canAct = admission.canApprove && isIssuer && !admission.pending;
   const entries = info?.entries ?? [];
-  const pendingEntries = entries.filter((entry) => entry.state === 'pending');
-  const approvedEntries = entries.filter((entry) => entry.state === 'approved');
+  const keyword = filter.trim().toLowerCase();
+  const matchesFilter = (nodeId: string, note?: string | null) =>
+    !keyword || nodeId.toLowerCase().includes(keyword) || (note ?? '').toLowerCase().includes(keyword);
+  const pendingEntries = entries.filter((entry) => entry.state === 'pending' && matchesFilter(entry.nodeId, entry.note));
+  const approvedEntries = entries.filter((entry) => entry.state === 'approved' && matchesFilter(entry.nodeId, entry.note));
 
   async function togglePolicy(next: 'auto' | 'manual') {
     setLocalError(null);
@@ -97,6 +102,14 @@ export function DeviceApprovalCard() {
           <dd className="inline text-slate-200">{isIssuer ? ta('deviceApproval.roleIssuer') : ta('deviceApproval.roleMember')}</dd>
         </div>
       </dl>
+      <input
+        type="search"
+        value={filter}
+        onChange={(event) => setFilter(event.target.value)}
+        placeholder={ta('deviceApproval.filterPh')}
+        aria-label={ta('deviceApproval.filterAria')}
+        className="w-full rounded-md border border-slate-700 bg-slate-950/70 px-2.5 py-1.5 text-xs text-slate-200 placeholder:text-slate-600 focus:border-cyan-500/60 focus:outline-none"
+      />
 
       <div className="flex flex-wrap items-center gap-2">
         <button
@@ -174,7 +187,11 @@ export function DeviceApprovalCard() {
         </div>
       ) : null}
 
-      {isManual && pendingEntries.length === 0 ? (
+      {keyword && pendingEntries.length === 0 && approvedEntries.length === 0 ? (
+        <p className="text-[11px] text-slate-500">{ta('deviceApproval.noMatch')}</p>
+      ) : null}
+
+      {isManual && pendingEntries.length === 0 && !keyword ? (
         <p className="text-[11px] text-slate-500">
           {ta('deviceApproval.pendingEmpty')}
         </p>

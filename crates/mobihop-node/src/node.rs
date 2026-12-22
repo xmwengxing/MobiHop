@@ -4036,6 +4036,15 @@ pub(crate) async fn run_impl_scoped(
                 // C-1：Host 会话 / 反代 / 令牌操作写与智能体调用同一份审计（带哈希链）。
                 #[cfg(feature = "agent")]
                 api_state.attach_audit_log(agent_audit.clone());
+                api_state.attach_audit_export(std::sync::Arc::new(
+                    crate::audit_export::NodeAuditExportControl::new(
+                        agent_audit.path().to_path_buf(),
+                        config.data_dir.join("audit-exports"),
+                        Arc::new(mobihop_crypto::identity::IdentityKey::from_bytes(
+                            &identity_bytes_for_local_acl,
+                        )),
+                    ),
+                ));
                 // A-6 / A-7：控制 API 就绪后把 WS 广播出口交给事件汇聚点。
                 #[cfg(feature = "agent")]
                 agent_event_sink.attach_ws(api_state.events.clone());

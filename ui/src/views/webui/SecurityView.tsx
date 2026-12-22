@@ -2,8 +2,12 @@ import {
   AclSimulatorCard,
   AgentPolicySimCard,
   ApprovalQueueCard,
+  AuditIntegrityCard,
   AuthorizationPolicyCard,
+  HostCallAuditCard,
+  LocalAclEditorCard,
   Section,
+  TrustModeCard,
 } from '../../components';
 import { useI18n, type MessageParams } from '../../i18n';
 import { tAgents, type AgentsMessageKey } from '../../i18n/agents';
@@ -22,6 +26,8 @@ export function SecurityView({ tab = 'access' }: { tab?: string }) {
           <a className="console-link" href="#plugins">{ta('security.linkPlugins')}</a>
         </div>
       </Section>
+      <TrustModeCard />
+      <LocalAclEditorCard />
       <AclSimulatorCard />
     </> : null}
     {tab === 'approvals' ? <>
@@ -31,6 +37,10 @@ export function SecurityView({ tab = 'access' }: { tab?: string }) {
       {/* F-2：改完策略先模拟一次再放心用（只读）。 */}
       <AgentPolicySimCard />
       <a className="console-link" href="#agents-tasks">{ta('security.linkTaskApprovals')}</a>
+    </> : null}
+    {tab === 'audit' ? <>
+      <AuditIntegrityCard />
+      <HostCallAuditCard />
     </> : null}
     <div hidden={tab !== 'sandbox' && tab !== 'audit'}><SandboxSecurityView tab={tab} /></div>
   </div>;
