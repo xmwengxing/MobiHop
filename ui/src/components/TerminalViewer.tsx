@@ -81,6 +81,8 @@ export function TerminalViewer({ socket, writable, className, onFrame, onHandle 
   const taRef = useRef(ta);
   taRef.current = ta;
   const hostRef = useRef<HTMLDivElement>(null);
+  /** 真正挂载 xterm 的内层容器：无 padding / border，尺寸与可见内容区完全一致。 */
+  const mountRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const handleRef = useRef<TerminalViewerHandle | null>(null);
@@ -135,7 +137,9 @@ export function TerminalViewer({ socket, writable, className, onFrame, onHandle 
 
   // 初始化 xterm 实例（一次）。
   useEffect(() => {
-    if (!hostRef.current || termRef.current) return;
+    const host = hostRef.current;
+    const mount = mountRef.current;
+    if (!host || !mount || termRef.current) return;
     const term = new Terminal({
       convertEol: false, // 终端输出是原始字节流，不做换行转换
       cursorBlink: true,
@@ -146,9 +150,21 @@ export function TerminalViewer({ socket, writable, className, onFrame, onHandle 
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
-    term.open(hostRef.current);
+    // 挂载到无 padding / border 的内层容器：FitAddon 读取的是父元素整盒尺寸（且只扣除
+    // 终端自身 padding），若直接挂在带 p-2 / border 的外层，算出的行数会比可见内容区多，
+    // 终端底部被 overflow-hidden 裁掉最后一行，滚轮在越界后还会穿透去滚动外层页面。
+    term.open(mount);
     termRef.current = term;
     fitRef.current = fit;
+
+    // 终端滚到顶 / 底后拦截滚轮，不让它继续冒泡去滚动外层工作区；
+    // 终端自身可滚动时 xterm 已调用 preventDefault，这里只兜底未被消费的事件。
+    const onWheel = (event: WheelEvent) => {
+      if (event.defaultPrevented) return;
+      event.preventDefault();
+      event.stopPropagation();
+    };
+    host.addEventListener('wheel', onWheel, { passive: false });
 
     handleRef.current = {
       sendInput: (data: string) => {
@@ -175,6 +191,7 @@ export function TerminalViewer({ socket, writable, className, onFrame, onHandle 
     }
 
     return () => {
+      host.removeEventListener('wheel', onWheel);
       observer?.disconnect();
       if (rafRef.current != null) {
         cancelAnimationFrame(rafRef.current);
@@ -275,8 +292,11 @@ export function TerminalViewer({ socket, writable, className, onFrame, onHandle 
   return (
     <div
       ref={hostRef}
-      className={`${className ?? 'h-72'} w-full overflow-hidden rounded-lg border border-[var(--console-border)] bg-[var(--mhop-terminal-bg)] p-2`}
+      className={`${className ?? 'h-72'} flex w-full overflow-hidden rounded-lg border border-[var(--console-border)] bg-[var(--mhop-terminal-bg)] p-2`}
       aria-label={ta('terminal.aria')}
-    />
+    >
+      {/* 外层负责边框 / 圆角 / 留白；内层是 xterm 的唯一父级，尺寸严格等于内容区，避免终端画布溢出被裁切。 */}
+      <div ref={mountRef} className="min-h-0 min-w-0 flex-1 overflow-hidden" />
+    </div>
   );
 }
