@@ -93,17 +93,14 @@ impl TokenAuth {
     }
 
     /// 加载或生成 Token（持久化到 `data_dir`）。
+    ///
+    /// P0-7：Unix 上 Token 文件默认 `0600`（仅属主可读）；若显式设置
+    /// `MOBIHOP_RPC_ACCESS_GROUP`（专用访问组）则 `0640` + 组属主，供同组桌面托盘读取。
+    /// 不再默认 `0644` 让任意本机用户读取。
     pub fn load_or_generate(data_dir: &Path) -> Result<Self, AuthError> {
         let path = token_path(data_dir);
         if path.exists() {
-            // macOS / Linux：节点是系统服务（root），桌面托盘以同机普通用户运行，
-            // 需要读取 `<data_dir>/mhop-rpc.token` 才能访问本地控制 API；与 Windows
-            // ProgramData 令牌对同机用户可读的模型一致（API 仅监听回环）。
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644));
-            }
+            harden_token_file(&path);
             let token = std::fs::read_to_string(&path)?.trim().to_string();
             if !token.is_empty() {
                 return Ok(Self {
@@ -118,18 +115,7 @@ impl TokenAuth {
         let token = generate_token();
         // 原子写：避免并发启动或中途崩溃留下半截 Token 文件。
         crate::fsutil::atomic_write(&path, token.as_bytes())?;
-        // macOS / Linux：节点是系统服务（root），桌面托盘以同机普通用户运行，需要读取
-        // `<data_dir>/mhop-rpc.token` 才能访问本地控制 API；与 Windows ProgramData
-        // 令牌对同机用户可读的模型一致（macOS/Linux 上设为 0644，数据目录 0755）。
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            let mode = 0o644;
-            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-            let mode = 0o600;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode));
-        }
+        harden_token_file(&path);
         Ok(Self {
             token,
             source: Some(Arc::new(TokenSource {
@@ -211,6 +197,62 @@ impl TokenAuth {
 
 fn token_path(data_dir: &Path) -> PathBuf {
     data_dir.join(TOKEN_FILE)
+}
+
+/// P0-7：专用访问组名（由 `MOBIHOP_RPC_ACCESS_GROUP` 指定；未配置返回 None）。
+pub fn access_group_name() -> Option<String> {
+    let name = std::env::var("MOBIHOP_RPC_ACCESS_GROUP").ok()?;
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// 收紧 Token 文件权限：Unix 默认 0600；配置访问组时 `chgrp` 后 0640；Windows 显式 DACL。
+fn harden_token_file(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut mode = 0o600;
+        if let Some(group) = access_group_name() {
+            // 用系统 chgrp（不引入额外 crate 依赖）；失败则保持 0600 fail-closed。
+            if std::process::Command::new("chgrp")
+                .arg(&group)
+                .arg(path)
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                mode = 0o640;
+            }
+        }
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    }
+    #[cfg(windows)]
+    {
+        // SYSTEM + Administrators + 当前登录用户 SID 的显式 DACL（移除继承）。
+        let sid = std::process::Command::new("whoami")
+            .arg("/user")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .split_whitespace()
+                    .find(|t| t.starts_with("S-1-"))
+                    .map(str::to_string)
+            });
+        let Some(sid) = sid else {
+            return;
+        };
+        let _ = std::process::Command::new("icacls")
+            .arg(path)
+            .arg("/inheritance:r")
+            .arg("/grant:r")
+            .arg(format!("*{sid}:F"))
+            .arg("*S-1-5-32-544:F")
+            .arg("*S-1-5-18:F")
+            .output();
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = path;
 }
 
 #[cfg(test)]
@@ -304,6 +346,24 @@ mod tests {
         std::fs::write(&path, "   \n").unwrap();
         assert!(auth.verify("token-keep").is_ok());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P0-7：Token 文件默认不得对同机其他用户可读（Unix 0600）。
+    #[cfg(unix)]
+    #[test]
+    fn token_file_is_owner_only_by_default() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("mhop-auth-perm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = TokenAuth::load_or_generate(&dir).unwrap();
+        let mode = std::fs::metadata(dir.join(TOKEN_FILE))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "token 文件必须仅属主可读");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

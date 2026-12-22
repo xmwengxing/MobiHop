@@ -392,7 +392,8 @@ fn load_chain_head(path: &Path) -> (u64, String) {
 /// 校验 JSONL 审计文件的哈希链。
 ///
 /// - 链从 `seq=0 / prev=genesis` 开始，逐条校验 `prevHash` 与重算的 `hash`；
-/// - 升级前旧行（无 `hash`）计为 `legacy`，不参与链校验；
+/// - 升级前旧行（无 `hash`）只允许出现在文件**前缀**（首个带链条目之前），计为 `legacy`；
+/// - 一旦进入首个带链条目，任何坏行或空 `hash`（如伪造的 `"hash": ""`）都判 `ok=false`；
 /// - 任一断点写入 `error` 并返回 `ok=false`，不会静默通过。
 pub fn verify_file(path: impl AsRef<Path>) -> std::io::Result<AuditChainReport> {
     let file = std::fs::File::open(path.as_ref())?;
@@ -406,20 +407,36 @@ pub fn verify_file(path: impl AsRef<Path>) -> std::io::Result<AuditChainReport> 
     };
     let mut expected_seq = 0u64;
     let mut expected_prev = AUDIT_GENESIS_HASH.to_string();
+    let mut chain_started = false;
     for line in std::io::BufReader::new(file).lines() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
         }
         let Ok(entry) = serde_json::from_str::<AuditEntry>(&line) else {
-            report.legacy += 1;
+            if chain_started {
+                report.ok = false;
+                report
+                    .error
+                    .get_or_insert_with(|| "链条目之后出现无法解析的坏行".to_string());
+            } else {
+                report.legacy += 1;
+            }
             continue;
         };
         report.entries += 1;
         if entry.hash.is_empty() {
-            report.legacy += 1;
+            if chain_started {
+                report.ok = false;
+                report
+                    .error
+                    .get_or_insert_with(|| format!("链条目之后出现空 hash（seq {}）", entry.seq));
+            } else {
+                report.legacy += 1;
+            }
             continue;
         }
+        chain_started = true;
         if report.chained == 0 && entry.seq != 0 {
             report.ok = false;
             report
@@ -674,6 +691,43 @@ mod tests {
         assert!(report.ok, "旧行之后的链仍应完整: {report:?}");
         assert_eq!(report.legacy, 1);
         assert_eq!(report.chained, 1);
+    }
+
+    /// P0-6：进入链条目之后，伪造的空 hash 行与坏行必须判 `ok=false`，不能静默归为 legacy。
+    #[test]
+    fn p06_empty_hash_or_bad_line_after_chain_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let log = AuditLog::new(&path);
+        log.record(entry("fs_read"));
+        assert!(log.verify().unwrap().ok);
+
+        // 追加一条伪造的 "hash": "" 条目（序号延续合法位置）⇒ 必须失败。
+        let mut forged = entry("shell_exec");
+        forged.seq = 1;
+        forged.prev_hash = log.verify().unwrap().head;
+        forged.hash = String::new();
+        let line = serde_json::to_string(&forged).unwrap();
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str(&line);
+        text.push('\n');
+        std::fs::write(&path, &text).unwrap();
+        let report = log.verify().unwrap();
+        assert!(!report.ok, "链后空 hash 必须判失败: {report:?}");
+        assert_eq!(report.legacy, 0);
+
+        // 恢复合法文件后再追加不可解析坏行 ⇒ 必须失败。
+        log.record(entry("fs_read"));
+        let mut text = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.contains("\"seq\":1,\"prevHash\":\""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        text.push_str("\nnot-json-after-chain\n");
+        std::fs::write(&path, text).unwrap();
+        let report = verify_file(&path).unwrap();
+        assert!(!report.ok, "链后坏行必须判失败: {report:?}");
     }
 
     #[test]

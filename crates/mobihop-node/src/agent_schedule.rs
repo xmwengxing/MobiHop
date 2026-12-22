@@ -209,8 +209,8 @@ pub(crate) fn derive_path_tier(
 pub struct DataPlaneRemoteCall {
     transport: mobihop_agent::transport::DataPlaneTransport,
     view: Arc<dyn mhop_rpc::server::NodeView>,
-    /// E-8：调度器的智能体证书（未签发时不带，被调方按自报 agent 处理）。
-    agent_cert: Option<mobihop_agent::agent_cert::AgentCertificate>,
+    /// P0-10：按需签发证书的提供器（每次调用现签，不再使用启动时签发的 10 分钟静态证书）。
+    agent_cert_provider: Option<mobihop_agent::mcp::AgentCertProvider>,
 }
 
 impl DataPlaneRemoteCall {
@@ -221,13 +221,16 @@ impl DataPlaneRemoteCall {
         Self {
             transport,
             view,
-            agent_cert: None,
+            agent_cert_provider: None,
         }
     }
 
-    /// E-8：带上调度器的智能体证书（被调方验签后 `caller_agent` 不可伪造）。
-    pub fn with_agent_cert(mut self, cert: mobihop_agent::agent_cert::AgentCertificate) -> Self {
-        self.agent_cert = Some(cert);
+    /// P0-10：设置按需签发器（每次调用实时签发新的短期证书，节点长跑不再过期）。
+    pub fn with_agent_cert_provider(
+        mut self,
+        provider: mobihop_agent::mcp::AgentCertProvider,
+    ) -> Self {
+        self.agent_cert_provider = Some(provider);
         self
     }
 }
@@ -297,6 +300,11 @@ impl RemoteCall for DataPlaneRemoteCall {
         timeout: Option<Duration>,
         request_id: Option<&str>,
     ) -> CallOutcome {
+        // P0-10：每次调用现签证书（短 TTL 足够覆盖单次 RPC，不会随节点运行时长过期）。
+        let agent_cert = self
+            .agent_cert_provider
+            .as_ref()
+            .and_then(|provider| provider(SCHEDULER_AGENT_ID));
         match self
             .transport
             .call_remote_with_agent_async(
@@ -308,7 +316,7 @@ impl RemoteCall for DataPlaneRemoteCall {
                     agent_id,
                     timeout,
                     request_id,
-                    agent_cert: self.agent_cert.as_ref(),
+                    agent_cert: agent_cert.as_ref(),
                 },
             )
             .await

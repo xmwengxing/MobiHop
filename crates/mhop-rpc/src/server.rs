@@ -594,6 +594,8 @@ pub struct ApiState {
     /// MCP 桥接器槽（P6.1）：节点先启动控制 API，调用方拿到 AgentContext
     /// 后再后置注入真实桥接器；存在时 `/agent/mcp` 与 `/agent/tools` 使用真实数据。
     pub mcp_bridge: Arc<OnceLock<Arc<McpBridge>>>,
+    /// P0-14：`/api/v1/agent/mcp` 附着模式的共享有界 TTL 会话表（透传 `mcp-session-id`）。
+    mcp_sessions: mobihop_agent::mcp_http::McpSessions,
     /// Phase 6：插件中心与沙箱 UI 会话。
     pub plugins: PluginUiState,
     /// 节点配置文件存储（由节点侧在启动控制 API 前注入）。
@@ -765,6 +767,7 @@ impl ApiState {
             audit: Mutex::new(Vec::new()),
             aborted_tasks: Mutex::new(0),
             mcp_bridge: slot,
+            mcp_sessions: mobihop_agent::mcp_http::new_sessions(),
             plugins: PluginUiState::default(),
             config_store: OnceLock::new(),
             system: OnceLock::new(),
@@ -4265,7 +4268,13 @@ async fn agent_mcp(
         )
             .into_response();
     };
-    mobihop_agent::mcp_http::handle_authenticated(bridge.clone(), &headers, &body).await
+    mobihop_agent::mcp_http::handle_authenticated_with_sessions(
+        bridge.clone(),
+        &headers,
+        &body,
+        &state.mcp_sessions,
+    )
+    .await
 }
 
 /// MCP 接入配置片段生成（支持原有 IDE 客户端及 Phase R-1 新增的 OpenCode / Codex / Gemini / Qwen）。

@@ -1530,6 +1530,55 @@ impl RpcState {
     }
 }
 
+#[cfg(target_os = "windows")]
+/// 创建带显式 DACL 的命名管道（P0-7）：仅 SYSTEM / Administrators / 当前用户可访问。
+/// 不再使用默认安全描述符（默认允许其他本机用户连接并调用 shell_exec 等）。
+fn create_hardened_pipe(
+    endpoint: &str,
+    first_instance: bool,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    use std::ffi::c_void;
+    use tokio::net::windows::named_pipe::ServerOptions;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+
+    // SDDL：D:P 禁用继承；SYSTEM / Administrators / 当前交互用户 SID 完全访问。
+    let mut sddl = String::from("D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+    if let Some(sid) = crate::keystore::current_user_sid() {
+        sddl.push_str(&format!("(A;;GA;;;{sid})"));
+    }
+    let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || sd.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    };
+    let mut opts = ServerOptions::new();
+    opts.first_pipe_instance(first_instance);
+    let result = unsafe {
+        opts.create_with_security_attributes_raw(endpoint, &mut sa as *mut _ as *mut c_void)
+    };
+    unsafe {
+        LocalFree(sd);
+    }
+    result
+}
+
 /// 启动 RPC 服务（随节点运行时存活；运行时退出即关闭）。
 pub async fn serve(
     endpoint: String,
@@ -1538,16 +1587,10 @@ pub async fn serve(
 ) -> Result<()> {
     #[cfg(target_os = "windows")]
     {
-        use tokio::net::windows::named_pipe::ServerOptions;
-        let mut server = ServerOptions::new()
-            .first_pipe_instance(true)
-            .create(&endpoint)
-            .context("create named pipe")?;
+        let mut server = create_hardened_pipe(&endpoint, true).context("create named pipe")?;
         loop {
             server.connect().await.context("pipe connect")?;
-            let next = ServerOptions::new()
-                .create(&endpoint)
-                .context("create next pipe")?;
+            let next = create_hardened_pipe(&endpoint, false).context("create next pipe")?;
             let handled = std::mem::replace(&mut server, next);
             let state = state.clone();
             let down_tx = down_tx.clone();
@@ -1573,10 +1616,17 @@ pub async fn serve(
             let _ = std::fs::remove_file(path);
         }
         let listener = UnixListener::bind(path).context("bind unix socket")?;
+        harden_unix_socket(path);
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
                 break;
             };
+            #[cfg(target_os = "linux")]
+            if !unix_peer_allowed(&stream) {
+                tracing::warn!("拒绝来自非授权本机用户的 RPC socket 连接");
+                drop(stream);
+                continue;
+            }
             let state = state.clone();
             let down_tx = down_tx.clone();
             tokio::spawn(async move {
@@ -1587,6 +1637,41 @@ pub async fn serve(
             });
         }
         Ok(())
+    }
+}
+
+/// P0-7：Unix socket 权限 — 默认 `0600`（仅属主）；配置 `MOBIHOP_RPC_ACCESS_GROUP`
+/// 时为 `0660` + 组属主，供同组桌面托盘连接。
+#[cfg(not(target_os = "windows"))]
+fn harden_unix_socket(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut mode = 0o600;
+    if let Some(group) = mhop_rpc::auth::access_group_name() {
+        if std::process::Command::new("chgrp")
+            .arg(&group)
+            .arg(path)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            mode = 0o660;
+        }
+    }
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+}
+
+/// P0-7：Linux 上额外校验 SO_PEERCRED（未配置访问组时仅允许 root 或同用户连接）。
+#[cfg(target_os = "linux")]
+fn unix_peer_allowed(stream: &tokio::net::UnixStream) -> bool {
+    if mhop_rpc::auth::access_group_name().is_some() {
+        // 组场景由 socket 0660 的文件系统权限强制校验组成员关系。
+        return true;
+    }
+    match stream.peer_cred() {
+        Ok(cred) => {
+            let uid = cred.uid();
+            uid == 0 || uid == unsafe { libc::geteuid() }
+        }
+        Err(_) => false,
     }
 }
 

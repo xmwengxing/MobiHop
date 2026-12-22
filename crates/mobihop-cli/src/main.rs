@@ -1081,6 +1081,9 @@ async fn run_attached_stdio(config: &Config, endpoint: &str) -> Result<()> {
     let stdout = std::io::stdout();
     let mut writer = stdout.lock();
     let mut line = String::new();
+    // P0-14②：透传服务端签发的 mcp-session-id（initialize 建立、后续请求复用），
+    // 保证 clientInfo.name → caller_agent 在附着节点模式下全程保留，不产生幽灵会话。
+    let mut session_id: Option<String> = None;
     loop {
         line.clear();
         if reader.read_line(&mut line)? == 0 {
@@ -1089,16 +1092,29 @@ async fn run_attached_stdio(config: &Config, endpoint: &str) -> Result<()> {
         if line.trim().is_empty() {
             continue;
         }
-        let response = client
+        let mut request = client
             .post(endpoint)
             .bearer_auth(token)
             .header("content-type", "application/json")
             .header("accept", "application/json, text/event-stream")
-            .body(line.clone())
+            .body(line.clone());
+        if let Some(sid) = session_id.as_deref() {
+            request = request.header("mcp-session-id", sid);
+        }
+        let response = request
             .send()
             .await
             .context("连接本机智能体 MCP 控制面失败")?;
         let status = response.status();
+        if let Some(sid) = response
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|sid| !sid.is_empty())
+        {
+            session_id = Some(sid.to_string());
+        }
         let is_sse = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)

@@ -2925,6 +2925,7 @@ async fn acl_simulation_and_approval_queue_are_authenticated_and_truthful() {
         signature: Vec::new(),
         sig_version: None,
         raw_signed_bytes: None,
+        peer_tags: Vec::new(),
     };
     state.attach_acl_simulator(Arc::new(TestAcl(Some(acl))));
     // 服务的路由持有同一个 `Arc<ApiState>`，注入后立即生效（OnceLock 首次写入）。

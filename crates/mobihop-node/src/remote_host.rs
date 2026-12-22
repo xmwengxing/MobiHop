@@ -207,12 +207,10 @@ impl RemoteHarnessHost for NodeHarnessHost {
         caller_node_id: &str,
         params: &RemoteSessionActionParams,
     ) -> Result<RemoteSessionSummary, String> {
-        let holder = params
-            .holder
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(caller_node_id);
+        // P0-3：持有者身份只认经 Noise 认证的调用方 `caller_node_id`，**忽略**请求体自报的
+        // `holder`（否则远端可冒充任何设备抢占/授予/释放他人的会话控制权）。
+        let holder = caller_node_id;
+        let _ = &params.holder;
         let now = now_ms();
         let id = params.session_id.as_str();
         let view = match params.action.as_str() {
@@ -273,6 +271,11 @@ impl RemoteHarnessHost for NodeHarnessHost {
                 self.runtime.sessions().get(id).map_err(|e| e.to_string())?
             }
             "terminate" => {
+                // P0-3：终止会话属于破坏性控制，必须持有该会话的控制权（不能靠伪造 holder 绕过）。
+                self.runtime
+                    .leases()
+                    .authorize_input(id, holder, now)
+                    .map_err(|e| e.to_string())?;
                 let view = self
                     .runtime
                     .sessions()
@@ -316,6 +319,12 @@ impl RemoteHarnessHost for NodeHarnessHost {
             .map(|p| p.requires_cookie_isolation)
             .unwrap_or(true);
 
+        let allowed_ports = harness
+            .web_profile
+            .as_ref()
+            .map(|p| p.default_ports.clone())
+            .unwrap_or_default();
+
         // 1) 外部 WebUI：MeshDirect 直接返回直连端口；Tunnel 在本机登记回环反代。
         if let Some(ext) = &harness.external_web {
             let launch_path = params
@@ -336,6 +345,8 @@ impl RemoteHarnessHost for NodeHarnessHost {
                     cookie_isolated: false,
                 });
             }
+            // P0-3（SSRF）：Tunnel 反代目标必须是回环地址，且端口落在 harness 默认端口白名单内。
+            validate_loopback_web_target(&ext.url, &allowed_ports, "外部 WebUI")?;
             let gw_port = self.active_gateway_port().ok_or_else(|| {
                 "本节点 Mesh Session 网关未启动，无法建立 WebUI 安全隧道".to_string()
             })?;
@@ -358,13 +369,9 @@ impl RemoteHarnessHost for NodeHarnessHost {
             .ok_or_else(|| "本节点 Mesh Session 网关未启动，无法建立 WebUI 安全隧道".to_string())?;
 
         // 若显式给了目标回环端口（已手动运行），直接附着并登记反代。
+        // P0-3（SSRF）：只允许 harness 声明的 default_ports；白名单为空时必须拒绝任意端口。
         if let Some(port) = params.target_port {
-            let allowed_ports = harness
-                .web_profile
-                .as_ref()
-                .map(|p| p.default_ports.clone())
-                .unwrap_or_default();
-            if !allowed_ports.is_empty() && !allowed_ports.contains(&port) {
+            if allowed_ports.is_empty() || !allowed_ports.contains(&port) {
                 return Err(format!(
                     "端口 {port} 不在 `{}` 允许的默认回环端口列表内",
                     harness.label
@@ -403,6 +410,22 @@ impl RemoteHarnessHost for NodeHarnessHost {
             .map(str::to_string)
             .or_else(|| harness.default_workspace.clone());
 
+        // P0-12：按 (harness_id, workspace) 复用存活且端口可达的托管 WebUI 会话与反代，
+        // 避免重复打开反复拉起进程并快速耗尽 MAX_PROXIES。
+        if let Some((existing, proxy)) =
+            self.reusable_web_session(&harness.id, workspace.as_deref())
+        {
+            return Ok(RemoteWebOpened {
+                access_mode: "tunnel".into(),
+                session_id: existing.id,
+                proxy_id: Some(proxy.id),
+                mesh_gateway_port: Some(gw_port),
+                direct_port: None,
+                launch_path: params.launch_path.clone().unwrap_or_else(|| "/".into()),
+                cookie_isolated,
+            });
+        }
+
         let spec = SessionSpec {
             provider: harness.id.clone(),
             install_dir: None,
@@ -431,6 +454,26 @@ impl RemoteHarnessHost for NodeHarnessHost {
             .sessions()
             .create(&spec)
             .map_err(|e| e.to_string())?;
+        // P0-12：失败路径（未捕获到地址 / 反代启动失败）必须终止刚拉起的新会话与反代，
+        // 防止留下孤儿进程与端口泄漏。
+        struct NewWebSessionGuard<'a> {
+            runtime: &'a HostRuntime,
+            id: String,
+            armed: bool,
+        }
+        impl Drop for NewWebSessionGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = self.runtime.sessions().terminate(&self.id);
+                    self.runtime.forget_session(&self.id);
+                }
+            }
+        }
+        let mut cleanup = NewWebSessionGuard {
+            runtime: &self.runtime,
+            id: view.id.clone(),
+            armed: true,
+        };
 
         let fallback_ports = harness
             .web_profile
@@ -462,6 +505,7 @@ impl RemoteHarnessHost for NodeHarnessHost {
             &harness.label,
             &view.id,
         )?;
+        cleanup.armed = false;
         Ok(RemoteWebOpened {
             access_mode: "tunnel".into(),
             session_id: view.id,
@@ -472,6 +516,112 @@ impl RemoteHarnessHost for NodeHarnessHost {
             cookie_isolated,
         })
     }
+}
+
+#[cfg(feature = "agent")]
+impl NodeHarnessHost {
+    /// P0-12：查找可复用的托管 WebUI 会话：同 `(provider, workspace)`、仍活跃，
+    /// 且已登记的关联反代目标端口可达。
+    fn reusable_web_session(
+        &self,
+        harness_id: &str,
+        workspace: Option<&str>,
+    ) -> Option<(SessionView, mobihop_host::WebProxyView)> {
+        let proxies = self.runtime.webproxies().list();
+        for session in self.runtime.sessions().list() {
+            if session.provider != harness_id || !session.state.is_active() {
+                continue;
+            }
+            if session.workspace.as_deref() != workspace {
+                continue;
+            }
+            let Some(proxy) = proxies
+                .iter()
+                .find(|p| p.owner_session_id.as_deref() == Some(session.id.as_str()))
+            else {
+                continue;
+            };
+            let Some(port) = parse_url_port(&proxy.target) else {
+                continue;
+            };
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+            if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300))
+                .is_ok()
+            {
+                return Some((session, proxy.clone()));
+            }
+        }
+        None
+    }
+}
+
+/// P0-3（SSRF 防护）：解析并校验本机回环 HTTP(S) URL，返回端口。
+///
+/// 仅接受 `http://` / `https://`、无用户信息、主机为 `localhost` / `127.0.0.0/8` / `::1`。
+fn parse_loopback_http_port(raw: &str) -> Result<u16, String> {
+    let trimmed = raw.trim();
+    let (scheme, rest) = trimmed
+        .split_once("://")
+        .ok_or_else(|| "缺少协议（仅支持 http/https）".to_string())?;
+    let scheme = scheme.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" => 80u16,
+        "https" => 443u16,
+        _ => return Err(format!("不支持的协议 `{scheme}`（仅支持 http/https）")),
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return Err("缺少主机".to_string());
+    }
+    if authority.contains('@') {
+        return Err("不允许在目标地址中包含用户信息".to_string());
+    }
+    let (host, port) = if let Some(after) = authority.strip_prefix('[') {
+        let (h, tail) = after
+            .split_once(']')
+            .ok_or_else(|| "IPv6 地址格式无效".to_string())?;
+        let port = match tail.strip_prefix(':') {
+            Some(p) => p.parse::<u16>().map_err(|_| format!("端口无效 `{p}`"))?,
+            None if tail.is_empty() => default_port,
+            None => return Err("IPv6 地址后缀非法".to_string()),
+        };
+        (h.to_string(), port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        let port = p.parse::<u16>().map_err(|_| format!("端口无效 `{p}`"))?;
+        (h.to_string(), port)
+    } else {
+        (authority.to_string(), default_port)
+    };
+    if port == 0 {
+        return Err("端口不能为 0".to_string());
+    }
+    let host_lower = host.to_ascii_lowercase();
+    let is_loopback = host_lower == "localhost"
+        || host_lower == "::1"
+        || host_lower
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if !is_loopback {
+        return Err(format!("目标主机 `{host}` 不是本机回环地址"));
+    }
+    Ok(port)
+}
+
+/// P0-3（SSRF 防护）：受远端触发的 WebUI 反代目标必须是本机回环 HTTP(S) URL，
+/// 且端口必须落在 harness 的默认端口白名单内（白名单为空 ⇒ 拒绝，fail-closed）。
+fn validate_loopback_web_target(
+    target: &str,
+    allowed_ports: &[u16],
+    label: &str,
+) -> Result<(), String> {
+    let port =
+        parse_loopback_http_port(target).map_err(|e| format!("{label} 目标地址不受允许: {e}"))?;
+    if allowed_ports.is_empty() || !allowed_ports.contains(&port) {
+        return Err(format!(
+            "{label} 目标端口 {port} 不在允许的默认端口白名单内"
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(feature = "agent")]
@@ -935,6 +1085,103 @@ mod tests {
             )
             .unwrap();
         assert_eq!(terminated.state, "terminated");
+    }
+
+    #[cfg(feature = "agent")]
+    #[tokio::test]
+    async fn remote_session_actions_ignore_spoofed_holder_and_require_control_to_terminate() {
+        let dir = mobihop_host::test_support::TempDir::new("node-harness-host-p03");
+        let runtime = Arc::new(
+            HostRuntime::new(mobihop_host::HostConfig::new("default", dir.path())).unwrap(),
+        );
+        let host = NodeHarnessHost::new(runtime.clone(), Arc::new(AtomicU16::new(43210)));
+        runtime
+            .harnesses()
+            .update(
+                "shell",
+                mobihop_host::HarnessUpdateInput {
+                    share_scope: Some(ShareScope::MeshShared),
+                    ..Default::default()
+                },
+                &[],
+            )
+            .unwrap();
+        let creator = "0102030405060708";
+        let attacker = "0909090909090909";
+        let created = host
+            .create_session(
+                creator,
+                &RemoteSessionCreateParams {
+                    harness_id: "shell".into(),
+                    mode: "tui".into(),
+                    workspace: None,
+                    cols: Some(80),
+                    rows: Some(24),
+                    max_runtime_ms: None,
+                },
+            )
+            .unwrap();
+        // 攻击者伪造 holder=创建者 抢占控制权必须被拒（只认 Noise 认证的 caller_node_id）。
+        let err = host
+            .session_action(
+                attacker,
+                &RemoteSessionActionParams {
+                    session_id: created.session.id.clone(),
+                    action: "claim".into(),
+                    holder: Some(creator.into()),
+                    to: None,
+                },
+            )
+            .unwrap_err();
+        assert!(!err.is_empty());
+        // 攻击者伪造 holder=创建者 终止会话必须被拒（terminate 要求真实控制权）。
+        let err = host
+            .session_action(
+                attacker,
+                &RemoteSessionActionParams {
+                    session_id: created.session.id.clone(),
+                    action: "terminate".into(),
+                    holder: Some(creator.into()),
+                    to: None,
+                },
+            )
+            .unwrap_err();
+        assert!(!err.is_empty(), "无控制权的远端不能终止会话");
+        // 真正持有控制权的创建者可以终止。
+        let done = host
+            .session_action(
+                creator,
+                &RemoteSessionActionParams {
+                    session_id: created.session.id.clone(),
+                    action: "terminate".into(),
+                    holder: None,
+                    to: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(done.state, "terminated");
+    }
+
+    #[test]
+    fn loopback_web_target_validation_blocks_ssrf() {
+        assert_eq!(
+            parse_loopback_http_port("http://127.0.0.1:3080/x").unwrap(),
+            3080
+        );
+        assert_eq!(
+            parse_loopback_http_port("http://localhost:4096").unwrap(),
+            4096
+        );
+        assert_eq!(parse_loopback_http_port("http://[::1]:4096").unwrap(), 4096);
+        assert_eq!(parse_loopback_http_port("https://127.0.0.1").unwrap(), 443);
+        assert!(parse_loopback_http_port("http://169.254.169.254/latest").is_err());
+        assert!(parse_loopback_http_port("http://192.168.1.1:8080").is_err());
+        assert!(parse_loopback_http_port("file:///etc/passwd").is_err());
+        assert!(parse_loopback_http_port("http://user@127.0.0.1:4096").is_err());
+        assert!(validate_loopback_web_target("http://127.0.0.1:8080", &[3080], "t").is_err());
+        assert!(validate_loopback_web_target("http://127.0.0.1:3080", &[], "t").is_err());
+        assert!(validate_loopback_web_target("http://127.0.0.1:3080", &[3080], "t").is_ok());
+        assert!(validate_loopback_web_target("http://10.0.0.5:3080", &[3080], "t").is_err());
     }
 
     #[tokio::test]

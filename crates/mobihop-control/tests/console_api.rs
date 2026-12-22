@@ -493,15 +493,22 @@ async fn command_whitelist_signature_and_expiry() {
 
     // `ControlCommand` 是 proto 线类型：node_id 在 JSON 里是 [u8; 8] 字节数组。
     let issued: mobihop_proto::ControlCommand = serde_json::from_value(delivered.clone()).unwrap();
+    let trusted = h.issuer.public();
     assert_eq!(issued.node_id, identity.node_id());
-    mobihop_crypto::verify_command(&issued, identity.node_id(), issued.issued_at_ms + 1_000)
-        .expect("下发的指令必须能通过验签");
+    mobihop_crypto::verify_command(
+        &issued,
+        &trusted,
+        identity.node_id(),
+        issued.issued_at_ms + 1_000,
+    )
+    .expect("下发的指令必须能通过验签");
 
     // 篡改动作后验签失败。
     let mut tampered = issued.clone();
     tampered.action = "restart_service".into();
     assert!(mobihop_crypto::verify_command(
         &tampered,
+        &trusted,
         identity.node_id(),
         tampered.issued_at_ms + 1_000
     )
@@ -509,13 +516,32 @@ async fn command_whitelist_signature_and_expiry() {
     // 目标不是本机 → 拒绝。
     assert!(mobihop_crypto::verify_command(
         &issued,
+        &trusted,
         mobihop_proto::NodeId([9u8; 8]),
         issued.issued_at_ms + 1_000
     )
     .is_err());
     // 过期 → 拒绝。
+    assert!(mobihop_crypto::verify_command(
+        &issued,
+        &trusted,
+        identity.node_id(),
+        issued.expires_at_ms
+    )
+    .is_err());
+    // P0-1：自签伪造指令（攻击者自签但自报可信 issuer 不可行）— 换一把自签密钥必须被拒。
+    let attacker = IdentityKey::generate();
+    let mut forged = issued.clone();
+    mobihop_crypto::sign_command(&attacker, &mut forged).unwrap();
     assert!(
-        mobihop_crypto::verify_command(&issued, identity.node_id(), issued.expires_at_ms).is_err()
+        mobihop_crypto::verify_command(
+            &forged,
+            &trusted,
+            identity.node_id(),
+            forged.issued_at_ms + 1_000
+        )
+        .is_err(),
+        "自签伪造控制指令必须被钉扎锚点拒绝"
     );
 }
 

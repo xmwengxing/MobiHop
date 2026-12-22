@@ -127,6 +127,7 @@ async fn main() -> Result<()> {
                 node: node_id,
                 started: std::time::Instant::now(),
             })),
+            control_issuer_pubkey: None,
         },
         IdentityKey::from_bytes(&identity.to_bytes()),
         sessions.clone(),
@@ -168,7 +169,10 @@ async fn main() -> Result<()> {
     if sessions.acl_version().is_some() {
         use mobihop_dataplane::AclEngine;
         let acl = snap.acl.clone().expect("已获取 ACL");
-        let engine = AclEngine::install(acl.clone(), &network_id, None)
+        let issuer_pub =
+            mobihop_crypto::identity::IdentityPublicKey::from_bytes(&acl.issuer_pubkey)
+                .expect("ACL issuer_pubkey 合法");
+        let engine = AclEngine::install(acl.clone(), &issuer_pub, &network_id, None)
             .expect("ACL 应可安装（验签 + network_id + 版本）");
         let peer = node_id;
         let me = node_id;

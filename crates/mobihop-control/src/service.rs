@@ -43,12 +43,15 @@ impl AclIssuer {
     }
 
     /// 签发新版本 ACL（版本由 state.acl_version 单调递增）。
+    ///
+    /// P0-5：`peer_tags` 是控制面对设备标签的背书，随签名 ACL 一起下发。
     pub fn issue(
         &self,
         state: &mut ControlState,
         network_id: [u8; 32],
         rules: Vec<AclRule>,
         default_action: AclAction,
+        peer_tags: Vec<mobihop_proto::PeerTags>,
         now_ms: u64,
     ) -> SignedAcl {
         state.acl_version = state.acl_version.saturating_add(1);
@@ -58,6 +61,7 @@ impl AclIssuer {
             issued_at_ms: now_ms,
             default_action,
             rules,
+            peer_tags,
             issuer_pubkey: [0u8; 32],
             signature: Vec::new(),
             sig_version: None,
@@ -245,6 +249,8 @@ impl ControlService {
         let now = now_ms();
         let issuer = &self.issuer;
         let ipam = &self.ipam;
+        // P0-5：必须在 with_state 持锁之前读取标签，避免重入存储锁。
+        let peer_tags = self.endorsed_peer_tags();
         self.store.with_state(&mut |state| {
             // 先回收 IP（需要 &mut state），再取设备记录修改。
             ipam.release(state, node_id);
@@ -269,12 +275,28 @@ impl ControlService {
                 .map(|a| a.default_action)
                 .unwrap_or(AclAction::Deny);
             let network_id = self.network_id;
-            let _ = issuer.issue(state, network_id, rules, default, now);
+            let _ = issuer.issue(state, network_id, rules, default, peer_tags.clone(), now);
             Ok(())
         })?;
         self.store
             .device_record(&node_id.to_string())
             .ok_or(ControlError::NotFound(node_id))
+    }
+
+    /// P0-5：从存储读取管理员分配的设备标签，组装成控制面背书的 `PeerTags`。
+    /// 无法解析为 NodeId 的行直接忽略（不背书任何非法 ID）。
+    pub fn endorsed_peer_tags(&self) -> Vec<mobihop_proto::PeerTags> {
+        self.store
+            .device_tags()
+            .into_iter()
+            .filter_map(|(node_id, tags)| {
+                let node_id = crate::store::parse_node_id_str(&node_id)?;
+                if tags.is_empty() {
+                    return None;
+                }
+                Some(mobihop_proto::PeerTags { node_id, tags })
+            })
+            .collect()
     }
 
     /// 心跳：撤销检查 + 增量 ACL 下发（定向读取，不加载全量状态）。
@@ -317,8 +339,16 @@ impl ControlService {
         let now = now_ms();
         let issuer = &self.issuer;
         let network_id = self.network_id;
+        let peer_tags = self.endorsed_peer_tags();
         self.store.with_state(&mut |state| {
-            let acl = issuer.issue(state, network_id, rules.clone(), default_action, now);
+            let acl = issuer.issue(
+                state,
+                network_id,
+                rules.clone(),
+                default_action,
+                peer_tags.clone(),
+                now,
+            );
             Self::record_audit(
                 state,
                 actor,
@@ -334,11 +364,21 @@ impl ControlService {
             issued_at_ms: now,
             default_action,
             rules: Vec::new(),
+            peer_tags: Vec::new(),
             issuer_pubkey: [0u8; 32],
             signature: Vec::new(),
             sig_version: None,
             raw_signed_bytes: None,
         }))
+    }
+
+    /// P0-5：设备标签变更后重签当前 ACL（版本递增），让节点尽快收到新的标签背书。
+    pub fn republish_acl_for_tags(&self, actor: &str) -> Result<Option<SignedAcl>, ControlError> {
+        let Some(current) = self.current_acl() else {
+            return Ok(None);
+        };
+        let acl = self.publish_acl(current.rules, current.default_action, actor)?;
+        Ok(Some(acl))
     }
 
     /// 当前 ACL（定向读取）。

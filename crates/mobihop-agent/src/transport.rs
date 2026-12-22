@@ -32,6 +32,8 @@ use crate::mcp::{AgentTransport, BoxFuture, CallContext, RpcError, RpcId, RpcRes
 
 /// 默认调用超时。
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+/// P0-12：`web/open` 独立超时（≥ 45s，覆盖 Node.js WebUI 30~40s 冷启动，避免调用方先超时）。
+pub const WEB_OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// 每个 request_id 最多暂存的帧数（流式分块上限）。
 const MAX_PARKED_PER_ID: usize = 256;
@@ -720,7 +722,9 @@ impl DataPlaneTransport {
         self.sessions
             .agent_send(dst, &frame)
             .map_err(|e| format!("编码 WebUI 打开帧失败: {e}"))?;
-        let resp = self.await_response(dst, &request_id, self.timeout).await?;
+        let resp = self
+            .await_response(dst, &request_id, self.timeout.max(WEB_OPEN_TIMEOUT))
+            .await?;
         match resp {
             AgentRpcFrame::Response(r) => serde_json::from_value(r.result.unwrap_or(Value::Null))
                 .map_err(|e| format!("WebUI 打开响应解析失败: {e}")),

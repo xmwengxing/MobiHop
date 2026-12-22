@@ -201,6 +201,7 @@ mod tests {
             signature: Vec::new(),
             sig_version: None,
             raw_signed_bytes: None,
+            peer_tags: Vec::new(),
         }
     }
 
@@ -297,7 +298,7 @@ mod tests {
         let mut policy = acl(vec![rule(0, AclAction::Allow, Some(22))]);
         let issuer = mobihop_crypto::identity::IdentityKey::generate();
         mobihop_crypto::sign_acl(&issuer, &mut policy).unwrap();
-        let engine = AclEngine::install_authoritative(policy, &[0; 32]).unwrap();
+        let engine = AclEngine::install_authoritative(policy, &issuer.public(), &[0; 32]).unwrap();
         let before = engine.stats();
         let _ = simulate_request(Some(engine.policy()), &req(), NodeId([1; 8])).unwrap();
         assert_eq!(engine.stats(), before);

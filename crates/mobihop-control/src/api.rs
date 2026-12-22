@@ -859,6 +859,10 @@ async fn patch_device(
         body.blocked,
     ) {
         Ok(d) => {
+            // P0-5：标签变更后重签 ACL 以更新控制面背书的 PeerTags（`src_tags` 信任根）。
+            if body.tags.is_some() {
+                let _ = state.service.republish_acl_for_tags(&principal.username);
+            }
             let _ = state.console.admin_audit(
                 Some(&principal.user_id),
                 &principal.username,

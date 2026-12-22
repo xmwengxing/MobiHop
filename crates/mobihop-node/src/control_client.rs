@@ -53,6 +53,11 @@ pub struct ControlClientConfig {
     pub enrollment_token: Option<String>,
     /// 迭代 5：诊断信息提供者（远程动作 `collect_diagnostics` 用）。
     pub diagnostics: Option<Arc<dyn DiagnosticsProvider>>,
+    /// P0-1：钉扎的控制面签名公钥（配置或 TOFU 持久化）。
+    ///
+    /// `None` 时走 TOFU：首次收到签名自洽的 ACL / 控制指令后把其 `issuer_pubkey`
+    /// 钉扎并写入 `control-state.json`，此后所有验签强制与该锚点比对。
+    pub control_issuer_pubkey: Option<[u8; 32]>,
 }
 
 /// 手写 `Debug`：`enrollment_token` 明文与诊断提供者都不进输出（安全纪律）。
@@ -105,6 +110,9 @@ pub struct CachedControlState {
     /// 迭代 5：最近一次动作执行结果（供 `status` 面板展示）。
     #[serde(default)]
     pub last_command: Option<String>,
+    /// P0-1：TOFU 持久化的控制面签名公钥锚点（首次接受签名自洽的 ACL/指令后写入）。
+    #[serde(default)]
+    pub trusted_control_issuer: Option<[u8; 32]>,
 }
 
 impl CachedControlState {
@@ -494,13 +502,44 @@ pub fn spawn(
 ) -> ControlClientHandle {
     // P5.1：把本机授权上限交给会话管理器（缓存恢复与后续下发都受它约束）。
     sessions.set_acl_ceiling(cfg.acl_ceiling);
-    let cached = CachedControlState::load(&cfg.data_dir);
-    // 恢复最后有效策略：即使控制面停机，缓存 ACL 仍真实生效。
-    if let Some(acl) = &cached.acl {
-        match sessions.install_acl(acl.clone()) {
-            Ok(v) => tracing::info!(version = v, "启动时从缓存恢复 ACL"),
-            Err(e) => tracing::warn!(error = %e, "缓存 ACL 无效，忽略（不阻断启动）"),
+    let mut cached = CachedControlState::load(&cfg.data_dir);
+    // P0-1：确定本机钉扎的控制面签发公钥锚点（显式配置优先，其次 TOFU 缓存）。
+    let mut anchor = cfg.control_issuer_pubkey.or(cached.trusted_control_issuer);
+    if let Some(pk) = cfg.control_issuer_pubkey {
+        if cached.trusted_control_issuer.is_some_and(|old| old != pk) {
+            tracing::warn!(
+                "control_issuer_pubkey 配置与 TOFU 缓存不一致：以显式配置为权威并更新锚点"
+            );
         }
+    }
+    // 恢复最后有效策略：即使控制面停机，缓存 ACL 仍真实生效。
+    // 首次恢复若尚无锚点，则对缓存 ACL 做自洽验签后 TOFU 钉扎（仅发生一次并落盘）。
+    if let Some(acl) = &cached.acl {
+        if anchor.is_none() {
+            match mobihop_crypto::verify_acl_self_issued(acl) {
+                Ok(()) => {
+                    anchor = Some(acl.issuer_pubkey);
+                    cached.trusted_control_issuer = anchor;
+                    let _ = cached.save(&cfg.data_dir);
+                    tracing::warn!(
+                        issuer = %hex_short(&acl.issuer_pubkey),
+                        "P0-1：首次从本地缓存 TOFU 钉扎控制面签发公钥"
+                    );
+                }
+                Err(_) => {
+                    tracing::warn!("缓存 ACL 签名自洽校验失败，忽略（不建立信任锚）");
+                }
+            }
+        }
+        if let Some(pk) = anchor {
+            sessions.set_acl_expected_issuer(pk);
+            match sessions.install_acl(acl.clone()) {
+                Ok(v) => tracing::info!(version = v, "启动时从缓存恢复 ACL"),
+                Err(e) => tracing::warn!(error = %e, "缓存 ACL 无效，忽略（不阻断启动）"),
+            }
+        }
+    } else if let Some(pk) = anchor {
+        sessions.set_acl_expected_issuer(pk);
     }
 
     let handle = ControlClientHandle {
@@ -618,7 +657,7 @@ async fn control_round(
                 }
                 Err(e) => return Err(e),
             };
-        apply_response(&resp, sessions, handle)?;
+        apply_response(&resp, sessions, handle, cfg)?;
         // 已注册（无论 Pending 还是 Approved）：后续走心跳，不再重复注册。
         progress.registered = true;
         if resp.status == DeviceStatus::Approved {
@@ -669,8 +708,22 @@ async fn control_round(
     if let Some(acl) = resp.acl {
         install_and_cache(&acl, sessions, &mut state, cfg)?;
     }
-    // 迭代 5：执行控制面下发的白名单远程动作（**验签 + 过期 + 目标校验**后执行）。
+    // 迭代 5：执行控制面下发的白名单远程动作（**钉扎验签 + 过期 + 目标校验**后执行）。
     for cmd in resp.commands {
+        // P0-1：尚无锚点时，对首个签名自洽的指令做一次 TOFU 钉扎并落盘。
+        if cfg.control_issuer_pubkey.is_none()
+            && state.trusted_control_issuer.is_none()
+            && mobihop_crypto::verify_command_self_issued(&cmd, identity.node_id(), now_ms())
+                .is_ok()
+        {
+            state.trusted_control_issuer = Some(cmd.issuer_pubkey);
+            sessions.set_acl_expected_issuer(cmd.issuer_pubkey);
+            let _ = state.save(&cfg.data_dir);
+            tracing::warn!(
+                issuer = %hex_short(&cmd.issuer_pubkey),
+                "P0-1：首次收到控制面指令，TOFU 钉扎控制面签发公钥"
+            );
+        }
         let outcome = execute_command(&cmd, identity.node_id(), cfg, &state).await;
         let report = match outcome {
             Ok((ok, result)) => (ok, result),
@@ -708,11 +761,15 @@ async fn execute_command(
     if state.executed_commands.iter().any(|id| id == &cmd.id) {
         return Err("重复投递，已忽略（幂等）".to_string());
     }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    if let Err(e) = verify_command(cmd, local, now) {
+    let now = now_ms();
+    let Some(anchor) = cfg.control_issuer_pubkey.or(state.trusted_control_issuer) else {
+        return Err("指令校验失败，拒绝执行：尚未建立控制面签名公钥信任锚".to_string());
+    };
+    let expected_issuer = match mobihop_crypto::identity::IdentityPublicKey::from_bytes(&anchor) {
+        Ok(pk) => pk,
+        Err(_) => return Err("指令校验失败，拒绝执行：控制面签名公钥锚点非法".to_string()),
+    };
+    if let Err(e) = verify_command(cmd, &expected_issuer, local, now) {
         return Err(format!("指令校验失败，拒绝执行：{e}"));
     }
     match cmd.action.as_str() {
@@ -791,17 +848,65 @@ async fn report_command_result(
     }
 }
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 日志里只显示签发公钥前 8 个十六进制字符（足够排障，不输出完整密钥材料）。
+fn hex_short(pubkey: &[u8; 32]) -> String {
+    pubkey[..4]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>()
+}
+
+/// P0-1：确保已有钉扎锚点。若显式配置/缓存锚点均不存在，则对候选签发者做一次 TOFU
+/// 钉扎并写入状态（仅当调用方已确认消息签名自洽）。
+fn pin_issuer_tofu(
+    candidate: [u8; 32],
+    sessions: &SessionManager,
+    state: &mut CachedControlState,
+    cfg: &ControlClientConfig,
+    what: &str,
+) {
+    if cfg.control_issuer_pubkey.is_some() || state.trusted_control_issuer.is_some() {
+        return;
+    }
+    state.trusted_control_issuer = Some(candidate);
+    sessions.set_acl_expected_issuer(candidate);
+    let _ = state.save(&cfg.data_dir);
+    tracing::warn!(
+        issuer = %hex_short(&candidate),
+        "{what}：首次信任（TOFU）钉扎控制面签发公钥"
+    );
+}
+
 fn apply_response(
     resp: &RegisterResponse,
     sessions: &SessionManager,
     handle: &ControlClientHandle,
+    cfg: &ControlClientConfig,
 ) -> Result<(), ClientError> {
     let mut state = handle.snapshot();
     state.status = Some(resp.status);
     state.virtual_ipv4 = resp.virtual_ipv4;
     state.virtual_ipv6 = resp.virtual_ipv6;
     if let Some(acl) = &resp.acl {
-        // 注册应答里的 ACL 也要验签 + 版本检查。
+        // P0-1：尚无锚点时先验证签名自洽再 TOFU 钉扎，然后安装（钉扎验签）。
+        if cfg.control_issuer_pubkey.is_none() && state.trusted_control_issuer.is_none() {
+            mobihop_crypto::verify_acl_self_issued(acl)
+                .map_err(|_| ClientError::Json("ACL 签名无效（无法建立信任锚）".into()))?;
+            pin_issuer_tofu(acl.issuer_pubkey, sessions, &mut state, cfg, "注册应答");
+        }
+        let anchor = cfg
+            .control_issuer_pubkey
+            .or(state.trusted_control_issuer)
+            .ok_or_else(|| ClientError::Json("缺少控制面签发公钥锚点".into()))?;
+        sessions.set_acl_expected_issuer(anchor);
+        // 注册应答里的 ACL 也要钉扎验签 + 版本检查。
         sessions
             .install_acl(acl.clone())
             .map_err(|e| ClientError::Json(e.to_string()))?;
@@ -823,7 +928,18 @@ fn install_and_cache(
     // **版本回退处理**：控制面数据目录重建 / 回滚后版本号可能从头开始，
     // 此时控制面下发的版本低于本地缓存。若仍按「严格递增」比较，节点会
     // **永久停留在旧策略**（真机实测发现）。因此：以控制面为权威 —
-    // 下发版本与本地不同时一律采纳（仍强制验签 + network_id 绑定）。
+    // 下发版本与本地不同时一律采纳（仍强制钉扎验签 + network_id 绑定）。
+    // P0-1：尚无锚点时先验签名自洽再 TOFU 钉扎，随后安装走钉扎验签。
+    if cfg.control_issuer_pubkey.is_none() && state.trusted_control_issuer.is_none() {
+        mobihop_crypto::verify_acl_self_issued(acl)
+            .map_err(|_| ClientError::Json("ACL 签名无效（无法建立信任锚）".into()))?;
+        pin_issuer_tofu(acl.issuer_pubkey, sessions, state, cfg, "心跳应答");
+    }
+    let anchor = cfg
+        .control_issuer_pubkey
+        .or(state.trusted_control_issuer)
+        .ok_or_else(|| ClientError::Json("缺少控制面签发公钥锚点".into()))?;
+    sessions.set_acl_expected_issuer(anchor);
     let local = state.acl_version;
     let version = if acl.version != local {
         sessions
@@ -933,6 +1049,7 @@ mod tests {
             requested_ipv6: None,
             enrollment_token: None,
             diagnostics: None,
+            control_issuer_pubkey: None,
         }
     }
 
@@ -958,7 +1075,8 @@ mod tests {
         let identity = IdentityKey::generate();
         let issuer = IdentityKey::generate();
         let forger = IdentityKey::generate();
-        let cfg = test_cfg();
+        let mut cfg = test_cfg();
+        cfg.control_issuer_pubkey = Some(issuer.public().to_bytes());
         let state = CachedControlState::default();
 
         // 伪造：保留已知控制面公钥，但用攻击者密钥签名（冒充控制面）。
@@ -979,7 +1097,8 @@ mod tests {
     async fn wrong_target_is_rejected() {
         let identity = IdentityKey::generate();
         let issuer = IdentityKey::generate();
-        let cfg = test_cfg();
+        let mut cfg = test_cfg();
+        cfg.control_issuer_pubkey = Some(issuer.public().to_bytes());
         let state = CachedControlState::default();
 
         let cmd = signed_cmd(&issuer, NodeId([9u8; 8]), "collect_diagnostics");
@@ -991,7 +1110,8 @@ mod tests {
     async fn replayed_command_is_rejected() {
         let identity = IdentityKey::generate();
         let issuer = IdentityKey::generate();
-        let cfg = test_cfg();
+        let mut cfg = test_cfg();
+        cfg.control_issuer_pubkey = Some(issuer.public().to_bytes());
         let cmd = signed_cmd(&issuer, identity.node_id(), "collect_diagnostics");
 
         let mut state = CachedControlState::default();
@@ -1005,7 +1125,8 @@ mod tests {
     async fn collect_diagnostics_returns_real_data() {
         let identity = IdentityKey::generate();
         let issuer = IdentityKey::generate();
-        let cfg = test_cfg();
+        let mut cfg = test_cfg();
+        cfg.control_issuer_pubkey = Some(issuer.public().to_bytes());
         let cmd = signed_cmd(&issuer, identity.node_id(), "collect_diagnostics");
         let state = CachedControlState::default();
 
@@ -1162,6 +1283,7 @@ mod tests {
             diagnostics: Some(Arc::new(RecordingProvider {
                 line: "provider = real-lines",
             })),
+            control_issuer_pubkey: Some(issuer.public().to_bytes()),
         };
         let transport = ControlTransport::build(&cfg.endpoint).unwrap();
         let handle = ControlClientHandle {
@@ -1302,6 +1424,7 @@ mod tests {
             requested_ipv6: None,
             enrollment_token: None,
             diagnostics: None,
+            control_issuer_pubkey: None,
         };
         let transport = ControlTransport::build(&cfg.endpoint).unwrap();
         let handle = ControlClientHandle {
@@ -1373,7 +1496,8 @@ mod tests {
     async fn unsupported_actions_are_honestly_reported() {
         let identity = IdentityKey::generate();
         let issuer = IdentityKey::generate();
-        let cfg = test_cfg();
+        let mut cfg = test_cfg();
+        cfg.control_issuer_pubkey = Some(issuer.public().to_bytes());
         let state = CachedControlState::default();
 
         for action in [

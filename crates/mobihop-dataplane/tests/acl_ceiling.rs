@@ -41,6 +41,7 @@ fn signed(
         signature: Vec::new(),
         sig_version: None,
         raw_signed_bytes: None,
+        peer_tags: Vec::new(),
     };
     sign_acl(issuer, &mut a).unwrap();
     a
@@ -58,9 +59,15 @@ fn ceiling_rejects_any_allow_by_default() {
         vec![rule(AclAction::Allow, AclProtocol::Any)],
     );
     // 推荐默认（RECOMMENDED / Default）
-    let err = AclEngine::install_with_ceiling(dangerous.clone(), &NET, None, AclCeiling::default())
-        .err()
-        .expect("Any-Allow 必须被本地上限拒绝");
+    let err = AclEngine::install_with_ceiling(
+        dangerous.clone(),
+        &issuer.public(),
+        &NET,
+        None,
+        AclCeiling::default(),
+    )
+    .err()
+    .expect("Any-Allow 必须被本地上限拒绝");
     assert!(
         matches!(err, AclError::ExceedsLocalCeiling(_)),
         "错误类型必须是 ExceedsLocalCeiling，实际 {err:?}"
@@ -69,6 +76,7 @@ fn ceiling_rejects_any_allow_by_default() {
     // 显式关闭检查 ⇒ 允许安装（保留旧行为的逃生门）。
     assert!(AclEngine::install_with_ceiling(
         dangerous,
+        &issuer.public(),
         &NET,
         None,
         AclCeiling {
@@ -86,7 +94,14 @@ fn ceiling_rejects_any_allow_by_default() {
         vec![rule(AclAction::Allow, AclProtocol::Other)],
     );
     assert!(
-        AclEngine::install_with_ceiling(other_allow, &NET, None, AclCeiling::default()).is_ok(),
+        AclEngine::install_with_ceiling(
+            other_allow,
+            &issuer.public(),
+            &NET,
+            None,
+            AclCeiling::default()
+        )
+        .is_ok(),
         "显式 Other-Allow 不应被 forbid_any_allow 拒绝"
     );
 }
@@ -105,9 +120,10 @@ fn ceiling_can_require_default_deny() {
         require_default_deny: true,
         ..AclCeiling::default()
     };
-    let err = AclEngine::install_with_ceiling(permissive_default, &NET, None, ceiling)
-        .err()
-        .expect("default_action=Allow 必须被拒");
+    let err =
+        AclEngine::install_with_ceiling(permissive_default, &issuer.public(), &NET, None, ceiling)
+            .err()
+            .expect("default_action=Allow 必须被拒");
     assert!(matches!(err, AclError::ExceedsLocalCeiling(_)));
 
     let deny_default = signed(
@@ -116,7 +132,10 @@ fn ceiling_can_require_default_deny() {
         AclAction::Deny,
         vec![rule(AclAction::Allow, AclProtocol::Tcp)],
     );
-    assert!(AclEngine::install_with_ceiling(deny_default, &NET, None, ceiling).is_ok());
+    assert!(
+        AclEngine::install_with_ceiling(deny_default, &issuer.public(), &NET, None, ceiling)
+            .is_ok()
+    );
 }
 
 /// `max_allow_rules`：Allow 规则条数上限。
@@ -136,7 +155,7 @@ fn ceiling_limits_allow_rule_count() {
         max_allow_rules: Some(1),
         ..AclCeiling::default()
     };
-    let err = AclEngine::install_with_ceiling(two_allow, &NET, None, ceiling)
+    let err = AclEngine::install_with_ceiling(two_allow, &issuer.public(), &NET, None, ceiling)
         .err()
         .expect("2 条 Allow > 上限 1，应被拒");
     assert!(matches!(err, AclError::ExceedsLocalCeiling(_)));
@@ -151,7 +170,9 @@ fn ceiling_limits_allow_rule_count() {
             rule(AclAction::Deny, AclProtocol::Udp),
         ],
     );
-    assert!(AclEngine::install_with_ceiling(deny_only, &NET, None, ceiling).is_ok());
+    assert!(
+        AclEngine::install_with_ceiling(deny_only, &issuer.public(), &NET, None, ceiling).is_ok()
+    );
 }
 
 /// 校验顺序：**验签/网络绑定在前，本地底线在后** ⇒ 篡改包报 `BadSignature` 而非上限错误，
@@ -166,9 +187,15 @@ fn ceiling_order_and_permissive_compat() {
         vec![rule(AclAction::Allow, AclProtocol::Any)],
     );
     tampered.version = 9; // 破坏签名
-    let err = AclEngine::install_with_ceiling(tampered, &NET, None, AclCeiling::default())
-        .err()
-        .expect("篡改包必须失败");
+    let err = AclEngine::install_with_ceiling(
+        tampered,
+        &issuer.public(),
+        &NET,
+        None,
+        AclCeiling::default(),
+    )
+    .err()
+    .expect("篡改包必须失败");
     assert!(
         matches!(err, AclError::BadSignature),
         "应先验签再看本地底线，实际 {err:?}"
@@ -181,8 +208,15 @@ fn ceiling_order_and_permissive_compat() {
         AclAction::Allow,
         vec![rule(AclAction::Allow, AclProtocol::Any)],
     );
-    assert!(AclEngine::install(dangerous.clone(), &NET, None).is_ok());
-    assert!(AclEngine::install_with_ceiling(dangerous, &NET, None, AclCeiling::PERMISSIVE).is_ok());
+    assert!(AclEngine::install(dangerous.clone(), &issuer.public(), &NET, None).is_ok());
+    assert!(AclEngine::install_with_ceiling(
+        dangerous,
+        &issuer.public(),
+        &NET,
+        None,
+        AclCeiling::PERMISSIVE
+    )
+    .is_ok());
 
     // 权威安装同样受本机底线约束（版本回退不是绕过上限的理由）。
     let any_allow = signed(
@@ -191,8 +225,11 @@ fn ceiling_order_and_permissive_compat() {
         AclAction::Deny,
         vec![rule(AclAction::Allow, AclProtocol::Any)],
     );
-    assert!(
-        AclEngine::install_authoritative_with_ceiling(any_allow, &NET, AclCeiling::default())
-            .is_err()
-    );
+    assert!(AclEngine::install_authoritative_with_ceiling(
+        any_allow,
+        &issuer.public(),
+        &NET,
+        AclCeiling::default()
+    )
+    .is_err());
 }

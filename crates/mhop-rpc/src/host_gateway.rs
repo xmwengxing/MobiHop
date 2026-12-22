@@ -151,6 +151,8 @@ pub(crate) async fn forward_with_session_token(
 
     let addr = format!("127.0.0.1:{}", view.port); // IP 字面量：无 DNS，防 rebinding
     let prefix = view.path_prefix.clone();
+    let gateway_loopback = addr.clone();
+    let internal_prefix = prefix.clone();
     let upstream_path = format!(
         "{}{}",
         prefix,
@@ -263,6 +265,32 @@ pub(crate) async fn forward_with_session_token(
         ) {
             continue;
         }
+        // P0-11③：本地 `/gateway`（forward_cookies=false）严格剥离 Set-Cookie，防止向
+        // 127.0.0.1:19900 控制面域注入 Cookie；隔离来源（Mesh/rh-*）才允许，且强制 host-only。
+        if n == "set-cookie" || n == "set-cookie2" {
+            if forward_cookies {
+                if let Some(clean) = sanitize_host_only_set_cookie(&value) {
+                    if let Ok(hv) = HeaderValue::from_str(&clean) {
+                        out_headers.append(header::SET_COOKIE, hv);
+                    }
+                }
+            }
+            continue;
+        }
+        // P0-11①：剥离 webproxy 内部能力前缀与回环地址，避免 `/<32hex>` 泄漏到浏览器/404。
+        if n == "location" || n == "content-location" {
+            if let Some(rewritten) =
+                rewrite_gateway_location(&value, &gateway_loopback, &internal_prefix)
+            {
+                if let (Ok(hn), Ok(hv)) = (
+                    HeaderName::from_bytes(name.as_bytes()),
+                    HeaderValue::from_str(&rewritten),
+                ) {
+                    out_headers.append(hn, hv);
+                }
+            }
+            continue;
+        }
         if let (Ok(hn), Ok(hv)) = (
             HeaderName::from_bytes(name.as_bytes()),
             HeaderValue::from_str(&value),
@@ -311,6 +339,85 @@ pub(crate) async fn forward_with_session_token(
     Ok(response)
 }
 
+/// P0-11①：把 webproxy 回写的 `http://127.0.0.1:<port>/<internalPrefix>/...` 重定向
+/// 还原为外部网关可用的相对路径（剥离回环权威与内部能力前缀）。
+fn rewrite_gateway_location(
+    raw: &str,
+    loopback_addr: &str,
+    internal_prefix: &str,
+) -> Option<String> {
+    let val = raw.trim();
+    if val.contains('\\') || val.chars().any(char::is_control) {
+        return None;
+    }
+    let port = loopback_addr.rsplit_once(':').map(|(_, p)| p).unwrap_or("");
+    let rest = if let Some(after) = val.strip_prefix("http://") {
+        let (authority, rest) = match after.find(['/', '?', '#']) {
+            Some(pos) => (&after[..pos], &after[pos..]),
+            None => (after, "/"),
+        };
+        let auth_lower = authority.to_ascii_lowercase();
+        let same_host = auth_lower == loopback_addr.to_ascii_lowercase()
+            || (!port.is_empty() && auth_lower == format!("localhost:{port}"));
+        if !same_host {
+            // 非本反代回环源的地址保持原样（由上层远程桥接按外部重定向策略阻断）。
+            return Some(val.to_string());
+        }
+        rest.to_string()
+    } else if val.starts_with("//") {
+        return None;
+    } else {
+        val.to_string()
+    };
+    let stripped = if rest == internal_prefix {
+        "/".to_string()
+    } else if let Some(after) = rest.strip_prefix(internal_prefix) {
+        if after.starts_with('/') || after.starts_with('?') || after.starts_with('#') {
+            after.to_string()
+        } else {
+            rest.clone()
+        }
+    } else {
+        rest.clone()
+    };
+    let out = if stripped.is_empty() || stripped.starts_with(['?', '#']) {
+        format!("/{stripped}")
+    } else {
+        stripped
+    };
+    if out.starts_with("//") || out.contains('\\') {
+        return None;
+    }
+    Some(out)
+}
+
+/// P0-11③：把上游 `Set-Cookie` 清洗为严格 host-only（剥离 Domain/Secure，归一 Path=/）。
+fn sanitize_host_only_set_cookie(raw: &str) -> Option<String> {
+    let mut parts = raw.split(';').map(str::trim).filter(|s| !s.is_empty());
+    let name_value = parts.next()?;
+    if !name_value.contains('=') || name_value.chars().any(char::is_control) {
+        return None;
+    }
+    let mut attrs: Vec<String> = Vec::new();
+    for attr in parts {
+        if attr.chars().any(char::is_control) {
+            continue;
+        }
+        let key = attr
+            .split('=')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if matches!(key.as_str(), "domain" | "path" | "secure") {
+            continue;
+        }
+        attrs.push(attr.to_string());
+    }
+    attrs.push("Path=/".to_string());
+    Some(format!("{name_value}; {}", attrs.join("; ")))
+}
+
 /// 请求是否为升级请求（`Upgrade` 非空且 `Connection` 含 `upgrade`）。
 fn is_upgrade_request(headers: &HeaderMap) -> bool {
     let has_upgrade = headers
@@ -333,10 +440,14 @@ fn skip_forward_request_header(name_lc: &str, forward_cookies: bool) -> bool {
     if name_lc == "cookie" {
         return !forward_cookies;
     }
+    // 隔离来源（rh-*.localhost）保留 Authorization（OpenCode 等密码保护 WebUI）；
+    // 非隔离的控制面 `/gateway` 仍严格剥离。
+    if name_lc == "authorization" {
+        return !forward_cookies;
+    }
     matches!(
         name_lc,
         "host"
-            | "authorization"
             | "referer"
             | "connection"
             | "keep-alive"
@@ -771,3 +882,61 @@ fn audit(state: &ApiState, claims: &mobihop_host::SessionTokenClaims, id: &str, 
 }
 
 // 注：`From<HostError> for ApiError` 由 server.rs 提供（Unauthorized → 403）。
+
+#[cfg(test)]
+mod p0_11_tests {
+    use super::*;
+
+    /// P0-11①：webproxy 回写的回环 + 内部能力前缀重定向必须被剥离为相对路径。
+    #[test]
+    fn gateway_strips_internal_prefix_and_loopback_from_location() {
+        let prefix = "/0123456789abcdef0123456789abcdef";
+        let addr = "127.0.0.1:45678";
+        assert_eq!(
+            rewrite_gateway_location(
+                &format!("http://127.0.0.1:45678{prefix}/chat?ok=1"),
+                addr,
+                prefix
+            ),
+            Some("/chat?ok=1".to_string())
+        );
+        assert_eq!(
+            rewrite_gateway_location(&format!("http://localhost:45678{prefix}"), addr, prefix),
+            Some("/".to_string())
+        );
+        // 外部重定向保持原样（由上层桥接策略判断）。
+        assert_eq!(
+            rewrite_gateway_location("https://example.com/x", addr, prefix),
+            Some("https://example.com/x".to_string())
+        );
+        // 非 http 的双斜杠/反斜杠被拒绝。
+        assert_eq!(
+            rewrite_gateway_location("//evil.example", addr, prefix),
+            None
+        );
+    }
+
+    /// P0-11③：Set-Cookie 清洗为 host-only（去 Domain/Secure，Path=/）。
+    #[test]
+    fn gateway_set_cookie_is_host_only() {
+        let clean = sanitize_host_only_set_cookie(
+            "sid=abc; Domain=evil.example; Secure; HttpOnly; Path=/x",
+        )
+        .expect("应清洗成功");
+        assert!(!clean.to_ascii_lowercase().contains("domain="), "{clean}");
+        assert!(!clean.to_ascii_lowercase().contains("secure"), "{clean}");
+        assert!(clean.contains("Path=/"), "{clean}");
+        assert!(clean.contains("HttpOnly"), "{clean}");
+        assert!(clean.starts_with("sid=abc"));
+    }
+
+    /// P0-11②/③：隔离来源保留 Cookie/Authorization；非隔离 `/gateway` 全部剥离。
+    #[test]
+    fn gateway_header_policy_depends_on_isolation() {
+        assert!(skip_forward_request_header("cookie", false));
+        assert!(skip_forward_request_header("authorization", false));
+        assert!(!skip_forward_request_header("cookie", true));
+        assert!(!skip_forward_request_header("authorization", true));
+        assert!(skip_forward_request_header("host", true));
+    }
+}

@@ -172,6 +172,18 @@ pub struct AclRule {
     pub src_tags: Vec<String>,
 }
 
+/// P0-5：控制面**背书**的对端标签条目（`SignedAcl::peer_tags`）。
+///
+/// 只有控制面签发者签过名的标签才能作为 ACL `src_tags` 的匹配依据；
+/// 节点自己在 Gossip 描述符里自报的 `NodeDescriptor.tags` 仅作展示，不参与裁决。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerTags {
+    /// 被背书标签的设备节点 ID。
+    pub node_id: NodeId,
+    /// 控制台管理员为该设备分配的标签（大小写不敏感匹配）。
+    pub tags: Vec<String>,
+}
+
 /// 版本化签名 ACL 策略（控制面用独立签名密钥签发）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedAcl {
@@ -183,6 +195,11 @@ pub struct SignedAcl {
     /// 默认动作（无规则命中时）。
     pub default_action: AclAction,
     pub rules: Vec<AclRule>,
+    /// P0-5：控制面签名的对端标签背书（`src_tags` 规则的唯一信任根）。
+    ///
+    /// 空时该键不出现 ⇒ 与加字段前的 MessagePack 编码逐字节一致（旧节点兼容）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peer_tags: Vec<PeerTags>,
     /// 签发者 Ed25519 公钥（控制面独立生成，不与设备身份/隧道密钥混用）。
     pub issuer_pubkey: [u8; 32],
     /// H1-4：签名基线版本（None/1=旧基线，2=wire-canonical）。

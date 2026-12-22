@@ -142,6 +142,11 @@ pub trait ControlStore: Send + Sync {
         let state = self.state();
         (state.acl, state.acl_version)
     }
+    /// P0-5：控制台管理员为设备分配的分组标签（`node_id → tags`），
+    /// 用于签发 ACL 时写入 `SignedAcl::peer_tags` 背书（`src_tags` 规则的信任根）。
+    fn device_tags(&self) -> Vec<(String, Vec<String>)> {
+        Vec::new()
+    }
 }
 
 /// 纯内存实现（单测与无持久化部署）。

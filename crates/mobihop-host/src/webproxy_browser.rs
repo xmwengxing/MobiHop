@@ -417,7 +417,8 @@ fn is_dot_dot(seg: &str) -> bool {
     s == ".." || s.contains('\\')
 }
 
-/// 构造上游请求头：去 Cookie / 代理凭据，Host / Origin / Referer 改写为目标。
+/// 构造上游请求头：保留 Cookie / Authorization（独立随机来源 `bg-*.localhost` 与其它域隔离），
+/// 仅去代理凭据；Host / Origin / Referer 改写为目标。
 fn request_headers(
     service: &ProxyService,
     headers: &HeaderMap,
@@ -436,8 +437,6 @@ fn request_headers(
         let lc = name.as_str();
         let upgrade_hdr = lc == "connection" || lc == "upgrade";
         if name == header::HOST
-            || name == header::AUTHORIZATION
-            || lc == "cookie"
             || lc == "proxy-authorization"
             || (is_hop_by_hop(lc) && !(keep_upgrade && upgrade_hdr))
         {
@@ -505,7 +504,7 @@ fn rewrite_location(service: &ProxyService, value: &str) -> Option<String> {
     })
 }
 
-/// 响应头：丢弃 Set-Cookie / Refresh / HSTS，重定向限制在反代内，补隔离头。
+/// 响应头：Set-Cookie 清洗为 host-only 保留（独立 bg-* 来源），丢弃 Refresh / HSTS，重定向限制在反代内，补隔离头。
 fn response_headers(
     service: &ProxyService,
     headers: &HeaderMap,
@@ -513,12 +512,23 @@ fn response_headers(
     let mut out = Vec::new();
     for (name, value) in headers {
         let lc = name.as_str();
+        // P0-11②：独立来源 `bg-*.localhost` 保留 host-only 隔离 Cookie（剥离 Domain/Secure，Path=/），
+        // 不再无条件丢弃造成依赖 Cookie / BasicAuth 的 WebUI 登录不可用。
+        if lc == "set-cookie" {
+            if let Ok(text) = value.to_str() {
+                if let Some(clean) = sanitize_browser_set_cookie(text) {
+                    if let Ok(hv) = HeaderValue::from_str(&clean) {
+                        out.push((name.clone(), hv));
+                    }
+                }
+            }
+            continue;
+        }
         if is_hop_by_hop(lc)
             || name == header::CONTENT_LENGTH
             || matches!(
                 lc,
-                "set-cookie"
-                    | "set-cookie2"
+                "set-cookie2"
                     | "refresh"
                     | "strict-transport-security"
                     | "clear-site-data"
@@ -551,6 +561,33 @@ fn response_headers(
     // HTTP 缓存里的副本不能再被复用（private / max-age 都允许跨撤销命中）。
     out.push((header::CACHE_CONTROL, HeaderValue::from_static("no-store")));
     Some(out)
+}
+
+/// 严格 host-only Cookie：剥离 Domain / Secure，归一 Path=/（只回发到本次 `bg-<随机>.localhost`）。
+fn sanitize_browser_set_cookie(raw: &str) -> Option<String> {
+    let mut parts = raw.split(';').map(str::trim).filter(|s| !s.is_empty());
+    let name_value = parts.next()?;
+    if !name_value.contains('=') || name_value.chars().any(char::is_control) {
+        return None;
+    }
+    let mut attrs: Vec<String> = Vec::new();
+    for attr in parts {
+        if attr.chars().any(char::is_control) {
+            continue;
+        }
+        let key = attr
+            .split('=')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if matches!(key.as_str(), "domain" | "path" | "secure") {
+            continue;
+        }
+        attrs.push(attr.to_string());
+    }
+    attrs.push("Path=/".to_string());
+    Some(format!("{name_value}; {}", attrs.join("; ")))
 }
 
 async fn upgrade(
@@ -614,10 +651,15 @@ async fn upgrade(
     for line in lines {
         if let Some((n, v)) = line.split_once(':') {
             let lc = n.trim().to_ascii_lowercase();
+            if lc == "set-cookie" {
+                if let Some(clean) = sanitize_browser_set_cookie(v.trim()) {
+                    response = response.header(header::SET_COOKIE, clean);
+                }
+                continue;
+            }
             if matches!(
                 lc.as_str(),
-                "set-cookie"
-                    | "cache-control"
+                "cache-control"
                     | "pragma"
                     | "content-location"
                     | "set-cookie2"
@@ -653,6 +695,59 @@ async fn upgrade(
     response
         .body(Empty::<Bytes>::new().map_err(never).boxed())
         .unwrap_or_else(|_| deny(StatusCode::BAD_GATEWAY, "构造升级响应失败"))
+}
+
+/// P0-11②：独立随机来源 `bg-*.localhost` 内保留 Cookie/Authorization，Set-Cookie 清洗为 host-only。
+#[test]
+fn p11_browser_keeps_isolated_cookie_and_auth() {
+    use std::sync::atomic::AtomicU64;
+    use std::sync::Mutex;
+    let clean =
+        sanitize_browser_set_cookie("sid=1; Domain=.localhost; Secure; HttpOnly; Path=/old")
+            .expect("应清洗成功");
+    assert!(!clean.to_ascii_lowercase().contains("domain="), "{clean}");
+    assert!(!clean.to_ascii_lowercase().contains("secure"), "{clean}");
+    assert!(clean.contains("Path=/"), "{clean}");
+
+    let mut headers = HeaderMap::new();
+    headers.insert(header::COOKIE, HeaderValue::from_static("sid=1"));
+    headers.insert(
+        header::AUTHORIZATION,
+        HeaderValue::from_static("Basic dXNlcjpwYXNz"),
+    );
+    headers.insert(
+        header::HOST,
+        HeaderValue::from_static("bg-x.localhost:1234"),
+    );
+    let out = request_headers(
+        &ProxyService {
+            client: hyper_util::client::legacy::Client::builder(
+                hyper_util::rt::TokioExecutor::new(),
+            )
+            .build_http(),
+            id: "wp-test".into(),
+            label: None,
+            token: "x".into(),
+            target_authority: "127.0.0.1:9".into(),
+            target_root: "/".into(),
+            target_addr: "127.0.0.1:9".parse().unwrap(),
+            connect_authority: "127.0.0.1:9".into(),
+            owner_session_id: None,
+            port: 1234,
+            created_at_ms: 0,
+            requests: AtomicU64::new(0),
+            bytes_out: AtomicU64::new(0),
+            last_activity_ms: AtomicU64::new(0),
+            stop: watch::channel(false).0,
+            handle: Mutex::new(None),
+            grants: Default::default(),
+        },
+        &headers,
+        "http://bg-x.localhost:1234",
+        false,
+    );
+    assert!(out.iter().any(|(n, _)| *n == header::COOKIE));
+    assert!(out.iter().any(|(n, _)| *n == header::AUTHORIZATION));
 }
 
 #[cfg(test)]

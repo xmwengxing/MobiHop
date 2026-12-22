@@ -21,7 +21,7 @@ pub use control::{
 };
 pub use control_plane::{
     AclAction, AclEndpoint, AclProtocol, AclRule, AuditAction, AuditEvent, CommandResultReport,
-    ControlCommand, ControlError, DeviceStatus, HeartbeatRequest, HeartbeatResponse,
+    ControlCommand, ControlError, DeviceStatus, HeartbeatRequest, HeartbeatResponse, PeerTags,
     RegisterRequest, RegisterResponse, RevokeRequest, SignedAcl,
 };
 pub use device_credential::{DeviceCredential, RevocationList};

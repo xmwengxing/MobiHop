@@ -883,14 +883,27 @@ if ! getent passwd mobihop >/dev/null 2>&1; then
       adduser --system --no-create-home --home {data} --shell /usr/sbin/nologin mobihop
 fi
 
-# Data dir: 0755 so the desktop tray (ordinary user) can reach mhop-rpc.token.
-# Log dir: systemd appends node.log / node.err.log here; readable by the desktop.
+# Dedicated access group for local RPC token / socket (P0-7): no longer world-readable
+# (0644). The desktop tray user must be in this group to talk to the local API.
+if ! getent group mobihop-rpc >/dev/null 2>&1; then
+    groupadd --system mobihop-rpc || addgroup --system mobihop-rpc || true
+fi
+# Add existing human login users to the access group (best effort, idempotent).
+for u in $(awk -F: '$3>=1000 && $3<65534 && $7 !~ /(nologin|false)$/ {{print $1}}' /etc/passwd); do
+    usermod -aG mobihop-rpc "$u" >/dev/null 2>&1 || true
+done
+
+# Data dir: 0750 root:mobihop-rpc (desktop tray group can traverse); secrets inside
+# (identity.key / token) stay 0600/0640. Log dir: 0755 for desktop log viewer.
 mkdir -p {data} {log}
 chown -R mobihop:mobihop {data} {log}
-chmod 0755 {data} {log}
-# Upgrade from the old 0750/0600 layout: make an existing token readable again.
+chown root:mobihop-rpc {data}
+chmod 0750 {data}
+chmod 0755 {log}
+# Upgrade from the old 0755/0644 layout: tighten the existing token to 0640 root:mobihop-rpc.
 if [ -f {data}/mhop-rpc.token ]; then
-    chmod 0644 {data}/mhop-rpc.token || true
+    chown root:mobihop-rpc {data}/mhop-rpc.token || true
+    chmod 0640 {data}/mhop-rpc.token || true
 fi
 
 # Seed the config on first install; never overwrite edits on upgrade.
@@ -981,6 +994,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 Environment=MHOP_SERVICE_MODE=1
+Environment=MOBIHOP_RPC_ACCESS_GROUP=mobihop-rpc
 ExecStart=/usr/bin/{binary} up --config {config}/node.toml
 WorkingDirectory={data}
 ; Root (same model as Windows LocalSystem / macOS root LaunchDaemon): TUN 与
@@ -1520,14 +1534,14 @@ mod tests {
             p.contains("[ ! -e /etc/mobihop/node.toml ]"),
             "升级不得覆盖已有配置"
         );
-        // Linux 完整版：数据目录 0755 + token 0644（桌面托盘同机用户可读），日志目录独立。
+        // Linux 完整版：数据目录 0750 + token 0640 root:mobihop-rpc（仅访问组可读），日志目录独立。
         assert!(
-            p.contains("chmod 0755 /var/lib/mobihop /var/log/mobihop"),
-            "数据/日志目录须对桌面用户可进入"
+            p.contains("chmod 0750 /var/lib/mobihop"),
+            "数据目录须收紧到访问组（0750）"
         );
         assert!(
-            p.contains("chmod 0644 /var/lib/mobihop/mhop-rpc.token"),
-            "升级时须放开已有 token 权限"
+            p.contains("chmod 0640 /var/lib/mobihop/mhop-rpc.token"),
+            "升级时须把已有 token 收紧到 0640 访问组"
         );
         assert!(p.contains("mkdir -p /var/lib/mobihop /var/log/mobihop"));
         assert!(

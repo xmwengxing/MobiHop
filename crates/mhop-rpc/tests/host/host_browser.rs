@@ -133,8 +133,11 @@ async fn spawn_upstream() -> SocketAddr {
                 let mut buf = [0u8; 4096];
                 let _ = stream.read(&mut buf).await;
                 let text = String::from_utf8_lossy(&buf).to_ascii_lowercase();
-                let leaked = text.contains("authorization:") || text.contains("cookie:");
-                let msg = format!("UPSTREAM_OK leaked={leaked}");
+                // P0-11②：独立来源 bg-*.localhost 的 host-only Cookie 允许透传；
+                // 控制面 Bearer/Authorization 仍绝不能泄漏给上游。
+                let leaked = text.contains("authorization:") || text.contains("bearer");
+                let cookie = text.contains("cookie: x=1");
+                let msg = format!("UPSTREAM_OK leaked={leaked} cookie={cookie}");
                 let _ = stream
                     .write_all(
                         format!(
@@ -241,14 +244,18 @@ async fn browser_session_lifecycle_and_denials() {
         .to_string();
     let proxy_addr: SocketAddr = format!("127.0.0.1:{}", proxy.port).parse().unwrap();
 
-    // 浏览器侧：无需任何 Authorization 即可加载；上游没有收到控制凭据 / Cookie。
+    // 浏览器侧：无需任何 Authorization 即可加载；上游收到的是隔离来源自己的 Cookie，
+    // 但绝不能收到控制凭据。
     let page = raw(
         proxy_addr,
         &format!("GET /index.html HTTP/1.1\r\nHost: {browser_host}\r\nCookie: x=1\r\nConnection: close\r\n\r\n"),
     )
     .await;
     assert_eq!(status(&page), 200, "{page}");
-    assert!(page.contains("UPSTREAM_OK leaked=false"), "{page}");
+    assert!(
+        page.contains("UPSTREAM_OK leaked=false cookie=true"),
+        "{page}"
+    );
 
     // 错误反代 / 错误授权撤销 → 404；正确撤销后立刻 410。
     let del = |p: &str, g: &str| {
@@ -283,7 +290,7 @@ async fn browser_session_lifecycle_and_denials() {
 /// （页面与数据资源**字节级消费**，不以 load 事件 / iframe onLoad 为到达证明）→
 /// 关闭窗口（与 WebWindow pagehide 清理相同的 DELETE 撤销）→ 授权回收
 /// （410 / 计数归零 / 旧来源永久失效）→ 重开窗口拿到全新来源并可再次真实消费。
-/// 上游侧同时验证：收不到控制 Bearer / Cookie / 授权主机名（泄漏会被上游响应标记）。
+/// 上游侧同时验证：收不到控制 Bearer / 授权主机名（自身 host-only Cookie 允许透传，泄漏会被上游响应标记）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn webwindow_open_close_recycle() {
     const PAGE_BODY: &str = "<!doctype html><title>fixture</title>WEBWINDOW_PAGE_v1";
@@ -299,7 +306,6 @@ async fn webwindow_open_close_recycle() {
                 let text = String::from_utf8_lossy(&buf[..n]).to_string();
                 let lc = text.to_ascii_lowercase();
                 let leaked = lc.contains("authorization:")
-                    || lc.contains("cookie:")
                     || lc.contains("bearer")
                     || lc.contains(".localhost");
                 let (status_line, resp_body);

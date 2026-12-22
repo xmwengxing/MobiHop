@@ -53,9 +53,10 @@ fn engine(rules: Vec<AclRule>) -> AclEngine {
         signature: Vec::new(),
         sig_version: None,
         raw_signed_bytes: None,
+        peer_tags: Vec::new(),
     };
     sign_acl(&issuer, &mut acl).unwrap();
-    AclEngine::install(acl, &NET, None).expect("install acl")
+    AclEngine::install(acl, &issuer.public(), &NET, None).expect("install acl")
 }
 
 /// 对端带 `admin` 标签 ⇒ 命中规则放行。
@@ -105,6 +106,38 @@ fn tag_matching_is_case_insensitive() {
         e.check_with_tags(&tcp_packet(22), PEER, ME, &["ADMIN".to_string()]),
         AclDecision::Allow
     );
+}
+
+/// P0-5：标签信任根来自控制面签名的 `SignedAcl.peer_tags`（管理员分配、控制面背书），
+/// 数据面 `check()` 直接使用背书标签，`src_tags` 规则不再信任对端自报标签。
+#[test]
+fn p05_endorsed_peer_tags_drive_src_tags_rules() {
+    let issuer = IdentityKey::generate();
+    let mut acl = SignedAcl {
+        version: 1,
+        network_id: NET,
+        issued_at_ms: 1_000,
+        default_action: AclAction::Deny,
+        rules: vec![tagged_rule(&["admin"], 22)],
+        peer_tags: vec![mobihop_proto::PeerTags {
+            node_id: PEER,
+            tags: vec!["Admin".into()],
+        }],
+        issuer_pubkey: [0u8; 32],
+        signature: Vec::new(),
+        sig_version: None,
+        raw_signed_bytes: None,
+    };
+    sign_acl(&issuer, &mut acl).unwrap();
+    let e = AclEngine::install(acl, &issuer.public(), &NET, None).expect("install acl");
+    assert_eq!(e.endorsed_tags(PEER), &["admin".to_string()]);
+    assert_eq!(e.check(&tcp_packet(22), PEER, ME), AclDecision::Allow);
+    // 未被背书的对端即使“自称”有 admin（旧自报路径）也不能命中，默认拒绝。
+    assert_eq!(
+        e.check(&tcp_packet(22), NodeId([0x09; 8]), ME),
+        AclDecision::Deny
+    );
+    assert!(e.endorsed_tags(NodeId([0x09; 8])).is_empty());
 }
 
 /// 不带 `src_tags` 的旧规则行为完全不变：`check()`（无标签）照常裁决。

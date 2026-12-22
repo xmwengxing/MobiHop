@@ -244,7 +244,8 @@ impl ProcessExit {
 
 #[derive(Clone, Copy, Debug)]
 enum StopSignal {
-    Graceful,
+    /// 优雅终止，附带调用方指定的宽限期（毫秒）。
+    Graceful(u64),
     Force,
 }
 
@@ -372,14 +373,19 @@ impl ManagedProcess {
         Ok(())
     }
 
-    /// 优雅关闭：先请求终止信号，宽限期后强杀。立即返回，退出由监视器记录。
+    /// 优雅关闭：先请求终止信号，宽限期（`grace_ms`）后由监视器强杀。立即返回，退出由监视器记录。
+    ///
+    /// P0-8：宽限期完全由 `grace_ms` 决定（监视器不再用硬编码值覆盖）。
     pub fn stop(&self, grace_ms: u64) {
-        let _ = self.stop.try_send(StopSignal::Graceful);
-        let stop = self.stop.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(grace_ms.max(1))).await;
-            let _ = stop.send(StopSignal::Force).await;
-        });
+        match self.stop.try_send(StopSignal::Graceful(grace_ms)) {
+            Ok(()) => {}
+            // 停止通道已满：直接升级为强杀，避免丢信号导致进程无法终止。
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                let _ = self.stop.try_send(StopSignal::Force);
+            }
+            // 监视器已退出（进程已结束或正在结束），无需处理。
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+        }
     }
 
     /// 立即强杀。
@@ -433,10 +439,16 @@ async fn supervise(
     output: broadcast::Sender<ProcessChunk>,
 ) {
     let mut deadline: Option<tokio::time::Instant> = None;
+    // P0-8：强杀只发一次。Drop 关闭 stop 通道后 `stop_rx.recv()` 会立刻返回 None，
+    // 若无条件重入分支会在 `None` 上紧循环反复同步调用 taskkill.exe。
+    let mut force_sent = false;
     loop {
-        let timeout = match deadline {
-            Some(at) => tokio::time::sleep_until(at),
-            None => tokio::time::sleep(Duration::from_secs(3600)),
+        let deadline_fut = async {
+            match deadline {
+                Some(at) => tokio::time::sleep_until(at).await,
+                // 不设人为 1 小时死刑：生命周期交给 max_runtime_ms / 租约看门狗控制。
+                None => std::future::pending::<()>().await,
+            }
         };
         tokio::select! {
             status = child.wait() => {
@@ -451,24 +463,29 @@ async fn supervise(
                 drop(output);
                 break;
             }
-            signal = stop_rx.recv() => {
+            signal = stop_rx.recv(), if !force_sent => {
                 match signal {
-                    Some(StopSignal::Graceful) => {
+                    Some(StopSignal::Graceful(grace_ms)) => {
                         terminate_gracefully(pid);
-                        deadline = Some(tokio::time::Instant::now() + Duration::from_millis(GRACEFUL_STOP_MS));
+                        deadline = Some(
+                            tokio::time::Instant::now()
+                                + Duration::from_millis(grace_ms.max(1)),
+                        );
                     }
                     Some(StopSignal::Force) | None => {
                         force_kill_tree(pid);
                         let _ = child.start_kill();
                         deadline = None;
+                        force_sent = true;
                     }
                 }
             }
-            _ = timeout => {
+            _ = deadline_fut => {
                 // 宽限期到，升级为强杀；继续等退出状态。
                 force_kill_tree(pid);
                 let _ = child.start_kill();
                 deadline = None;
+                force_sent = true;
             }
         }
     }

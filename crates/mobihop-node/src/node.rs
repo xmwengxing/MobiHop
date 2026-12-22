@@ -1215,7 +1215,10 @@ impl mobihop_agent::remote::RemoteTokenIssuer for NodeRemoteTokenIssuer {
         permissions: &[String],
     ) -> Result<mobihop_agent::remote::IssuedRemoteToken, String> {
         // 会话必须存在（或是已登记的外部 WebUI 归属句柄 `extweb:*`），否则签发无意义。
-        if session_id.starts_with("extweb:") {
+        // P0-3：令牌只能签发给**已开启组网共享（MeshShared）**的智能体会话；
+        // 否则远端可对仅限本机的智能体申请终端/Web 代理令牌，绕过共享开关。
+        let harness_id = if let Some(rest) = session_id.strip_prefix("extweb:") {
+            let harness = rest.split(':').next().unwrap_or(rest);
             let exists = self
                 .runtime
                 .webproxies()
@@ -1225,11 +1228,28 @@ impl mobihop_agent::remote::RemoteTokenIssuer for NodeRemoteTokenIssuer {
             if !exists {
                 return Err(format!("外部 WebUI 反代不存在或已停止: {session_id}"));
             }
+            harness.to_string()
         } else {
-            self.runtime
+            let view = self
+                .runtime
                 .sessions()
                 .get(session_id)
                 .map_err(|e| format!("会话不存在或不可用: {e}"))?;
+            view.provider
+        };
+        let allowed = self.runtime.config().allowed_providers.as_slice();
+        let harness = self
+            .runtime
+            .harnesses()
+            .get(&harness_id, allowed)
+            .ok_or_else(|| format!("未找到目标智能体 `{harness_id}`"))?;
+        if !harness.enabled || !harness.allowed {
+            return Err(format!("智能体 `{harness_id}` 未启用或不在白名单内"));
+        }
+        if harness.share_scope != mobihop_host::ShareScope::MeshShared {
+            return Err(format!(
+                "智能体 `{harness_id}` 仅限本机使用（未开启组网共享），拒绝签发远程令牌"
+            ));
         }
         let mut parsed = Vec::new();
         for raw in permissions {
@@ -3734,35 +3754,8 @@ pub(crate) async fn run_impl_scoped(
     // P1.5b：**先通后优**的保底腿 —— 有中继时，任何已知且可路由的对端只要缺链路，
     // 就先挂一条经中继的接收腿。否则会出现「有表无链」：转发表认为对端是邻居，
     // 但 `links` 里没有它，连 `PunchRequest` 都发不出去（真机：链路数=1、会话数=0）。
-    // P5.1：把对端标签周期性刷新进会话层（ACL `src_tags` 的数据源）。
-    // 标签只能来自对端的**签名描述符**（Ed25519 验过、Gossip 扩散过）；
-    // 数据面热路径只读本地缓存，不查 LSDB、不加锁等待。
-    {
-        let router = router.clone();
-        let sessions = sessions.clone();
-        TaskGuard::new("descriptor-cache", task_health.clone()).spawn({
-            let router = router.clone();
-            let sessions = sessions.clone();
-            move || {
-                let router = router.clone();
-                let sessions = sessions.clone();
-                async move {
-                    let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
-                    loop {
-                        tick.tick().await;
-                        // 整表替换：对端下线/改标签后旧标签必须失效（逐条写入会永久残留）。
-                        let entries: Vec<_> = router
-                            .descriptors()
-                            .await
-                            .into_iter()
-                            .map(|d| (d.node_id, d.tags))
-                            .collect();
-                        sessions.replace_peer_tags(entries);
-                    }
-                } // async move
-            } // factory
-        });
-    }
+    // P0-5：`src_tags` 的信任根是控制面签名的 `SignedAcl.peer_tags`（管理员分配、控制面背书）；
+    // 不再用对端自报的描述符标签喂给 ACL 引擎（自报标签可被任意对端伪造）。
 
     if let Some(relay_addr) = config.relays.first().map(|r| r.addr.socket()) {
         let relay_ids: Vec<NodeId> = config
@@ -3832,8 +3825,13 @@ pub(crate) async fn run_impl_scoped(
             enrollment_token: config.control_enrollment_token.clone(),
             // 迭代 5：`collect_diagnostics` 远程动作的数据来源（真实路由/会话状态）。
             diagnostics: Some(diagnostics.clone()),
-            // P5.1：本机 ACL 授权上限（控制面签名有效 ≠ 本机必须接受该策略）。
+            // P0-1：本机 ACL 授权上限（控制面签名有效 ≠ 本机必须接受该策略）。
             acl_ceiling: config.acl_ceiling(),
+            // P0-1：钉扎的控制面签发公钥（未配置则首次接触 TOFU 钉扎并持久化）。
+            control_issuer_pubkey: config
+                .control_issuer_pubkey
+                .as_deref()
+                .and_then(crate::config::parse_issuer_pubkey_hex),
         };
         let handle = control_client::spawn(
             cfg,
@@ -3930,6 +3928,11 @@ pub(crate) async fn run_impl_scoped(
     if let Some(listen) = config.local_api_listen {
         match mhop_rpc::TokenAuth::load_or_generate(&config.data_dir) {
             Ok(auth) => {
+                // P0-7：Windows 上对 mhop-rpc.token 收紧显式 DACL（SYSTEM/管理员/当前用户）。
+                #[cfg(windows)]
+                let _ = crate::keystore::restrict_secret_acl(&mhop_rpc::TokenAuth::path(
+                    &config.data_dir,
+                ));
                 // `RpcState` 实现 `NodeView`，控制 API 只读其状态视图。
                 let view: Arc<dyn mhop_rpc::server::NodeView> = state.clone();
                 // 远程开机（WoL）：在线状态 / 别名查询与控制 API 后端。
@@ -4104,12 +4107,27 @@ pub(crate) async fn run_impl_scoped(
                         ),
                     ));
                     // ADR-0022：按设备凭据与定点吊销。
-                    // 本机是签发者（自签网络）时签发凭据 / 新增吊销；否则只认签发者公钥。
-                    // **PSK 仍是第一道准入**：本模块是叠加的第二道，旧节点完全感知不到。
-                    match crate::device_admission::DeviceAdmission::new_self_issued(
-                        &config.data_dir,
-                        mobihop_crypto::kdf::network_id(&config.network_name),
-                    ) {
+                    // P0-2：创建网络的设备使用自签签发者；通过邀请入网的节点必须信任
+                    // 邀请里持久化的网络创建者公钥（`trusted_issuer_pubkey`），否则创建者
+                    // 签发的跨节点吊销列表在所有成员节点验签失败（吊销失效）。
+                    let network_id_for_admission =
+                        mobihop_crypto::kdf::network_id(&config.network_name);
+                    let admission_result = match config
+                        .trusted_issuer_pubkey
+                        .as_deref()
+                        .and_then(crate::config::parse_issuer_pubkey_hex)
+                    {
+                        Some(trusted) => crate::device_admission::DeviceAdmission::new_trusting(
+                            &config.data_dir,
+                            network_id_for_admission,
+                            trusted,
+                        ),
+                        None => crate::device_admission::DeviceAdmission::new_self_issued(
+                            &config.data_dir,
+                            network_id_for_admission,
+                        ),
+                    };
+                    match admission_result {
                         Ok(admission) => {
                             let admission = std::sync::Arc::new(admission);
                             // 启动即把落盘的吊销名单同步到 Router：
@@ -4229,17 +4247,13 @@ pub(crate) async fn run_impl_scoped(
                         let caller: std::sync::Arc<dyn crate::agent_schedule::RemoteCall> =
                             std::sync::Arc::new(
                                 crate::agent_schedule::DataPlaneRemoteCall::new(transport, view)
-                                    // E-8：调度器也带证书（被调方验签后 caller_agent 不可伪造）。
-                                    .with_agent_cert(
-                                        agent_cert_issuer(
-                                            mobihop_crypto::identity::IdentityKey::from_bytes(
-                                                &identity_bytes_for_agent_cert,
-                                            ),
-                                        )(
-                                            crate::agent_schedule::SCHEDULER_AGENT_ID
-                                        )
-                                        .expect("签发器必须返回证书"),
-                                    ),
+                                    // P0-10：按需现签证书（被调方验签后 caller_agent 不可伪造，
+                                    // 且不再受启动时静态证书 10 分钟过期影响）。
+                                    .with_agent_cert_provider(agent_cert_issuer(
+                                        mobihop_crypto::identity::IdentityKey::from_bytes(
+                                            &identity_bytes_for_agent_cert,
+                                        ),
+                                    )),
                             );
                         // B-1：与授权策略 / 能力宣告 / 设备列表**同一个**有效别名。
                         let alias = self_alias.clone();

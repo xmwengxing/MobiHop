@@ -446,6 +446,37 @@ impl ControlStore for SqliteStore {
     fn acl_current(&self) -> (Option<SignedAcl>, u64) {
         self.acl_current_direct()
     }
+
+    /// P0-5：读取 `device_meta.tags`（管理员分配的分组标签），用于 ACL 标签背书。
+    fn device_tags(&self) -> Vec<(String, Vec<String>)> {
+        let conn = lock(&self.conn);
+        let mut stmt = match conn.prepare("SELECT node_id, tags FROM device_meta") {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            ))
+        });
+        let Ok(rows) = rows else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for row in rows.flatten() {
+            let tags: Vec<String> = serde_json::from_str(&row.1).unwrap_or_default();
+            let tags: Vec<String> = tags
+                .into_iter()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect();
+            if !tags.is_empty() {
+                out.push((row.0, tags));
+            }
+        }
+        out
+    }
 }
 
 fn insert_audit(tx: &Transaction<'_>, event: &AuditEvent) -> Result<(), StoreError> {
@@ -584,6 +615,7 @@ mod tests {
                         issued_at_ms: v,
                         default_action: AclAction::Deny,
                         rules: Vec::new(),
+                        peer_tags: Vec::new(),
                         issuer_pubkey: [1u8; 32],
                         signature: vec![2u8; 64],
                         sig_version: None,

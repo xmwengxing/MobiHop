@@ -80,7 +80,7 @@ pub fn export_signed(
     Ok(mpath)
 }
 
-/// 校验一份导出：验签 + 公钥与 `node_id` 绑定 + 长度一致。
+/// 校验一份导出：验签 + 公钥与 `node_id` 绑定 + 长度一致 + 清单链状态核对 + 重算哈希链。
 pub fn verify_export(out: &Path, manifest: &ExportManifest) -> Result<(), String> {
     let bytes = std::fs::read(out).map_err(|e| format!("读取导出失败：{e}"))?;
     if bytes.len() as u64 != manifest.bytes {
@@ -101,6 +101,16 @@ pub fn verify_export(out: &Path, manifest: &ExportManifest) -> Result<(), String
     let sig = ed25519_signature(&sig_bytes)?;
     key.verify(&bytes, &sig)
         .map_err(|e| format!("验签失败：{e:?}"))?;
+    // P0-6：清单必须携带哈希链状态，且必须与重算结果一致（防止伪造清单绕过）。
+    let Some(manifest_chain) = manifest.chain.as_ref() else {
+        return Err("清单缺少哈希链状态（manifest.chain），拒绝验签通过".into());
+    };
+    if !manifest_chain.ok || manifest_chain.error.is_some() {
+        return Err(format!(
+            "清单记录的审计哈希链不完整：{}",
+            manifest_chain.error.as_deref().unwrap_or("ok=false")
+        ));
+    }
     // 签名只证明「导出后未改」；再重算哈希链，覆盖「导出前被改写」。
     let chain = mobihop_agent::audit::verify_file(out)
         .map_err(|e| format!("读取导出内容校验哈希链失败：{e}"))?;
@@ -110,7 +120,48 @@ pub fn verify_export(out: &Path, manifest: &ExportManifest) -> Result<(), String
             chain.error.as_deref().unwrap_or("未知断点")
         ));
     }
+    let same = chain.entries == manifest_chain.entries
+        && chain.chained == manifest_chain.chained
+        && chain.legacy == manifest_chain.legacy
+        && chain.head == manifest_chain.head;
+    if !same {
+        return Err(format!(
+            "清单哈希链状态与文件重算不一致（清单 entries={} chained={} legacy={} head={}；重算 entries={} chained={} legacy={} head={}）",
+            manifest_chain.entries,
+            manifest_chain.chained,
+            manifest_chain.legacy,
+            manifest_chain.head,
+            chain.entries,
+            chain.chained,
+            chain.legacy,
+            chain.head
+        ));
+    }
     Ok(())
+}
+
+/// P0-6：在 [`verify_export`] 基础上钉扎可信签名者公钥（常量时间比对）。
+/// 用于调用方已持有该节点可信公钥（如设备凭据/控制面锚点）时，拒绝任意其它密钥签出的导出。
+pub fn verify_export_pinned(
+    out: &Path,
+    manifest: &ExportManifest,
+    expected_signer: &IdentityPublicKey,
+) -> Result<(), String> {
+    let actual: [u8; 32] = hex_decode(&manifest.public_key_hex)?
+        .try_into()
+        .map_err(|_| "公钥长度应为 32B".to_string())?;
+    if !ct_eq(&actual, &expected_signer.to_bytes()) {
+        return Err("导出签名者公钥与钉扎的可信公钥不一致".into());
+    }
+    verify_export(out, manifest)
+}
+
+fn ct_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
 }
 
 fn hex_decode(s: &str) -> Result<Vec<u8>, String> {

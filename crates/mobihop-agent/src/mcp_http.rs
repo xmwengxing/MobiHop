@@ -1,7 +1,8 @@
 //! MCP Streamable HTTP：单请求 JSON/SSE、同源校验与服务端登记的随机会话。
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -9,7 +10,7 @@ use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use futures_util::stream::{self, StreamExt};
+use futures_util::stream::{self};
 use rand::{rngs::OsRng, RngCore};
 use serde_json::Value;
 
@@ -66,9 +67,32 @@ fn protocol_error() -> Response {
 #[derive(Clone)]
 pub struct HttpState {
     bridge: Arc<McpBridge>,
-    sessions: Arc<Mutex<HashSet<String>>>,
+    sessions: McpSessions,
     /// G-5：观测用的传输标签（`http` = 真正的 MCP 客户端；`control-api` = 控制台单次调用）。
     transport_label: &'static str,
+}
+
+/// P0-14：有界 TTL 的 MCP 会话表（`session_id -> 最近活跃时刻 ms`）。
+///
+/// 附着节点模式（`/api/v1/agent/mcp`）与控制台共享同一份会话表：
+/// 客户端携带 `mcp-session-id` 时校验并复用，客户端信息（`clientInfo.name`）不再每请求丢失。
+/// 表大小与存活时间都有上限，过期/淘汰时同步清理桥接器的客户端活动记录，避免幽灵会话泄漏。
+pub type McpSessions = Arc<Mutex<HashMap<String, u64>>>;
+/// 会话最长空闲 TTL（30 分钟）。
+pub const MCP_SESSION_TTL_MS: u64 = 30 * 60 * 1000;
+/// 同时活跃的会话上限。
+pub const MAX_MCP_SESSIONS: usize = 64;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 新建空会话表。
+pub fn new_sessions() -> McpSessions {
+    Arc::new(Mutex::new(HashMap::new()))
 }
 
 pub fn build_router(bridge: Arc<McpBridge>) -> Router {
@@ -77,7 +101,7 @@ pub fn build_router(bridge: Arc<McpBridge>) -> Router {
         .route("/mcp", get(sse_get).post(post_rpc).delete(delete_session))
         .with_state(HttpState {
             bridge,
-            sessions: Mutex::new(HashSet::new()).into(),
+            sessions: new_sessions(),
             transport_label: "http",
         })
 }
@@ -120,15 +144,34 @@ fn valid_origin(headers: &HeaderMap) -> bool {
     }
 }
 
+/// 清理过期会话并返回被清理的 id（调用方随后同步 forget_client）。
+fn prune_sessions(map: &mut HashMap<String, u64>, now: u64) -> Vec<String> {
+    let mut removed = Vec::new();
+    map.retain(|id, last| {
+        if now.saturating_sub(*last) < MCP_SESSION_TTL_MS {
+            true
+        } else {
+            removed.push(id.clone());
+            false
+        }
+    });
+    removed
+}
+
 fn check_session(
     state: &HttpState,
     headers: &HeaderMap,
     create: bool,
 ) -> Result<String, StatusCode> {
     let supplied = headers.get("mcp-session-id").and_then(|v| v.to_str().ok());
+    let now = now_ms();
     let mut sessions = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+    for id in prune_sessions(&mut sessions, now) {
+        state.bridge.forget_client(&id);
+    }
     if let Some(id) = supplied {
-        if sessions.contains(id) {
+        if let Some(last) = sessions.get_mut(id) {
+            *last = now;
             return Ok(id.to_string());
         }
         return Err(if create {
@@ -140,8 +183,21 @@ fn check_session(
     if !create {
         return Err(StatusCode::BAD_REQUEST);
     }
+    // 有界：超过上限时淘汰最久未活跃的会话，并清理其客户端记录。
+    while sessions.len() >= MAX_MCP_SESSIONS {
+        if let Some(oldest) = sessions
+            .iter()
+            .min_by_key(|(_, last)| **last)
+            .map(|(id, _)| id.clone())
+        {
+            sessions.remove(&oldest);
+            state.bridge.forget_client(&oldest);
+        } else {
+            break;
+        }
+    }
     let id = new_session_id();
-    sessions.insert(id.clone());
+    sessions.insert(id.clone(), now);
     Ok(id)
 }
 
@@ -156,20 +212,32 @@ pub async fn post_rpc(
     post_rpc_checked(State(state), headers, body).await
 }
 
-/// 控制 API 已完成 Bearer 鉴权，复用单请求与随机会话逻辑。
+/// 控制 API 已完成 Bearer 鉴权，复用单请求与随机会话逻辑（独立临时会话表，测试/单次调用用）。
 pub async fn handle_authenticated(
     bridge: Arc<McpBridge>,
     headers: &HeaderMap,
     body: &str,
 ) -> Response {
+    let sessions = new_sessions();
+    handle_authenticated_with_sessions(bridge, headers, body, &sessions).await
+}
+
+/// P0-14：附着节点模式入口（由控制面 `/api/v1/agent/mcp` 调用）。
+///
+/// 保留并校验客户端携带的 `mcp-session-id`（有界 TTL 会话表共享于控制面），
+/// 使 initialize 建立的会话（含 `clientInfo.name`）在后续 tools/list、tools/call 中延续。
+pub async fn handle_authenticated_with_sessions(
+    bridge: Arc<McpBridge>,
+    headers: &HeaderMap,
+    body: &str,
+    sessions: &McpSessions,
+) -> Response {
     let state = HttpState {
         bridge,
-        sessions: Default::default(),
+        sessions: sessions.clone(),
         transport_label: "control-api",
     };
-    let mut scoped = headers.clone();
-    scoped.remove("mcp-session-id");
-    post_rpc_checked(State(state), scoped, body.to_string()).await
+    post_rpc_checked(State(state), headers.clone(), body.to_string()).await
 }
 
 async fn post_rpc_checked(
@@ -290,74 +358,65 @@ async fn sse_get(State(state): State<HttpState>, headers: HeaderMap) -> Response
     let heartbeat = stream::once(async {
         Ok::<_, std::convert::Infallible>(Event::default().comment("keep-alive"))
     });
-    // D-7：服务端推送 SSE —— 订阅工具列表变更（插件热对账后客户端需要重新 list）。
-    // 订阅者落后（lagged）时补发一条通知，客户端重新 `tools/list` 即可。
-    let changes = state.bridge.subscribe_list_changed();
-    let list_changed = stream::unfold((), move |_| {
-        let mut rx = changes.resubscribe();
-        async move {
-            match rx.recv().await {
-                Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => Some((
-                    Ok::<_, std::convert::Infallible>(
-                        Event::default()
-                            .event("message")
-                            .data(crate::mcp_stdio::list_changed_notification()),
-                    ),
-                    (),
-                )),
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
-            }
+    // P0-14①：把订阅接收器作为 unfold 状态持有，不再每次 `resubscribe()`（会丢事件）；
+    // 多个无限流用 `select` 并发合并（`.chain()` 会串行等待，`agent_events` 永不可达）。
+    let changes_rx = state.bridge.subscribe_list_changed();
+    let list_changed = stream::unfold(changes_rx, move |mut rx| async move {
+        match rx.recv().await {
+            Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => Some((
+                Ok::<_, std::convert::Infallible>(
+                    Event::default()
+                        .event("message")
+                        .data(crate::mcp_stdio::list_changed_notification()),
+                ),
+                rx,
+            )),
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
         }
     });
     // E-7：实时推送工具调用 / 审批事件（标准 `notifications/message` 日志通知）。
-    let audit = state.bridge.subscribe_audit();
-    let agent_events = stream::unfold((), move |_| {
-        let mut rx = audit.resubscribe();
-        async move {
-            loop {
-                match rx.recv().await {
-                    Ok(entry) => {
-                        let payload = serde_json::json!({
-                            "jsonrpc": "2.0",
-                            "method": "notifications/message",
-                            "params": {
-                                "level": if entry.outcome == "done" || entry.outcome == "allowed" {
-                                    "info"
-                                } else {
-                                    "warning"
-                                },
-                                "logger": "mobihop-agent",
-                                "data": {
-                                    "kind": "agent-event",
-                                    "tool": entry.tool_name,
-                                    "outcome": entry.outcome,
-                                    "caller": entry.caller_alias,
-                                    "callId": entry.call_id,
-                                    "sessionId": entry.session_id,
-                                    "durationMs": entry.duration_ms,
-                                    "reason": entry.reason,
-                                    "atMs": entry.at_ms,
-                                }
+    let audit_rx = state.bridge.subscribe_audit();
+    let agent_events = stream::unfold(audit_rx, move |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(entry) => {
+                    let payload = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/message",
+                        "params": {
+                            "level": if entry.outcome == "done" || entry.outcome == "allowed" {
+                                "info"
+                            } else {
+                                "warning"
+                            },
+                            "logger": "mobihop-agent",
+                            "data": {
+                                "kind": "agent-event",
+                                "tool": entry.tool_name,
+                                "outcome": entry.outcome,
+                                "caller": entry.caller_alias,
+                                "callId": entry.call_id,
+                                "sessionId": entry.session_id,
+                                "durationMs": entry.duration_ms,
+                                "reason": entry.reason,
+                                "atMs": entry.at_ms,
                             }
-                        });
-                        return Some((
-                            Ok::<_, std::convert::Infallible>(
-                                Event::default().event("message").data(payload.to_string()),
-                            ),
-                            (),
-                        ));
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                        }
+                    });
+                    return Some((
+                        Ok::<_, std::convert::Infallible>(
+                            Event::default().event("message").data(payload.to_string()),
+                        ),
+                        rx,
+                    ));
                 }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
             }
         }
     });
-    finish(
-        Sse::new(heartbeat.chain(list_changed).chain(agent_events)).into_response(),
-        Some(&sid),
-        version,
-    )
+    let merged = stream::select(heartbeat, stream::select(list_changed, agent_events));
+    finish(Sse::new(merged).into_response(), Some(&sid), version)
 }
 
 async fn delete_session(State(state): State<HttpState>, headers: HeaderMap) -> StatusCode {
@@ -516,7 +575,7 @@ mod tests {
         ));
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
-        // 控制 API 已鉴权：攻击者伪造的会话头必须被丢弃，不能占用/复用别人的会话。
+        // 控制 API 已鉴权：伪造/未知的会话头必须被拒绝，不能冒用或重置别人的会话。
         let mut spoofed = HeaderMap::new();
         spoofed.insert(
             PROTOCOL_VERSION_HEADER,
@@ -528,8 +587,74 @@ mod tests {
             &spoofed,
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
         ));
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// P0-14②：附着节点模式复用同一 mcp-session-id，后续请求保留 clientInfo.name，
+    /// 且未知会话被拒绝、会话表有上限并会清理过期项。
+    #[test]
+    fn attached_mode_keeps_session_and_bounds_registry() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let state = state();
+        let sessions = new_sessions();
+        let init = rt.block_on(handle_authenticated_with_sessions(
+            state.bridge.clone(),
+            &HeaderMap::new(),
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"codex-attached","version":"1.0"}}}"#,
+            &sessions,
+        ));
+        assert_eq!(init.status(), StatusCode::OK);
+        let sid = init
+            .headers()
+            .get("mcp-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(sessions.lock().unwrap().len(), 1);
+        let mut headers = HeaderMap::new();
+        headers.insert("mcp-session-id", sid.parse().unwrap());
+        let next = rt.block_on(handle_authenticated_with_sessions(
+            state.bridge.clone(),
+            &headers,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            &sessions,
+        ));
+        assert_eq!(next.status(), StatusCode::OK);
+        assert_eq!(
+            next.headers()
+                .get("mcp-session-id")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            sid,
+            "后续响应必须回带同一会话 id"
+        );
+        assert_eq!(
+            state.bridge.client_sessions().len(),
+            1,
+            "同一会话只应有一条客户端活动记录，不能每次请求新建幽灵会话"
+        );
+        assert_eq!(
+            state.bridge.client_sessions()[0].client_name.as_deref(),
+            Some("codex-attached")
+        );
+
+        // 会话表有界：塞满上限后新建会话总数不超过 MAX_MCP_SESSIONS。
+        for i in 0..(MAX_MCP_SESSIONS + 5) {
+            sessions.lock().unwrap().insert(format!("mh-old-{i}"), 1);
+        }
+        let resp = rt.block_on(handle_authenticated_with_sessions(
+            state.bridge.clone(),
+            &HeaderMap::new(),
+            r#"{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+            &sessions,
+        ));
         assert_eq!(resp.status(), StatusCode::OK);
-        assert!(resp.headers().get("mcp-session-id").is_none());
+        assert!(
+            sessions.lock().unwrap().len() <= MAX_MCP_SESSIONS,
+            "会话表必须保持有界"
+        );
     }
 
     #[test]

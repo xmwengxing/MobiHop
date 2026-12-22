@@ -2503,6 +2503,23 @@ impl NodeConfigStore for FileConfigStore {
             "seeds".into(),
             Value::Array(link.seeds.iter().map(join_seed_to_value).collect()),
         );
+        // ADR-0022 / P0-2：持久化邀请携带的网络签发者公钥作为跨节点吊销信任锚。
+        // 旧格式链接（无 issuer）必须清除旧网络的锚点，避免沿用上一网络的签发者。
+        match link.issuer_pubkey.as_deref() {
+            Some(issuer) => {
+                let normalized = issuer.trim().to_ascii_lowercase();
+                if crate::config::parse_issuer_pubkey_hex(&normalized).is_none() {
+                    return Err(ConfigStoreError::Invalid(
+                        "邀请链接里的签发者公钥非法（需 64 位十六进制）".into(),
+                    ));
+                }
+                table.insert("trusted_issuer_pubkey".into(), Value::String(normalized));
+            }
+            None => {
+                table.remove("trusted_issuer_pubkey");
+            }
+        }
+
         // 与 Seed 同理：入网后只信任邀请声明的中继，不继承旧网络的名单。
         table.insert(
             "relays".into(),
@@ -5323,6 +5340,66 @@ data_dir = "{}"
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains(PSK_MARKER), "邀请里的 PSK 应写入目标配置");
         assert!(!text.contains("OLD-PSK"));
+    }
+
+    /// P0-2 / ADR-0022：join() 必须持久化邀请里的签发者公钥作为跨节点吊销信任锚，
+    /// 否则非创建者节点永远只信任自己的随机 `issuer.key`，创建者签发的吊销列表全部验签失败。
+    #[test]
+    fn join_persists_trusted_issuer_pubkey_from_invite() {
+        let dir = scratch("join-trusted-issuer");
+        let src_data = dir.join("src-data");
+        fs::create_dir_all(&src_data).unwrap();
+        let issuer_key = crate::device_admission::load_or_generate_issuer(&src_data).unwrap();
+        let issuer_hex: String = issuer_key
+            .public()
+            .to_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        let mut src_config: Config = toml::from_str(&sample()).unwrap();
+        src_config.data_dir = src_data;
+        let invite = crate::invite::build_node_invite(&src_config).unwrap();
+        let link = crate::invite::decode_join_uri(&invite.uri).unwrap();
+        assert_eq!(link.issuer_pubkey.as_deref(), Some(issuer_hex.as_str()));
+
+        let target_path = dir.join("target.toml");
+        fs::write(
+            &target_path,
+            format!(
+                "network_name = \"old-net\"\npsk = \"OLD-PSK\"\nlisten = \"0.0.0.0:51820\"\nvirtual_ipv4 = \"10.77.0.1/24\"\ndata_dir = \"{}\"\n",
+                dir.display().to_string().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        let store = FileConfigStore::new(&target_path);
+        store
+            .join(&NodeJoinRequest {
+                link: invite.uri.clone(),
+                confirm: true,
+                virtual_ipv4: None,
+            })
+            .unwrap();
+
+        let text = fs::read_to_string(&target_path).unwrap();
+        assert!(
+            text.contains(&format!("trusted_issuer_pubkey = \"{issuer_hex}\"")),
+            "join 必须把邀请里的 issuer 写入 trusted_issuer_pubkey: {text}"
+        );
+        let joined: Config = toml::from_str(&text).unwrap();
+        assert_eq!(
+            joined.trusted_issuer_pubkey.as_deref(),
+            Some(issuer_hex.as_str())
+        );
+        // 按此锚点构造的从属节点必须接受创建者签发的吊销列表。
+        let admission = crate::device_admission::DeviceAdmission::new_trusting(
+            &dir.join("peer-data"),
+            mobihop_crypto::kdf::network_id(&joined.network_name),
+            crate::config::parse_issuer_pubkey_hex(&issuer_hex).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(admission.trusted_issuer(), issuer_key.public().to_bytes());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

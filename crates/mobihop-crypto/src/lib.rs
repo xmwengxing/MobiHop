@@ -17,8 +17,8 @@ pub mod session;
 
 pub use acl::{
     sign_acl, sign_command, sign_command_result, sign_heartbeat, sign_register, verify_acl,
-    verify_command, verify_command_result, verify_heartbeat, verify_register,
-    HEARTBEAT_MAX_SKEW_MS,
+    verify_acl_self_issued, verify_command, verify_command_result, verify_command_self_issued,
+    verify_heartbeat, verify_register, HEARTBEAT_MAX_SKEW_MS,
 };
 pub use device_credential::{
     accept_device_credential, accept_revocation_list, sign_device_credential, sign_revocation_list,

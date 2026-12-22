@@ -354,6 +354,20 @@ pub struct Config {
     /// 明文只存在于本地配置文件，**不写日志、不落控制面数据库**（控制面只存摘要）。
     #[serde(default)]
     pub control_enrollment_token: Option<String>,
+    /// P0-1：钉扎的**控制面签名公钥**（64 位十六进制，32 字节 Ed25519 公钥）。
+    ///
+    /// 配置后，节点只接受该公钥签发的 ACL 与控制指令（防止任意自签伪造）。
+    /// 未配置时采用 TOFU：首次收到签名自洽的 ACL/指令后把其 `issuer_pubkey`
+    /// 钉扎并持久化到 `control-state.json`，此后同样强制比对。生产部署建议显式配置。
+    #[serde(default)]
+    pub control_issuer_pubkey: Option<String>,
+    /// ADR-0022 / P0-2：邀请入网时持久化的**网络签发者公钥**（64 位十六进制）。
+    ///
+    /// 由 `join()` 从邀请链接的 `issuer` 写入。非创建者节点启动时据此构造
+    /// `DeviceAdmission::new_trusting(..)`，才能验签网络创建者签发的跨节点吊销列表；
+    /// 随档案（profile）隔离保存。创建网络的设备该字段为空，使用自签签发者。
+    #[serde(default)]
+    pub trusted_issuer_pubkey: Option<String>,
     /// P5.1：**ACL 本地授权上限**（缓解「控制面被攻陷 ⇒ 可签发任意合法 ACL」）。
     ///
     /// `None`（默认）= 启用推荐底线：**禁止 `protocol=Any` 的 Allow 规则**
@@ -696,6 +710,14 @@ impl std::fmt::Debug for Config {
             .field(
                 "control_enrollment_token",
                 &self.control_enrollment_token.as_ref().map(|_| "<已配置>"),
+            )
+            .field(
+                "control_issuer_pubkey",
+                &self.control_issuer_pubkey.as_ref().map(|_| "<已配置>"),
+            )
+            .field(
+                "trusted_issuer_pubkey",
+                &self.trusted_issuer_pubkey.as_ref().map(|_| "<已配置>"),
             )
             .field("control_requested_ipv4", &self.control_requested_ipv4)
             .field("control_requested_ipv6", &self.control_requested_ipv6)
@@ -1413,6 +1435,16 @@ impl Config {
                 anyhow::bail!("control_heartbeat_ms 必须在 1..=30000（保证撤销 30s 内生效）");
             }
         }
+        if let Some(raw) = &self.control_issuer_pubkey {
+            if parse_issuer_pubkey_hex(raw).is_none() {
+                anyhow::bail!("control_issuer_pubkey 必须是 64 位十六进制（32 字节 Ed25519 公钥）");
+            }
+        }
+        if let Some(raw) = &self.trusted_issuer_pubkey {
+            if !raw.trim().is_empty() && parse_issuer_pubkey_hex(raw).is_none() {
+                anyhow::bail!("trusted_issuer_pubkey 必须是 64 位十六进制（32 字节 Ed25519 公钥）");
+            }
+        }
         if let Some(timeout) = self.stun_probe_timeout_ms {
             if timeout == 0 || timeout > 30_000 {
                 anyhow::bail!("stun_probe_timeout_ms 必须在 1..=30000（毫秒）");
@@ -1842,6 +1874,23 @@ fn windows_computer_name() -> Option<String> {
 }
 
 /// 解析 16 位十六进制 NodeId。
+/// P0-1：解析 64 位十六进制（可带 `0x` 前缀）的 32 字节公钥；非法返回 `None`。
+pub fn parse_issuer_pubkey_hex(raw: &str) -> Option<[u8; 32]> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if hex.len() != 64 || !hex.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
 pub fn parse_node_id(hex: &str) -> Result<NodeId, String> {
     let bytes = parse_hex_array::<8>(hex)?;
     Ok(NodeId(bytes))

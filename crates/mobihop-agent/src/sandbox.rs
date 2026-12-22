@@ -108,14 +108,23 @@ impl CommandFilter {
     /// 规则：
     /// - 含空格的条目按**子串**匹配（如 `cat /etc/shadow`）—— 命中整条命令；
     /// - 其余按**命令基础名**精确匹配（如 `rm` 命中 `rm -rf /`）。
+    ///
+    /// P0-4：比较一律大小写不敏感（Windows 命令名不区分大小写），并剥掉
+    /// `.exe/.com/.bat/.cmd` 后缀（`DEL` / `Del.Exe` / `rm.EXE` 都必须命中 `del` / `rm`）。
     pub fn match_deny(&self, cmd: &str, base: &str) -> Option<String> {
+        let base_lower = strip_executable_suffix(&base.to_ascii_lowercase());
+        let cmd_lower = cmd.to_lowercase();
         for entry in &self.deny_list {
             if entry.contains(' ') {
-                if cmd.contains(entry.as_str()) {
+                if cmd_lower.contains(&entry.to_lowercase()) {
                     return Some(entry.clone());
                 }
-            } else if base == entry {
-                return Some(entry.clone());
+            } else {
+                let entry_lower = entry.to_ascii_lowercase();
+                let entry_name = strip_executable_suffix(&entry_lower);
+                if base_lower == entry_name {
+                    return Some(entry.clone());
+                }
             }
         }
         None
@@ -207,24 +216,18 @@ pub fn default_deny_list() -> Vec<String> {
     .collect()
 }
 
-/// 只读模式下允许的命令族（无副作用或只读取）。
+/// 只读模式下允许的命令族（无副作用或只读取**进程自身/系统元信息**）。
+///
+/// P0-4：**不得**包含可读取任意路径文件的命令（`cat` / `type` / `head` / `tail` /
+/// `grep` / `find` / `fd` / `sort` / `diff` / `jq` ...）。命令沙箱只校验 argv，
+/// 不约束这些命令参数里的文件路径，放进只读白名单等于让任意文件读取绕过目录白名单
+/// （`cat ~/.ssh/id_rsa`、`grep -r key /` 等）。文件读取统一走 `fs_read`（带目录沙箱）。
 pub fn read_only_allow_list() -> Vec<String> {
     vec![
+        "pwd",
         "ls",
         "dir",
-        "pwd",
-        "cat",
-        "type",
-        "head",
-        "tail",
-        "wc",
-        "grep",
-        "find",
-        "fd",
-        "stat",
-        "file",
-        "du",
-        "df",
+        "echo",
         "ps",
         "top",
         "uptime",
@@ -233,7 +236,6 @@ pub fn read_only_allow_list() -> Vec<String> {
         "id",
         "uname",
         "hostname",
-        "echo",
         "which",
         "whereis",
         "git status",
@@ -244,19 +246,20 @@ pub fn read_only_allow_list() -> Vec<String> {
         "ip route",
         "ifconfig",
         "ping",
-        "jq",
-        "sort",
-        "uniq",
-        "cut",
-        "tr",
-        "diff",
-        "md5sum",
-        "sha256sum",
-        "tree",
     ]
     .into_iter()
     .map(String::from)
     .collect()
+}
+
+/// 去掉可执行文件后缀（Windows 命令解析不区分大小写且可省略/替换扩展名）。
+fn strip_executable_suffix(name: &str) -> String {
+    for suffix in [".exe", ".com", ".bat", ".cmd"] {
+        if let Some(stripped) = name.strip_suffix(suffix) {
+            return stripped.to_string();
+        }
+    }
+    name.to_string()
 }
 
 /// 沙箱判定错误（**每条都带可解释原因** —— 便于审计与界面展示）。
@@ -297,45 +300,27 @@ impl SandboxPolicy {
     pub fn check_path(&self, raw: &Path, write: bool) -> Result<PathBuf, SandboxError> {
         // 1) 规范化（消除 `..` / `.`）。
         let normalized = normalize_path(raw);
-        // 2) 遍历授权目录：多条授权嵌套时取**最具体**（分量最多）的一条；同一目录
-        //    重复授权时以更宽松（ReadWrite）为准 —— 否则 `[只读 /data, 读写
-        //    /data/sub]` 中显式放行的子目录会被父目录的只读条目抢先命中而拒绝写入。
-        let mut best: Option<(usize, bool, PathBuf)> = None;
-        for allowed in &self.allowed_dirs {
+        // 2) 词法粗筛：至少要落在某个授权目录（或其子路径）内。真正的权限与边界
+        //    判定在 `verify_real_path` 里按 canonicalize 后的真实路径完成。
+        let lexically_allowed = self.allowed_dirs.iter().any(|allowed| {
             let base = normalize_path(&allowed.path);
-            if !normalized.starts_with(&base) {
-                continue;
-            }
-            let depth = base.components().count();
-            let writable = allowed.mode.allows_write();
-            let better = match &best {
-                None => true,
-                Some((best_depth, best_writable, _)) => {
-                    depth > *best_depth || (depth == *best_depth && writable && !*best_writable)
-                }
-            };
-            if better {
-                best = Some((depth, writable, base));
-            }
-        }
-        if let Some((_, writable, base)) = best {
-            // 命中授权目录。先写权限裁决，再做文件系统真实名复核（防符号链接穿越）。
-            if write && !writable {
-                return Err(SandboxError::WriteNotAllowed {
-                    path: normalized.display().to_string(),
+            normalized.starts_with(&base)
+        });
+        if !lexically_allowed {
+            // 未命中：区分「路径穿越」与「不在白名单」—— 前者更具体，便于审计。
+            if contains_traversal(raw) {
+                return Err(SandboxError::PathTraversal {
+                    path: raw.display().to_string(),
                 });
             }
-            return self.verify_real_path(&normalized, &base);
-        }
-        // 未命中：区分「路径穿越」与「不在白名单」—— 前者更具体，便于审计。
-        if contains_traversal(raw) {
-            return Err(SandboxError::PathTraversal {
-                path: raw.display().to_string(),
+            return Err(SandboxError::PathNotAllowed {
+                path: normalized.display().to_string(),
             });
         }
-        Err(SandboxError::PathNotAllowed {
-            path: normalized.display().to_string(),
-        })
+        // 3) P0-4：canonicalize 后按**真实路径**重新匹配最具体的授权目录并裁决读写权限
+        //    （Windows 目录名大小写不敏感）。这样只读目录里的符号链接指向可写目录时，
+        //    权限按真实目标所在目录计算，而不是沿用链接所在（只读）条目的权限。
+        self.verify_real_path(&normalized, write)
     }
 
     /// 文件系统真实名复核（ISS-P1-04）：词法折叠挡不住**授权目录内的符号链接 /
@@ -348,7 +333,8 @@ impl SandboxPolicy {
     /// - 基目录（授权目录）本身**必须**能解析出真实路径：它本应存在；解析失败
     ///   （被替换、权限异常、配置指向不存在的目录）一律按穿越拒绝，不回退词法判定
     ///   ——词法回退会把「校验时刻已不可信」的路径放行。
-    /// - 两者再做分量级包含比较（Windows 忽略大小写）。
+    /// - 两者再做分量级包含比较（Windows 忽略大小写），并选出**真实路径**上最具体的
+    ///   授权条目来裁决写权限（P0-4）。
     ///
     /// **TOCTOU 保证的边界**：本函数给出的是「校验时刻」的真实路径结论。std 文件
     /// API 无法以 `openat(O_NOFOLLOW)` 方式原子打开，`fs_read`/`fs_write` 在校验通过
@@ -356,14 +342,37 @@ impl SandboxPolicy {
     /// 符号链接，仍可能指向目录外对象。本沙箱承诺：对校验时刻已存在的链接 /
     /// junction / 短名完全阻断；对「校验后并发替换」的竞态不做承诺，靠部署层缓解
     /// （授权目录仅守护进程账号可写，攻击者无替换能力）。
-    fn verify_real_path(&self, normalized: &Path, base: &Path) -> Result<PathBuf, SandboxError> {
+    fn verify_real_path(&self, normalized: &Path, write: bool) -> Result<PathBuf, SandboxError> {
         let real_target = canonical_with_missing_tail(normalized)?;
-        let real_base = canonical_with_missing_tail(base).map_err(|e| {
-            // 基目录不可解析（权限异常等）→ 目录状态不可信，保守拒绝并保留原因。
-            SandboxError::Io(format!("授权目录基路径无法解析（保守拒绝）: {e}"))
-        })?;
-        if !path_within(&real_target, &real_base) {
+        let mut best: Option<(usize, bool)> = None;
+        for allowed in &self.allowed_dirs {
+            let base = normalize_path(&allowed.path);
+            let real_base = canonical_with_missing_tail(&base).map_err(|e| {
+                // 基目录不可解析（权限异常等）→ 目录状态不可信，保守拒绝并保留原因。
+                SandboxError::Io(format!("授权目录基路径无法解析（保守拒绝）: {e}"))
+            })?;
+            if !path_within(&real_target, &real_base) {
+                continue;
+            }
+            let depth = real_base.components().count();
+            let writable = allowed.mode.allows_write();
+            let better = match best {
+                None => true,
+                Some((best_depth, best_writable)) => {
+                    depth > best_depth || (depth == best_depth && writable && !best_writable)
+                }
+            };
+            if better {
+                best = Some((depth, writable));
+            }
+        }
+        let Some((_, writable)) = best else {
             return Err(SandboxError::PathTraversal {
+                path: normalized.display().to_string(),
+            });
+        };
+        if write && !writable {
+            return Err(SandboxError::WriteNotAllowed {
                 path: normalized.display().to_string(),
             });
         }
@@ -427,13 +436,19 @@ impl SandboxPolicy {
                 }
                 return Ok(tokens);
             }
-            // 4) 显式白名单。
+            // 4) 显式白名单（只读模式下同样做参数级副作用拦截）。
             if self
                 .command_filter
                 .allow_list
                 .iter()
                 .any(|a| tokens_match_prefix(&tokens, a))
             {
+                if let Some(reason) = readonly_args_unsafe(&tokens) {
+                    return Err(SandboxError::DangerousCommand {
+                        command: cmd.to_string(),
+                        reason: reason.to_string(),
+                    });
+                }
                 return Ok(tokens);
             }
             return Err(SandboxError::CommandNotAllowed {
@@ -603,9 +618,24 @@ fn path_components_match(child: &Path, base: &Path, case_insensitive: bool) -> b
 /// - `sort -o/--output`、`--compress-program`（写文件 / 执行外部程序）；
 /// - `tree -o`、`date -s/--set`（写文件 / 改系统时间）；
 /// - `uniq INPUT OUTPUT`（第二个位置参数是输出文件）。
+fn short_flag_cluster_contains(arg: &str, flag: char) -> bool {
+    let Some(rest) = arg.strip_prefix('-') else {
+        return false;
+    };
+    !rest.starts_with('-') && rest.chars().any(|c| c == flag)
+}
+
 fn readonly_args_unsafe(tokens: &[String]) -> Option<&'static str> {
     let base = command_basename(&tokens[0]);
     let args = &tokens[1..];
+    // P0-4：任何独立出现或带 `=` 的 `--output`（`git diff --output=/tmp/x`、
+    // `sort --output=/tmp/x`）都会写文件，只读模式一律拒绝。
+    if args
+        .iter()
+        .any(|a| a == "--output" || a.starts_with("--output="))
+    {
+        return Some("命令参数 --output 写出文件");
+    }
     match base.as_str() {
         "find" => args
             .iter()
@@ -619,29 +649,20 @@ fn readonly_args_unsafe(tokens: &[String]) -> Option<&'static str> {
             .map(|_| "find 的写/执行类谓词（-exec/-delete/-fprint 等）"),
         "sort" => args
             .iter()
-            .find(|a| {
-                *a == "-o"
-                    || (a.starts_with("-o") && !a.starts_with("--"))
-                    || a.starts_with("--output")
-                    || a.starts_with("--compress-program")
-            })
+            .find(|a| short_flag_cluster_contains(a, 'o') || a.starts_with("--compress-program"))
             .map(|_| "sort 写出文件或执行外部程序"),
         "tree" => args
             .iter()
-            .find(|a| *a == "-o" || a.starts_with("--output"))
+            .find(|a| short_flag_cluster_contains(a, 'o'))
             .map(|_| "tree 写出文件"),
         "date" => args
             .iter()
-            .find(|a| *a == "-s" || a.starts_with("--set"))
+            .find(|a| short_flag_cluster_contains(a, 's') || a.starts_with("--set"))
             .map(|_| "date 修改系统时间"),
-        "uniq" => {
-            let positional = args.iter().filter(|a| !a.starts_with('-')).count();
-            if positional >= 2 {
-                Some("uniq 第二个位置参数是输出文件")
-            } else {
-                None
-            }
-        }
+        "git" => args
+            .iter()
+            .find(|a| a.as_str() == "--output" || a.starts_with("--output="))
+            .map(|_| "git --output 写出文件"),
         _ => None,
     }
 }
@@ -828,14 +849,14 @@ fn windows_program_name(token: &str) -> String {
 /// 取命令的基础名（去掉路径与参数）。
 pub fn command_basename(command: &str) -> String {
     let first = command.split_whitespace().next().unwrap_or("");
-    // 处理 Windows 路径分隔符与 `.exe` 后缀（先统一小写，只剥一次后缀，
+    // 处理 Windows 路径分隔符与可执行文件后缀（先统一小写，再剥一次后缀，
     // 混合大小写如 `.Exe` 也能正确剥离）。
     let lowered = first
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or(first)
         .to_lowercase();
-    lowered.strip_suffix(".exe").unwrap_or(&lowered).to_string()
+    strip_executable_suffix(&lowered)
 }
 
 /// 命令是否属于「写操作类」。
@@ -975,7 +996,26 @@ mod tests {
     #[test]
     fn read_only_mode_blocks_unknown_commands() {
         let p = policy();
-        assert!(p.check_command("cat file.txt").is_ok());
+        // P0-4：文件读取器已移出只读白名单（命令沙箱不约束参数路径，读文件必须走 fs_read）。
+        for reader in [
+            "cat file.txt",
+            "type file.txt",
+            "head file.txt",
+            "tail file.txt",
+            "grep root /etc/passwd",
+            "find / -name id_rsa",
+            "fd secret",
+            "sort file.txt",
+            "diff a b",
+            "jq . file.json",
+            "wc -l /etc/passwd",
+        ] {
+            assert!(
+                p.check_command(reader).is_err(),
+                "只读白名单不得放行文件读取器: {reader}"
+            );
+        }
+        assert!(p.check_command("echo ok").is_ok());
         assert!(p.check_command("some-unknown-tool --x").is_err());
     }
 
@@ -1276,9 +1316,18 @@ mod tests {
 
     #[test]
     fn read_only_mode_rejects_side_effecting_arguments_of_allowlisted_commands() {
+        // P0-4：读文件类命令默认已不在只读白名单；即便用户显式把它们加进白名单，
+        // 只读模式下仍必须做参数级副作用拦截。
         let p = SandboxPolicy {
             command_filter: CommandFilter {
                 read_only: true,
+                allow_list: vec![
+                    "find".into(),
+                    "sort".into(),
+                    "tree".into(),
+                    "date".into(),
+                    "git diff".into(),
+                ],
                 ..Default::default()
             },
             ..Default::default()
@@ -1289,10 +1338,15 @@ mod tests {
             "find . -ok rm {}",
             "find . -fprint out.txt",
             "sort -o out.txt in.txt",
+            "sort -ro out.txt in.txt",
+            "sort --output=out.txt in.txt",
             "sort --compress-program=sh in.txt",
             "tree -o out.txt .",
+            "tree -ao out.txt .",
             "date -s 2020-01-01",
-            "uniq in.txt out.txt",
+            "date -us 2020-01-01",
+            "git diff --output=/tmp/leak.patch",
+            "git diff --output /tmp/leak.patch",
         ] {
             assert!(p.check_command(cmd).is_err(), "只读模式必须拒绝: {cmd}");
         }
@@ -1301,12 +1355,44 @@ mod tests {
             "sort -r in.txt",
             "date",
             "tree .",
-            "uniq in.txt",
+            "git diff --stat",
         ] {
             assert!(
                 p.check_command(cmd).is_ok(),
                 "只读模式应允许无副作用用法: {cmd}"
             );
         }
+    }
+
+    /// P0-4：黑名单大小写不敏感 + 剥 `.exe/.bat/.cmd` 后缀，不能靠改名绕过。
+    #[test]
+    fn deny_list_matches_case_insensitively_and_strips_executable_suffixes() {
+        let p = policy();
+        for cmd in [
+            "RM -rf /",
+            "rm.EXE -rf /",
+            "Del.Exe /s C:\\data",
+            "DEL /q file",
+            "FORMAT C:",
+            "SUDO reboot",
+            "CmdKey /list",
+        ] {
+            assert!(
+                matches!(
+                    p.check_command(cmd),
+                    Err(SandboxError::DangerousCommand { .. })
+                ),
+                "改名/大小写变体必须命中黑名单: {cmd}"
+            );
+        }
+        // 大小写不敏感的含空格子串条目。
+        assert!(p
+            .command_filter
+            .match_deny("CAT /etc/shadow", "cat")
+            .is_some());
+        assert!(p
+            .command_filter
+            .match_deny("cmdkey /list", "cmdkey")
+            .is_some());
     }
 }

@@ -17,6 +17,20 @@ use mobihop_proto::{AclAction, AclEndpoint, AclProtocol, AclRule, NodeId, Signed
 /// 固定 network_id。
 const NET: [u8; 32] = [7u8; 32];
 
+use mobihop_crypto::identity::IdentityPublicKey;
+use std::sync::OnceLock;
+
+/// P0-1：所有用例共享同一把钉扎信任锚（模拟节点本地持久化的控制面签发公钥）。
+fn shared_issuer() -> IdentityKey {
+    static SEED: OnceLock<[u8; 32]> = OnceLock::new();
+    let seed = *SEED.get_or_init(|| IdentityKey::generate().to_bytes());
+    IdentityKey::from_bytes(&seed)
+}
+
+fn trusted() -> IdentityPublicKey {
+    shared_issuer().public()
+}
+
 fn nid(v: u8) -> NodeId {
     NodeId([v; 8])
 }
@@ -65,6 +79,7 @@ fn acl(
         signature: Vec::new(),
         sig_version: None,
         raw_signed_bytes: None,
+        peer_tags: Vec::new(),
     };
     sign_acl(issuer, &mut a).unwrap();
     a
@@ -101,9 +116,10 @@ fn d12_1_unsigned_acl_is_rejected() {
         signature: Vec::new(),
         sig_version: None,
         raw_signed_bytes: None,
+        peer_tags: Vec::new(),
     };
     assert!(
-        AclEngine::install(unsigned, &NET, None).is_err(),
+        AclEngine::install(unsigned, &trusted(), &NET, None).is_err(),
         "未签名 ACL 被安装（可被任意伪造）"
     );
 }
@@ -111,12 +127,12 @@ fn d12_1_unsigned_acl_is_rejected() {
 /// **D12.2** 签名无效（篡改规则后保留旧签名）必须被拒。
 #[test]
 fn d12_2_tampered_acl_is_rejected() {
-    let issuer = IdentityKey::generate();
+    let issuer = shared_issuer();
     let mut a = acl(&issuer, NET, 1, AclAction::Deny, vec![allow_tcp(443)]);
     // 攻击者把放行端口从 443 改成 22，但保留原签名。
     a.rules[0].dst_port = Some(22);
     assert!(
-        AclEngine::install(a, &NET, None).is_err(),
+        AclEngine::install(a, &trusted(), &NET, None).is_err(),
         "篡改后的 ACL 被安装（策略可被中间人篡改）"
     );
 }
@@ -126,7 +142,7 @@ fn d12_2_tampered_acl_is_rejected() {
 /// 设计条款：SECURITY_DESIGN §2「跨网重放」+ §6「完整性校验」。
 #[test]
 fn d12_3_network_id_mismatch_is_rejected() {
-    let issuer = IdentityKey::generate();
+    let issuer = shared_issuer();
     let other_net = [0xEEu8; 32];
     let a = acl(
         &issuer,
@@ -136,7 +152,7 @@ fn d12_3_network_id_mismatch_is_rejected() {
         vec![allow_tcp(443)],
     );
     assert!(
-        AclEngine::install(a, &NET, None).is_err(),
+        AclEngine::install(a, &trusted(), &NET, None).is_err(),
         "network_id 不匹配的 ACL 被安装（跨网策略注入）"
     );
 }
@@ -146,23 +162,23 @@ fn d12_3_network_id_mismatch_is_rejected() {
 /// 设计条款：SECURITY_DESIGN §6「版本化」。
 #[test]
 fn d12_4_version_rollback_is_rejected() {
-    let issuer = IdentityKey::generate();
+    let issuer = shared_issuer();
     let v5 = acl(&issuer, NET, 5, AclAction::Deny, vec![allow_tcp(443)]);
-    let engine = AclEngine::install(v5, &NET, None).unwrap();
+    let engine = AclEngine::install(v5, &trusted(), &NET, None).unwrap();
     assert_eq!(engine.version(), 5);
 
     // 回退到 v4 → 拒绝。
     let v4 = acl(&issuer, NET, 4, AclAction::Allow, vec![]);
     assert!(
-        AclEngine::install(v4, &NET, Some(5)).is_err(),
+        AclEngine::install(v4, &trusted(), &NET, Some(5)).is_err(),
         "版本回退的 ACL 被安装（旧策略回放）"
     );
     // 相同版本 → 也拒绝（幂等且不允许覆盖）。
     let v5_again = acl(&issuer, NET, 5, AclAction::Allow, vec![]);
-    assert!(AclEngine::install(v5_again, &NET, Some(5)).is_err());
+    assert!(AclEngine::install(v5_again, &trusted(), &NET, Some(5)).is_err());
     // 升级到 v6 → 允许。
     let v6 = acl(&issuer, NET, 6, AclAction::Allow, vec![]);
-    assert!(AclEngine::install(v6, &NET, Some(5)).is_ok());
+    assert!(AclEngine::install(v6, &trusted(), &NET, Some(5)).is_ok());
 }
 
 /// **D12.5** 非 TCP/UDP/ICMP 协议号（如 47=GRE、50=ESP、89=OSPF）必须有
@@ -176,11 +192,11 @@ fn d12_4_version_rollback_is_rejected() {
 /// 设计条款：SECURITY_DESIGN §6「默认拒绝未授权跨设备访问」。
 #[test]
 fn d12_5_non_tcp_udp_icmp_protocols_have_explicit_verdict() {
-    let issuer = IdentityKey::generate();
+    let issuer = shared_issuer();
 
     // 场景 1：默认 Deny + 仅允许 TCP 443 → GRE/ESP/OSPF 必须 Deny。
     let strict = acl(&issuer, NET, 1, AclAction::Deny, vec![allow_tcp(443)]);
-    let engine = AclEngine::install(strict, &NET, None).unwrap();
+    let engine = AclEngine::install(strict, &trusted(), &NET, None).unwrap();
     for (name, proto) in [("GRE", 47u8), ("ESP", 50), ("OSPF", 89), ("SCTP", 132)] {
         let pkt = ipv4([10, 0, 0, 1], [10, 0, 0, 2], proto, 0, 0);
         assert_eq!(
@@ -205,7 +221,7 @@ fn d12_5_non_tcp_udp_icmp_protocols_have_explicit_verdict() {
         src_tags: Vec::new(),
     };
     let any_allow_acl = acl(&issuer, NET, 1, AclAction::Deny, vec![any_allow]);
-    let engine2 = AclEngine::install(any_allow_acl, &NET, None).unwrap();
+    let engine2 = AclEngine::install(any_allow_acl, &trusted(), &NET, None).unwrap();
     let gre = ipv4([10, 0, 0, 1], [10, 0, 0, 2], 47, 0, 0);
     assert_eq!(
         engine2.check(&gre, nid(1), nid(2)),
@@ -226,7 +242,7 @@ fn d12_5_non_tcp_udp_icmp_protocols_have_explicit_verdict() {
         src_tags: Vec::new(),
     };
     let other_acl = acl(&issuer, NET, 1, AclAction::Deny, vec![other_allow]);
-    let engine3 = AclEngine::install(other_acl, &NET, None).unwrap();
+    let engine3 = AclEngine::install(other_acl, &trusted(), &NET, None).unwrap();
     assert_eq!(
         engine3.check(&gre, nid(1), nid(2)),
         AclDecision::Allow,
@@ -239,9 +255,9 @@ fn d12_5_non_tcp_udp_icmp_protocols_have_explicit_verdict() {
 /// **D12.6** 畸形 / 截断 / 非法 IP 包必须一律 Deny（不得因解析失败而放行）。
 #[test]
 fn d12_6_malformed_packets_are_denied() {
-    let issuer = IdentityKey::generate();
+    let issuer = shared_issuer();
     let strict = acl(&issuer, NET, 1, AclAction::Deny, vec![allow_tcp(443)]);
-    let engine = AclEngine::install(strict, &NET, None).unwrap();
+    let engine = AclEngine::install(strict, &trusted(), &NET, None).unwrap();
 
     let cases: Vec<Vec<u8>> = vec![
         vec![],                                  // 空包
@@ -285,10 +301,10 @@ fn d12_6_malformed_packets_are_denied() {
 /// 双栈语义差异是常见的策略绕过（IPv4 被拒但 IPv6 被放行）。
 #[test]
 fn d12_7_ipv6_verdict_matches_ipv4_semantics() {
-    let issuer = IdentityKey::generate();
+    let issuer = shared_issuer();
     // 规则：允许 TCP 443（Any→Any），默认 Deny。
     let strict = acl(&issuer, NET, 1, AclAction::Deny, vec![allow_tcp(443)]);
-    let engine = AclEngine::install(strict, &NET, None).unwrap();
+    let engine = AclEngine::install(strict, &trusted(), &NET, None).unwrap();
 
     let v4_src = [10, 0, 0, 1];
     let v4_dst = [10, 0, 0, 2];
@@ -333,7 +349,7 @@ fn d12_7_ipv6_verdict_matches_ipv4_semantics() {
 /// 反之亦然）。
 #[test]
 fn d12_8_cidr_rules_do_not_cross_address_families() {
-    let issuer = IdentityKey::generate();
+    let issuer = shared_issuer();
     let rule_v6 = AclRule {
         priority: 10,
         action: AclAction::Allow,
@@ -348,6 +364,7 @@ fn d12_8_cidr_rules_do_not_cross_address_families() {
     };
     let engine = AclEngine::install(
         acl(&issuer, NET, 1, AclAction::Deny, vec![rule_v6]),
+        &trusted(),
         &NET,
         None,
     )
@@ -381,9 +398,14 @@ fn d12_8_cidr_rules_do_not_cross_address_families() {
 /// 设计条款：SECURITY_DESIGN §6「默认拒绝未授权跨设备访问」。
 #[test]
 fn d13_1_empty_rule_set_denies_everything() {
-    let issuer = IdentityKey::generate();
-    let engine =
-        AclEngine::install(acl(&issuer, NET, 1, AclAction::Deny, vec![]), &NET, None).unwrap();
+    let issuer = shared_issuer();
+    let engine = AclEngine::install(
+        acl(&issuer, NET, 1, AclAction::Deny, vec![]),
+        &trusted(),
+        &NET,
+        None,
+    )
+    .unwrap();
     assert_eq!(
         engine.check(
             &ipv4([10, 0, 0, 1], [10, 0, 0, 2], 6, 1234, 443),
@@ -413,7 +435,7 @@ fn d13_1_empty_rule_set_denies_everything() {
 /// 时会「赢」于 Deny 规则 —— 这正是 D14 要检验的风险点。
 #[test]
 fn d13_2_explicit_deny_rule_blocks_traffic() {
-    let issuer = IdentityKey::generate();
+    let issuer = shared_issuer();
     let deny_rule = AclRule {
         priority: 10,
         action: AclAction::Deny,
@@ -425,6 +447,7 @@ fn d13_2_explicit_deny_rule_blocks_traffic() {
     };
     let engine = AclEngine::install(
         acl(&issuer, NET, 1, AclAction::Allow, vec![deny_rule]),
+        &trusted(),
         &NET,
         None,
     )
@@ -458,7 +481,7 @@ fn d13_2_explicit_deny_rule_blocks_traffic() {
 /// 设计条款：SECURITY_DESIGN §6「优先级」。
 #[test]
 fn d14_1_first_match_by_ascending_priority_wins() {
-    let issuer = IdentityKey::generate();
+    let issuer = shared_issuer();
     // 两条规则都匹配 TCP 443：priority 5 = Deny，priority 20 = Allow。
     let deny_first = AclRule {
         priority: 5,
@@ -486,6 +509,7 @@ fn d14_1_first_match_by_ascending_priority_wins() {
             AclAction::Allow,
             vec![allow_second.clone(), deny_first.clone()],
         ),
+        &trusted(),
         &NET,
         None,
     )
@@ -510,7 +534,7 @@ fn d14_1_first_match_by_ascending_priority_wins() {
 /// 本测试固化该语义并在报告中列为**低危发现 / 运维风险**。
 #[test]
 fn d14_2_looser_rule_with_lower_priority_wins_documented_semantics() {
-    let issuer = IdentityKey::generate();
+    let issuer = shared_issuer();
     let allow = AclRule {
         priority: 1,
         action: AclAction::Allow,
@@ -531,6 +555,7 @@ fn d14_2_looser_rule_with_lower_priority_wins_documented_semantics() {
     };
     let engine = AclEngine::install(
         acl(&issuer, NET, 1, AclAction::Deny, vec![deny, allow]),
+        &trusted(),
         &NET,
         None,
     )
@@ -554,7 +579,7 @@ fn d14_2_looser_rule_with_lower_priority_wins_documented_semantics() {
 /// 但**策略文件里同 priority 规则的书写顺序会影响结果**。测试固化「确定性」。
 #[test]
 fn d14_3_same_priority_rules_have_deterministic_outcome() {
-    let issuer = IdentityKey::generate();
+    let issuer = shared_issuer();
     let deny = AclRule {
         priority: 10,
         action: AclAction::Deny,
@@ -584,6 +609,7 @@ fn d14_3_same_priority_rules_have_deterministic_outcome() {
             AclAction::Deny,
             vec![deny.clone(), allow.clone()],
         ),
+        &trusted(),
         &NET,
         None,
     )
@@ -596,6 +622,7 @@ fn d14_3_same_priority_rules_have_deterministic_outcome() {
             AclAction::Deny,
             vec![deny.clone(), allow.clone()],
         ),
+        &trusted(),
         &NET,
         None,
     )
@@ -609,9 +636,10 @@ fn d14_3_same_priority_rules_have_deterministic_outcome() {
 /// **D14.4** 端口匹配必须精确（不得把 443 端口的流量匹配到 80 规则）。
 #[test]
 fn d14_4_port_matching_is_exact() {
-    let issuer = IdentityKey::generate();
+    let issuer = shared_issuer();
     let engine = AclEngine::install(
         acl(&issuer, NET, 1, AclAction::Deny, vec![allow_tcp(443)]),
+        &trusted(),
         &NET,
         None,
     )
@@ -642,9 +670,10 @@ fn d14_4_port_matching_is_exact() {
 /// （否则「只放行 TCP 443」会顺带放行 UDP 443）。
 #[test]
 fn d14_5_protocol_matching_is_exact() {
-    let issuer = IdentityKey::generate();
+    let issuer = shared_issuer();
     let engine = AclEngine::install(
         acl(&issuer, NET, 1, AclAction::Deny, vec![allow_tcp(443)]),
+        &trusted(),
         &NET,
         None,
     )
@@ -672,7 +701,7 @@ fn d14_5_protocol_matching_is_exact() {
 /// **D14.6** 端点匹配必须精确：`AclEndpoint::Node` 只匹配该节点。
 #[test]
 fn d14_6_node_endpoint_matching_is_exact() {
-    let issuer = IdentityKey::generate();
+    let issuer = shared_issuer();
     let rule = AclRule {
         priority: 10,
         action: AclAction::Allow,
@@ -684,6 +713,7 @@ fn d14_6_node_endpoint_matching_is_exact() {
     };
     let engine = AclEngine::install(
         acl(&issuer, NET, 1, AclAction::Deny, vec![rule]),
+        &trusted(),
         &NET,
         None,
     )
@@ -698,9 +728,10 @@ fn d14_6_node_endpoint_matching_is_exact() {
 /// **D14.7** 裁决计数必须准确区分 Allow / Deny（供审计与告警使用）。
 #[test]
 fn d14_7_verdict_counters_are_accurate() {
-    let issuer = IdentityKey::generate();
+    let issuer = shared_issuer();
     let engine = AclEngine::install(
         acl(&issuer, NET, 1, AclAction::Deny, vec![allow_tcp(443)]),
+        &trusted(),
         &NET,
         None,
     )

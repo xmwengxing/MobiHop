@@ -743,15 +743,27 @@ impl RemoteAgentEndpoint {
             }
             // E-1：跨设备会话发现 —— 只回**元数据**（不含 argv / 环境 / 令牌 / 输出）。
             "sessions/list" => {
-                let sessions = self
+                // P0-3：只列出属于**已开启组网共享（MeshShared）**智能体的会话与网关端口；
+                // 未接入 harness host 或智能体仅限本机时不得泄露其会话元数据。
+                let directory = self
+                    .harness_host
+                    .as_ref()
+                    .map(|host| host.list_shared())
+                    .unwrap_or(RemoteHarnessDirectory {
+                        harnesses: Vec::new(),
+                        mesh_gateway_port: None,
+                    });
+                let shared_ids: Vec<&str> =
+                    directory.harnesses.iter().map(|h| h.id.as_str()).collect();
+                let sessions: Vec<RemoteSessionSummary> = self
                     .sessions
                     .as_ref()
                     .map(|directory| directory.list())
-                    .unwrap_or_default();
-                let mesh_gateway_port = self
-                    .harness_host
-                    .as_ref()
-                    .and_then(|host| host.list_shared().mesh_gateway_port);
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|s| shared_ids.contains(&s.provider.as_str()))
+                    .collect();
+                let mesh_gateway_port = directory.mesh_gateway_port;
                 self.audit.record(AuditEntry {
                     at_ms: crate::mcp::now_millis(),
                     caller_node_id: peer.to_string(),
@@ -2286,15 +2298,64 @@ mod tests {
         struct Dir;
         impl SessionDirectory for Dir {
             fn list(&self) -> Vec<RemoteSessionSummary> {
-                vec![RemoteSessionSummary {
-                    id: "default:ses-1".into(),
-                    provider: "opencode".into(),
-                    state: "running".into(),
-                    interaction: "interactive".into(),
-                    workspace: Some("/work".into()),
-                    created_at_ms: 42,
-                    attachable: true,
-                }]
+                vec![
+                    RemoteSessionSummary {
+                        id: "default:ses-1".into(),
+                        provider: "opencode".into(),
+                        state: "running".into(),
+                        interaction: "interactive".into(),
+                        workspace: Some("/work".into()),
+                        created_at_ms: 42,
+                        attachable: true,
+                    },
+                    // P0-3：仅限本机（未共享）的智能体会话不得对远端泄露。
+                    RemoteSessionSummary {
+                        id: "default:local-secret".into(),
+                        provider: "codex".into(),
+                        state: "running".into(),
+                        interaction: "interactive".into(),
+                        workspace: Some("/private".into()),
+                        created_at_ms: 43,
+                        attachable: true,
+                    },
+                ]
+            }
+        }
+        struct SharedHost;
+        impl RemoteHarnessHost for SharedHost {
+            fn list_shared(&self) -> RemoteHarnessDirectory {
+                RemoteHarnessDirectory {
+                    harnesses: vec![RemoteHarnessSummary {
+                        id: "opencode".into(),
+                        label: "OpenCode".into(),
+                        kind: "builtin".into(),
+                        tui: true,
+                        web_ui: true,
+                        web_access_mode: Some("tunnel".into()),
+                        web_port: Some(4096),
+                        launch_path: None,
+                        default_workspace: None,
+                        installed: Some(true),
+                        version: None,
+                        detected_web_ports: vec![4096],
+                        note: None,
+                    }],
+                    mesh_gateway_port: Some(41234),
+                }
+            }
+            fn create_session(
+                &self,
+                _caller_node_id: &str,
+                _params: &RemoteSessionCreateParams,
+            ) -> Result<RemoteCreatedSession, String> {
+                Err("not used".into())
+            }
+            fn session_action(
+                &self,
+                _caller_node_id: &str,
+                _params: &RemoteSessionActionParams,
+            ) -> Result<RemoteSessionSummary, String> {
+                Err("not used".into())
             }
         }
         let caller = NodeId([1; 8]);
@@ -2318,7 +2379,27 @@ mod tests {
             other => panic!("应返回响应帧，实际 {other:?}"),
         }
 
-        let ep = ep_with_directory(vec![caller], Arc::new(Dir));
+        // P0-3：即使有会话目录，未接入共享 Harness 宿主时也一面不泄露。
+        let mut out = Vec::new();
+        ep.handle(
+            &inbound(
+                caller,
+                serde_json::json!({ "Request": { "id": 1, "method": "sessions/list" } }),
+            ),
+            |f| out.push(f),
+        );
+        match &out[0] {
+            AgentRpcFrame::Response(r) => {
+                assert_eq!(
+                    r.result.as_ref().unwrap()["sessions"],
+                    serde_json::json!([])
+                );
+            }
+            other => panic!("应返回响应帧，实际 {other:?}"),
+        }
+
+        let ep =
+            ep_with_directory(vec![caller], Arc::new(Dir)).with_harness_host(Arc::new(SharedHost));
         let mut out = Vec::new();
         ep.handle(
             &inbound(
@@ -2330,8 +2411,11 @@ mod tests {
         match &out[0] {
             AgentRpcFrame::Response(r) => {
                 let sessions = r.result.as_ref().unwrap()["sessions"].clone();
+                // P0-3：只返回 MeshShared 智能体的会话，未共享的本地会话被过滤。
+                assert_eq!(sessions.as_array().unwrap().len(), 1, "{sessions}");
                 assert_eq!(sessions[0]["id"], "default:ses-1");
                 assert_eq!(sessions[0]["attachable"], true);
+                assert_eq!(r.result.as_ref().unwrap()["meshGatewayPort"], 41234);
                 // 元数据里不得出现 argv / 环境 / 令牌字段。
                 assert!(sessions[0].get("argv").is_none());
                 assert!(sessions[0].get("env").is_none());

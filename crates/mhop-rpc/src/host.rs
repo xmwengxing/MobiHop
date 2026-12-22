@@ -1432,24 +1432,32 @@ where
     F: FnOnce(&str),
 {
     let holder = holder_of(&claims);
+    // P0-13：每次终端 WS 升级分配唯一连接 ID，租约绑定 (holder, conn_id)，
+    // 同一设备的多个终端连接互不覆盖，单个连接断开不会误释放其它连接的控制权/观察者身份。
+    static TERMINAL_CONN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let conn_id = format!(
+        "conn-{}-{}",
+        std::process::id(),
+        TERMINAL_CONN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
     let view = host.sessions().get(&id)?;
     host.sessions().attach(&id)?;
     let now = now_ms();
     if claims.permissions.contains(&HostPermission::TerminalWrite) {
-        match host.leases().claim(&id, &holder, now) {
+        match host.leases().claim_conn(&id, &holder, &conn_id, now) {
             Ok(_) => {
                 if view.state == SessionState::Suspended {
                     let _ = host.sessions().resume(&id);
                 }
             }
             Err(mobihop_host::HostError::Conflict(_)) => {
-                // 另一台设备正在控制：温和降级为只读观察者，允许先看画面再决定是否接管。
-                host.leases().observe(&id, &holder, now)?;
+                // 另一台设备（或同一设备的另一连接）正在控制：温和降级为只读观察者。
+                host.leases().observe_conn(&id, &holder, &conn_id, now)?;
             }
             Err(err) => return Err(err.into()),
         }
     } else {
-        host.leases().observe(&id, &holder, now)?;
+        host.leases().observe_conn(&id, &holder, &conn_id, now)?;
     }
     on_upgraded(&holder);
     let (history, receiver) = host.sessions().subscribe(&id)?;
@@ -1457,7 +1465,7 @@ where
     let rows = view.rows.unwrap_or(mobihop_host::pty::DEFAULT_ROWS);
     Ok(ws.on_upgrade(move |socket| {
         terminal_loop(
-            socket, host, id, holder, claims, history, receiver, cols, rows,
+            socket, host, id, holder, conn_id, claims, history, receiver, cols, rows,
         )
     }))
 }
@@ -1475,6 +1483,7 @@ async fn terminal_loop(
     host: Arc<HostRuntime>,
     session_id: String,
     holder: String,
+    conn_id: String,
     claims: SessionTokenClaims,
     history: Vec<u8>,
     mut receiver: tokio::sync::broadcast::Receiver<SessionOutput>,
@@ -1491,7 +1500,7 @@ async fn terminal_loop(
         .await
         .is_err()
     {
-        release(&host, &session_id, &holder);
+        release(&host, &session_id, &holder, &conn_id);
         return;
     }
     if !history.is_empty()
@@ -1500,7 +1509,7 @@ async fn terminal_loop(
             .await
             .is_err()
     {
-        release(&host, &session_id, &holder);
+        release(&host, &session_id, &holder, &conn_id);
         return;
     }
 
@@ -1513,7 +1522,7 @@ async fn terminal_loop(
     if !state.is_active() {
         let frame = PtyFrame::Close { exit_code: None };
         let _ = socket.send(Message::Text(frame.to_json().into())).await;
-        release(&host, &session_id, &holder);
+        release(&host, &session_id, &holder, &conn_id);
         return;
     }
 
@@ -1528,7 +1537,7 @@ async fn terminal_loop(
                     && host.leases().view(&session_id, now).controller.as_deref()
                         == Some(holder.as_str())
                 {
-                    let _ = host.leases().claim(&session_id, &holder, now);
+                    let _ = host.leases().claim_conn(&session_id, &holder, &conn_id, now);
                 }
                 let frame = PtyFrame::Heartbeat { at_ms: now };
                 if socket.send(Message::Text(frame.to_json().into())).await.is_err() {
@@ -1568,7 +1577,7 @@ async fn terminal_loop(
             incoming = socket.recv() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        let reply = handle_terminal_frame(&host, &session_id, &holder, &claims, text.as_str()).await;
+                        let reply = handle_terminal_frame(&host, &session_id, &holder, &conn_id, &claims, text.as_str()).await;
                         if let Some(frame) = reply {
                             if socket.send(Message::Text(frame.to_json().into())).await.is_err() {
                                 break;
@@ -1588,11 +1597,12 @@ async fn terminal_loop(
             }
         }
     }
-    release(&host, &session_id, &holder);
+    release(&host, &session_id, &holder, &conn_id);
 }
 
-fn release(host: &HostRuntime, session_id: &str, holder: &str) {
-    host.leases().release(session_id, holder);
+fn release(host: &HostRuntime, session_id: &str, holder: &str, conn_id: &str) {
+    // P0-13：只释放当前连接自己的租约（同一 holder 的其它连接不受影响）。
+    host.leases().release_conn(session_id, holder, conn_id);
     let _ = host.sessions().detach(session_id);
 }
 
@@ -1600,6 +1610,7 @@ async fn handle_terminal_frame(
     host: &HostRuntime,
     session_id: &str,
     holder: &str,
+    conn_id: &str,
     claims: &SessionTokenClaims,
     text: &str,
 ) -> Option<PtyFrame> {
@@ -1618,7 +1629,10 @@ async fn handle_terminal_frame(
                     "该 Session Token 没有 terminal_write 权限（只读观察者不能写终端）",
                 ));
             }
-            if let Err(err) = host.leases().authorize_input(session_id, holder, now_ms()) {
+            if let Err(err) =
+                host.leases()
+                    .authorize_input_conn(session_id, holder, conn_id, now_ms())
+            {
                 return Some(PtyFrame::error("permission_denied", err.to_string()));
             }
             let bytes = match PtyFrame::decode_payload(&data) {

@@ -13,6 +13,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use mobihop_crypto::identity::IdentityPublicKey;
 use mobihop_crypto::verify_acl;
 use mobihop_proto::{AclAction, AclEndpoint, AclProtocol, AclRule, NodeId, SignedAcl};
 
@@ -21,6 +22,9 @@ use mobihop_proto::{AclAction, AclEndpoint, AclProtocol, AclRule, NodeId, Signed
 pub enum AclError {
     #[error("acl signature invalid")]
     BadSignature,
+    /// P0-1：未固定控制面签发公钥（或消息签发者不是本机信任锚中的控制面）。
+    #[error("acl issuer is not the pinned trusted issuer")]
+    UntrustedIssuer,
     #[error("acl network_id mismatch")]
     NetworkMismatch,
     #[error("acl version {got} is not newer than {current}")]
@@ -278,19 +282,26 @@ pub struct AclEngine {
     acl: SignedAcl,
     /// 按 priority 排序的规则副本。
     rules: Vec<AclRule>,
+    /// P0-5：签发者背书的对端标签（`SignedAcl::peer_tags`，已规范化为小写并去重）。
+    /// `src_tags` 规则**只**认这份数据，不采信对端在 Gossip 描述符里自报的标签。
+    endorsed_tags: std::collections::HashMap<NodeId, Vec<String>>,
     pub allowed: AtomicU64,
     pub denied: AtomicU64,
 }
 
 impl AclEngine {
-    /// 安装一份 ACL：验签 + network_id 绑定 + version 严格递增。
+    /// 安装一份 ACL：钉扎验签 + network_id 绑定 + version 严格递增。
+    ///
+    /// P0-1：`expected_issuer` 必须是节点本地信任锚里的控制面签发公钥。
     pub fn install(
         acl: SignedAcl,
+        expected_issuer: &IdentityPublicKey,
         expected_network_id: &[u8; 32],
         current_version: Option<u64>,
     ) -> Result<Self, AclError> {
         Self::install_with_ceiling(
             acl,
+            expected_issuer,
             expected_network_id,
             current_version,
             AclCeiling::PERMISSIVE,
@@ -299,15 +310,16 @@ impl AclEngine {
 
     /// 安装并**额外做本地授权上限校验**（P5.1：控制面被攻陷的技术缓解）。
     ///
-    /// 校验顺序：验签 → network_id → 本地上限 → 版本严格递增。
+    /// 校验顺序：钉扎验签 → network_id → 本地上限 → 版本严格递增。
     /// 任一失败都不改变现有策略（调用方只在 `Ok` 时替换引擎）。
     pub fn install_with_ceiling(
         acl: SignedAcl,
+        expected_issuer: &IdentityPublicKey,
         expected_network_id: &[u8; 32],
         current_version: Option<u64>,
         ceiling: AclCeiling,
     ) -> Result<Self, AclError> {
-        verify_acl(&acl).map_err(|_| AclError::BadSignature)?;
+        verify_acl(&acl, expected_issuer).map_err(|_| AclError::BadSignature)?;
         if acl.network_id != *expected_network_id {
             return Err(AclError::NetworkMismatch);
         }
@@ -326,12 +338,13 @@ impl AclEngine {
     /// **以控制面为权威**强制安装（忽略本地版本比较）。
     ///
     /// 仅用于控制面版本回退（数据目录重建 / 回滚）时重新同步策略；
-    /// 仍强制验签 + network_id 绑定，**不接受未签名或跨网的策略**。
+    /// 仍强制钉扎验签 + network_id 绑定，**不接受未签名、自签伪造或跨网的策略**。
     pub fn install_authoritative(
         acl: SignedAcl,
+        expected_issuer: &IdentityPublicKey,
         expected_network_id: &[u8; 32],
     ) -> Result<Self, AclError> {
-        verify_acl(&acl).map_err(|_| AclError::BadSignature)?;
+        verify_acl(&acl, expected_issuer).map_err(|_| AclError::BadSignature)?;
         if acl.network_id != *expected_network_id {
             return Err(AclError::NetworkMismatch);
         }
@@ -341,10 +354,11 @@ impl AclEngine {
     /// **权威安装 + 本地授权上限**（控制面版本回退时不比较版本，但仍受本机底线约束）。
     pub fn install_authoritative_with_ceiling(
         acl: SignedAcl,
+        expected_issuer: &IdentityPublicKey,
         expected_network_id: &[u8; 32],
         ceiling: AclCeiling,
     ) -> Result<Self, AclError> {
-        verify_acl(&acl).map_err(|_| AclError::BadSignature)?;
+        verify_acl(&acl, expected_issuer).map_err(|_| AclError::BadSignature)?;
         if acl.network_id != *expected_network_id {
             return Err(AclError::NetworkMismatch);
         }
@@ -355,12 +369,34 @@ impl AclEngine {
     fn from_verified(acl: SignedAcl) -> Self {
         let mut rules = acl.rules.clone();
         rules.sort_by_key(|r| r.priority);
+        // P0-5：只采信控制面在签名 ACL 里背书的标签（规范化小写；同一设备多条取并集）。
+        let mut endorsed_tags: std::collections::HashMap<NodeId, Vec<String>> =
+            std::collections::HashMap::new();
+        for entry in &acl.peer_tags {
+            let slot = endorsed_tags.entry(entry.node_id).or_default();
+            for tag in &entry.tags {
+                let lowered = tag.to_ascii_lowercase();
+                if !lowered.is_empty() && !slot.contains(&lowered) {
+                    slot.push(lowered);
+                }
+            }
+        }
+        endorsed_tags.retain(|_, tags| !tags.is_empty());
         Self {
             acl,
             rules,
+            endorsed_tags,
             allowed: AtomicU64::new(0),
             denied: AtomicU64::new(0),
         }
+    }
+
+    /// P0-5：某对端被控制面背书的标签集合（未背书 = 空，带 `src_tags` 的规则不命中）。
+    pub fn endorsed_tags(&self, peer: NodeId) -> &[String] {
+        self.endorsed_tags
+            .get(&peer)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     pub fn version(&self) -> u64 {
@@ -378,12 +414,15 @@ impl AclEngine {
 
     /// 对一个解密后的 IP 包做 ACL 裁决并计数。
     /// `peer` 是隧道对端 NodeId，`self_id` 是本节点 NodeId（用于 `AclEndpoint::Node`）。
+    ///
+    /// P0-5：`src_tags` 使用控制面在签名 ACL 中背书的 `peer_tags`（不采信自报标签）。
     pub fn check(&self, packet: &[u8], peer: NodeId, self_id: NodeId) -> AclDecision {
-        self.check_with_tags(packet, peer, self_id, &[])
+        let tags = self.endorsed_tags(peer);
+        self.check_with_tags(packet, peer, self_id, tags)
     }
 
-    /// 带**源节点标签**的裁决（P5.1）：`peer_tags` 取自对端签名描述符。
-    /// 未取到描述符时传空切片 ⇒ 带 `src_tags` 的规则一律不命中（fail-closed）。
+    /// 带**源节点标签**的裁决：`peer_tags` 必须来自控制面签名背书的 `SignedAcl::peer_tags`
+    /// （或策略模拟器显式入参）；未背书时传空切片 ⇒ 带 `src_tags` 的规则一律不命中（fail-closed）。
     pub fn check_with_tags(
         &self,
         packet: &[u8],
@@ -548,6 +587,7 @@ mod simulate_tests {
             signature: Vec::new(),
             sig_version: None,
             raw_signed_bytes: None,
+            peer_tags: Vec::new(),
         }
     }
 

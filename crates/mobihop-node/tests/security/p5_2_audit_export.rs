@@ -89,3 +89,44 @@ fn empty_audit_is_refused() {
     assert!(err.to_string().contains("为空"), "空日志应明确拒绝：{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// P0-6：导出清单必须携带并匹配哈希链状态；支持可信公钥钉扎。
+#[test]
+fn p06_export_requires_manifest_chain_and_supports_pinning() {
+    use mobihop_node::audit_export::verify_export_pinned;
+
+    let dir = tmpdir("p06");
+    let audit = dir.join("agent-audit.jsonl");
+    let log = AuditLog::new(&audit);
+    log.record(AuditEntry {
+        at_ms: 1_700_000_000_000,
+        caller_node_id: "0ad166dd28e151e0".into(),
+        caller_alias: "win11".into(),
+        tool_name: "fs_read".into(),
+        args_summary: "path=<redacted>".into(),
+        outcome: "done".into(),
+        ..Default::default()
+    });
+    let out = dir.join("export.jsonl");
+    let identity = IdentityKey::generate();
+    export_signed(&audit, &out, &identity).expect("导出应成功");
+    let mut manifest = read_manifest(&out).expect("清单应可读");
+
+    verify_export_pinned(&out, &manifest, &identity.public()).expect("可信公钥应通过");
+    let other = IdentityKey::generate();
+    let err = verify_export_pinned(&out, &manifest, &other.public()).unwrap_err();
+    assert!(err.contains("钉扎"), "错误应指明公钥不匹配：{err}");
+
+    // 去掉 manifest.chain ⇒ 必须拒绝。
+    let saved = manifest.chain.take();
+    let err = verify_export(&out, &manifest).unwrap_err();
+    assert!(err.contains("chain") || err.contains("哈希链"), "{err}");
+    // 伪造 manifest.chain.head ⇒ 必须拒绝。
+    let mut forged = saved.unwrap();
+    forged.head = "00".repeat(32);
+    manifest.chain = Some(forged);
+    let err = verify_export(&out, &manifest).unwrap_err();
+    assert!(err.contains("不一致"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

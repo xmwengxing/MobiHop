@@ -208,6 +208,8 @@ fn base_config(psk: &str, network_name: &str) -> Config {
         control_heartbeat_ms: None,
         // 迭代 5：本测试不涉及云控制台，不配置 enrollment token。
         control_enrollment_token: None,
+        control_issuer_pubkey: None,
+        trusted_issuer_pubkey: None,
         seed_verify_timeout_ms: None,
         // Harmony H1：默认**拒绝一切远端智能体调用**（零信任默认）。
         agent_allowed_callers: Vec::new(),

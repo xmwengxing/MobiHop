@@ -183,7 +183,7 @@ pub fn grant_service_read(data_dir: &Path) -> Result<()> {
 /// 导致节点**启动即失败**（真机实测：`icacls 收紧 ACL 失败: HOST\user: ...`）。
 /// SID 是唯一且总能被 `icacls` 解析的标识（支持 `*S-1-...` 形式）。
 #[cfg(windows)]
-fn current_user_sid() -> Option<String> {
+pub(crate) fn current_user_sid() -> Option<String> {
     let output = std::process::Command::new("whoami")
         .arg("/user")
         .output()

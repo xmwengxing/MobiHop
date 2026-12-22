@@ -38,6 +38,7 @@ fn acl(
         signature: Vec::new(),
         sig_version: None,
         raw_signed_bytes: None,
+        peer_tags: Vec::new(),
     };
     sign_acl(issuer, &mut a).unwrap();
     a
@@ -98,10 +99,10 @@ fn install_requires_valid_signature() {
     let mut a = acl(&issuer, [7u8; 32], 1, AclAction::Deny, vec![]);
     // 篡改规则但保留签名
     a.rules.push(allow_tcp(443));
-    assert!(AclEngine::install(a, &[7u8; 32], None).is_err());
+    assert!(AclEngine::install(a, &issuer.public(), &[7u8; 32], None).is_err());
 
     let good = acl(&issuer, [7u8; 32], 1, AclAction::Deny, vec![]);
-    assert!(AclEngine::install(good, &[7u8; 32], None).is_ok());
+    assert!(AclEngine::install(good, &issuer.public(), &[7u8; 32], None).is_ok());
 }
 
 #[test]
@@ -109,19 +110,19 @@ fn install_rejects_network_mismatch_and_stale_version() {
     let issuer = IdentityKey::generate();
     let a = acl(&issuer, [7u8; 32], 3, AclAction::Deny, vec![]);
     assert!(
-        AclEngine::install(a.clone(), &[9u8; 32], None).is_err(),
+        AclEngine::install(a.clone(), &issuer.public(), &[9u8; 32], None).is_err(),
         "跨网重放必须拒绝"
     );
     assert!(
-        AclEngine::install(a.clone(), &[7u8; 32], Some(3)).is_err(),
+        AclEngine::install(a.clone(), &issuer.public(), &[7u8; 32], Some(3)).is_err(),
         "同版本不得重复安装"
     );
     assert!(
-        AclEngine::install(a.clone(), &[7u8; 32], Some(4)).is_err(),
+        AclEngine::install(a.clone(), &issuer.public(), &[7u8; 32], Some(4)).is_err(),
         "旧版本不得回滚"
     );
     assert!(
-        AclEngine::install(a, &[7u8; 32], Some(2)).is_ok(),
+        AclEngine::install(a, &issuer.public(), &[7u8; 32], Some(2)).is_ok(),
         "更高版本可安装"
     );
 }
@@ -130,7 +131,7 @@ fn install_rejects_network_mismatch_and_stale_version() {
 fn default_deny_blocks_everything() {
     let issuer = IdentityKey::generate();
     let a = acl(&issuer, [7u8; 32], 1, AclAction::Deny, vec![]);
-    let engine = AclEngine::install(a, &[7u8; 32], None).unwrap();
+    let engine = AclEngine::install(a, &issuer.public(), &[7u8; 32], None).unwrap();
     let pkt = ipv4([10, 0, 0, 1], [10, 0, 0, 2], 6, 1234, 443);
     assert_eq!(engine.check(&pkt, nid(1), nid(2)), AclDecision::Deny);
     assert_eq!(engine.stats(), (0, 1));
@@ -140,7 +141,7 @@ fn default_deny_blocks_everything() {
 fn allow_rule_permit_matching_port_only() {
     let issuer = IdentityKey::generate();
     let a = acl(&issuer, [7u8; 32], 1, AclAction::Deny, vec![allow_tcp(443)]);
-    let engine = AclEngine::install(a, &[7u8; 32], None).unwrap();
+    let engine = AclEngine::install(a, &issuer.public(), &[7u8; 32], None).unwrap();
     assert_eq!(
         engine.check(
             &ipv4([10, 0, 0, 1], [10, 0, 0, 2], 6, 1234, 443),
@@ -193,7 +194,7 @@ fn priority_first_match_wins() {
         },
     ];
     let a = acl(&issuer, [7u8; 32], 1, AclAction::Deny, rules);
-    let engine = AclEngine::install(a, &[7u8; 32], None).unwrap();
+    let engine = AclEngine::install(a, &issuer.public(), &[7u8; 32], None).unwrap();
     // 22 端口命中 priority=1 的 Deny（即使后面有 Allow-all）
     assert_eq!(
         engine.check(
@@ -241,7 +242,7 @@ fn cidr_and_node_endpoints_match() {
         },
     ];
     let a = acl(&issuer, [7u8; 32], 1, AclAction::Deny, rules);
-    let engine = AclEngine::install(a, &[7u8; 32], None).unwrap();
+    let engine = AclEngine::install(a, &issuer.public(), &[7u8; 32], None).unwrap();
     assert_eq!(
         engine.check(
             &ipv4([10, 77, 1, 5], [10, 77, 0, 2], 6, 1, 443),
@@ -284,7 +285,7 @@ fn malformed_packet_is_denied_even_with_allow_all() {
         src_tags: Vec::new(),
     }];
     let a = acl(&issuer, [7u8; 32], 1, AclAction::Allow, rules);
-    let engine = AclEngine::install(a, &[7u8; 32], None).unwrap();
+    let engine = AclEngine::install(a, &issuer.public(), &[7u8; 32], None).unwrap();
     assert_eq!(engine.check(&[0x45; 8], nid(1), nid(2)), AclDecision::Deny);
     assert_eq!(engine.stats().1, 1);
 }
@@ -304,7 +305,7 @@ fn authoritative_install_accepts_control_plane_version_rollback() {
         AclAction::Deny,
         vec![allow_tcp(443)],
     );
-    let engine = AclEngine::install(v5.clone(), &network_id, None).unwrap();
+    let engine = AclEngine::install(v5.clone(), &issuer.public(), &network_id, None).unwrap();
     assert_eq!(engine.version(), 5);
 
     // 控制面回退到 v1（比本地 v5 小）。
@@ -316,24 +317,25 @@ fn authoritative_install_accepts_control_plane_version_rollback() {
         vec![allow_tcp(443)],
     );
     // 严格递增安装被拒（防策略回退到更旧版本）。
-    assert!(AclEngine::install(v1.clone(), &network_id, Some(5)).is_err());
+    assert!(AclEngine::install(v1.clone(), &issuer.public(), &network_id, Some(5)).is_err());
     // 权威安装成功（控制面为权威）。
-    let authoritative = AclEngine::install_authoritative(v1.clone(), &network_id).unwrap();
+    let authoritative =
+        AclEngine::install_authoritative(v1.clone(), &issuer.public(), &network_id).unwrap();
     assert_eq!(authoritative.version(), 1);
     assert_eq!(authoritative.default_action(), AclAction::Allow);
 
     // 权威安装仍强制验签与 network_id 绑定。
     let mut tampered = v1.clone();
     tampered.rules[0].dst_port = Some(22);
-    assert!(AclEngine::install_authoritative(tampered, &network_id).is_err());
-    assert!(AclEngine::install_authoritative(v1, &[9u8; 32]).is_err());
+    assert!(AclEngine::install_authoritative(tampered, &issuer.public(), &network_id).is_err());
+    assert!(AclEngine::install_authoritative(v1, &issuer.public(), &[9u8; 32]).is_err());
 }
 
 #[test]
 fn version_and_default_action_exposed() {
     let issuer = IdentityKey::generate();
     let a = acl(&issuer, [7u8; 32], 42, AclAction::Allow, vec![]);
-    let engine = AclEngine::install(a, &[7u8; 32], None).unwrap();
+    let engine = AclEngine::install(a, &issuer.public(), &[7u8; 32], None).unwrap();
     assert_eq!(engine.version(), 42);
     assert_eq!(engine.default_action(), AclAction::Allow);
 }

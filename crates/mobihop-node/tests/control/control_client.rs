@@ -32,6 +32,7 @@ fn sample_acl(issuer: &IdentityKey, network_id: [u8; 32], version: u64) -> Signe
         signature: Vec::new(),
         sig_version: None,
         raw_signed_bytes: None,
+        peer_tags: Vec::new(),
     };
     sign_acl(issuer, &mut acl).unwrap();
     acl
@@ -51,6 +52,7 @@ fn cached_state_save_load_roundtrip() {
         command_seq: 0,
         executed_commands: Vec::new(),
         last_command: None,
+        trusted_control_issuer: Some(issuer.public().to_bytes()),
     };
     state.save(&dir).unwrap();
     assert_eq!(CachedControlState::load(&dir), state);
@@ -239,6 +241,7 @@ async fn already_registered_device_falls_back_to_heartbeat() {
         acl_ceiling: mobihop_dataplane::AclCeiling::PERMISSIVE,
         enrollment_token: None,
         diagnostics: None,
+        control_issuer_pubkey: None,
     };
     let handle = spawn(cfg, identity, sessions);
 
@@ -306,6 +309,7 @@ async fn offline_start_restores_cached_acl_and_never_blocks_data_plane() {
         acl_ceiling: mobihop_dataplane::AclCeiling::PERMISSIVE,
         enrollment_token: None,
         diagnostics: None,
+        control_issuer_pubkey: None,
     };
     let handle = spawn(cfg, identity, sessions.clone());
 

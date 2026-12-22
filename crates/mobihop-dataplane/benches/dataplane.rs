@@ -50,6 +50,7 @@ fn signed_acl(issuer: &IdentityKey, network_id: [u8; 32]) -> SignedAcl {
         signature: Vec::new(),
         sig_version: None,
         raw_signed_bytes: None,
+        peer_tags: Vec::new(),
     };
     mobihop_crypto::sign_acl(issuer, &mut acl).expect("sign acl");
     acl
@@ -78,7 +79,8 @@ fn bench_dataplane(c: &mut Criterion) {
     let issuer = IdentityKey::generate();
     let network_id = [7u8; 32];
     let acl = signed_acl(&issuer, network_id);
-    let engine = AclEngine::install(acl.clone(), &network_id, None).expect("install acl");
+    let engine =
+        AclEngine::install(acl.clone(), &issuer.public(), &network_id, None).expect("install acl");
 
     let peer = NodeId([1u8; 8]);
     let me = NodeId([2u8; 8]);
@@ -159,7 +161,10 @@ fn bench_dataplane(c: &mut Criterion) {
             let mut a = acl.clone();
             a.version += 1;
             mobihop_crypto::sign_acl(&issuer, &mut a).expect("re-sign");
-            black_box(AclEngine::install(black_box(a), &network_id, None).expect("install"))
+            black_box(
+                AclEngine::install(black_box(a), &issuer.public(), &network_id, None)
+                    .expect("install"),
+            )
         })
     });
     g.finish();

@@ -156,7 +156,7 @@ fn has_header(resp: &str, name: &str) -> bool {
 }
 
 #[tokio::test]
-async fn grant_serves_root_relative_paths_and_strips_credentials() {
+async fn grant_serves_root_relative_paths_and_keeps_isolated_cookies() {
     let (m, id, port) = setup().await;
     let g = grant(&m, &id, 60_000);
     assert!(g.origin.starts_with("http://bg-") && g.origin.contains(".localhost:"));
@@ -171,7 +171,9 @@ async fn grant_serves_root_relative_paths_and_strips_credentials() {
     )
     .await;
     assert_eq!(status(&echo), 200);
-    assert!(echo.contains("cookie=false"), "{echo}");
+    // P0-11②：独立随机来源 `bg-*.localhost` 保留 Cookie（仍剥离 Proxy-Authorization）。
+    assert!(echo.contains("cookie=true"), "{echo}");
+    assert!(echo.contains("auth=false"), "{echo}");
     assert!(
         echo.contains(&format!("host=127.0.0.1:{}", _upstream_port(&m, &id))),
         "{echo}"
@@ -182,10 +184,15 @@ async fn grant_serves_root_relative_paths_and_strips_credentials() {
 
     let cookie = http(port, &host, "/cookie", "").await;
     assert_eq!(status(&cookie), 200);
+    // Set-Cookie 清洗为 host-only 后保留；Refresh 仍丢弃。
+    assert!(has_header(&cookie, "set-cookie"), "{cookie}");
     assert!(
-        !has_header(&cookie, "set-cookie") && !has_header(&cookie, "refresh"),
+        cookie
+            .to_ascii_lowercase()
+            .contains("set-cookie: sid=1; path=/"),
         "{cookie}"
     );
+    assert!(!has_header(&cookie, "refresh"), "{cookie}");
 
     // 重定向：目标内改写成同源路径；目标外阻断。
     let inside = http(port, &host, "/in", "").await;
@@ -377,7 +384,13 @@ async fn websocket_tunnel_works_and_ends_on_revoke() {
         got.push_str(&String::from_utf8_lossy(&buf[..n]));
     }
     assert!(got.starts_with("HTTP/1.1 101"), "{got}");
-    assert!(!got.to_ascii_lowercase().contains("set-cookie"));
+    // 升级响应中的 Set-Cookie 同样清洗为 host-only 后保留。
+    let lower_got = got.to_ascii_lowercase();
+    assert!(lower_got.contains("set-cookie: w=1; path=/"), "{got}");
+    assert!(
+        !lower_got.contains("domain=") && !lower_got.contains("secure"),
+        "{got}"
+    );
     s.write_all(b"ping").await.unwrap();
     let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf))
         .await

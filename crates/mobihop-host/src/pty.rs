@@ -239,6 +239,9 @@ impl PtySession {
             cmd.args(&spec.command.argv[1..]);
             cmd
         };
+        // P0-9：先清空继承自守护进程的全部环境变量，再仅注入 `resolved_env()` 白名单，
+        // 避免云部署密钥/系统凭据等泄漏给交互式 TUI 子进程。
+        command.env_clear();
         for (key, value) in spec.command.resolved_env() {
             command.env(key, value);
         }

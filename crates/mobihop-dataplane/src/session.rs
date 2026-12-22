@@ -599,6 +599,8 @@ pub struct SessionManager {
     keys: Arc<SessionKeys>,
     /// P5.1：本机 ACL 授权上限（默认 `PERMISSIVE` 保持既有行为；节点启动时按配置覆盖）。
     acl_ceiling: Arc<std::sync::RwLock<AclCeiling>>,
+    /// P0-1：本机钉扎的控制面签发公钥（验证 ACL 用；未设置时拒绝安装任何 ACL）。
+    acl_expected_issuer: Arc<std::sync::RwLock<Option<[u8; 32]>>>,
     /// P5.1：对端标签缓存（来自对方**签名描述符**；节点侧周期性刷新）。
     peer_tags: Arc<RwLock<HashMap<NodeId, Vec<String>>>>,
     /// Phase G2：入站准入钩子（None = 不启用；出口节点侧装配）。
@@ -705,7 +707,6 @@ impl SessionManager {
             counters: counters.clone(),
             peer_counters: HashMap::new(),
             acl: acl.clone(),
-            peer_tags: peer_tags.clone(),
             gate: gate.clone(),
             auth_rx_observer: auth_rx_observer.clone(),
             agent_rx: agent_requests.clone(),
@@ -736,6 +737,7 @@ impl SessionManager {
             auth_rx_observer,
             // 默认 PERMISSIVE（不改变既有调用方语义）；节点侧启动时用 `set_acl_ceiling` 覆盖。
             acl_ceiling: Arc::new(std::sync::RwLock::new(AclCeiling::PERMISSIVE)),
+            acl_expected_issuer: Arc::new(std::sync::RwLock::new(None)),
         }
     }
 
@@ -814,6 +816,32 @@ impl SessionManager {
         *self.acl_ceiling.read().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// P0-1：设置本机钉扎的控制面 ACL 签发公钥。
+    ///
+    /// 未设置时 `install_acl*` 一律拒绝（fail-closed）：绝不按消息自报 `issuer_pubkey` 验签。
+    pub fn set_acl_expected_issuer(&self, issuer_pubkey: [u8; 32]) {
+        *self
+            .acl_expected_issuer
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(issuer_pubkey);
+    }
+
+    /// P0-1：当前钉扎的控制面签发公钥（None = 尚未建立信任锚）。
+    pub fn acl_expected_issuer(&self) -> Option<[u8; 32]> {
+        *self
+            .acl_expected_issuer
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn required_acl_issuer(&self) -> Result<mobihop_crypto::identity::IdentityPublicKey, AclError> {
+        let bytes = self
+            .acl_expected_issuer()
+            .ok_or(AclError::UntrustedIssuer)?;
+        mobihop_crypto::identity::IdentityPublicKey::from_bytes(&bytes)
+            .map_err(|_| AclError::UntrustedIssuer)
+    }
+
     /// 数据面流量计数快照（M5 状态面板）。
     pub fn traffic(&self) -> TrafficSnapshot {
         self.counters.snapshot()
@@ -842,7 +870,8 @@ impl SessionManager {
             .map(|e| e.version());
         let ceiling = self.acl_ceiling();
         let network_id = self.keys.network_id();
-        let engine = AclEngine::install_with_ceiling(acl, &network_id, current, ceiling)?;
+        let issuer = self.required_acl_issuer()?;
+        let engine = AclEngine::install_with_ceiling(acl, &issuer, &network_id, current, ceiling)?;
         let version = engine.version();
         *self.acl.write().unwrap_or_else(|e| e.into_inner()) = Some(engine);
         Ok(version)
@@ -856,7 +885,9 @@ impl SessionManager {
     pub fn install_acl_authoritative(&self, acl: SignedAcl) -> Result<u64, AclError> {
         let ceiling = self.acl_ceiling();
         let network_id = self.keys.network_id();
-        let engine = AclEngine::install_authoritative_with_ceiling(acl, &network_id, ceiling)?;
+        let issuer = self.required_acl_issuer()?;
+        let engine =
+            AclEngine::install_authoritative_with_ceiling(acl, &issuer, &network_id, ceiling)?;
         let version = engine.version();
         *self.acl.write().unwrap_or_else(|e| e.into_inner()) = Some(engine);
         Ok(version)
@@ -978,16 +1009,11 @@ impl SessionManager {
         }
         let decision = {
             let acl_guard = self.acl.read().unwrap_or_else(|e| e.into_inner());
-            match acl_guard.as_ref() {
-                None => None,
-                Some(engine) => {
-                    let tags_guard = self.peer_tags.read().unwrap_or_else(|e| e.into_inner());
-                    Some(match tags_guard.get(&peer) {
-                        Some(tags) => engine.check_with_tags(&packet, peer, self.self_id, tags),
-                        None => engine.check(&packet, peer, self.self_id),
-                    })
-                }
-            }
+            acl_guard.as_ref().map(|engine| {
+                // P0-5：ACL `src_tags` 只看控制面在签名 ACL 中背书的 PeerTags
+                // （`engine.check` 内部读取）；对端自报的描述符标签不参与裁决。
+                engine.check(&packet, peer, self.self_id)
+            })
         };
         if decision == Some(AclDecision::Deny) {
             return true;
@@ -1355,8 +1381,6 @@ struct Actor {
     peer_counters: HashMap<NodeId, Arc<PeerTrafficCounter>>,
     /// M7：与 `SessionManager` 共享的 ACL 执行引擎。
     acl: Arc<RwLock<Option<AclEngine>>>,
-    /// P5.1：与 `SessionManager` 共享的对端标签缓存。
-    peer_tags: Arc<RwLock<HashMap<NodeId, Vec<String>>>>,
     /// Phase G2：入站准入钩子（与 `SessionManager` 共享）。
     gate: Arc<RwLock<Option<Arc<dyn InboundGate>>>>,
     /// Phase 2：认证入站观察者（与 `SessionManager` 共享）。
@@ -1989,13 +2013,8 @@ impl Actor {
                 let acl_guard = self.acl.read().unwrap_or_else(|e| e.into_inner());
                 match acl_guard.as_ref() {
                     None => None,
-                    Some(engine) => {
-                        let tags_guard = self.peer_tags.read().unwrap_or_else(|e| e.into_inner());
-                        Some(match tags_guard.get(&peer) {
-                            Some(tags) => engine.check_with_tags(&packet, peer, self.self_id, tags),
-                            None => engine.check(&packet, peer, self.self_id),
-                        })
-                    }
+                    // P0-5：仅采信签名 ACL 中背书的 PeerTags。
+                    Some(engine) => Some(engine.check(&packet, peer, self.self_id)),
                 }
             };
             if decision == Some(AclDecision::Deny) {
@@ -2751,7 +2770,6 @@ mod h0_4_tests {
             counters: Arc::new(TrafficCounters::default()),
             peer_counters: HashMap::new(),
             acl: Arc::new(RwLock::new(None)),
-            peer_tags: Arc::new(RwLock::new(HashMap::new())),
             gate: Arc::new(RwLock::new(None)),
             auth_rx_observer: Arc::new(RwLock::new(None)),
             agent_rx: None,
