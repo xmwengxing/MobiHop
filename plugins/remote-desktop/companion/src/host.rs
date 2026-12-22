@@ -108,6 +108,8 @@ pub struct HostOptions {
     pub advertise_ip: Option<String>,
     pub node_id: String,
     pub display: u32,
+    /// Phase 2：按标题共享单个应用窗口（Windows 走 WGC 捕获后端；`None` = 整屏 DXGI）。
+    pub window_title: Option<String>,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
@@ -162,6 +164,7 @@ impl Default for HostOptions {
             advertise_ip: None,
             node_id: "local".into(),
             display: 0,
+            window_title: None,
             width: 1280,
             height: 720,
             fps: 30,
@@ -3897,8 +3900,17 @@ fn live_display_descriptors() -> Option<Vec<DisplayDescriptor>> {
 
 #[cfg(windows)]
 pub fn windows_backends(display: u32) -> Result<(crate::video::DisplayInfo, HostBackends), String> {
+    windows_backends_with_window(display, None)
+}
+
+/// Phase 2：支持按窗口标题走 Windows Graphics Capture 的单窗口共享后端。
+#[cfg(windows)]
+pub fn windows_backends_with_window(
+    display: u32,
+    window_title: Option<String>,
+) -> Result<(crate::video::DisplayInfo, HostBackends), String> {
     use crate::video::{EncoderConfig, FrameSource};
-    use crate::win::{dxgi, input::WinInputBackend, mf};
+    use crate::win::{dxgi, input::WinInputBackend, mf, wgc};
 
     dxgi::enable_dpi_awareness();
     // DXGI 输出在 RDP/虚拟显示会话断开或锁屏期间会整体消失（AttachedToDesktop=false）。
@@ -3926,21 +3938,55 @@ pub fn windows_backends(display: u32) -> Result<(crate::video::DisplayInfo, Host
     // 切到另一块屏后绝对坐标整体错位。虚拟桌面并集在 win/input 内按 DXGI
     // 物理坐标系计算，不与 GetSystemMetrics 的 DPI 虚拟化尺寸混算。
     let all_displays = displays.clone();
-    let info = displays
+    let mut info = displays
+        .clone()
         .into_iter()
         .find(|d| d.index == display)
         .ok_or_else(|| format!("no_such_display: display {display} does not exist"))?;
+    let requested_window = window_title.clone();
+    if let Some(title) = requested_window.as_deref() {
+        let hwnd = wgc::find_window_by_title(title)
+            .ok_or_else(|| format!("window_not_found: no visible window matching {title:?}"))?;
+        let (w, h) = wgc::validate_window(hwnd).map_err(|e| format!("invalid_window: {e}"))?;
+        info.width = w.max(2) as u32;
+        info.height = h.max(2) as u32;
+        info.name = format!("window:{title}");
+        info.hdr = crate::video::HdrDisplayInfo::sdr();
+    }
     let active_display = Arc::new(AtomicU32::new(display));
     let input_backend = WinInputBackend::for_displays(all_displays, active_display.clone())?;
     let active_hdr = Arc::new(AtomicBool::new(info.hdr.is_hdr));
     let ad_src = active_display.clone();
+    let window_for_source = requested_window.clone();
     Ok((
         info,
         HostBackends {
             make_source: Box::new(move || {
+                if let Some(title) = window_for_source.as_deref() {
+                    let s: Box<dyn FrameSource> = Box::new(
+                        wgc::WgcSource::new(title).map_err(crate::video::CaptureError::Os)?,
+                    );
+                    return Ok(s);
+                }
                 let idx = ad_src.load(Ordering::Acquire);
-                let s: Box<dyn FrameSource> = Box::new(dxgi::Capturer::new(idx)?);
-                Ok(s)
+                match dxgi::Capturer::new(idx) {
+                    Ok(cap) => {
+                        let s: Box<dyn FrameSource> = Box::new(cap);
+                        Ok(s)
+                    }
+                    Err(primary_err) => {
+                        // DXGI 捕获失败时自动回退到 WGC（前台窗口），保证远程桌面仍可用。
+                        match wgc::WgcSource::new_for_foreground() {
+                            Ok(src) => {
+                                let s: Box<dyn FrameSource> = Box::new(src);
+                                Ok(s)
+                            }
+                            Err(wgc_err) => Err(crate::video::CaptureError::Os(format!(
+                                "DXGI capture failed ({primary_err}); WGC fallback failed ({wgc_err})"
+                            ))),
+                        }
+                    }
+                }
             }),
             make_encoder: Box::new(|cfg: &EncoderConfig| mf::open_encoder(cfg)),
             input_backend: Box::new(input_backend),

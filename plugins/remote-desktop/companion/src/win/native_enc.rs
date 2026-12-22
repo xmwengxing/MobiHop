@@ -7,12 +7,15 @@
 //! - YUV 4:4:4：NVENC/AMF 公共 API 不接受 4:4:4 表面，`open_native` 返回不支持，
 //!   由调用方回退 MF 的 High 4:4:4 Predictive。
 
+use std::ffi::c_void;
+use windows::core::Interface;
+
 use crate::video::{
     EncodeError, EncodedFrame, Encoder, EncoderConfig, EncoderKind, PixelFormat, VideoCodec,
 };
 use rusty_nvenc::{
-    Config as NvConfig, Encoder as NvEncoder, Frame as NvFrame, PixelFormat as NvPixelFormat,
-    Preset, RateControl, Tuning,
+    Config as NvConfig, D3d11Device, D3d11Texture, Encoder as NvEncoder, Frame as NvFrame,
+    PixelFormat as NvPixelFormat, Preset, RateControl, TextureFrame, Tuning,
 };
 
 /// AMF 运行时可用性探测（动态加载 `amfrt64.dll`，不静态链接任何 AMD 专有库）。
@@ -27,11 +30,46 @@ pub fn supports_config(config: &EncoderConfig) -> bool {
         && config.hdr_transfer != crate::video::HdrTransfer::Hlg
 }
 
+/// GPU 直输状态：第一次拿到采集纹理时，在采集纹理所属的 D3D11 设备上建立
+/// NVENC D3D11 编码会话；SDR BGRA 输入零拷贝直送 NVENC，HDR/FP16 输入先由
+/// Compute Shader 在同一设备内转为 NV12/P010 纹理再送入编码器。
+struct GpuNvencState {
+    encoder: NvEncoder,
+    _device: D3d11Device,
+    converter: Option<crate::win::gpu::Converter>,
+    direct_bgra: bool,
+}
+
+// SAFETY: NVENC D3D11 会话只在持有 Encoder 的编码线程内串行使用；COM 设备对象
+// 在多线程间转移由调用方串行化（与捕获/编码流水线一致）。
+unsafe impl Send for GpuNvencState {}
+
+fn nv_config(config: &EncoderConfig, pixel_format: NvPixelFormat) -> NvConfig {
+    let mut c = match config.codec {
+        VideoCodec::Hevc => NvConfig::hevc(config.width, config.height),
+        _ => NvConfig::h264(config.width, config.height),
+    };
+    c.pixel_format = pixel_format;
+    c.frame_rate = (config.fps.max(1), 1);
+    c.preset = Preset::P4;
+    c.tuning = Tuning::UltraLowLatency;
+    c.b_frames = Some(0);
+    c.zero_reorder_delay = Some(true);
+    c.gop_length = None;
+    c.rate_control = RateControl::cbr(config.bitrate_bps.max(500_000));
+    c
+}
+
 pub struct NvencEncoder {
     inner: NvEncoder,
+    gpu: Option<GpuNvencState>,
     width: u32,
     height: u32,
     pixel_format: PixelFormat,
+    hdr_transfer: crate::video::HdrTransfer,
+    sdr_white_nits: f32,
+    max_display_nits: f32,
+    fps: u32,
     codec: VideoCodec,
     bitrate_bps: u32,
     force_keyframe: bool,
@@ -49,29 +87,24 @@ impl NvencEncoder {
                 "native NVENC does not support this pixel format/codec".into(),
             ));
         }
-        let mut c = match config.codec {
-            VideoCodec::Hevc => NvConfig::hevc(config.width, config.height),
-            _ => NvConfig::h264(config.width, config.height),
-        };
-        c.pixel_format = if config.pixel_format == PixelFormat::P010 {
+        let nv_pf = if config.pixel_format == PixelFormat::P010 {
             NvPixelFormat::P010
         } else {
             NvPixelFormat::Nv12
         };
-        c.frame_rate = (config.fps.max(1), 1);
-        c.preset = Preset::P4;
-        c.tuning = Tuning::UltraLowLatency;
-        c.b_frames = Some(0);
-        c.zero_reorder_delay = Some(true);
-        c.gop_length = None;
-        c.rate_control = RateControl::cbr(config.bitrate_bps.max(500_000));
+        let c = nv_config(config, nv_pf);
         let inner = NvEncoder::new(&c)
             .map_err(|e| EncodeError::NoEncoder(format!("NVENC unavailable: {e}")))?;
         Ok(Self {
             inner,
+            gpu: None,
             width: config.width,
             height: config.height,
             pixel_format: config.pixel_format,
+            hdr_transfer: config.hdr_transfer,
+            sdr_white_nits: config.sdr_white_nits,
+            max_display_nits: config.max_display_nits,
+            fps: config.fps.max(1),
             codec: config.codec,
             bitrate_bps: config.bitrate_bps.max(500_000),
             force_keyframe: false,
@@ -94,6 +127,124 @@ impl NvencEncoder {
             keyframe: pkt.keyframe,
             pts_100ns: pkt.pts as i64,
         }
+    }
+
+    fn create_gpu(
+        &self,
+        texture: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    ) -> Result<GpuNvencState, EncodeError> {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+        let mut td = windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut td) };
+        let is_bgra = td.Format == DXGI_FORMAT_B8G8R8A8_UNORM;
+        let (nv_pf, direct_bgra) = if self.pixel_format == PixelFormat::P010 {
+            (NvPixelFormat::P010, false)
+        } else if is_bgra {
+            (NvPixelFormat::Bgra8, true)
+        } else {
+            (NvPixelFormat::Nv12, false)
+        };
+        let device = unsafe { texture.GetDevice() }
+            .map_err(|e| EncodeError::Os(format!("NVENC GetDevice: {e}")))?;
+        let nv_device = unsafe { D3d11Device::from_raw(device.as_raw().cast::<c_void>()) }
+            .map_err(|e| EncodeError::NoEncoder(format!("NVENC D3D11 device: {e}")))?;
+        let cfg = EncoderConfig {
+            width: self.width,
+            height: self.height,
+            fps: self.fps,
+            bitrate_bps: self.bitrate_bps,
+            gop: 0,
+            preference: crate::video::EncoderPreference::Hardware,
+            pixel_format: self.pixel_format,
+            codec: self.codec,
+            hdr_transfer: self.hdr_transfer,
+            sdr_white_nits: self.sdr_white_nits,
+            max_display_nits: self.max_display_nits,
+        };
+        let converter = if direct_bgra {
+            None
+        } else {
+            Some(
+                crate::win::gpu::Converter::bind_surface(texture, &cfg)
+                    .map_err(|e| EncodeError::Os(format!("NVENC GPU converter: {e}")))?,
+            )
+        };
+        let encoder = NvEncoder::with_d3d11(&nv_config(&cfg, nv_pf), &nv_device)
+            .map_err(|e| EncodeError::NoEncoder(format!("NVENC D3D11 unavailable: {e}")))?;
+        Ok(GpuNvencState {
+            encoder,
+            _device: nv_device,
+            converter,
+            direct_bgra,
+        })
+    }
+
+    fn gpu_packets(
+        state: &mut GpuNvencState,
+        codec: VideoCodec,
+        pending_sei: &[Vec<u8>],
+        force_keyframe: &mut bool,
+        pts_100ns: i64,
+        texture: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    ) -> Result<Vec<EncodedFrame>, EncodeError> {
+        let source_tex = if state.direct_bgra {
+            texture.clone()
+        } else {
+            let converted = state
+                .converter
+                .as_ref()
+                .ok_or_else(|| EncodeError::Os("missing NVENC GPU converter".into()))?
+                .convert_surface(texture)
+                .map_err(|e| EncodeError::Os(format!("NVENC GPU convert: {e}")))?;
+            converted
+        };
+        let nv_texture = unsafe { D3d11Texture::from_raw(source_tex.as_raw().cast::<c_void>()) }
+            .map_err(|e| EncodeError::Os(format!("NVENC texture wrap: {e}")))?;
+        let pts = (pts_100ns.max(0) as u64).saturating_mul(10);
+        let mut tf = TextureFrame::new(&nv_texture, pts);
+        tf.duration = 1;
+        tf.force_keyframe = *force_keyframe;
+        state
+            .encoder
+            .send_texture(&tf)
+            .map_err(|e| EncodeError::InvalidConfig(format!("NVENC send_texture: {e}")))?;
+        *force_keyframe = false;
+        let ps = if codec == VideoCodec::Hevc {
+            state
+                .encoder
+                .parameter_sets()
+                .ok()
+                .filter(|p| !p.is_empty())
+        } else {
+            None
+        };
+        let packet_to_frame = |pkt: rusty_nvenc::Packet| -> EncodedFrame {
+            let mut data = pkt.data;
+            if codec == VideoCodec::Hevc {
+                for sei in pending_sei {
+                    data = crate::hdr_meta::insert_hevc_prefix_sei(&data, sei);
+                }
+                if let Some(ps) = ps.as_ref() {
+                    let info = crate::annexb::inspect_hevc(&data);
+                    if info.has_idr && !info.has_sps {
+                        let mut merged = Vec::with_capacity(ps.len() + data.len());
+                        merged.extend_from_slice(ps);
+                        merged.extend_from_slice(&data);
+                        data = merged;
+                    }
+                }
+            }
+            EncodedFrame {
+                data,
+                keyframe: pkt.keyframe,
+                pts_100ns: pkt.pts as i64,
+            }
+        };
+        let mut out = Vec::new();
+        while let Ok(Some(pkt)) = state.encoder.receive_packet() {
+            out.push(packet_to_frame(pkt));
+        }
+        Ok(out)
     }
 
     fn inject_parameter_sets(&self, mut data: Vec<u8>) -> Vec<u8> {
@@ -128,6 +279,11 @@ impl Encoder for NvencEncoder {
     }
 
     fn encode(&mut self, frame: &[u8], pts_100ns: i64) -> Result<Vec<EncodedFrame>, EncodeError> {
+        if self.gpu.is_some() {
+            return Err(EncodeError::InvalidConfig(
+                "NVENC opened for D3D11 texture input".into(),
+            ));
+        }
         if self.drained {
             return Err(EncodeError::InvalidConfig("NVENC already flushed".into()));
         }
@@ -167,6 +323,35 @@ impl Encoder for NvencEncoder {
         }
     }
 
+    fn analyze_texture(
+        &mut self,
+        texture: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    ) -> Option<crate::hdr_meta::HistogramStats> {
+        crate::win::gpu::analyze_texture(texture)
+    }
+
+    fn encode_texture(
+        &mut self,
+        texture: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+        pts_100ns: i64,
+    ) -> Result<Vec<EncodedFrame>, EncodeError> {
+        if self.drained {
+            return Err(EncodeError::InvalidConfig("NVENC already flushed".into()));
+        }
+        if self.gpu.is_none() {
+            self.gpu = Some(self.create_gpu(texture)?);
+        }
+        let codec = self.codec;
+        let pending = self.pending_sei.clone();
+        let force = &mut self.force_keyframe;
+        let state = self.gpu.as_mut().unwrap();
+        let out = Self::gpu_packets(state, codec, &pending, force, pts_100ns, texture)?;
+        if !out.is_empty() {
+            self.pending_sei.clear();
+        }
+        Ok(out)
+    }
+
     fn request_keyframe(&mut self) -> Result<(), EncodeError> {
         self.force_keyframe = true;
         Ok(())
@@ -177,6 +362,12 @@ impl Encoder for NvencEncoder {
         self.inner
             .reconfigure(RateControl::cbr(rate))
             .map_err(|e| EncodeError::InvalidConfig(format!("NVENC reconfigure: {e}")))?;
+        if let Some(state) = self.gpu.as_mut() {
+            state
+                .encoder
+                .reconfigure(RateControl::cbr(rate))
+                .map_err(|e| EncodeError::InvalidConfig(format!("NVENC GPU reconfigure: {e}")))?;
+        }
         self.bitrate_bps = rate;
         Ok(())
     }
@@ -186,8 +377,36 @@ impl Encoder for NvencEncoder {
             return Ok(Vec::new());
         }
         self.drained = true;
-        let _ = self.inner.finish();
         let mut out = Vec::new();
+        if let Some(mut state) = self.gpu.take() {
+            let _ = state.encoder.finish();
+            let ps = if self.codec == VideoCodec::Hevc {
+                state
+                    .encoder
+                    .parameter_sets()
+                    .ok()
+                    .filter(|p| !p.is_empty())
+            } else {
+                None
+            };
+            while let Ok(Some(pkt)) = state.encoder.receive_packet() {
+                let mut encoded = self.packet_to_frame(pkt);
+                encoded.data = self.inject_parameter_sets(encoded.data);
+                if self.codec == VideoCodec::Hevc {
+                    if let Some(ps) = ps.as_ref() {
+                        let info = crate::annexb::inspect_hevc(&encoded.data);
+                        if info.has_idr && !info.has_sps {
+                            let mut merged = Vec::with_capacity(ps.len() + encoded.data.len());
+                            merged.extend_from_slice(ps);
+                            merged.extend_from_slice(&encoded.data);
+                            encoded.data = merged;
+                        }
+                    }
+                }
+                out.push(encoded);
+            }
+        }
+        let _ = self.inner.finish();
         while let Ok(Some(pkt)) = self.inner.receive_packet() {
             let mut encoded = self.packet_to_frame(pkt);
             encoded.data = self.inject_parameter_sets(encoded.data);
@@ -212,6 +431,293 @@ impl Encoder for NvencEncoder {
     }
 }
 
+/// AMF 原生编码器（运行时加载 `amfrt64.dll`，CPU NV12/P010 表面输入）。
+///
+/// 覆盖 AMD 平台的实际编码主路径；与 NVENC 一样支持热改码率、强制 IDR 与
+/// HEVC Main10（P010）+ 动态 HDR SEI 注入。
+pub struct AmfEncoder {
+    component: amffi::components::component::AMFComponent,
+    context: amffi::core::context::AMFContext,
+    width: u32,
+    height: u32,
+    pixel_format: PixelFormat,
+    codec: VideoCodec,
+    bitrate_bps: u32,
+    force_keyframe: bool,
+    pending_sei: Vec<Vec<u8>>,
+    drained: bool,
+}
+
+// SAFETY: AMF 组件与上下文只在持有它的编码线程内串行调用。
+unsafe impl Send for AmfEncoder {}
+
+impl AmfEncoder {
+    pub fn open(config: &EncoderConfig) -> Result<Self, EncodeError> {
+        use amffi::components::video_encoder_hevc::*;
+        use amffi::components::video_encoder_vce::*;
+        use amffi::core::platform::{AMFRate, AMFSize};
+        use amffi::core::surface::AMFSurfaceFormat;
+        config.validate()?;
+        if !supports_config(config) {
+            return Err(EncodeError::InvalidConfig("AMF unsupported config".into()));
+        }
+        let err = |step: &str, e: amffi::core::result::AMFError| {
+            EncodeError::NoEncoder(format!("AMF {step}: {e:?}"))
+        };
+        let library =
+            amffi::amf_init().map_err(|e| EncodeError::NoEncoder(format!("AMF load: {e}")))?;
+        let version = library
+            .query_version()
+            .map_err(|e| EncodeError::NoEncoder(format!("AMF version: {e:?}")))?;
+        let factory = library
+            .init_factory(version)
+            .map_err(|e| EncodeError::NoEncoder(format!("AMF factory: {e:?}")))?;
+        let context = factory.create_context().map_err(|e| err("context", e))?;
+        let is_hevc = config.codec == VideoCodec::Hevc;
+        let component = factory
+            .create_component(
+                &context,
+                if is_hevc {
+                    AMF_VIDEO_ENCODER_HEVC
+                } else {
+                    AMF_VIDEO_ENCODER_VCE_AVC
+                },
+            )
+            .map_err(|e| err("component", e))?;
+        let bitrate = config.bitrate_bps.max(500_000) as i64;
+        let size = AMFSize::new(config.width as i32, config.height as i32);
+        let rate = AMFRate::new(config.fps.max(1), 1);
+        if is_hevc {
+            let _ = component.set_property(
+                AMF_VIDEO_ENCODER_HEVC_USAGE,
+                AMFVideoEncoderHevcUsage::UltraLowLatency as i64,
+            );
+            let _ = component.set_property(
+                AMF_VIDEO_ENCODER_HEVC_PROFILE,
+                if config.pixel_format == PixelFormat::P010 {
+                    AMFVideoEncoderHevcProfile::Main10 as i64
+                } else {
+                    AMFVideoEncoderHevcProfile::Main as i64
+                },
+            );
+            let _ = component.set_property(AMF_VIDEO_ENCODER_HEVC_FRAMESIZE, size);
+            let _ = component.set_property(AMF_VIDEO_ENCODER_HEVC_FRAMERATE, rate);
+            let _ = component.set_property(AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, bitrate);
+            let _ = component.set_property(
+                AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD,
+                AMFVideoEncoderHevcRateControlMethod::Cbr as i64,
+            );
+            let _ = component.set_property(AMF_VIDEO_ENCODER_HEVC_LOWLATENCY_MODE, 1i64);
+            let _ = component.set_property(AMF_VIDEO_ENCODER_HEVC_GOP_SIZE, 0i64);
+            let _ = component.set_property(AMF_VIDEO_ENCODER_HEVC_NUM_GOPS_PER_IDR, 0i64);
+        } else {
+            let _ = component.set_property(
+                AMF_VIDEO_ENCODER_USAGE,
+                AMFVideoEncoderUsage::UltraLowLatency as i64,
+            );
+            let _ = component.set_property(
+                AMF_VIDEO_ENCODER_PROFILE,
+                AMFVideoEncoderProfile::Main as i64,
+            );
+            let _ = component.set_property(AMF_VIDEO_ENCODER_FRAMESIZE, size);
+            let _ = component.set_property(AMF_VIDEO_ENCODER_FRAMERATE, rate);
+            let _ = component.set_property(AMF_VIDEO_ENCODER_TARGET_BITRATE, bitrate);
+            let _ = component.set_property(
+                AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD,
+                AMFVideoEncoderRateControlMethod::Cbr as i64,
+            );
+            let _ = component.set_property(AMF_VIDEO_ENCODER_LOWLATENCY_MODE, 1i64);
+            let _ = component.set_property(AMF_VIDEO_ENCODER_MAX_NUM_REFRAMES, 1i64);
+            let _ = component.set_property(AMF_VIDEO_ENCODER_IDR_PERIOD, 0i64);
+        }
+        let surface_format = if config.pixel_format == PixelFormat::P010 {
+            AMFSurfaceFormat::P010
+        } else {
+            AMFSurfaceFormat::Nv12
+        };
+        component
+            .init(surface_format, config.width as i32, config.height as i32)
+            .map_err(|e| err("init", e))?;
+        Ok(Self {
+            component,
+            context,
+            width: config.width,
+            height: config.height,
+            pixel_format: config.pixel_format,
+            codec: config.codec,
+            bitrate_bps: bitrate as u32,
+            force_keyframe: false,
+            pending_sei: Vec::new(),
+            drained: false,
+        })
+    }
+
+    fn convert(&self, pkt: &amffi::core::data::AMFData, pts: i64, seq: u64) -> EncodedFrame {
+        use amffi::core::buffer::AMFBuffer;
+        use amffi::core::interface::Interface as _;
+        let buffer: AMFBuffer = pkt.cast().unwrap();
+        let mut data = unsafe {
+            std::slice::from_raw_parts(buffer.get_native() as *const u8, buffer.get_size() as usize)
+                .to_vec()
+        };
+        let keyframe = if self.codec == VideoCodec::Hevc {
+            for sei in &self.pending_sei {
+                data = crate::hdr_meta::insert_hevc_prefix_sei(&data, sei);
+            }
+            crate::annexb::inspect_hevc(&data).has_idr
+        } else {
+            data.windows(4)
+                .any(|w| w[0] == 0 && w[1] == 0 && w[2] == 1 && (w[3] & 0x1f) == 5)
+        };
+        let _ = seq;
+        EncodedFrame {
+            data,
+            keyframe,
+            pts_100ns: pts,
+        }
+    }
+
+    fn drain_outputs(&mut self, pts: i64, out: &mut Vec<EncodedFrame>) {
+        while let Ok(data) = self.component.query_output() {
+            out.push(self.convert(&data, pts, 0));
+        }
+        if !out.is_empty() {
+            self.pending_sei.clear();
+        }
+    }
+}
+
+impl Encoder for AmfEncoder {
+    fn kind(&self) -> EncoderKind {
+        EncoderKind::Hardware
+    }
+    fn name(&self) -> &str {
+        "AMF (native, dynamic amfrt)"
+    }
+    fn pixel_format(&self) -> PixelFormat {
+        self.pixel_format
+    }
+    fn encode(&mut self, frame: &[u8], pts_100ns: i64) -> Result<Vec<EncodedFrame>, EncodeError> {
+        use amffi::components::video_encoder_hevc::{
+            AMFVideoEncoderHevcPictureType, AMF_VIDEO_ENCODER_HEVC_FORCE_PICTURE_TYPE,
+        };
+        if self.drained {
+            return Err(EncodeError::InvalidConfig("AMF already flushed".into()));
+        }
+        let expected = self.pixel_format.frame_len(self.width, self.height);
+        if frame.len() < expected {
+            return Err(EncodeError::InvalidConfig(format!(
+                "AMF input {} bytes, expected {expected}",
+                frame.len()
+            )));
+        }
+        let surface_format = if self.pixel_format == PixelFormat::P010 {
+            amffi::core::surface::AMFSurfaceFormat::P010
+        } else {
+            amffi::core::surface::AMFSurfaceFormat::Nv12
+        };
+        let surface = self
+            .context
+            .alloc_surface(
+                amffi::core::data::AMFMemoryType::Host,
+                surface_format,
+                self.width as i32,
+                self.height as i32,
+            )
+            .map_err(|e| EncodeError::Os(format!("AMF alloc_surface: {e:?}")))?;
+        let planes = surface.get_plane_count();
+        if planes <= 0 {
+            return Err(EncodeError::Os("AMF surface has no planes".into()));
+        }
+        let sample = if self.pixel_format == PixelFormat::P010 {
+            2
+        } else {
+            1
+        };
+        let copy_plane = |dst: *mut u8, pitch: usize, rows: usize, row_bytes: usize, src: &[u8]| {
+            for y in 0..rows {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src.as_ptr().add(y * row_bytes),
+                        dst.add(y * pitch),
+                        row_bytes,
+                    );
+                }
+            }
+        };
+        let p0 = surface.get_plane_at(0);
+        let y_rows_bytes = self.width as usize * sample;
+        copy_plane(
+            p0.get_native().cast::<u8>(),
+            p0.get_h_pitch().max(0) as usize,
+            self.height as usize,
+            y_rows_bytes,
+            &frame[..y_rows_bytes * self.height as usize],
+        );
+        let chroma_rows = (self.height as usize / 2).max(1);
+        let chroma_bytes = (self.width as usize * sample).max(2);
+        if planes >= 2 {
+            let p1 = surface.get_plane_at(1);
+            copy_plane(
+                p1.get_native().cast::<u8>(),
+                p1.get_h_pitch().max(0) as usize,
+                chroma_rows,
+                chroma_bytes,
+                &frame[y_rows_bytes * self.height as usize..],
+            );
+        }
+        if self.force_keyframe {
+            let _ = self.component.set_property(
+                AMF_VIDEO_ENCODER_HEVC_FORCE_PICTURE_TYPE,
+                AMFVideoEncoderHevcPictureType::Idr as i64,
+            );
+            self.force_keyframe = false;
+        }
+        let _ = self.component.submit_input(&surface);
+        let mut out = Vec::new();
+        self.drain_outputs(pts_100ns, &mut out);
+        Ok(out)
+    }
+    fn request_keyframe(&mut self) -> Result<(), EncodeError> {
+        self.force_keyframe = true;
+        Ok(())
+    }
+    fn set_bitrate(&mut self, bitrate_bps: u32) -> Result<(), EncodeError> {
+        use amffi::components::video_encoder_hevc::AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE;
+        use amffi::components::video_encoder_vce::AMF_VIDEO_ENCODER_TARGET_BITRATE;
+        let rate = bitrate_bps.clamp(500_000, 100_000_000);
+        let res = if self.codec == VideoCodec::Hevc {
+            self.component
+                .set_property(AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, rate as i64)
+        } else {
+            self.component
+                .set_property(AMF_VIDEO_ENCODER_TARGET_BITRATE, rate as i64)
+        };
+        res.map_err(|e| EncodeError::Os(format!("AMF set bitrate: {e:?}")))?;
+        self.bitrate_bps = rate;
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<Vec<EncodedFrame>, EncodeError> {
+        if self.drained {
+            return Ok(Vec::new());
+        }
+        self.drained = true;
+        let _ = self.component.drain();
+        let mut out = Vec::new();
+        // drain 后立即排空已产出的包；后续帧不需要继续等待。
+        self.drain_outputs(0, &mut out);
+        Ok(out)
+    }
+    fn push_sei(&mut self, sei_nal: Vec<u8>) {
+        if sei_nal.len() <= 4096 {
+            self.pending_sei.push(sei_nal);
+            if self.pending_sei.len() > 4 {
+                self.pending_sei.remove(0);
+            }
+        }
+    }
+}
+
 /// 尝试打开原生硬件编码器；无驱动或配置不支持时返回错误，由调用方回退 MF。
 pub fn open_native(config: &EncoderConfig) -> Result<Box<dyn Encoder>, EncodeError> {
     if !supports_config(config) {
@@ -223,9 +729,12 @@ pub fn open_native(config: &EncoderConfig) -> Result<Box<dyn Encoder>, EncodeErr
         Ok(enc) => Ok(Box::new(enc)),
         Err(nv_err) => {
             if amf_runtime_available() {
-                Err(EncodeError::NoEncoder(format!(
-                    "NVENC unavailable ({nv_err}); AMF runtime detected but encoder path not enabled"
-                )))
+                match AmfEncoder::open(config) {
+                    Ok(enc) => Ok(Box::new(enc)),
+                    Err(amf_err) => Err(EncodeError::NoEncoder(format!(
+                        "NVENC unavailable ({nv_err}); AMF failed ({amf_err})"
+                    ))),
+                }
             } else {
                 Err(nv_err)
             }

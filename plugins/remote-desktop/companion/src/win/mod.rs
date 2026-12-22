@@ -3,7 +3,7 @@
 pub mod audio;
 pub mod device_account;
 pub mod dxgi;
-mod gpu;
+pub(crate) mod gpu;
 pub mod input;
 pub mod mf;
 pub mod mf_dec;

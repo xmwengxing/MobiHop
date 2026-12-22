@@ -4,6 +4,8 @@
 //! 注册表策略。支持按窗口句柄或标题共享单个应用窗口，通过 WinRT
 //! `GraphicsCaptureItem` + `Direct3D11CaptureFramePool` 获取 D3D11 纹理。
 
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use windows::core::{factory, Interface, BOOL};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
@@ -11,15 +13,23 @@ use windows::Graphics::Capture::{
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
-use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+    D3D11_RESOURCE_MISC_SHARED, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_STAGING,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClientRect, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsWindow,
-    IsWindowVisible, GWL_EXSTYLE, WS_EX_TOOLWINDOW,
+    EnumWindows, GetClientRect, GetForegroundWindow, GetWindowLongPtrW, GetWindowTextLengthW,
+    GetWindowTextW, IsWindow, IsWindowVisible, GWL_EXSTYLE, WS_EX_TOOLWINDOW,
 };
 
 /// 当前系统是否支持 WGC（Windows 10 1903+ 且图形栈可用）。
@@ -177,7 +187,12 @@ impl WgcCapture {
     pub fn try_get_next_frame_texture(&self) -> Result<Option<ID3D11Texture2D>, String> {
         let frame = match self.frame_pool.TryGetNextFrame() {
             Ok(f) => f,
-            Err(_) => return Ok(None),
+            Err(e) => {
+                if std::env::var_os("MRD_WGC_DEBUG").is_some() {
+                    eprintln!("[wgc] TryGetNextFrame: {e}");
+                }
+                return Ok(None);
+            }
         };
         let surface = frame.Surface().map_err(|e| format!("frame.Surface: {e}"))?;
         let access: IDirect3DDxgiInterfaceAccess = surface
@@ -193,6 +208,210 @@ impl Drop for WgcCapture {
     fn drop(&mut self) {
         let _ = self.session.Close();
         let _ = self.frame_pool.Close();
+    }
+}
+
+/// 以 WGC 作为 `FrameSource` 的单窗口共享采集器。
+///
+/// GPU 路径直接把 WGC 帧拷贝到本设备纹理供编码器读取；CPU 回退路径读回 BGRA8。
+pub struct WgcSource {
+    capture: WgcCapture,
+    context: ID3D11DeviceContext,
+    target: Arc<ID3D11Texture2D>,
+    staging: ID3D11Texture2D,
+    frame: crate::video::BgraFrame,
+    width: u32,
+    height: u32,
+    has_frame: bool,
+    hide_video_cursor: bool,
+}
+
+// SAFETY: WGC 捕获对象与 D3D11 设备仅在采集线程内串行使用。
+unsafe impl Send for WgcSource {}
+
+impl WgcSource {
+    pub fn new(window_title: &str) -> Result<Self, String> {
+        Self::create(None, Some(window_title))
+    }
+
+    /// DXGI 捕获失败时的回退：捕获当前前台可见窗口。
+    pub fn new_for_foreground() -> Result<Self, String> {
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.0.is_null() {
+            return Err("no foreground window available for WGC fallback".into());
+        }
+        Self::create(Some(hwnd), None)
+    }
+
+    fn create(window_hwnd: Option<HWND>, title: Option<&str>) -> Result<Self, String> {
+        // WGC 的帧池/会话依赖当前线程已加入 WinRT 公寓；多线程模式允许编码线程直接轮询。
+        let _ = unsafe {
+            windows::Win32::System::WinRT::RoInitialize(
+                windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
+            )
+        };
+        if !is_supported() {
+            return Err("Windows Graphics Capture is not supported on this system".into());
+        }
+        let mut device: Option<ID3D11Device> = None;
+        let mut context: Option<ID3D11DeviceContext> = None;
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                windows::Win32::Foundation::HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .map_err(|e| format!("D3D11CreateDevice(WGC): {e}"))?;
+        }
+        let device = device.ok_or_else(|| "D3D11CreateDevice returned null".to_string())?;
+        let context = context.ok_or_else(|| "D3D11 immediate context null".to_string())?;
+        let capture = match (window_hwnd, title) {
+            (Some(hwnd), _) => WgcCapture::start_for_window(hwnd, &device)?,
+            (None, Some(title)) => WgcCapture::start_for_title(title, &device)?,
+            (None, None) => return Err("WGC source requires window handle or title".into()),
+        };
+        let width = capture.width.max(2) as u32;
+        let height = capture.height.max(2) as u32;
+        let make_tex = |usage: windows::Win32::Graphics::Direct3D11::D3D11_USAGE,
+                        bind: u32,
+                        cpu: u32|
+         -> Result<ID3D11Texture2D, String> {
+            let mut tex = None;
+            unsafe {
+                device
+                    .CreateTexture2D(
+                        &D3D11_TEXTURE2D_DESC {
+                            Width: width,
+                            Height: height,
+                            MipLevels: 1,
+                            ArraySize: 1,
+                            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
+                            Usage: usage,
+                            BindFlags: bind,
+                            CPUAccessFlags: cpu,
+                            MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
+                        },
+                        None,
+                        Some(&mut tex),
+                    )
+                    .map_err(|e| format!("CreateTexture2D(WGC): {e}"))?;
+            }
+            tex.ok_or_else(|| "CreateTexture2D(WGC) null".to_string())
+        };
+        let target = make_tex(
+            D3D11_USAGE_DEFAULT,
+            (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+            0,
+        )?;
+        let staging = make_tex(D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32)?;
+        Ok(Self {
+            capture,
+            context,
+            target: Arc::new(target),
+            staging,
+            frame: crate::video::BgraFrame::new(width, height),
+            width,
+            height,
+            has_frame: false,
+            hide_video_cursor: false,
+        })
+    }
+
+    pub fn window_title(&self) -> String {
+        self.capture
+            .item()
+            .DisplayName()
+            .map(|h| h.to_string_lossy())
+            .unwrap_or_default()
+    }
+
+    fn copy_to_staging(&mut self) -> Result<(), crate::video::CaptureError> {
+        let data = &mut self.frame.data;
+        let needed = self.width as usize * self.height as usize * 4;
+        if data.len() != needed {
+            data.resize(needed, 0);
+        }
+        unsafe {
+            self.context.CopyResource(&self.staging, &*self.target);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context
+                .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .map_err(|e| crate::video::CaptureError::Os(format!("WGC Map: {e}")))?;
+            let src = mapped.pData as *const u8;
+            let stride = mapped.RowPitch as usize;
+            let row_bytes = self.width as usize * 4;
+            for row in 0..self.height as usize {
+                std::ptr::copy_nonoverlapping(
+                    src.add(row * stride),
+                    data.as_mut_ptr().add(row * row_bytes),
+                    row_bytes,
+                );
+            }
+            self.context.Unmap(&self.staging, 0);
+        }
+        Ok(())
+    }
+}
+
+impl crate::video::FrameSource for WgcSource {
+    fn gpu_mode(&mut self, _enabled: bool) -> Result<(), crate::video::CaptureError> {
+        Ok(())
+    }
+
+    fn texture(&self) -> Option<Arc<ID3D11Texture2D>> {
+        if self.has_frame {
+            Some(self.target.clone())
+        } else {
+            None
+        }
+    }
+
+    fn set_hide_video_cursor(&mut self, hide: bool) {
+        self.hide_video_cursor = hide;
+        let _ = self.capture.session.SetIsCursorCaptureEnabled(!hide);
+    }
+
+    fn next_frame(
+        &mut self,
+        timeout_ms: u32,
+    ) -> Result<crate::video::FrameStatus, crate::video::CaptureError> {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1) as u64);
+        loop {
+            match self.capture.try_get_next_frame_texture() {
+                Ok(Some(texture)) => {
+                    unsafe {
+                        self.context.CopyResource(&*self.target, &texture);
+                    }
+                    let _ = self.copy_to_staging();
+                    self.has_frame = true;
+                    return Ok(crate::video::FrameStatus::Fresh);
+                }
+                Ok(None) => {}
+                Err(e) => return Err(crate::video::CaptureError::Os(e)),
+            }
+            if Instant::now() >= deadline {
+                return Ok(crate::video::FrameStatus::Unchanged);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn frame(&self) -> &crate::video::BgraFrame {
+        &self.frame
+    }
+
+    fn has_frame(&self) -> bool {
+        self.has_frame
     }
 }
 

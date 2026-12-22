@@ -595,6 +595,17 @@ impl Companion {
                 }
             },
         };
+        let window_title = match args.get("windowTitle") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() || trimmed.len() > 256 {
+                    return tool_error("invalid_arguments", "windowTitle must be 1-256 characters");
+                }
+                Some(trimmed.to_string())
+            }
+            Some(_) => return tool_error("invalid_arguments", "windowTitle must be a string"),
+        };
         // 协助码有效期：缺省 10 分钟，可配 5/10/30/60 分钟或「不过期」。
         let invite_ttl_ms = match parse_invite_ttl_args(args) {
             Ok(ttl) => ttl,
@@ -792,7 +803,7 @@ impl Companion {
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         {
             #[cfg(windows)]
-            let backends_res = host::windows_backends(display);
+            let backends_res = host::windows_backends_with_window(display, window_title.clone());
             #[cfg(target_os = "linux")]
             let backends_res = host::linux_backends(display);
             #[cfg(target_os = "macos")]
@@ -805,6 +816,7 @@ impl Companion {
                 bind_addr,
                 advertise_ip,
                 display,
+                window_title,
                 width,
                 height,
                 fps,
@@ -2369,6 +2381,7 @@ fn tool_definitions() -> Value {
                     "type": "object",
                     "properties": {
                         "display": {"type": "integer", "minimum": 0},
+                        "windowTitle": {"type": "string", "minLength": 1, "maxLength": 256, "description": "Windows only: capture and share a single application window matching this title (WGC) instead of the whole display."},
                         "preset": {"type": "string", "enum": []},
                         "maxWidth": {"type": "integer", "minimum": 320, "maximum": 3840},
                         "maxHeight": {"type": "integer", "minimum": 240, "maximum": 2160},

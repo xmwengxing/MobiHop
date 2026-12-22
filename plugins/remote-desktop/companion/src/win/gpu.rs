@@ -152,7 +152,7 @@ cbuffer Params : register(b0) {
 };
 Texture2D<float4> src_tex : register(t0);
 SamplerState lin_sampler : register(s0);
-RWBuffer<uint> hist : register(u0);
+RWStructuredBuffer<uint> hist : register(u0);
 
 float3 linearize_srgb(float3 c) {
     float3 lo = c / 12.92;
@@ -232,6 +232,8 @@ impl HistogramAnalyzer {
                     ByteWidth: 256 * 4,
                     Usage: D3D11_USAGE_DEFAULT,
                     BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
+                    MiscFlags: D3D11_RESOURCE_MISC_BUFFER_STRUCTURED.0 as u32,
+                    StructureByteStride: 4,
                     ..Default::default()
                 },
                 None,
@@ -252,13 +254,13 @@ impl HistogramAnalyzer {
             d.CreateUnorderedAccessView(
                 hist_buf.as_ref().unwrap(),
                 Some(&D3D11_UNORDERED_ACCESS_VIEW_DESC {
-                    Format: DXGI_FORMAT_R32_UINT,
+                    Format: DXGI_FORMAT_UNKNOWN,
                     ViewDimension: D3D11_UAV_DIMENSION_BUFFER,
                     Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
                         Buffer: D3D11_BUFFER_UAV {
                             FirstElement: 0,
                             NumElements: 256,
-                            Flags: 1, // D3D11_BUFFER_UAV_FLAG_ATOMIC
+                            Flags: 0,
                         },
                     },
                 }),
@@ -472,8 +474,8 @@ struct ComputeConverter {
     y_uav: ID3D11UnorderedAccessView,
     uv_uav: ID3D11UnorderedAccessView,
     out_tex: ID3D11Texture2D,
-    allocator: IMFVideoSampleAllocatorEx,
-    _manager: IMFDXGIDeviceManager,
+    allocator: Option<IMFVideoSampleAllocatorEx>,
+    _manager: Option<IMFDXGIDeviceManager>,
     width: u32,
     height: u32,
     dst_w: u32,
@@ -525,7 +527,7 @@ impl Converter {
                         ),
                     ));
                 }
-                let mode = Self::bind_compute(&d, texture, transform, config, desc)?;
+                let mode = Self::bind_compute(&d, texture, Some(transform), config, desc)?;
                 return Ok(Self {
                     mode: ConverterMode::Compute(mode),
                     hist: HistogramAnalyzer::new(&d).ok(),
@@ -588,7 +590,7 @@ impl Converter {
     unsafe fn bind_compute(
         d: &ID3D11Device,
         _texture: &ID3D11Texture2D,
-        transform: &IMFTransform,
+        transform: Option<&IMFTransform>,
         config: &crate::video::EncoderConfig,
         desc: D3D11_TEXTURE2D_DESC,
     ) -> Result<ComputeConverter> {
@@ -706,17 +708,23 @@ impl Converter {
                 make_uav(&uv_tex, DXGI_FORMAT_R8G8_UNORM)?,
             )
         };
-        let (manager, allocator) = create_manager_and_allocator(
-            d,
-            transform,
-            config.width,
-            config.height,
-            if is_p010 {
-                MFVideoFormat_P010
-            } else {
-                MFVideoFormat_NV12
-            },
-        )?;
+        let (manager, allocator) = match transform {
+            Some(transform) => {
+                let (m, a) = create_manager_and_allocator(
+                    d,
+                    transform,
+                    config.width,
+                    config.height,
+                    if is_p010 {
+                        MFVideoFormat_P010
+                    } else {
+                        MFVideoFormat_NV12
+                    },
+                )?;
+                (Some(m), Some(a))
+            }
+            None => (None, None),
+        };
         let target_kind = if is_p010 {
             if config.hdr_transfer == HdrTransfer::Hlg {
                 2
@@ -754,6 +762,42 @@ impl Converter {
         })
     }
 
+    /// Phase 2：为 NVENC 纹理直输建立纯 GPU 转换器（不依赖 Media Foundation）。
+    pub fn bind_surface(
+        texture: &ID3D11Texture2D,
+        config: &crate::video::EncoderConfig,
+    ) -> Result<Self> {
+        unsafe {
+            let d = texture.GetDevice()?;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            texture.GetDesc(&mut desc);
+            if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+                && desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT
+            {
+                return Err(windows::core::Error::new(
+                    windows::Win32::Foundation::E_FAIL,
+                    format!("unsupported GPU surface format: {:?}", desc.Format),
+                ));
+            }
+            let mode = Self::bind_compute(&d, texture, None, config, desc)?;
+            Ok(Self {
+                mode: ConverterMode::Compute(mode),
+                hist: HistogramAnalyzer::new(&d).ok(),
+            })
+        }
+    }
+
+    /// Phase 2：把任意采集纹理转换为编码器可直接消费的 NV12/P010 D3D11 纹理。
+    pub fn convert_surface(&self, texture: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
+        match &self.mode {
+            ConverterMode::Compute(c) => c.convert_surface(texture),
+            ConverterMode::Vp(_) => Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_FAIL,
+                "surface converter requires compute mode",
+            )),
+        }
+    }
+
     pub fn convert(&self, texture: &ID3D11Texture2D, pts: i64, duration: i64) -> Result<IMFSample> {
         match &self.mode {
             ConverterMode::Vp(v) => v.convert(texture, pts, duration),
@@ -767,6 +811,38 @@ impl Converter {
         texture: &ID3D11Texture2D,
     ) -> Option<crate::hdr_meta::HistogramStats> {
         self.hist.as_ref()?.analyze(texture).ok()
+    }
+}
+
+/// 独立亮度直方图分析（供 NVENC 等非 MF 编码器逐帧调用）。
+pub fn analyze_texture(texture: &ID3D11Texture2D) -> Option<crate::hdr_meta::HistogramStats> {
+    let debug = std::env::var_os("MRD_GPU_DEBUG").is_some();
+    let device = match unsafe { texture.GetDevice() } {
+        Ok(d) => d,
+        Err(e) => {
+            if debug {
+                eprintln!("[gpu-hist] GetDevice: {e}");
+            }
+            return None;
+        }
+    };
+    let analyzer = match HistogramAnalyzer::new(&device) {
+        Ok(a) => a,
+        Err(e) => {
+            if debug {
+                eprintln!("[gpu-hist] init: {e}");
+            }
+            return None;
+        }
+    };
+    match analyzer.analyze(texture) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            if debug {
+                eprintln!("[gpu-hist] analyze: {e}");
+            }
+            None
+        }
     }
 }
 
@@ -877,7 +953,7 @@ impl VpConverter {
 }
 
 impl ComputeConverter {
-    fn convert(&self, texture: &ID3D11Texture2D, pts: i64, duration: i64) -> Result<IMFSample> {
+    fn dispatch(&self, texture: &ID3D11Texture2D) -> Result<()> {
         unsafe {
             let mut srv = None;
             self.device
@@ -925,20 +1001,37 @@ impl ComputeConverter {
                 .CSSetUnorderedAccessViews(0, 2, Some(uavs.as_ptr()), None);
             self.context
                 .Dispatch(self.dst_w.div_ceil(8), self.dst_h.div_ceil(8), 1);
-            // 解除 UAV/SRV 绑定，避免 copy 时同一资源的读写 hazard。
             let null_uavs: [Option<ID3D11UnorderedAccessView>; 2] = [None, None];
             self.context
                 .CSSetUnorderedAccessViews(0, 2, Some(null_uavs.as_ptr()), None);
             let null_srvs: [Option<ID3D11ShaderResourceView>; 1] = [None];
             self.context.CSSetShaderResources(0, Some(&null_srvs));
-            // Y/UV → 编码器输入平面（NV12 或 P010），全部留在 GPU 显存内。
             self.context
                 .CopySubresourceRegion(&self.out_tex, 0, 0, 0, 0, &self.y_tex, 0, None);
             self.context
                 .CopySubresourceRegion(&self.out_tex, 1, 0, 0, 0, &self.uv_tex, 0, None);
+            Ok(())
+        }
+    }
 
-            let sample = self
-                .allocator
+    fn convert_surface(&self, texture: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
+        self.dispatch(texture)?;
+        unsafe {
+            self.context.Flush();
+        }
+        Ok(self.out_tex.clone())
+    }
+
+    fn convert(&self, texture: &ID3D11Texture2D, pts: i64, duration: i64) -> Result<IMFSample> {
+        self.dispatch(texture)?;
+        unsafe {
+            let allocator = self.allocator.as_ref().ok_or_else(|| {
+                windows::core::Error::new(
+                    windows::Win32::Foundation::E_FAIL,
+                    "compute converter has no MF allocator",
+                )
+            })?;
+            let sample = allocator
                 .AllocateSample()
                 .map_err(|e| gpu_err("AllocateSample", e))?;
             let buffer = sample

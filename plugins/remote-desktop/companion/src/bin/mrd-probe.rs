@@ -697,6 +697,23 @@ mod macos_main {
     }
 }
 
+/// 检查 Annex-B HEVC 码流中是否含有前缀/后缀 SEI NAL。
+fn has_hevc_sei(data: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 5 <= data.len() {
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            let nal = (data[i + 3] >> 1) & 0x3f;
+            if nal == 39 || nal == 40 {
+                return true;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 #[cfg(windows)]
 fn main() {
     if let Err(message) = windows_main::run() {
@@ -835,6 +852,7 @@ mod windows_main {
             "record" => record(&args),
             "host" => run_host(&args),
             "viewer" => run_viewer(&args),
+            "encode-test" => run_encode_test(&args),
             "gamepad" => run_gamepad(&args),
             "bench-convert" => {
                 let w: u32 = args.num("--width", 2560)?;
@@ -852,6 +870,291 @@ mod windows_main {
                     .into(),
             ),
         }
+    }
+
+    /// 真机验收：捕获纹理 → 原生编码器 GPU 直输，校验编码输出与 HDR SEI。
+    fn run_encode_test(args: &Args) -> Result<(), String> {
+        use mrd_companion::host;
+        use mrd_companion::video::{EncoderConfig, EncoderPreference, HdrTransfer};
+        let hdr = args.0.iter().any(|a| a == "--hdr");
+        if args.0.iter().any(|a| a == "--synthetic") {
+            return run_synthetic_encode(args, hdr);
+        }
+        let window = args.value("--window").map(str::to_string);
+        let frames: u32 = args.num("--frames", 45)?;
+        let _rt = mf::MfRuntime::init().map_err(|e| e.to_string())?;
+        let (info, mut backends) = host::windows_backends_with_window(0, window.clone())?;
+        let mut source = (backends.make_source)().map_err(|e| e.to_string())?;
+        source.gpu_mode(true).map_err(|e| e.to_string())?;
+        if window.is_none() {
+            // 先消费静止桌面的 GDI 初始帧，再制造画面更新以进入 DXGI GPU 纹理路径。
+            let _ = source.next_frame(300);
+            let _ = std::process::Command::new("cmd")
+                .args(["/c", "title MobiTrigger & timeout /t 5"])
+                .spawn();
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+        }
+        let (w, h) = (info.width & !1, info.height & !1);
+        let cfg = EncoderConfig {
+            width: w,
+            height: h,
+            fps: 30,
+            bitrate_bps: 8_000_000,
+            gop: 60,
+            preference: EncoderPreference::Hardware,
+            pixel_format: if hdr {
+                PixelFormat::P010
+            } else {
+                PixelFormat::Nv12
+            },
+            codec: mrd_companion::video::VideoCodec::Hevc,
+            hdr_transfer: if hdr {
+                HdrTransfer::Pq
+            } else {
+                HdrTransfer::Sdr
+            },
+            sdr_white_nits: 80.0,
+            max_display_nits: 1000.0,
+        };
+        let mut enc = (backends.make_encoder)(&cfg).map_err(|e| e.to_string())?;
+        let mut fresh = 0u32;
+        let mut packets = 0usize;
+        let mut bytes = 0usize;
+        let mut keyframes = 0usize;
+        let mut sei_frames = 0usize;
+        let mut texture_frames = 0usize;
+        let mut encode_errors: Vec<String> = Vec::new();
+        let mut ticks = 0u32;
+        while fresh < frames && ticks < frames.saturating_mul(4) {
+            ticks += 1;
+            let status = source.next_frame(200).map_err(|e| e.to_string())?;
+            if matches!(status, mrd_companion::video::FrameStatus::Fresh) {
+                fresh += 1;
+            } else if fresh == 0 {
+                continue;
+            }
+            let pts = (fresh as i64) * 333_333;
+            let res = if let Some(texture) = source.texture() {
+                texture_frames += 1;
+                enc.configure_dynamic_hdr(hdr, 1000);
+                if hdr {
+                    if let Some(st) = enc.analyze_texture(&texture) {
+                        let meta = mrd_companion::hdr_meta::DynamicHdrMeta::from_stats(st, 1000)
+                            .expect("stats");
+                        enc.push_sei(mrd_companion::hdr_meta::build_hdr10plus_sei_nal(&meta));
+                        enc.push_sei(mrd_companion::hdr_meta::build_hdr_vivid_sei_nal(&meta));
+                    }
+                }
+                enc.encode_texture(&texture, pts)
+            } else {
+                enc.encode(&source.frame().data, pts)
+            };
+            match res {
+                Ok(out) => {
+                    for f in out {
+                        packets += 1;
+                        bytes += f.data.len();
+                        if f.keyframe {
+                            keyframes += 1;
+                        }
+                        if super::has_hevc_sei(&f.data) {
+                            sei_frames += 1;
+                        }
+                    }
+                }
+                Err(e) => encode_errors.push(e.to_string()),
+            }
+        }
+        let mut flushed = 0usize;
+        if let Ok(out) = enc.flush() {
+            flushed = out.len();
+            packets += out.len();
+        }
+        let out = json!({
+            "encoder": enc.name(),
+            "width": w,
+            "height": h,
+            "hdr": hdr,
+            "window": window,
+            "sourceHdr": info.hdr.is_hdr,
+            "fresh": fresh,
+            "textureFrames": texture_frames,
+            "packets": packets,
+            "flushed": flushed,
+            "bytes": bytes,
+            "keyframes": keyframes,
+            "seiFrames": sei_frames,
+            "encodeErrors": encode_errors,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+        Ok(())
+    }
+
+    /// 使用合成 D3D11 纹理验证 NVENC 纹理直输（SDR BGRA8 零拷贝 / HDR FP16 经 Compute 转 P010）。
+    fn run_synthetic_encode(args: &Args, hdr: bool) -> Result<(), String> {
+        use mrd_companion::host;
+        use mrd_companion::video::{EncoderConfig, EncoderPreference, HdrTransfer};
+        use windows::Win32::Graphics::Direct3D11::*;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+        };
+        let frames: u32 = args.num("--frames", 5)?;
+        let (w, h) = (640u32, 360u32);
+        let _rt = mf::MfRuntime::init().map_err(|e| e.to_string())?;
+        let (_info, mut backends) = host::windows_backends_with_window(0, None)?;
+        let mut device: Option<ID3D11Device> = None;
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE,
+                windows::Win32::Foundation::HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+            .map_err(|e| format!("D3D11CreateDevice: {e}"))?;
+        }
+        let device = device.ok_or("D3D11 device null")?;
+        let mut tex = None;
+        unsafe {
+            device
+                .CreateTexture2D(
+                    &D3D11_TEXTURE2D_DESC {
+                        Width: w,
+                        Height: h,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: if hdr {
+                            DXGI_FORMAT_R16G16B16A16_FLOAT
+                        } else {
+                            DXGI_FORMAT_B8G8R8A8_UNORM
+                        },
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Usage: D3D11_USAGE_DEFAULT,
+                        BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0)
+                            as u32,
+                        CPUAccessFlags: 0,
+                        MiscFlags: 0,
+                    },
+                    None,
+                    Some(&mut tex),
+                )
+                .map_err(|e| format!("CreateTexture2D: {e}"))?;
+        }
+        let tex = tex.ok_or("synthetic texture null")?;
+        let mut pixels: Vec<u8> = if hdr {
+            // scRGB FP16：中间亮区 2.0，高光块 8.0，用于直方图和动态 HDR 元数据。
+            let mut v = Vec::with_capacity((w * h * 8) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let val: f32 = if (x / 80 + y / 60) % 2 == 0 { 2.0 } else { 8.0 };
+                    let half: u16 = if val > 4.0 { 0x4800 } else { 0x4000 };
+                    v.extend_from_slice(&half.to_le_bytes());
+                    v.extend_from_slice(&half.to_le_bytes());
+                    v.extend_from_slice(&half.to_le_bytes());
+                    v.extend_from_slice(&0x3C00u16.to_le_bytes());
+                }
+            }
+            v
+        } else {
+            vec![0x80; (w * h * 4) as usize]
+        };
+        // UpdateSubresource 通过立即上下文提交。
+        if let Ok(ctx) = unsafe { device.GetImmediateContext() } {
+            unsafe {
+                ctx.UpdateSubresource(
+                    &tex,
+                    0,
+                    None,
+                    pixels.as_ptr().cast(),
+                    if hdr { w * 8 } else { w * 4 },
+                    0,
+                );
+            }
+        }
+        let cfg = EncoderConfig {
+            width: w,
+            height: h,
+            fps: 30,
+            bitrate_bps: 4_000_000,
+            gop: 60,
+            preference: EncoderPreference::Hardware,
+            pixel_format: if hdr {
+                PixelFormat::P010
+            } else {
+                PixelFormat::Nv12
+            },
+            codec: mrd_companion::video::VideoCodec::Hevc,
+            hdr_transfer: if hdr {
+                HdrTransfer::Pq
+            } else {
+                HdrTransfer::Sdr
+            },
+            sdr_white_nits: 80.0,
+            max_display_nits: 1000.0,
+        };
+        let mut enc = (backends.make_encoder)(&cfg).map_err(|e| e.to_string())?;
+        let mut packets = 0usize;
+        let mut bytes = 0usize;
+        let mut keyframes = 0usize;
+        let mut sei_frames = 0usize;
+        let mut errors = Vec::new();
+        let mut meta_frames = 0usize;
+        for i in 0..frames {
+            enc.configure_dynamic_hdr(hdr, 1000);
+            if hdr {
+                if let Some(st) = enc.analyze_texture(&tex) {
+                    if let Some(meta) =
+                        mrd_companion::hdr_meta::DynamicHdrMeta::from_stats(st, 1000)
+                    {
+                        meta_frames += 1;
+                        enc.push_sei(mrd_companion::hdr_meta::build_hdr10plus_sei_nal(&meta));
+                        enc.push_sei(mrd_companion::hdr_meta::build_hdr_vivid_sei_nal(&meta));
+                    }
+                }
+            }
+            match enc.encode_texture(&tex, i as i64 * 333_333) {
+                Ok(out) => {
+                    for f in out {
+                        packets += 1;
+                        bytes += f.data.len();
+                        if f.keyframe {
+                            keyframes += 1;
+                        }
+                        if super::has_hevc_sei(&f.data) {
+                            sei_frames += 1;
+                        }
+                    }
+                }
+                Err(e) => errors.push(e.to_string()),
+            }
+        }
+        if let Ok(out) = enc.flush() {
+            packets += out.len();
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "encoder": enc.name(),
+                "synthetic": true,
+                "hdr": hdr,
+                "packets": packets,
+                "bytes": bytes,
+                "keyframes": keyframes,
+                "metaFrames": meta_frames,
+                "seiFrames": sei_frames,
+                "encodeErrors": errors,
+            }))
+            .unwrap()
+        );
+        let _ = &mut pixels;
+        Ok(())
     }
 
     /// 真机验收：探测 ViGEmBus 并（若可用）把一个虚拟手柄插入系统，脉冲一次 A 键与左摇杆。
