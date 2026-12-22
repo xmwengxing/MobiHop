@@ -87,6 +87,7 @@ fn update_queue_delay_ema(slot: &AtomicU32, wait_ms: u32) {
     slot.store(next.min(QUEUE_DELAY_UNSET - 1), Ordering::Relaxed);
 }
 
+#[allow(deprecated)]
 pub fn server_tls_config(cert: &EphemeralCert) -> Result<rustls::ServerConfig, String> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
@@ -99,6 +100,7 @@ pub fn server_tls_config(cert: &EphemeralCert) -> Result<rustls::ServerConfig, S
     Ok(cfg)
 }
 
+#[allow(deprecated)]
 pub fn client_tls_config(expected_spki: [u8; 32]) -> Result<rustls::ClientConfig, String> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
@@ -111,7 +113,7 @@ pub fn client_tls_config(expected_spki: [u8; 32]) -> Result<rustls::ClientConfig
     Ok(cfg)
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, deprecated)]
 pub fn client_tls_config_tofu() -> Result<
     (
         rustls::ClientConfig,

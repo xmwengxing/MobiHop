@@ -88,16 +88,14 @@ fn od_api() -> Option<&'static OdApi> {
     static API: OnceLock<Option<OdApi>> = OnceLock::new();
     API.get_or_init(|| unsafe {
         let cf = dlopen(
-            b"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation\0".as_ptr()
-                as *const c_char,
+            c"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation".as_ptr(),
             RTLD_NOW,
         );
         let od = if cf.is_null() {
             ptr::null_mut()
         } else {
             dlopen(
-                b"/System/Library/Frameworks/OpenDirectory.framework/OpenDirectory\0".as_ptr()
-                    as *const c_char,
+                c"/System/Library/Frameworks/OpenDirectory.framework/OpenDirectory".as_ptr(),
                 RTLD_NOW,
             )
         };

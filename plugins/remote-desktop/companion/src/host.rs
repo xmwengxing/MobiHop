@@ -3956,8 +3956,15 @@ mod tests {
             down: false
         }));
 
-        // 审计日志必须完整且不含任何 token
-        let audit_json = serde_json::to_string(&host.audit().recent()).unwrap();
+        // 审计日志必须完整且不含任何 token。断开后的清理是异步任务，给慢速/高负载机器留等待窗口。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let audit_json = loop {
+            let snapshot = serde_json::to_string(&host.audit().recent()).unwrap();
+            if snapshot.contains("session_ended") || tokio::time::Instant::now() >= deadline {
+                break snapshot;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
         assert!(!audit_json.contains(&inv.token));
         assert!(audit_json.contains("auth_rejected"));
         assert!(audit_json.contains("session_busy_rejected"));

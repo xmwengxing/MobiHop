@@ -1185,6 +1185,7 @@ pub(crate) fn download_dir() -> Option<std::path::PathBuf> {
     Some(base.join("MobiHop").join("Downloads"))
 }
 
+#[cfg(target_os = "windows")]
 struct NativeDownload {
     name: String,
     next_offset: u64,
@@ -1192,6 +1193,7 @@ struct NativeDownload {
 }
 
 /// 判断路径是否符号链接 / Windows Reparse Point（含目录联接）。
+#[cfg(target_os = "windows")]
 fn path_is_link(path: &std::path::Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
@@ -1211,6 +1213,7 @@ fn path_is_link(path: &std::path::Path) -> bool {
 }
 
 /// 以阻塞方式把一块下载数据写入 `<name>.part`，EOF 时校验总长度与 SHA-256 后原子重命名。
+#[cfg(target_os = "windows")]
 fn native_download_chunk(
     dir: std::path::PathBuf,
     name: &str,

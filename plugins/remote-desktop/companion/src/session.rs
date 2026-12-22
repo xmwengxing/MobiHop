@@ -502,6 +502,7 @@ pub struct SpkiPinVerifier {
 }
 
 impl SpkiPinVerifier {
+    #[allow(deprecated)]
     pub fn new(expected_spki: [u8; 32]) -> Arc<Self> {
         let provider = rustls_ring::default_provider();
         Arc::new(Self {
@@ -563,6 +564,7 @@ pub struct TofuCertVerifier {
 }
 
 impl TofuCertVerifier {
+    #[allow(deprecated)]
     pub fn new() -> (Arc<Self>, CapturedSpki) {
         let provider = rustls_ring::default_provider();
         let captured = Arc::new(std::sync::Mutex::new(None));

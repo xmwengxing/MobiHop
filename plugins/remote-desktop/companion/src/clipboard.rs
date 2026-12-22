@@ -934,7 +934,6 @@ on run argv
   set the clipboard to itemsList
   return "ok"
 end run"#;
-        let valid_paths: Vec<String> = Vec::new();
         let mut valid_paths = Vec::new();
         for p in paths {
             let Some(s) = p.to_str() else { continue };

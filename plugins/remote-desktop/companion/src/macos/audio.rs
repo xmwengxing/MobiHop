@@ -292,8 +292,7 @@ fn run_mic_playback(
 /// 校验 AudioQueue 播放器依赖的系统框架是否可加载（探针用，不实际播放）。
 pub fn probe_audioqueue_available() -> bool {
     // 通过 dlopen 探测 AudioToolbox 框架存在（与项目内 macOS dlopen 纪律一致）
-    use std::ffi::c_char;
-    const PATH: &[u8] = b"/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox\0";
-    let handle = unsafe { libc::dlopen(PATH.as_ptr() as *const c_char, libc::RTLD_NOW) };
-    handle.is_null() == false
+    let path = c"/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox";
+    let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW) };
+    !handle.is_null()
 }

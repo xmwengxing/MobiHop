@@ -547,7 +547,7 @@ pub fn open_encoder(config: &EncoderConfig) -> Result<Box<dyn Encoder>, EncodeEr
             kCFBooleanFalse,
         );
         // P1-22：真正下发码率/帧率/GOP 约束，而不是完全依赖 VideoToolbox 默认值。
-        let set_i32 = |key: CFStringRef, val: i32| unsafe {
+        let set_i32 = |key: CFStringRef, val: i32| {
             let num = CFNumberCreate(std::ptr::null(), 9, (&val as *const i32).cast::<c_void>());
             if !num.is_null() {
                 let _ = VTSessionSetProperty(session, key, num);
