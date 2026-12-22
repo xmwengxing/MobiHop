@@ -4,8 +4,8 @@
 //!   （P010）、热改码率（`reconfigure`）、强制 IDR、动态 SEI 注入；
 //! - AMF：`amffi` 运行时加载 `amfrt64.dll`，这里执行可用性探测，编码主路径当前由
 //!   NVENC 承担，AMD 平台探测到 AMF 但未实现编码时会安全回退到 Media Foundation；
-//! - YUV 4:4:4：NVENC/AMF 公共 API 不接受 4:4:4 表面，`open_native` 返回不支持，
-//!   由调用方回退 MF 的 High 4:4:4 Predictive。
+//! - YUV 4:4:4：通过本地补丁的 `rusty_nvenc` 使用 `NV_ENC_BUFFER_FORMAT_YUV444`
+//!   CPU 平面输入（H.264 High 4:4:4 / HEVC RExt）；GPU 不支持或 AMF 平台仍回退 MF。
 
 use std::ffi::c_void;
 use windows::core::Interface;
@@ -23,14 +23,19 @@ pub fn amf_runtime_available() -> bool {
     amffi::amf_init().is_ok()
 }
 
-/// 原生编码器是否对当前配置可用（4:4:4 不支持，交由 MF 处理）。
+/// 原生编码器是否对当前配置可用（4:4:4 仅 H.264/HEVC，且必须 SDR）。
 pub fn supports_config(config: &EncoderConfig) -> bool {
-    config.pixel_format != PixelFormat::Yuv444
-        && matches!(
+    let color_ok = match config.pixel_format {
+        PixelFormat::Yuv444 => {
+            matches!(config.codec, VideoCodec::H264 | VideoCodec::Hevc)
+                && config.hdr_transfer == crate::video::HdrTransfer::Sdr
+        }
+        _ => matches!(
             config.codec,
             VideoCodec::H264 | VideoCodec::Hevc | VideoCodec::Av1
-        )
-        && config.hdr_transfer != crate::video::HdrTransfer::Hlg
+        ),
+    };
+    color_ok && config.hdr_transfer != crate::video::HdrTransfer::Hlg
 }
 
 /// NVENC AV1 硬件可用性探测（需要 RTX 40 系或更新显卡；旧卡返回 UnsupportedConfig）。
@@ -126,7 +131,30 @@ pub struct NvencEncoder {
     pending_sei: Vec<Vec<u8>>,
     dynamic_hdr_enabled: bool,
     hdr_target_peak_nits: u32,
+    sps_profile: Option<u8>,
+    sps_chroma_format: Option<u32>,
     drained: bool,
+}
+
+/// 从 `nvEncGetSequenceParams` 返回的 Annex-B 参数集读取真实 SPS 信息。
+fn parse_sps_info(codec: VideoCodec, bytes: &[u8]) -> (Option<u8>, Option<u32>) {
+    for range in crate::annexb::nal_units(bytes) {
+        let nal = &bytes[range];
+        match codec {
+            VideoCodec::H264 if crate::annexb::nal_type(nal) == Some(0x07) => {
+                return crate::annexb::sps_facts(nal)
+                    .map(|(p, c)| (Some(p), Some(c)))
+                    .unwrap_or((None, None));
+            }
+            VideoCodec::Hevc if crate::annexb::hevc_nal_type(nal) == Some(33) => {
+                let profile = crate::annexb::hevc_sps_facts(nal).map(|(p, _)| p);
+                let chroma = crate::annexb::hevc_sps_chroma_format(nal);
+                return (profile, chroma);
+            }
+            _ => {}
+        }
+    }
+    (None, None)
 }
 
 impl NvencEncoder {
@@ -137,14 +165,16 @@ impl NvencEncoder {
                 "native NVENC does not support this pixel format/codec".into(),
             ));
         }
-        let nv_pf = if config.pixel_format == PixelFormat::P010 {
-            NvPixelFormat::P010
-        } else {
-            NvPixelFormat::Nv12
+        let nv_pf = match config.pixel_format {
+            PixelFormat::P010 => NvPixelFormat::P010,
+            PixelFormat::Yuv444 => NvPixelFormat::Yuv444,
+            _ => NvPixelFormat::Nv12,
         };
         let c = nv_config(config, nv_pf);
         let inner = NvEncoder::new(&c)
             .map_err(|e| EncodeError::NoEncoder(format!("NVENC unavailable: {e}")))?;
+        let parameter_sets = inner.parameter_sets().unwrap_or_default();
+        let (sps_profile, sps_chroma_format) = parse_sps_info(config.codec, &parameter_sets);
         Ok(Self {
             inner,
             gpu: None,
@@ -161,6 +191,8 @@ impl NvencEncoder {
             pending_sei: Vec::new(),
             dynamic_hdr_enabled: false,
             hdr_target_peak_nits: 0,
+            sps_profile,
+            sps_chroma_format,
             drained: false,
         })
     }
@@ -181,6 +213,11 @@ impl NvencEncoder {
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
         let mut td = windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC::default();
         unsafe { texture.GetDesc(&mut td) };
+        if self.pixel_format == PixelFormat::Yuv444 {
+            return Err(EncodeError::InvalidConfig(
+                "NVENC 4:4:4 uses CPU planar input".into(),
+            ));
+        }
         let is_bgra = td.Format == DXGI_FORMAT_B8G8R8A8_UNORM;
         let (nv_pf, direct_bgra) = if self.pixel_format == PixelFormat::P010 {
             (NvPixelFormat::P010, false)
@@ -346,6 +383,11 @@ impl Encoder for NvencEncoder {
                 .map_err(|e| EncodeError::InvalidConfig(format!("NVENC P010 frame: {e}")))?;
             f.force_keyframe = self.force_keyframe;
             self.inner.encode(&f)
+        } else if self.pixel_format == PixelFormat::Yuv444 {
+            let mut f = NvFrame::from_yuv444(&frame[..expected], self.width, self.height, pts)
+                .map_err(|e| EncodeError::InvalidConfig(format!("NVENC YUV444 frame: {e}")))?;
+            f.force_keyframe = self.force_keyframe;
+            self.inner.encode(&f)
         } else {
             let mut f = NvFrame::from_nv12(&frame[..expected], self.width, self.height, pts)
                 .map_err(|e| EncodeError::InvalidConfig(format!("NVENC NV12 frame: {e}")))?;
@@ -363,6 +405,14 @@ impl Encoder for NvencEncoder {
             Ok(None) => Ok(Vec::new()),
             Err(e) => Err(EncodeError::InvalidConfig(format!("NVENC encode: {e}"))),
         }
+    }
+
+    fn sps_profile(&self) -> Option<u8> {
+        self.sps_profile
+    }
+
+    fn sps_chroma_format(&self) -> Option<u32> {
+        self.sps_chroma_format
     }
 
     fn analyze_texture(
@@ -500,7 +550,10 @@ impl AmfEncoder {
         use amffi::core::platform::{AMFRate, AMFSize};
         use amffi::core::surface::AMFSurfaceFormat;
         config.validate()?;
-        if !supports_config(config) || config.codec == VideoCodec::Av1 {
+        if !supports_config(config)
+            || config.codec == VideoCodec::Av1
+            || config.pixel_format == PixelFormat::Yuv444
+        {
             return Err(EncodeError::InvalidConfig("AMF unsupported config".into()));
         }
         let err = |step: &str, e: amffi::core::result::AMFError| {
@@ -764,13 +817,13 @@ impl Encoder for AmfEncoder {
 pub fn open_native(config: &EncoderConfig) -> Result<Box<dyn Encoder>, EncodeError> {
     if !supports_config(config) {
         return Err(EncodeError::InvalidConfig(
-            "native encoder does not support 4:4:4/HLG".into(),
+            "native encoder does not support this codec/pixel format/HLG".into(),
         ));
     }
     match NvencEncoder::open(config) {
         Ok(enc) => Ok(Box::new(enc)),
         Err(nv_err) => {
-            if config.codec == VideoCodec::Av1 {
+            if config.codec == VideoCodec::Av1 || config.pixel_format == PixelFormat::Yuv444 {
                 return Err(nv_err);
             }
             if amf_runtime_available() {
@@ -813,10 +866,29 @@ mod tests {
     }
 
     #[test]
-    fn yuv444_is_rejected_for_native_encoders() {
-        assert!(!supports_config(&cfg(PixelFormat::Yuv444)));
+    fn yuv444_only_accepts_sdr_h264_or_hevc() {
+        assert!(supports_config(&cfg(PixelFormat::Yuv444)));
         assert!(supports_config(&cfg(PixelFormat::Nv12)));
         assert!(supports_config(&cfg(PixelFormat::P010)));
+        let mut av1 = cfg(PixelFormat::Yuv444);
+        av1.codec = VideoCodec::Av1;
+        assert!(!supports_config(&av1));
+        let mut hlg = cfg(PixelFormat::Yuv444);
+        hlg.hdr_transfer = HdrTransfer::Hlg;
+        assert!(!supports_config(&hlg));
+    }
+
+    #[test]
+    fn nvenc_config_maps_yuv444_to_444_profile_and_chroma() {
+        let c = nv_config(&cfg(PixelFormat::Yuv444), NvPixelFormat::Yuv444);
+        assert_eq!(c.pixel_format, NvPixelFormat::Yuv444);
+        assert_eq!(c.effective_profile(), rusty_nvenc::Profile::HevcFrext);
+        c.validate().expect("HEVC 4:4:4 config validates");
+        let mut h264 = cfg(PixelFormat::Yuv444);
+        h264.codec = VideoCodec::H264;
+        let c = nv_config(&h264, NvPixelFormat::Yuv444);
+        assert_eq!(c.effective_profile(), rusty_nvenc::Profile::H264High444);
+        c.validate().expect("H.264 4:4:4 config validates");
     }
 
     #[test]

@@ -1040,6 +1040,10 @@ mod windows_main {
             DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
         };
         let frames: u32 = args.num("--frames", 5)?;
+        let yuv444 = args.0.iter().any(|a| a == "--yuv444");
+        if yuv444 && hdr {
+            return Err("--yuv444 and --hdr cannot be combined".into());
+        }
         let codec = match args.value("--codec").unwrap_or("hevc") {
             "h264" => mrd_companion::video::VideoCodec::H264,
             "av1" => mrd_companion::video::VideoCodec::Av1,
@@ -1131,7 +1135,9 @@ mod windows_main {
             bitrate_bps: 4_000_000,
             gop: 60,
             preference: EncoderPreference::Hardware,
-            pixel_format: if hdr {
+            pixel_format: if yuv444 {
+                PixelFormat::Yuv444
+            } else if hdr {
                 PixelFormat::P010
             } else {
                 PixelFormat::Nv12
@@ -1145,6 +1151,21 @@ mod windows_main {
             sdr_white_nits: 80.0,
             max_display_nits: 1000.0,
         };
+        // 4:4:4 走 CPU 平面输入：用高饱和细棋盘同时区分 U/V，避免灰帧掩盖色度错误。
+        let mut plane444 = Vec::new();
+        if yuv444 {
+            plane444 = vec![0u8; (w * h * 3) as usize];
+            let px = (w * h) as usize;
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let i = y * w as usize + x;
+                    let on = ((x / 8) + (y / 8)) % 2 == 0;
+                    plane444[i] = if on { 235 } else { 16 };
+                    plane444[px + i] = if on { 240 } else { 16 };
+                    plane444[px * 2 + i] = if on { 16 } else { 240 };
+                }
+            }
+        }
         let mut enc = (backends.make_encoder)(&cfg).map_err(|e| e.to_string())?;
         let mut packets = 0usize;
         let mut bytes = 0usize;
@@ -1152,6 +1173,8 @@ mod windows_main {
         let mut sei_frames = 0usize;
         let mut errors = Vec::new();
         let mut meta_frames = 0usize;
+        let mut sps444: Option<(u8, u32)> = None;
+        let mut stream_bytes: Vec<u8> = Vec::new();
         for i in 0..frames {
             enc.configure_dynamic_hdr(hdr, 1000);
             if hdr {
@@ -1165,13 +1188,49 @@ mod windows_main {
                     }
                 }
             }
-            match enc.encode_texture(&tex, i as i64 * 333_333) {
+            let sent = if yuv444 {
+                enc.encode(&plane444, i as i64 * 333_333)
+            } else {
+                enc.encode_texture(&tex, i as i64 * 333_333)
+            };
+            match sent {
                 Ok(out) => {
                     for f in out {
                         packets += 1;
                         bytes += f.data.len();
                         if f.keyframe {
                             keyframes += 1;
+                        }
+                        if yuv444 {
+                            stream_bytes.extend_from_slice(&f.data);
+                        }
+                        if yuv444 && keyframes == 1 && !f.data.is_empty() {
+                            // 报告参数集真实 chroma_format_idc，防止编码器静默降级 4:2:0。
+                            for range in mrd_companion::annexb::nal_units(&f.data) {
+                                let nal = &f.data[range];
+                                if codec == mrd_companion::video::VideoCodec::H264 {
+                                    if mrd_companion::annexb::nal_type(nal)
+                                        == Some(mrd_companion::annexb::NAL_SPS)
+                                    {
+                                        if let Some((profile, chroma)) =
+                                            mrd_companion::annexb::sps_facts(nal)
+                                        {
+                                            sps444 = Some((profile, chroma));
+                                        }
+                                        break;
+                                    }
+                                } else if codec == mrd_companion::video::VideoCodec::Hevc
+                                    && mrd_companion::annexb::hevc_nal_type(nal)
+                                        == Some(mrd_companion::annexb::HEVC_NAL_SPS)
+                                {
+                                    if let Some(chroma) =
+                                        mrd_companion::annexb::hevc_sps_chroma_format(nal)
+                                    {
+                                        sps444 = Some((0, chroma));
+                                    }
+                                    break;
+                                }
+                            }
                         }
                         let has_hdr_meta = if codec == mrd_companion::video::VideoCodec::Av1 {
                             super::has_av1_metadata_obu(&f.data)
@@ -1188,6 +1247,16 @@ mod windows_main {
         }
         if let Ok(out) = enc.flush() {
             packets += out.len();
+            if yuv444 {
+                for f in &out {
+                    stream_bytes.extend_from_slice(&f.data);
+                }
+            }
+        }
+        if yuv444 {
+            if let Some(path) = args.value("--output") {
+                std::fs::write(path, &stream_bytes).map_err(|e| format!("write {path}: {e}"))?;
+            }
         }
         println!(
             "{}",
@@ -1195,6 +1264,9 @@ mod windows_main {
                 "encoder": enc.name(),
                 "synthetic": true,
                 "hdr": hdr,
+                "pixelFormat": if yuv444 { "yuv444" } else if hdr { "p010" } else { "nv12" },
+                "spsProfileIdc": sps444.map(|p| p.0),
+                "spsChromaFormatIdc": sps444.map(|p| p.1),
                 "packets": packets,
                 "bytes": bytes,
                 "keyframes": keyframes,

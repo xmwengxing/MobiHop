@@ -256,6 +256,43 @@ pub fn hevc_sps_facts(sps_nal: &[u8]) -> Option<(u8, u32)> {
     Some((profile_idc, bit_depth_luma))
 }
 
+/// 从 HEVC SPS 读取 `chroma_format_idc`（4:2:0 = 1，4:4:4 = 3）。
+pub fn hevc_sps_chroma_format(sps_nal: &[u8]) -> Option<u32> {
+    if sps_nal.len() < 4 || hevc_nal_type(sps_nal)? != HEVC_NAL_SPS {
+        return None;
+    }
+    let rbsp = unescape(&sps_nal[2..]);
+    let mut r = BitReader::new(&rbsp);
+    r.bits(4)?;
+    let max_sub_layers_minus1 = r.bits(3)? as usize;
+    r.bits(1)?;
+    r.bits(8)?;
+    r.bits(32)?;
+    r.bits(48)?;
+    r.bits(8)?;
+    let mut sub_profile_present = [false; 8];
+    let mut sub_level_present = [false; 8];
+    for i in 0..max_sub_layers_minus1 {
+        sub_profile_present[i] = r.bits(1)? == 1;
+        sub_level_present[i] = r.bits(1)? == 1;
+    }
+    if max_sub_layers_minus1 > 0 {
+        for _ in max_sub_layers_minus1..8 {
+            r.bits(2)?;
+        }
+    }
+    for i in 0..max_sub_layers_minus1 {
+        if sub_profile_present[i] {
+            r.bits(88)?;
+        }
+        if sub_level_present[i] {
+            r.bits(8)?;
+        }
+    }
+    r.ue()?;
+    r.ue()
+}
+
 /// 从 SPS 中解析宽高（仅支持 baseline/main/high 常见子集，不处理缩放表以外的特殊 profile 分支）。
 /// 解析失败返回 `None`。用于验收时校验编码器真实输出尺寸。
 pub fn sps_dimensions(sps_nal: &[u8]) -> Option<(u32, u32)> {
