@@ -832,13 +832,16 @@ fn spawn_quic_pumps(
                 _ = vtx_dgram.closed() => return,
                 _ = fec_tick.tick() => {
                     let w = reassembler.take_fec_window();
-                    let _ = fec_report_tx.try_send(ControlMsg::FecSummary {
-                        seq: fec_seq,
-                        data_shards: w.data_shards,
-                        missing_shards: w.missing_shards,
-                        recovered_shards: w.recovered_shards,
-                    });
-                    fec_seq = fec_seq.wrapping_add(1);
+                    // 空闲会话不发送全零摘要，避免污染控制面与测试中的响应顺序。
+                    if w.data_shards > 0 || w.missing_shards > 0 || w.recovered_shards > 0 {
+                        let _ = fec_report_tx.try_send(ControlMsg::FecSummary {
+                            seq: fec_seq,
+                            data_shards: w.data_shards,
+                            missing_shards: w.missing_shards,
+                            recovered_shards: w.recovered_shards,
+                        });
+                        fec_seq = fec_seq.wrapping_add(1);
+                    }
                     continue;
                 }
                 d = conn_dgram.read_datagram() => d,

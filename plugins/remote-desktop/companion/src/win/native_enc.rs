@@ -66,6 +66,25 @@ struct GpuNvencState {
 // 在多线程间转移由调用方串行化（与捕获/编码流水线一致）。
 unsafe impl Send for GpuNvencState {}
 
+fn inject_pending_hdr(mut data: Vec<u8>, codec: VideoCodec, pending: &[Vec<u8>]) -> Vec<u8> {
+    match codec {
+        VideoCodec::Hevc => {
+            for sei in pending {
+                data = crate::hdr_meta::insert_hevc_prefix_sei(&data, sei);
+            }
+        }
+        VideoCodec::Av1 => {
+            for sei in pending {
+                if let Some(obu) = crate::hdr_meta::hevc_sei_to_av1_metadata_obu(sei) {
+                    data = crate::hdr_meta::insert_av1_metadata_obu(&data, &obu);
+                }
+            }
+        }
+        VideoCodec::H264 => {}
+    }
+    data
+}
+
 fn nv_config(config: &EncoderConfig, pixel_format: NvPixelFormat) -> NvConfig {
     let mut c = match config.codec {
         VideoCodec::Hevc => NvConfig::hevc(config.width, config.height),
@@ -147,12 +166,7 @@ impl NvencEncoder {
     }
 
     fn packet_to_frame(&self, pkt: rusty_nvenc::Packet) -> EncodedFrame {
-        let mut data = pkt.data;
-        if self.codec == VideoCodec::Hevc {
-            for sei in &self.pending_sei {
-                data = crate::hdr_meta::insert_hevc_prefix_sei(&data, sei);
-            }
-        }
+        let data = inject_pending_hdr(pkt.data, self.codec, &self.pending_sei);
         EncodedFrame {
             data,
             keyframe: pkt.keyframe,
@@ -250,11 +264,8 @@ impl NvencEncoder {
             None
         };
         let packet_to_frame = |pkt: rusty_nvenc::Packet| -> EncodedFrame {
-            let mut data = pkt.data;
+            let mut data = inject_pending_hdr(pkt.data, codec, pending_sei);
             if codec == VideoCodec::Hevc {
-                for sei in pending_sei {
-                    data = crate::hdr_meta::insert_hevc_prefix_sei(&data, sei);
-                }
                 if let Some(ps) = ps.as_ref() {
                     let info = crate::annexb::inspect_hevc(&data);
                     if info.has_idr && !info.has_sps {
@@ -453,8 +464,7 @@ impl Encoder for NvencEncoder {
     }
 
     fn push_sei(&mut self, sei_nal: Vec<u8>) {
-        // AV1 使用 OBU 元数据而非 HEVC prefix SEI，暂不注入动态 HDR SEI。
-        if self.codec != VideoCodec::Av1 && sei_nal.len() <= 4096 {
+        if sei_nal.len() <= 4096 {
             self.pending_sei.push(sei_nal);
             if self.pending_sei.len() > 4 {
                 self.pending_sei.remove(0);

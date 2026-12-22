@@ -1151,7 +1151,7 @@ fn encode_loop(
                 Ok(mut new_encoder) => {
                     new_encoder.configure_dynamic_hdr(
                         controls.allow_hdr_passthrough.load(Ordering::Relaxed)
-                            && ec.codec == VideoCodec::Hevc
+                            && matches!(ec.codec, VideoCodec::Hevc | VideoCodec::Av1)
                             && accepted_pixel_is_hdr(new_encoder.pixel_format()),
                         controls.hdr_target_peak_nits.load(Ordering::Relaxed),
                     );

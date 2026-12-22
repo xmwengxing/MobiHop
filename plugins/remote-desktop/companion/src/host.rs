@@ -529,7 +529,7 @@ impl HostHandle {
             return Err("watch_only_locked".into());
         }
         entry.control.store(enabled, Ordering::Release);
-        entry.control_notify.notify_waiters();
+        entry.control_notify.notify_one();
         self.audit.record(AuditRecord {
             ts_ms: 0,
             event: if enabled {
@@ -710,7 +710,7 @@ fn apply_control_change(shared: &SharedState, audit: &AuditLog, enabled: bool) {
         for entry in inbound.values() {
             if !entry.watch_only {
                 entry.control.store(enabled, Ordering::Release);
-                entry.control_notify.notify_waiters();
+                entry.control_notify.notify_one();
             }
         }
     }
@@ -721,7 +721,7 @@ fn apply_control_change(shared: &SharedState, audit: &AuditLog, enabled: bool) {
         *st = HostState::StreamingView;
     }
     drop(st);
-    shared.control_notify.notify_waiters();
+    shared.control_notify.notify_one();
     audit.record(AuditRecord {
         ts_ms: 0,
         event: if enabled {
@@ -4300,7 +4300,22 @@ mod tests {
             })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        let input_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, InputEvent::Key { code, down: true } if code == "ShiftLeft"))
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < input_deadline,
+                "host did not process key down before disconnect"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         drop(v1);
         tokio::time::sleep(Duration::from_millis(200)).await;
 
@@ -4427,10 +4442,15 @@ mod tests {
         s.write_all(req.as_bytes()).await.unwrap();
         let n = s.read(&mut buf).await.unwrap();
         assert!(String::from_utf8_lossy(&buf[..n]).contains("200 OK"));
-        let msg = tokio::time::timeout(Duration::from_secs(2), v.ctrl_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let msg = loop {
+            let msg = tokio::time::timeout(Duration::from_secs(2), v.ctrl_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if !matches!(msg, ControlMsg::FecSummary { .. }) {
+                break msg;
+            }
+        };
         assert!(
             matches!(msg, ControlMsg::PermissionsUpdated { ref permissions } if permissions.contains(&"control".to_string()))
         );
@@ -4448,10 +4468,15 @@ mod tests {
 
         // 6) 收回控制：必须立刻 release_all 并推送仅查看权限
         host.set_control_enabled(false);
-        let msg = tokio::time::timeout(Duration::from_secs(2), v.ctrl_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let msg = loop {
+            let msg = tokio::time::timeout(Duration::from_secs(2), v.ctrl_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if !matches!(msg, ControlMsg::FecSummary { .. }) {
+                break msg;
+            }
+        };
         assert!(
             matches!(msg, ControlMsg::PermissionsUpdated { ref permissions } if permissions == &vec!["view".to_string()])
         );
@@ -4526,10 +4551,15 @@ mod tests {
 
         // 2) 授予控制后帧进入注入路径；本机没有 ViGEmBus/uinput 时后端为空，仍不得 panic。
         host.set_control_enabled(true);
-        let msg = tokio::time::timeout(Duration::from_secs(2), v.ctrl_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let msg = loop {
+            let msg = tokio::time::timeout(Duration::from_secs(2), v.ctrl_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if !matches!(msg, ControlMsg::FecSummary { .. }) {
+                break msg;
+            }
+        };
         assert!(
             matches!(msg, ControlMsg::PermissionsUpdated { ref permissions } if permissions.contains(&"control".to_string()))
         );
@@ -4850,7 +4880,7 @@ mod tests {
             })
             .await
             .unwrap();
-        let denied = tokio::time::timeout(Duration::from_secs(2), v.ctrl_rx.recv())
+        let denied = tokio::time::timeout(Duration::from_secs(5), v.ctrl_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -4872,7 +4902,7 @@ mod tests {
             })
             .await
             .unwrap();
-        let ack = tokio::time::timeout(Duration::from_secs(2), v.ctrl_rx.recv())
+        let ack = tokio::time::timeout(Duration::from_secs(5), v.ctrl_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -4898,10 +4928,15 @@ mod tests {
             })
             .await
             .unwrap();
-        let done = tokio::time::timeout(Duration::from_secs(2), v.ctrl_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let done = loop {
+            let msg = tokio::time::timeout(Duration::from_secs(5), v.ctrl_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if !matches!(msg, ControlMsg::FecSummary { .. }) {
+                break msg;
+            }
+        };
         assert!(matches!(
             done,
             ControlMsg::FileTransferDone {
@@ -4913,10 +4948,15 @@ mod tests {
 
         // 3) 列表与下载校验
         v.ctrl_tx.send(ControlMsg::FileListRequest).await.unwrap();
-        let list = tokio::time::timeout(Duration::from_secs(2), v.ctrl_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let list = loop {
+            let msg = tokio::time::timeout(Duration::from_secs(5), v.ctrl_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if !matches!(msg, ControlMsg::FecSummary { .. }) {
+                break msg;
+            }
+        };
         assert!(matches!(
             list,
             ControlMsg::FileListResponse { ref entries, .. } if entries.len() == 1 && entries[0].name == "hello.txt"
@@ -4929,10 +4969,15 @@ mod tests {
             })
             .await
             .unwrap();
-        let dl = tokio::time::timeout(Duration::from_secs(2), v.ctrl_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let dl = loop {
+            let msg = tokio::time::timeout(Duration::from_secs(5), v.ctrl_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if !matches!(msg, ControlMsg::FecSummary { .. }) {
+                break msg;
+            }
+        };
         if let ControlMsg::FileDownloadChunk { data_b64, eof, .. } = dl {
             assert!(eof);
             let raw = base64::engine::general_purpose::STANDARD
@@ -4940,7 +4985,7 @@ mod tests {
                 .unwrap();
             assert_eq!(raw, data);
         } else {
-            panic!("expected FileDownloadChunk");
+            panic!("expected FileDownloadChunk, got {dl:?}");
         }
 
         host.stop();

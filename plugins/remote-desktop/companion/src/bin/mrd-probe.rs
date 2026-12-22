@@ -699,6 +699,46 @@ mod macos_main {
 
 /// 检查 Annex-B HEVC 码流中是否含有前缀/后缀 SEI NAL。
 #[cfg(windows)]
+fn has_av1_metadata_obu(data: &[u8]) -> bool {
+    let mut i = 0;
+    while i < data.len() {
+        let header = data[i];
+        if header & 0x80 != 0 {
+            return false;
+        }
+        let obu_type = (header >> 3) & 0x0f;
+        if obu_type == 5 {
+            return true;
+        }
+        let has_ext = header & 0x04 != 0;
+        let has_size = header & 0x02 != 0;
+        i += 1 + usize::from(has_ext);
+        if !has_size {
+            return false;
+        }
+        let mut size = 0usize;
+        let mut shift = 0usize;
+        loop {
+            if i >= data.len() || shift > 28 {
+                return false;
+            }
+            let b = data[i];
+            i += 1;
+            size |= ((b & 0x7f) as usize) << shift;
+            if b & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+        }
+        if size > data.len() - i {
+            return false;
+        }
+        i += size;
+    }
+    false
+}
+
+#[cfg(windows)]
 fn has_hevc_sei(data: &[u8]) -> bool {
     let mut i = 0;
     while i + 5 <= data.len() {
@@ -1133,7 +1173,12 @@ mod windows_main {
                         if f.keyframe {
                             keyframes += 1;
                         }
-                        if super::has_hevc_sei(&f.data) {
+                        let has_hdr_meta = if codec == mrd_companion::video::VideoCodec::Av1 {
+                            super::has_av1_metadata_obu(&f.data)
+                        } else {
+                            super::has_hevc_sei(&f.data)
+                        };
+                        if has_hdr_meta {
                             sei_frames += 1;
                         }
                     }

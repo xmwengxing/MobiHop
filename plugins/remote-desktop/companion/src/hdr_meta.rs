@@ -236,6 +236,126 @@ pub fn insert_hevc_prefix_sei(annexb: &[u8], sei_nal: &[u8]) -> Vec<u8> {
     out
 }
 
+/// 编码 AV1 leb128（OBU size 字段与 metadata_type 共用）。
+fn push_leb128(out: &mut Vec<u8>, mut value: usize) {
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+/// 构建 AV1 METADATA OBU（obu_type=5，含 metadata_type 与负载）。
+pub fn build_av1_metadata_obu(metadata_type: u64, payload: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(payload.len() + 4);
+    push_leb128(&mut body, metadata_type as usize);
+    body.extend_from_slice(payload);
+    let mut out = Vec::with_capacity(body.len() + 8);
+    // OBU header: forbidden=0, type=5, extension=0, has_size=1, reserved=0。
+    out.push((5 << 3) | 0x02);
+    push_leb128(&mut out, body.len());
+    out.extend_from_slice(&body);
+    out
+}
+
+/// 从 HEVC PREFIX_SEI NAL 提取 T.35 负载并转换为 AV1 METADATA OBU。
+///
+/// AV1 的 HDR10+ 使用 metadata_type=1，HDR Vivid / 通用 ITU-T T.35 使用 metadata_type=4；
+/// 其它 payloadType 或畸形输入返回 `None`。
+pub fn hevc_sei_to_av1_metadata_obu(sei_nal: &[u8]) -> Option<Vec<u8>> {
+    if sei_nal.len() < 5 {
+        return None;
+    }
+    // 跳过 HEVC 2 字节 NAL header。
+    let mut i = 2usize;
+    let payload_type = *sei_nal.get(i)?;
+    i += 1;
+    if payload_type != 4 {
+        return None;
+    }
+    let mut size = 0usize;
+    loop {
+        let b = *sei_nal.get(i)?;
+        i += 1;
+        size = size.checked_add(b as usize)?;
+        if b != 0xff {
+            break;
+        }
+    }
+    let end = i.checked_add(size)?;
+    if end > sei_nal.len() {
+        return None;
+    }
+    let payload = &sei_nal[i..end];
+    if payload.len() < 3 {
+        return None;
+    }
+    let metadata_type = if payload[0] == 0xB5 { 1 } else { 4 };
+    Some(build_av1_metadata_obu(metadata_type, payload))
+}
+
+/// 将 AV1 METADATA OBU 插入临时单元：位于 temporal delimiter/sequence header 之后、
+/// 首个 frame header/frame/tile group 之前。
+pub fn insert_av1_metadata_obu(data: &[u8], obu: &[u8]) -> Vec<u8> {
+    if obu.is_empty() || data.is_empty() {
+        return data.to_vec();
+    }
+    let mut i = 0usize;
+    while i < data.len() {
+        let start = i;
+        let header = data[i];
+        if header & 0x80 != 0 {
+            break;
+        }
+        let obu_type = (header >> 3) & 0x0f;
+        let has_ext = header & 0x04 != 0;
+        let has_size = header & 0x02 != 0;
+        i += 1 + usize::from(has_ext);
+        let mut size = None;
+        if has_size {
+            let mut value = 0usize;
+            let mut shift = 0usize;
+            let mut ok = false;
+            while i < data.len() && shift <= 28 {
+                let b = data[i];
+                i += 1;
+                value |= ((b & 0x7f) as usize) << shift;
+                if b & 0x80 == 0 {
+                    ok = true;
+                    break;
+                }
+                shift += 7;
+            }
+            if !ok || value > data.len() - i {
+                break;
+            }
+            size = Some(value);
+        }
+        // 2=TD, 1=sequence header, 5=metadata 都在帧 OBU 之前保留原位。
+        if !matches!(obu_type, 1 | 2 | 5) {
+            let mut out = Vec::with_capacity(data.len() + obu.len());
+            out.extend_from_slice(&data[..start]);
+            out.extend_from_slice(obu);
+            out.extend_from_slice(&data[start..]);
+            return out;
+        }
+        i = match size {
+            Some(n) => i + n,
+            None => data.len(),
+        };
+    }
+    let mut out = Vec::with_capacity(data.len() + obu.len());
+    out.extend_from_slice(data);
+    out.extend_from_slice(obu);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,5 +461,37 @@ mod tests {
             .position(|w| w == [0x26, 0x01, 0xDD])
             .unwrap();
         assert!(pps_pos < pos && pos < idr_pos);
+    }
+
+    #[test]
+    fn av1_metadata_obu_roundtrip_from_hevc_sei() {
+        let meta = DynamicHdrMeta {
+            max_cll: 800,
+            max_fall: 300,
+            target_peak_nits: 1000,
+            source_max_nits: 1200,
+            source_avg_nits: 400,
+        };
+        let hdr10 = build_hdr10plus_sei_nal(&meta);
+        let obu = hevc_sei_to_av1_metadata_obu(&hdr10).expect("convert");
+        assert_eq!(obu[0], 0x2A);
+        // metadata_type=1 紧跟 OBU size。
+        assert_eq!(obu[2], 1);
+        // temporal delimiter + sequence header + frame，metadata 应插在 frame 前。
+        let tu = [0x12, 0x00, 0x0a, 0x01, 0xaa, 0x32, 0x01, 0xbb];
+        let out = insert_av1_metadata_obu(&tu, &obu);
+        let pos_meta = out
+            .windows(2)
+            .position(|w| w[0] == 0x2A)
+            .expect("metadata obu");
+        let pos_frame = out
+            .windows(2)
+            .position(|w| w[0] == 0x32 && w[1] == 0x01)
+            .expect("frame obu");
+        assert!(pos_meta < pos_frame);
+        let vivid = build_hdr_vivid_sei_nal(&meta);
+        let vobu = hevc_sei_to_av1_metadata_obu(&vivid).expect("vivid convert");
+        assert_eq!(vobu[0], 0x2A);
+        assert_eq!(vobu[2], 4);
     }
 }
