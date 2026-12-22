@@ -36,6 +36,21 @@ pub fn spawn_loopback_capture(
         .take()
         .ok_or_else(|| "parec stdout unavailable".to_string())?;
 
+    // P1-21：静音挂起时 parec 不再写 stdout，阻塞的 read_exact 永不返回；
+    // 由看门狗在 stop 置位时主动 SIGTERM 子进程，保证线程能及时退出并回收进程。
+    let parec_pid = child.id() as i32;
+    let stop_watch = stop.clone();
+    let _ = std::thread::Builder::new()
+        .name("mrd-linux-audio-wd".into())
+        .spawn(move || {
+            while !stop_watch.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            unsafe {
+                let _ = libc::kill(parec_pid, libc::SIGTERM);
+            }
+        });
+
     std::thread::Builder::new()
         .name("mrd-linux-audio".into())
         .spawn(move || {
@@ -130,6 +145,7 @@ pub fn spawn_mic_player(
         );
     };
 
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
     let handle = std::thread::Builder::new()
         .name("mrd-linux-mic-play".into())
         .spawn(move || {
@@ -140,12 +156,19 @@ pub fn spawn_mic_player(
                 .stderr(Stdio::null())
                 .spawn()
             {
-                Ok(c) => c,
-                Err(_) => return,
+                Ok(c) => {
+                    let _ = ready_tx.send(Ok(()));
+                    c
+                }
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("spawn {cmd} failed: {e}")));
+                    return;
+                }
             };
             let mut stdin = match child.stdin.take() {
                 Some(s) => s,
                 None => {
+                    let _ = ready_tx.send(Err(format!("{cmd} stdin unavailable")));
                     let _ = child.kill();
                     let _ = child.wait();
                     return;
@@ -184,5 +207,13 @@ pub fn spawn_mic_player(
             let _ = child.wait();
         })
         .map_err(|e| format!("spawn linux mic player thread failed: {e}"))?;
-    Ok((handle, label))
+    // P1-21：等待播放端真正启动，不再把子进程启动失败静默吞在后台线程里。
+    match ready_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+        Ok(Ok(())) => Ok((handle, label)),
+        Ok(Err(e)) => {
+            let _ = handle.join();
+            Err(e)
+        }
+        Err(_) => Err("linux mic playback backend startup timed out".into()),
+    }
 }

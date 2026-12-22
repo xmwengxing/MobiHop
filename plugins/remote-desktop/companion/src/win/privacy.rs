@@ -23,7 +23,6 @@ use crate::privacy::{InputLockBackend, LocalInputLockGuard, PrivacyScreenMode};
 
 const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
 const WS_POPUP: u32 = 0x8000_0000;
-const WS_VISIBLE: u32 = 0x1000_0000;
 const WS_EX_TOPMOST: u32 = 0x0000_0008;
 const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
 const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
@@ -63,6 +62,13 @@ const PRIVACY_CLASS_NAME: PCWSTR = w!("MobiHopPrivacyCurtainClass");
 static ACTIVE_MODE: AtomicU8 = AtomicU8::new(0);
 static SCREENSAVER_TICK: AtomicU64 = AtomicU64::new(0);
 static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
+/// 本地紧急逃生热键 `Ctrl+Alt+Shift+P` 是否注册成功（失败时 UI 不得宣称可按热键退出）。
+static HOTKEY_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+/// 当前会话是否已成功注册隐私屏紧急逃生热键。
+pub fn emergency_hotkey_registered() -> bool {
+    HOTKEY_REGISTERED.load(Ordering::Acquire)
+}
 
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
@@ -553,7 +559,8 @@ impl WinPrivacyCurtain {
                         | WS_EX_NOACTIVATE,
                     PRIVACY_CLASS_NAME,
                     w!("MobiHop Privacy Curtain"),
-                    WS_POPUP | WS_VISIBLE,
+                    // P2-7：先隐藏创建并设置 WDA_EXCLUDEFROMCAPTURE，再显示，避免首帧黑闪。
+                    WS_POPUP,
                     vx,
                     vy,
                     vw,
@@ -577,15 +584,26 @@ impl WinPrivacyCurtain {
                         return;
                     }
                 }
+                let _ = (a.set_window_pos)(
+                    hwnd,
+                    HWND_TOPMOST as *mut c_void,
+                    vx,
+                    vy,
+                    vw,
+                    vh,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
                 let _ = (a.invalidate_rect)(hwnd, ptr::null(), 1);
+                let mut hotkey_ok = false;
                 if let Some(reg) = a.register_hotkey {
-                    let _ = reg(
+                    hotkey_ok = reg(
                         hwnd,
                         HOTKEY_EMERGENCY_ID,
                         MOD_CONTROL | MOD_ALT | MOD_SHIFT,
                         VK_P,
-                    );
+                    ) != 0;
                 }
+                HOTKEY_REGISTERED.store(hotkey_ok, Ordering::Release);
                 hwnd_t.store(hwnd as isize, Ordering::Release);
                 let _ = tx.send(Ok(()));
 
@@ -635,6 +653,7 @@ impl WinPrivacyCurtain {
                 }
                 let _ = (a.destroy_window)(hwnd);
                 hwnd_t.store(0, Ordering::Release);
+                HOTKEY_REGISTERED.store(false, Ordering::Release);
                 ACTIVE_MODE.store(PrivacyScreenMode::Off.to_u8(), Ordering::Release);
             })
             .map_err(|e| format!("spawn privacy curtain thread failed: {e}"))?;
@@ -705,27 +724,137 @@ impl Drop for WinPrivacyCurtain {
     }
 }
 
-pub struct WinInputLockBackend;
+enum LockCmd {
+    Unlock(std::sync::mpsc::SyncSender<Result<(), String>>),
+}
 
-impl InputLockBackend for WinInputLockBackend {
-    fn set_locked(&self, locked: bool) -> Result<(), String> {
-        let a = api().ok_or_else(|| "user32.dll unavailable".to_string())?;
-        let f = a
-            .block_input
-            .ok_or_else(|| "BlockInput unavailable".to_string())?;
-        let ok = unsafe { f(i32::from(locked)) };
-        if ok != 0 {
-            Ok(())
-        } else if locked {
-            Err("requires_elevation: BlockInput requires administrator privileges".into())
-        } else {
-            Ok(())
+/// P0-5：`BlockInput` 强制要求加锁与解锁在同一 OS 线程执行。经过 `.await` 后
+/// 收权/断线清理会被调度到其他 Tokio 工作线程，跨线程 `BlockInput(0)` 静默失败会把被控机
+/// 键鼠永久锁死。这里为锁定建立专属 OS 线程，加锁/解锁/兜底释放全部在该线程执行。
+pub struct WinInputLockBackend {
+    tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<LockCmd>>>,
+    thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl WinInputLockBackend {
+    fn new() -> Self {
+        Self {
+            tx: std::sync::Mutex::new(None),
+            thread: std::sync::Mutex::new(None),
         }
     }
 }
 
+impl Drop for WinInputLockBackend {
+    fn drop(&mut self) {
+        // 先发解锁命令；无论成功与否，关闭通道后锁定线程会自行退出并触发系统自动解锁兜底。
+        let _ = self.set_locked_inner(false);
+        if let Ok(mut tx) = self.tx.lock() {
+            drop(tx.take());
+        }
+        if let Ok(mut t) = self.thread.lock() {
+            if let Some(h) = t.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+impl WinInputLockBackend {
+    fn set_locked_inner(&self, locked: bool) -> Result<(), String> {
+        if locked {
+            let mut guard = self
+                .tx
+                .lock()
+                .map_err(|_| "input lock mutex poisoned".to_string())?;
+            if guard.is_some() {
+                return Ok(());
+            }
+            let a = api().ok_or_else(|| "user32.dll unavailable".to_string())?;
+            let f = a
+                .block_input
+                .ok_or_else(|| "BlockInput unavailable".to_string())?;
+            let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<LockCmd>();
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+            let handle = std::thread::Builder::new()
+                .name("mrd-input-lock".into())
+                .spawn(move || {
+                    let ok = unsafe { f(1) };
+                    if ok == 0 {
+                        let _ = ready_tx.send(Err(
+                            "requires_elevation: BlockInput requires administrator privileges"
+                                .into(),
+                        ));
+                        return;
+                    }
+                    let _ = ready_tx.send(Ok(()));
+                    // 阻塞等待解锁命令；若发送端被直接丢弃也落到下方兜底解锁后退出。
+                    if let Ok(LockCmd::Unlock(rep)) = cmd_rx.recv() {
+                        let un_ok = unsafe { f(0) };
+                        let r = if un_ok != 0 {
+                            Ok(())
+                        } else {
+                            Err("BlockInput(0) unlock failed on lock thread".to_string())
+                        };
+                        let _ = rep.send(r);
+                        return;
+                    }
+                    let _ = unsafe { f(0) };
+                })
+                .map_err(|e| format!("spawn input lock thread failed: {e}"))?;
+            match ready_rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(Ok(())) => {
+                    *guard = Some(cmd_tx);
+                    if let Ok(mut t) = self.thread.lock() {
+                        *t = Some(handle);
+                    }
+                    Ok(())
+                }
+                Ok(Err(e)) => {
+                    let _ = handle.join();
+                    Err(e)
+                }
+                Err(_) => {
+                    // 超时：丢弃 sender 让线程兜底解锁退出，不把系统留在锁定态。
+                    drop(cmd_tx);
+                    let _ = handle.join();
+                    Err("BlockInput lock thread startup timed out".into())
+                }
+            }
+        } else {
+            let sender = self.tx.lock().ok().and_then(|mut g| g.take());
+            if let Some(tx) = sender {
+                let (rep_tx, rep_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+                let _ = tx.send(LockCmd::Unlock(rep_tx));
+                let res = match rep_rx.recv_timeout(Duration::from_secs(2)) {
+                    Ok(r) => r,
+                    Err(_) => Err("BlockInput unlock timed out".to_string()),
+                };
+                drop(tx);
+                if let Ok(mut t) = self.thread.lock() {
+                    if let Some(h) = t.take() {
+                        let _ = h.join();
+                    }
+                }
+                if let Err(e) = &res {
+                    crate::log_diag(&format!("[rd-privacy] {e}"));
+                }
+                res
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+impl InputLockBackend for WinInputLockBackend {
+    fn set_locked(&self, locked: bool) -> Result<(), String> {
+        self.set_locked_inner(locked)
+    }
+}
+
 pub fn engage_local_input_lock() -> Result<LocalInputLockGuard<WinInputLockBackend>, String> {
-    LocalInputLockGuard::engage(WinInputLockBackend)
+    LocalInputLockGuard::engage(WinInputLockBackend::new())
 }
 
 #[cfg(test)]

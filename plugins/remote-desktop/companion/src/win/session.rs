@@ -75,6 +75,12 @@ fn find_interactive_session() -> Option<u32> {
         {
             return None;
         }
+        if info.is_null() || count == 0 {
+            if !info.is_null() {
+                WTSFreeMemory(info as *mut c_void);
+            }
+            return None;
+        }
         let sessions = std::slice::from_raw_parts(info, count as usize);
         let mut candidates: Vec<(u32, String, bool)> = Vec::with_capacity(sessions.len());
         for s in sessions {
@@ -144,28 +150,38 @@ fn enable_all_token_groups(token: HANDLE) -> Result<(), String> {
         if needed == 0 {
             return Ok(());
         }
-        let mut buf = vec![0u8; needed as usize];
+        // P1-16：用 8 字节对齐的 u64 缓冲区承载 TOKEN_GROUPS，避免 Vec<u8> 1 字节对齐强转 UB；
+        // 并对 GroupCount / 偏移做显式边界校验，杜绝 32 位越界。
+        let needed = needed as usize;
+        if needed < 8 {
+            return Ok(());
+        }
+        let mut buf = vec![0u64; needed.div_ceil(8)];
+        let buf_ptr = buf.as_mut_ptr() as *mut core::ffi::c_void;
+        let mut out_needed = needed as u32;
         GetTokenInformation(
             token,
             TokenGroups,
-            Some(buf.as_mut_ptr() as *mut _),
-            needed,
-            &mut needed,
+            Some(buf_ptr),
+            needed as u32,
+            &mut out_needed,
         )
         .map_err(|e| format!("GetTokenInformation(TokenGroups) 失败：{e}"))?;
-        let count = u32::from_ne_bytes(buf[0..4].try_into().unwrap()) as usize;
-        let groups = std::slice::from_raw_parts_mut(
-            buf.as_mut_ptr().add(8) as *mut SID_AND_ATTRIBUTES,
-            count,
-        );
+        let base = buf.as_mut_ptr() as *mut u8;
+        let count = std::ptr::read_unaligned(base as *const u32) as usize;
+        let max_groups = (needed.saturating_sub(8)) / std::mem::size_of::<SID_AND_ATTRIBUTES>();
+        if count > max_groups {
+            return Err("GetTokenInformation(TokenGroups) 返回的组数越界".into());
+        }
+        let groups = std::slice::from_raw_parts_mut(base.add(8) as *mut SID_AND_ATTRIBUTES, count);
         for g in groups.iter_mut() {
             g.Attributes = (g.Attributes | 0x4) & !0x10;
         }
         AdjustTokenGroups(
             token,
             false,
-            Some(&*(buf.as_ptr() as *const TOKEN_GROUPS)),
-            needed,
+            Some(&*(base as *const TOKEN_GROUPS)),
+            needed as u32,
             None,
             None,
         )
@@ -174,31 +190,26 @@ fn enable_all_token_groups(token: HANDLE) -> Result<(), String> {
     }
 }
 
-/// 把令牌完整性级别设为 High（S-1-16-12288）。需要 SeAssignPrimaryTokenPrivilege（SYSTEM 有）。
-fn raise_token_integrity_high(token: HANDLE) -> Result<(), String> {
-    use windows::core::w;
-    use windows::Win32::Security::{
-        Authorization::ConvertStringSidToSidW, SetTokenInformation, TokenIntegrityLevel,
-        SID_AND_ATTRIBUTES, TOKEN_MANDATORY_LABEL,
-    };
+/// P1-16：尝试取当前用户**自己已验证的高完整性链接令牌**（UAC 提权后的管理员令牌）。
+/// 取不到说明用户本就是普通权限/无 UAC 链接令牌：保持原完整性，绝不把普通用户强行提到 High。
+fn linked_elevated_token(primary: HANDLE) -> Option<HANDLE> {
+    use windows::Win32::Security::{GetTokenInformation, TokenLinkedToken, TOKEN_LINKED_TOKEN};
     unsafe {
-        let mut sid = windows::Win32::Security::PSID(std::ptr::null_mut());
-        ConvertStringSidToSidW(w!("S-1-16-12288"), &mut sid)
-            .map_err(|e| format!("ConvertStringSidToSidW(S-1-16-12288) 失败：{e}"))?;
-        let label = TOKEN_MANDATORY_LABEL {
-            Label: SID_AND_ATTRIBUTES {
-                Sid: sid,
-                Attributes: 0,
-            },
-        };
-        SetTokenInformation(
-            token,
-            TokenIntegrityLevel,
-            &label as *const TOKEN_MANDATORY_LABEL as *const _,
-            std::mem::size_of::<TOKEN_MANDATORY_LABEL>() as u32,
+        let mut linked = TOKEN_LINKED_TOKEN::default();
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            primary,
+            TokenLinkedToken,
+            Some(&mut linked as *mut _ as *mut core::ffi::c_void),
+            std::mem::size_of::<TOKEN_LINKED_TOKEN>() as u32,
+            &mut ret_len,
         )
-        .map_err(|e| format!("SetTokenInformation(High) 失败：{e}"))?;
-        Ok(())
+        .is_ok();
+        if ok && !linked.LinkedToken.is_invalid() {
+            Some(linked.LinkedToken)
+        } else {
+            None
+        }
     }
 }
 
@@ -233,13 +244,10 @@ pub fn relaunch_in_interactive_session() -> Result<(), String> {
             eprintln!("[rd] 启用令牌全部分组失败（注入可能被拒）：{e}");
         }
 
-        // RD21.13 真因确认：前台窗口（如管理员权限的桌面壳）完整性高于本进程时，
-        // UIPI 会拦截全部合成输入（SendInput 返回成功却不投递、SetCursorPos 失败）。
-        // 把复制令牌的完整性提到 High 再拉起（SYSTEM 持有 SeAssignPrimaryTokenPrivilege）。
-        // 安全权衡：被控端为此以管理员完整性运行——远程控制本就需要操作任意窗口；
-        // 失败只留痕，退回中完整性继续拉起（常见前台窗口仍可注入）。
-        if let Err(e) = raise_token_integrity_high(primary) {
-            eprintln!("[rd] 提升令牌完整性到 High 失败（高完整性前台窗口将无法注入）：{e}");
+        // P1-16：不强制把普通用户令牌提到 High；仅当用户本身拥有 UAC 链接的提权令牌时改用其链接令牌。
+        if let Some(linked) = linked_elevated_token(primary) {
+            let _ = CloseHandle(primary);
+            primary = linked;
         }
 
         // 匿名管道：父写 → 子 stdin；子 stdout → 父 stdout；子 stderr → 父 stderr（独立管道！
@@ -303,81 +311,113 @@ pub fn relaunch_in_interactive_session() -> Result<(), String> {
         let _ = CloseHandle(child_in_read);
         let _ = CloseHandle(child_out_write);
         let _ = CloseHandle(child_err_write);
-        created.map_err(|e| {
-            format!(
+        if let Err(e) = created {
+            // 失败路径同样要释放其余管道端，避免句柄泄漏。
+            let _ = CloseHandle(child_in_write);
+            let _ = CloseHandle(child_out_read);
+            let _ = CloseHandle(child_err_read);
+            return Err(format!(
                 "CreateProcessAsUserW 失败：{e}（常见原因：插件包目录 ACL 不允许交互用户读取/执行）"
-            )
-        })?;
+            ));
+        }
+
+        // P1-16：父进程标准句柄通过 DuplicateHandle 复制后再包装成 File，
+        // 绝不对 GetStdHandle 返回的借来句柄调用 from_raw_handle（drop 会误关父进程 stdout/stdin）。
+        fn dup_std(h: HANDLE) -> Option<HANDLE> {
+            if h.is_invalid() || h.0.is_null() {
+                return None;
+            }
+            let mut dup = HANDLE::default();
+            let ok = unsafe {
+                windows::Win32::Foundation::DuplicateHandle(
+                    windows::Win32::System::Threading::GetCurrentProcess(),
+                    h,
+                    windows::Win32::System::Threading::GetCurrentProcess(),
+                    &mut dup,
+                    0,
+                    false,
+                    windows::Win32::Foundation::DUPLICATE_SAME_ACCESS,
+                )
+            }
+            .is_ok();
+            ok.then_some(dup)
+        }
 
         // 父 → 子 stdin。
         let mut stdin_pipe = std::fs::File::from_raw_handle(child_in_write.0);
-        let parent_stdin = GetStdHandle(STD_INPUT_HANDLE).unwrap_or_default();
-        let mut parent_in = std::fs::File::from_raw_handle(parent_stdin.0);
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 8192];
-            loop {
-                match parent_in.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if stdin_pipe
-                            .write_all(&buf[..n])
-                            .and_then(|_| stdin_pipe.flush())
-                            .is_err()
-                        {
-                            break;
+        if let Some(dup) = dup_std(GetStdHandle(STD_INPUT_HANDLE).unwrap_or_default()) {
+            let mut parent_in = std::fs::File::from_raw_handle(dup.0);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match parent_in.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if stdin_pipe
+                                .write_all(&buf[..n])
+                                .and_then(|_| stdin_pipe.flush())
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
                     }
                 }
-            }
-        });
+            });
+        }
 
         // 子 stderr → 父 stderr（独立线程，与 JSON-RPC 流完全分离，见上）。
         let mut child_err = std::fs::File::from_raw_handle(child_err_read.0);
-        let parent_stderr = GetStdHandle(STD_ERROR_HANDLE).unwrap_or_default();
-        let mut parent_err = std::fs::File::from_raw_handle(parent_stderr.0);
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 8192];
-            loop {
-                match child_err.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if parent_err.write_all(&buf[..n]).is_err() {
-                            break;
+        if let Some(dup) = dup_std(GetStdHandle(STD_ERROR_HANDLE).unwrap_or_default()) {
+            let mut parent_err = std::fs::File::from_raw_handle(dup.0);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match child_err.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if parent_err.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
                         }
                     }
                 }
-            }
-        });
+            });
+        }
 
         // 子 stdout → 父 stdout。
         let mut child_out = std::fs::File::from_raw_handle(child_out_read.0);
-        let parent_stdout = GetStdHandle(STD_OUTPUT_HANDLE).unwrap_or_default();
-        let mut parent_out = std::fs::File::from_raw_handle(parent_stdout.0);
-        let pump = std::thread::spawn(move || {
-            let mut buf = [0u8; 8192];
-            loop {
-                match child_out.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if parent_out
-                            .write_all(&buf[..n])
-                            .and_then(|_| parent_out.flush())
-                            .is_err()
-                        {
-                            break;
+        if let Some(dup) = dup_std(GetStdHandle(STD_OUTPUT_HANDLE).unwrap_or_default()) {
+            let mut parent_out = std::fs::File::from_raw_handle(dup.0);
+            let pump = std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match child_out.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if parent_out
+                                .write_all(&buf[..n])
+                                .and_then(|_| parent_out.flush())
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
                     }
                 }
-            }
-        });
-
+            });
+            let _ = WaitForSingleObject(pi.hProcess, u32::MAX);
+            let mut code: u32 = 0;
+            let _ = GetExitCodeProcess(pi.hProcess, &mut code);
+            let _ = pump.join();
+            let _ = CloseHandle(pi.hProcess);
+            let _ = CloseHandle(pi.hThread);
+            std::process::exit(code as i32);
+        }
         let _ = WaitForSingleObject(pi.hProcess, u32::MAX);
-        let mut code: u32 = 0;
-        let _ = GetExitCodeProcess(pi.hProcess, &mut code);
-        let _ = pump.join();
         let _ = CloseHandle(pi.hProcess);
         let _ = CloseHandle(pi.hThread);
-        std::process::exit(code as i32);
+        Ok(())
     }
 }
 

@@ -228,22 +228,27 @@ pub enum Listener {
         accept_loop: tokio::task::AbortHandle,
     },
     Tcp {
-        listener: TcpListener,
-        acceptor: TlsAcceptor,
         local_addr: SocketAddr,
+        /// 由后台常驻 accept 任务完成 TLS 握手后投递；调用方 250ms 轮询取消不会打断握手。
+        accepted_rx: tokio::sync::Mutex<mpsc::Receiver<Result<PeerChannel, String>>>,
+        accept_loop: tokio::task::AbortHandle,
     },
 }
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        if let Listener::Quic {
-            endpoint,
-            accept_loop,
-            ..
-        } = self
-        {
-            accept_loop.abort();
-            endpoint.close(VarInt::from_u32(0), b"host_stopped");
+        match self {
+            Listener::Quic {
+                endpoint,
+                accept_loop,
+                ..
+            } => {
+                accept_loop.abort();
+                endpoint.close(VarInt::from_u32(0), b"host_stopped");
+            }
+            Listener::Tcp { accept_loop, .. } => {
+                accept_loop.abort();
+            }
         }
     }
 }
@@ -304,10 +309,40 @@ impl Listener {
                     .local_addr()
                     .map_err(|e| format!("tcp local_addr: {e}"))?;
                 let acceptor = TlsAcceptor::from(Arc::new(tls));
+                let (accepted_tx, accepted_rx) = mpsc::channel::<Result<PeerChannel, String>>(4);
+                let handshake_slots = Arc::new(tokio::sync::Semaphore::new(16));
+                let accept_loop = tokio::spawn(async move {
+                    loop {
+                        let Ok((stream, peer_addr)) = listener.accept().await else {
+                            break;
+                        };
+                        let _ = stream.set_nodelay(true);
+                        let Ok(permit) = handshake_slots.clone().acquire_owned().await else {
+                            break;
+                        };
+                        let acceptor = acceptor.clone();
+                        let tx = accepted_tx.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let result = match tokio::time::timeout(
+                                Duration::from_secs(5),
+                                acceptor.accept(stream),
+                            )
+                            .await
+                            {
+                                Ok(Ok(tls_stream)) => Ok(spawn_tcp_pumps(tls_stream, peer_addr)),
+                                Ok(Err(e)) => Err(format!("tcp tls accept: {e}")),
+                                Err(_) => Err("tcp tls accept timeout".to_string()),
+                            };
+                            let _ = tx.send(result).await;
+                        });
+                    }
+                })
+                .abort_handle();
                 Ok(Listener::Tcp {
-                    listener,
-                    acceptor,
                     local_addr,
+                    accepted_rx: tokio::sync::Mutex::new(accepted_rx),
+                    accept_loop,
                 })
             }
         }
@@ -329,25 +364,11 @@ impl Listener {
     /// 接受一个入站连接并建立控制+视频通道。
     pub async fn accept(&self) -> Result<PeerChannel, String> {
         match self {
-            Listener::Quic { accepted_rx, .. } => {
+            Listener::Quic { accepted_rx, .. } | Listener::Tcp { accepted_rx, .. } => {
                 let mut rx = accepted_rx.lock().await;
                 rx.recv()
                     .await
-                    .ok_or_else(|| "quic accept loop closed".to_string())?
-            }
-            Listener::Tcp {
-                listener, acceptor, ..
-            } => {
-                let (stream, peer_addr) = listener
-                    .accept()
-                    .await
-                    .map_err(|e| format!("tcp accept: {e}"))?;
-                let _ = stream.set_nodelay(true);
-                let tls_stream = acceptor
-                    .accept(stream)
-                    .await
-                    .map_err(|e| format!("tcp tls accept: {e}"))?;
-                Ok(spawn_tcp_pumps(tls_stream, peer_addr))
+                    .ok_or_else(|| "accept loop closed".to_string())?
             }
         }
     }
@@ -759,9 +780,12 @@ fn spawn_quic_pumps(
                                 datagrams_sent_task.fetch_add(1, Ordering::Relaxed);
                             }
                             _ => {
+                                // 显式 reset 丢弃坏流并等下一个关键帧重建，避免半截帧污染流。
+                                let _ = stream.reset(0u32.into());
                                 uni = None;
                                 send_errors.fetch_add(1, Ordering::Relaxed);
-                                break;
+                                awaiting_keyframe = true;
+                                continue;
                             }
                         }
                     }
@@ -774,6 +798,8 @@ fn spawn_quic_pumps(
     let conn_dgram = conn.clone();
     let vtx_dgram = video_in_tx.clone();
     let datagrams_received_task = datagrams_received.clone();
+    let lost_uni = lost_tx.clone();
+    let received_uni = datagrams_received.clone();
     tokio::spawn(async move {
         // RD18：重组窗口 4 → 16 帧。120fps 下 4 帧只有 33ms，抖动/乱序会误丢整帧。
         let mut reassembler = Reassembler::new(16);
@@ -791,8 +817,13 @@ fn spawn_quic_pumps(
                     enqueued_ms: 0,
                     data: done.data,
                 };
-                if vtx_dgram.send(frame).await.is_err() {
-                    break;
+                match vtx_dgram.try_send(frame) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        last_dropped += 1;
+                        let _ = lost_tx.try_send(last_dropped);
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => break,
                 }
             }
             if reassembler.dropped_frames > last_dropped {
@@ -802,56 +833,83 @@ fn spawn_quic_pumps(
         }
     });
 
-    // 视频接收（RD21.16：单向流内连续读帧，直到流坏/结束才接下一条流）
-    tokio::spawn(async move {
-        while let Ok(mut uni) = tokio::select! {
-            _ = video_in_tx.closed() => return,
-            s = conn.accept_uni() => s,
-        } {
+    // 视频接收（RD21.16 + P1-8：每个单向流独立并发读取、有界 4 路、单次读 3s 超时，
+    // 防止慢流/假 4 MiB 头长期卡死其他流或阻塞控制通道）。
+    {
+        let lost_tx = lost_uni;
+        let datagrams_received_task = received_uni;
+        tokio::spawn(async move {
+            let slots = Arc::new(tokio::sync::Semaphore::new(4));
             loop {
-                let mut hdr = [0u8; 17];
-                if tokio::select! {
+                let accepted = tokio::select! {
                     _ = video_in_tx.closed() => return,
-                    result = uni.read_exact(&mut hdr) => result,
-                }
-                .is_err()
-                {
+                    s = conn.accept_uni() => s,
+                };
+                let Ok(uni) = accepted else {
                     break;
-                }
-                let keyframe = hdr[0] & 1 != 0;
-                let frame_id = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
-                let pts_us = u64::from_be_bytes([
-                    hdr[5], hdr[6], hdr[7], hdr[8], hdr[9], hdr[10], hdr[11], hdr[12],
-                ]);
-                let len = u32::from_be_bytes([hdr[13], hdr[14], hdr[15], hdr[16]]) as usize;
-                if len == 0 || len > MAX_VIDEO_FRAME_BYTES {
+                };
+                let Ok(permit) = slots.clone().acquire_owned().await else {
                     break;
-                }
-                let mut data = vec![0u8; len];
-                if tokio::select! {
-                    _ = video_in_tx.closed() => return,
-                    result = uni.read_exact(&mut data) => result,
-                }
-                .is_err()
-                {
-                    break;
-                }
-                if video_in_tx
-                    .send(WireVideoFrame {
-                        frame_id,
-                        keyframe,
-                        pts_us,
-                        enqueued_ms: 0,
-                        data,
-                    })
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
+                };
+                let tx = video_in_tx.clone();
+                let lost = lost_tx.clone();
+                let received = datagrams_received_task.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let mut uni = uni;
+                    let mut last_dropped = 0u64;
+                    loop {
+                        let mut hdr = [0u8; 17];
+                        let read_hdr = tokio::select! {
+                            _ = tx.closed() => return,
+                            r = tokio::time::timeout(Duration::from_secs(3), uni.read_exact(&mut hdr)) => r,
+                        };
+                        match read_hdr {
+                            Ok(Ok(_)) => {}
+                            _ => {
+                                let _ = uni.stop(0u32.into());
+                                break;
+                            }
+                        }
+                        let keyframe = hdr[0] & 1 != 0;
+                        let frame_id = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
+                        let pts_us = u64::from_be_bytes([
+                            hdr[5], hdr[6], hdr[7], hdr[8], hdr[9], hdr[10], hdr[11], hdr[12],
+                        ]);
+                        let len = u32::from_be_bytes([hdr[13], hdr[14], hdr[15], hdr[16]]) as usize;
+                        if len == 0 || len > MAX_VIDEO_FRAME_BYTES {
+                            let _ = uni.stop(0u32.into());
+                            break;
+                        }
+                        let mut data = vec![0u8; len];
+                        let read_body = tokio::select! {
+                            _ = tx.closed() => return,
+                            r = tokio::time::timeout(Duration::from_secs(3), uni.read_exact(&mut data)) => r,
+                        };
+                        if !matches!(read_body, Ok(Ok(_))) {
+                            let _ = uni.stop(0u32.into());
+                            break;
+                        }
+                        received.fetch_add(1, Ordering::Relaxed);
+                        match tx.try_send(WireVideoFrame {
+                            frame_id,
+                            keyframe,
+                            pts_us,
+                            enqueued_ms: 0,
+                            data,
+                        }) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                last_dropped += 1;
+                                let _ = lost.try_send(last_dropped);
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => return,
+                        }
+                    }
+                });
             }
-        }
-    });
+        });
+    }
 
     PeerChannel {
         ctrl_tx,
@@ -971,7 +1029,7 @@ where
     let (ctrl_in_tx, ctrl_rx) = mpsc::channel::<ControlMsg>(256);
     let (video_tx, mut video_out_rx) = mpsc::channel::<WireVideoFrame>(16);
     let (video_in_tx, video_rx) = mpsc::channel::<WireVideoFrame>(8);
-    let (_lost_tx, lost_rx) = mpsc::channel::<u64>(1);
+    let (lost_tx, lost_rx) = mpsc::channel::<u64>(4);
     let video_send_errors = Arc::new(AtomicU64::new(0));
     let video_bitrate_bps = Arc::new(AtomicU32::new(0));
     let video_bitrate_task = video_bitrate_bps.clone();
@@ -1053,7 +1111,9 @@ where
     });
 
     // 复用接收
+    let tcp_lost_tx = lost_tx.clone();
     tokio::spawn(async move {
+        let mut dropped = 0u64;
         let mut hdr = [0u8; 5];
         while tokio::select! {
             _ = ctrl_in_tx.closed() => return,
@@ -1101,8 +1161,15 @@ where
                         enqueued_ms: 0,
                         data,
                     };
-                    if video_in_tx.send(frame).await.is_err() {
-                        break;
+                    // P1-8：视频接收改非阻塞入队，慢消费时丢帧并请求关键帧，绝不阻塞同一 TCP 上的
+                    // CHAN_CONTROL 心跳与输入读取。
+                    match video_in_tx.try_send(frame) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            dropped += 1;
+                            let _ = tcp_lost_tx.try_send(dropped);
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
                     }
                 }
                 _ => break,

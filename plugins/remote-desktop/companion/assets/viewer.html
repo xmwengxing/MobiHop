@@ -626,6 +626,7 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
 <script>
 (() => {
   const LOCAL_TOKEN = "__MRD_LOCAL_TOKEN__";
+  const STOP_TOKEN = "__MRD_STOP_TOKEN__";
   // 桌面墙缩略格子：preview=1 走 1 fps / 480×270 / 500 kbps 的低码率巡检配置，embed=1 隐藏全部 HUD。
   // 参数只来自本机 Companion 生成的地址，格子外层由插件页挡掉所有指针事件。
   const PAGE_PARAMS = new URLSearchParams(window.location.search);
@@ -1318,7 +1319,8 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
   // 只发一次、只发本地回环地址、令牌随查询串带（本机不写访问日志）。
   window.addEventListener("pagehide", () => {
     try {
-      navigator.sendBeacon("/stop?token=" + encodeURIComponent(LOCAL_TOKEN), "");
+      // 独立 stop_token 经 POST Body 传递（不进 URL 查询串），避免与一次性 local_token 耦合。
+      navigator.sendBeacon("/stop", "token=" + encodeURIComponent(STOP_TOKEN));
     } catch (_) {}
   });
 
@@ -1864,15 +1866,31 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
       elRemoteFiles.appendChild(row);
     });
   }
-  function handleFileDownloadChunk(msg) {
+  async function handleFileDownloadChunk(msg) {
     const job = activeDownloads.get(msg.transfer_id);
     if (!job) return;
     if (msg.data_b64) job.chunks.push(base64ToBytes(msg.data_b64));
     const pct = msg.total_bytes ? Math.min(100, Math.round(((msg.offset + (msg.data_b64 ? msg.data_b64.length * 0.75 : 0)) / msg.total_bytes) * 100)) : 100;
     elFileProgress.textContent = "下载 " + job.name + " " + pct + "%";
     if (msg.eof) {
-      activeDownloads.delete(msg.transfer_id);
+      if (job.finishing) return;
+      job.finishing = true;
       elFileProgress.textContent = "";
+      const totalLen = job.chunks.reduce((n, c) => n + c.length, 0);
+      const merged = new Uint8Array(totalLen);
+      let pos = 0;
+      for (const c of job.chunks) { merged.set(c, pos); pos += c.length; }
+      const expected = (msg.sha256 || "").toLowerCase();
+      if (expected) {
+        const actual = await sha256Hex(merged.buffer);
+        if (actual.toLowerCase() !== expected) {
+          activeDownloads.delete(msg.transfer_id);
+          elFileProgress.textContent = "";
+          toast("✕ 下载校验失败：" + job.name + "（SHA-256 不匹配）");
+          return;
+        }
+      }
+      activeDownloads.delete(msg.transfer_id);
       const blob = new Blob(job.chunks, { type: "application/octet-stream" });
       const url = URL.createObjectURL(blob);
       triggerDownload(url, job.name);
@@ -1891,6 +1909,13 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
   elDropZone.addEventListener("drop", (e) => {
     e.preventDefault();
     elDropZone.style.borderColor = "rgba(56,189,248,0.45)";
+    Array.from((e.dataTransfer && e.dataTransfer.files) || []).forEach(startFileUpload);
+  });
+  // 画布/窗口其它区域拖入文件时拦截浏览器默认跳转，等价于拖放到上传区。
+  window.addEventListener("dragover", (e) => { e.preventDefault(); });
+  window.addEventListener("drop", (e) => {
+    e.preventDefault();
+    if (elDropZone.contains(e.target)) return;
     Array.from((e.dataTransfer && e.dataTransfer.files) || []).forEach(startFileUpload);
   });
   document.getElementById("btn-file-list").addEventListener("click", () => {
@@ -2084,6 +2109,8 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
         canvas.width = frame.displayWidth;
         canvas.height = frame.displayHeight;
         elHudRes.textContent = frame.displayWidth + "×" + frame.displayHeight;
+        // P1-18：分辨率变化后重新应用当前缩放模式，避免 zoom 样式仍按旧画布尺寸计算。
+        if (zoomPercent > 100) applyZoom();
       }
       ctx.drawImage(frame, 0, 0);
       renderedCount++;
@@ -2398,10 +2425,17 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
   window.addEventListener("focus", () => { syncLocalClipboardToHost(); });
 
   const MOD_CODES = new Set(["ControlLeft","ControlRight","ShiftLeft","ShiftRight","AltLeft","AltRight","MetaLeft","MetaRight"]);
+  const isTextEntryActive = () => {
+    const a = document.activeElement;
+    return Boolean(a && (a.tagName === "INPUT" || a.tagName === "TEXTAREA" || a.isContentEditable));
+  };
   window.addEventListener("keydown", (ev) => {
-    if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.code === "KeyV" && allowControl) {
-      // 浏览器里 keydown preventDefault 会阻断原生 paste 事件；按 Ctrl+V 前先主动同步本地剪贴板文本。
-      syncLocalClipboardToHost();
+    if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.code === "KeyV") {
+      // 文本框内粘贴保留浏览器原生行为；非文本框时先同步本地文本剪贴板，但不 preventDefault，
+      // 让原生 paste 事件继续触发（用于粘贴文件/截图上传）。
+      if (isTextEntryActive()) return;
+      if (allowControl) syncLocalClipboardToHost();
+      return;
     }
     // F11 切全屏：必须在录制/权限守卫之前拦截——Tauri WebView2 里 F11 默认无动作，
     // 浏览器里又可能被快捷键占用；这里统一接住并阻止转发给被控端（重复按下忽略）。
@@ -2435,7 +2469,7 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
       return;
     }
     if (!allowControl) return;
-    if (document.activeElement && document.activeElement.tagName === "INPUT") return;
+    if (isTextEntryActive()) return;
     ev.preventDefault();
     sendJson({ type: "input", events: [{ kind: "key", code: mapKeyCode(ev.code), down: true }] });
   });
@@ -2443,7 +2477,7 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
     if (ev.code === "F11") { ev.preventDefault(); return; }
     if (recordingCombo) return;
     if (!allowControl) return;
-    if (document.activeElement && document.activeElement.tagName === "INPUT") return;
+    if (isTextEntryActive()) return;
     ev.preventDefault();
     sendJson({ type: "input", events: [{ kind: "key", code: mapKeyCode(ev.code), down: false }] });
   });

@@ -59,29 +59,29 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::Input::{
-    GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
-    RIDEV_CAPTUREMOUSE, RIDEV_REMOVE, RID_INPUT, RIM_TYPEMOUSE,
+    GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
+    RAWINPUTDEVICE_FLAGS, RAWINPUTHEADER, RIDEV_REMOVE, RID_INPUT, RIM_TYPEMOUSE,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    CallNextHookEx, ClipCursor, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetDlgCtrlID,
     GetForegroundWindow, GetParent, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, IsChild,
     IsIconic, IsZoomed, KillTimer, LoadCursorW, MessageBoxW, PeekMessageW, PostMessageW,
     PostQuitMessage, RegisterClassW, SendMessageW, SetCursor, SetLayeredWindowAttributes, SetTimer,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, SetWindowsHookExW, ShowWindow,
     TranslateMessage, UnhookWindowsHookEx, BS_OWNERDRAW, CW_USEDEFAULT, GWLP_USERDATA, GWL_STYLE,
-    HCURSOR, HHOOK, HICON, HMENU, HWND_TOP, HWND_TOPMOST, ICONINFO, IDC_ARROW, KBDLLHOOKSTRUCT,
-    LWA_ALPHA, MB_YESNO, MINMAXINFO, MSG, PM_REMOVE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOOWNERZORDER, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    WH_KEYBOARD_LL, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_DROPFILES, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_HSCROLL, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_MOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP,
-    WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    HCURSOR, HICON, HMENU, HWND_TOP, HWND_TOPMOST, ICONINFO, IDC_ARROW, KBDLLHOOKSTRUCT, LWA_ALPHA,
+    MB_YESNO, MINMAXINFO, MSG, PM_REMOVE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
+    SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WH_KEYBOARD_LL,
+    WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WM_DPICHANGED, WM_DRAWITEM, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HSCROLL,
+    WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
+    WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_CHILD,
+    WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_VISIBLE,
 };
 
 use crate::input::{InputEvent, MouseButton};
@@ -103,19 +103,142 @@ const WM_APP_CURSOR: u32 = WM_APP + 4;
 const WM_APP_HOOK_KEY: u32 = WM_APP + 5;
 const TIMER_WATCHDOG_ID: usize = 1;
 
-/// 低级键盘钩子（WH_KEYBOARD_LL）共享状态：仅在原生查看器处于前台且「快捷键锁定：被控端」开启时，
-/// 拦截 Win / Alt+Tab / Alt+F4 / Win+组合键 等系统热键并转发给被控端，阻止主控端误触发。
-static HOOK_VIEWER_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
-static HOOK_CAPTURE_HOTKEYS: AtomicBool = AtomicBool::new(false);
-static HOOK_WIN_HELD: AtomicBool = AtomicBool::new(false);
+/// 低级键盘钩子（WH_KEYBOARD_LL）采用进程级单钩子 + HWND 槽位表：
+/// 独立钩子线程只安装一次，各查看器窗口通过 RAII 守卫登记/注销自己的槽位，
+/// 仅在对应窗口位于前台且开启「快捷键锁定：被控端」时拦截系统组合键。
+const MAX_HOOK_VIEWERS: usize = 16;
+static HOOK_SLOT_HWND: [std::sync::atomic::AtomicIsize; MAX_HOOK_VIEWERS] =
+    [const { std::sync::atomic::AtomicIsize::new(0) }; MAX_HOOK_VIEWERS];
+static HOOK_SLOT_CAPTURE: [AtomicBool; MAX_HOOK_VIEWERS] =
+    [const { AtomicBool::new(false) }; MAX_HOOK_VIEWERS];
+static HOOK_SLOT_WIN_HELD: [AtomicBool; MAX_HOOK_VIEWERS] =
+    [const { AtomicBool::new(false) }; MAX_HOOK_VIEWERS];
+
+struct HookRuntime {
+    thread_id: u32,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+static HOOK_RUNTIME: std::sync::Mutex<Option<HookRuntime>> = std::sync::Mutex::new(None);
+
+struct KeyboardHookGuard {
+    slot: usize,
+}
+
+impl KeyboardHookGuard {
+    fn register(hwnd: HWND, capture: bool) -> Option<Self> {
+        let mut rt = HOOK_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+        let mut found = None;
+        for (i, slot_hwnd) in HOOK_SLOT_HWND.iter().enumerate() {
+            if slot_hwnd
+                .compare_exchange(0, hwnd.0 as isize, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                found = Some(i);
+                break;
+            }
+        }
+        let slot = found?;
+        HOOK_SLOT_CAPTURE[slot].store(capture, Ordering::SeqCst);
+        HOOK_SLOT_WIN_HELD[slot].store(false, Ordering::SeqCst);
+        if rt.is_none() {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Result<u32, String>>(1);
+            let spawn = std::thread::Builder::new()
+                .name("mrd-kbd-hook".into())
+                .spawn(move || hook_thread_main(tx));
+            let res = spawn.ok().and_then(|join| {
+                rx.recv_timeout(Duration::from_secs(2))
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .map(|tid| (tid, join))
+            });
+            match res {
+                Some((thread_id, join)) => {
+                    *rt = Some(HookRuntime {
+                        thread_id,
+                        join: Some(join),
+                    });
+                }
+                None => {
+                    HOOK_SLOT_HWND[slot].store(0, Ordering::SeqCst);
+                    return None;
+                }
+            }
+        }
+        Some(Self { slot })
+    }
+
+    fn set_capture(&self, capture: bool) {
+        HOOK_SLOT_CAPTURE[self.slot].store(capture, Ordering::SeqCst);
+        if !capture {
+            HOOK_SLOT_WIN_HELD[self.slot].store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for KeyboardHookGuard {
+    fn drop(&mut self) {
+        let mut rt = HOOK_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+        HOOK_SLOT_HWND[self.slot].store(0, Ordering::SeqCst);
+        HOOK_SLOT_CAPTURE[self.slot].store(false, Ordering::SeqCst);
+        HOOK_SLOT_WIN_HELD[self.slot].store(false, Ordering::SeqCst);
+        let any = (0..MAX_HOOK_VIEWERS).any(|i| HOOK_SLOT_HWND[i].load(Ordering::SeqCst) != 0);
+        if !any {
+            if let Some(mut r) = rt.take() {
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                        r.thread_id,
+                        windows::Win32::UI::WindowsAndMessaging::WM_QUIT,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+                if let Some(join) = r.join.take() {
+                    let _ = join.join();
+                }
+            }
+        }
+    }
+}
+
+fn hook_thread_main(ready: std::sync::mpsc::SyncSender<Result<u32, String>>) {
+    let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) };
+    match hook {
+        Ok(h) => {
+            let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+            let _ = ready.send(Ok(tid));
+            let mut msg = MSG::default();
+            unsafe {
+                while windows::Win32::UI::WindowsAndMessaging::GetMessageW(&mut msg, None, 0, 0)
+                    .as_bool()
+                {}
+                let _ = UnhookWindowsHookEx(h);
+            }
+        }
+        Err(e) => {
+            let _ = ready.send(Err(format!("SetWindowsHookExW failed: {e}")));
+        }
+    }
+}
 
 unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == 0 && HOOK_CAPTURE_HOTKEYS.load(Ordering::Relaxed) {
-        let raw_hwnd = HOOK_VIEWER_HWND.load(Ordering::Relaxed);
-        if raw_hwnd != 0 {
-            let viewer_hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
-            let fg = GetForegroundWindow();
+    if code == 0 {
+        let fg = GetForegroundWindow();
+        let mut matched: Option<(usize, HWND)> = None;
+        for i in 0..MAX_HOOK_VIEWERS {
+            let raw = HOOK_SLOT_HWND[i].load(Ordering::Relaxed);
+            if raw == 0 {
+                continue;
+            }
+            let viewer_hwnd = HWND(raw as *mut core::ffi::c_void);
             if fg == viewer_hwnd || IsChild(viewer_hwnd, fg).as_bool() {
+                matched = Some((i, viewer_hwnd));
+                break;
+            } else if HOOK_SLOT_WIN_HELD[i].swap(false, Ordering::Relaxed) {
+                continue;
+            }
+        }
+        if let Some((slot, viewer_hwnd)) = matched {
+            if HOOK_SLOT_CAPTURE[slot].load(Ordering::Relaxed) {
                 let kb = *(lparam.0 as *const KBDLLHOOKSTRUCT);
                 let injected = (kb.flags.0 & 0x10) != 0;
                 if !injected {
@@ -133,10 +256,10 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                     if !local_reserved {
                         let is_win_key = vk == 0x5B || vk == 0x5C;
                         let win_held = if is_win_key {
-                            HOOK_WIN_HELD.store(down, Ordering::Relaxed);
+                            HOOK_SLOT_WIN_HELD[slot].store(down, Ordering::Relaxed);
                             true
                         } else {
-                            HOOK_WIN_HELD.load(Ordering::Relaxed)
+                            HOOK_SLOT_WIN_HELD[slot].load(Ordering::Relaxed)
                         };
                         let is_sys_combo = is_win_key
                             || win_held
@@ -155,8 +278,6 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                         }
                     }
                 }
-            } else {
-                HOOK_WIN_HELD.store(false, Ordering::Relaxed);
             }
         }
     }
@@ -993,6 +1114,8 @@ pub struct NativeViewerMetrics {
     pub present_wait_p95_ms: Mutex<Option<f64>>,
     pub rtt_ms: Mutex<Option<u64>>,
     pub allow_control: AtomicBool,
+    /// P1-11：本会话独立的播放音量/静音控制，跨窗口互不污染。
+    pub audio_control: Arc<crate::win::audio::PlayerControl>,
     pub active_windows: AtomicU32,
     /// Host 上报的显示器列表 `(index, width, height)`（控制中心菜单切屏用），
     /// 由 `run_native_session` 收到 `DisplaysList` 时写入。
@@ -1012,10 +1135,13 @@ pub struct NativeViewerMetrics {
     /// 面板工具页状态：远端剪贴板文本+版本、收件箱列表+版本、上传续传回执、动作提示、音频/麦克风状态行。
     pub clipboard: Mutex<(String, u64)>,
     pub file_list: Mutex<FileListState>,
-    pub upload_ack: Mutex<Option<(String, u64)>>,
+    /// 按 transfer_id 保存的上传续传回执，避免多文件并发上传互相覆盖。
+    pub upload_ack: Mutex<std::collections::HashMap<String, u64>>,
     pub action_hint: Mutex<String>,
     pub audio_state_text: Mutex<String>,
     pub mic_state_text: Mutex<String>,
+    /// 原生查看器本地发起的文件下载请求 `(transfer_id, name)`，供会话泵按请求归属校验来包。
+    pub download_requests: Mutex<Vec<(String, String)>>,
 }
 
 /// 启动原生查看器所需的上下文。
@@ -1858,6 +1984,7 @@ struct WindowState {
     touchbar_hwnd: Option<HWND>,
     touch_latched: Vec<String>,
     render_shared: Arc<RenderShared>,
+    hook_guard: Option<KeyboardHookGuard>,
     cursor_cache: LocalCursorCache,
     /// Phase 3：Direct2D/DirectWrite 现代 UI 引擎与渲染表面（替代旧 GDI 标题栏与 7 页签表单）。
     d2d: Option<D2dUiEngine>,
@@ -1930,6 +2057,18 @@ impl WindowState {
                 }
                 Err(_) => {}
             }
+        }
+    }
+
+    /// 失焦/关闭时明确停麦并把状态同步回 Host 与 UI，避免采集线程被杀但 `mic_en`
+    /// 仍为 true（假开启态）或 Host 仍认为远端在收音。
+    fn stop_mic_and_notify(&mut self) {
+        if let Some(st) = self.mic_stop.take() {
+            st.store(true, Ordering::SeqCst);
+            self.mic_en = false;
+            let _ = self
+                .ctrl_tx
+                .try_send(ControlMsg::MicControl { enabled: false });
         }
     }
 
@@ -2538,15 +2677,25 @@ impl WindowState {
                 hwndTarget: HWND::default(),
             };
             let _ = RegisterRawInputDevices(&[dev], std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+            let _ = ClipCursor(None);
         } else if !pause && self.raw_mouse_paused {
             self.raw_mouse_paused = false;
             let dev = RAWINPUTDEVICE {
                 usUsagePage: 0x01,
                 usUsage: 0x02,
-                dwFlags: RIDEV_CAPTUREMOUSE,
+                // P1-12：RIDEV_CAPTUREMOUSE 必须与 RIDEV_NOLEGACY 搭配否则 RegisterRawInputDevices
+                // 直接失败（ERROR_INVALID_PARAMETER）；这里只用标准 RawInput，光标裁剪交给 ClipCursor。
+                dwFlags: RAWINPUTDEVICE_FLAGS(0),
                 hwndTarget: self.hwnd,
             };
-            let _ = RegisterRawInputDevices(&[dev], std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+            if RegisterRawInputDevices(&[dev], std::mem::size_of::<RAWINPUTDEVICE>() as u32)
+                .is_err()
+            {
+                self.mouse_rel = false;
+                let _ = ClipCursor(None);
+            } else {
+                let _ = ClipCursor(None);
+            }
         }
     }
 
@@ -2649,7 +2798,9 @@ impl WindowState {
             }
             ID_SLIDER_VOL => {
                 self.settings.audio_vol = val.clamp(0, 100) as u32;
-                crate::win::audio::set_player_volume(self.settings.audio_vol);
+                self.metrics
+                    .audio_control
+                    .set_volume(self.settings.audio_vol);
                 save_viewer_settings(&self.settings);
             }
             ID_SLIDER_OPACITY => {
@@ -3888,6 +4039,7 @@ fn run_viewer_thread(
         touchbar_hwnd: None,
         touch_latched: Vec::new(),
         render_shared: render_shared.clone(),
+        hook_guard: None,
         cursor_cache: LocalCursorCache::new(),
         d2d: d2d_engine,
         tb_surface: D2dSurface::new(),
@@ -3936,15 +4088,15 @@ fn run_viewer_thread(
     // 首帧立即向被控端要一次关键帧，避免连上后等 GOP。
     let _ = launch.ctrl_tx.try_send(ControlMsg::RequestKeyframe);
 
-    // 安装低级键盘钩子，仅在原生查看器处于前台且「快捷键锁定：被控端」时拦截系统组合键。
-    HOOK_VIEWER_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
-    HOOK_CAPTURE_HOTKEYS.store(
-        state.settings.capture_hotkeys && state.metrics.allow_control.load(Ordering::Relaxed),
-        Ordering::SeqCst,
-    );
-    HOOK_WIN_HELD.store(false, Ordering::SeqCst);
-    let kb_hook: Option<HHOOK> =
-        unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0).ok() };
+    // 应用上次保存的音量设置到本会话独立的播放控制。
+    state
+        .metrics
+        .audio_control
+        .set_volume(state.settings.audio_vol);
+    state.metrics.audio_control.set_muted(false);
+    // 进程级单键盘钩子：窗口只登记自己的槽位，RAII 守卫在窗口退出/展开时自动注销。
+    state.hook_guard =
+        KeyboardHookGuard::register(hwnd, state.settings.capture_hotkeys && state.can_control());
 
     let mut ui_refresh_start = Instant::now();
     let mut msg = MSG::default();
@@ -4087,15 +4239,8 @@ fn run_viewer_thread(
         }
     }
 
-    // 先卸载低级键盘钩子，确保窗口退出后不留全局钩子。
-    HOOK_CAPTURE_HOTKEYS.store(false, Ordering::SeqCst);
-    HOOK_VIEWER_HWND.store(0, Ordering::SeqCst);
-    HOOK_WIN_HELD.store(false, Ordering::SeqCst);
-    if let Some(h) = kb_hook {
-        unsafe {
-            let _ = UnhookWindowsHookEx(h);
-        }
-    }
+    // 退出前显式注销本窗口的键盘钩子槽位（守卫 Drop 也会兜底）。
+    state.hook_guard = None;
 
     // 先停止并回收独立渲染线程，确保 SwapChain / D3D11 在 DestroyWindow 前安全释放（限时 2s 防驱动楔死）。
     state.stop.store(true, Ordering::SeqCst);
@@ -4360,8 +4505,10 @@ unsafe extern "system" fn video_wnd_proc(
             if msg == WM_LBUTTONDOWN {
                 state.close_dropdown();
                 let _ = SetFocus(Some(parent));
-                state.pending_move = None;
-                state.send_move_at(x, y);
+                if !state.mouse_rel {
+                    state.pending_move = None;
+                    state.send_move_at(x, y);
+                }
             }
             state.send_input(InputEvent::MouseButton {
                 button: MouseButton::Left,
@@ -4373,8 +4520,10 @@ unsafe extern "system" fn video_wnd_proc(
             if msg == WM_RBUTTONDOWN {
                 state.close_dropdown();
                 let _ = SetFocus(Some(parent));
-                state.pending_move = None;
-                state.send_move_at(x, y);
+                if !state.mouse_rel {
+                    state.pending_move = None;
+                    state.send_move_at(x, y);
+                }
             }
             state.send_input(InputEvent::MouseButton {
                 button: MouseButton::Right,
@@ -4385,8 +4534,10 @@ unsafe extern "system" fn video_wnd_proc(
         WM_MBUTTONDOWN | WM_MBUTTONUP => {
             if msg == WM_MBUTTONDOWN {
                 let _ = SetFocus(Some(parent));
-                state.pending_move = None;
-                state.send_move_at(x, y);
+                if !state.mouse_rel {
+                    state.pending_move = None;
+                    state.send_move_at(x, y);
+                }
             }
             state.send_input(InputEvent::MouseButton {
                 button: MouseButton::Middle,
@@ -4397,8 +4548,10 @@ unsafe extern "system" fn video_wnd_proc(
         WM_XBUTTONDOWN | WM_XBUTTONUP => {
             if msg == WM_XBUTTONDOWN {
                 let _ = SetFocus(Some(parent));
-                state.pending_move = None;
-                state.send_move_at(x, y);
+                if !state.mouse_rel {
+                    state.pending_move = None;
+                    state.send_move_at(x, y);
+                }
             }
             let xbtn = ((wparam.0 >> 16) & 0xFFFF) as u16;
             let button = if xbtn == 1 {
@@ -4462,15 +4615,53 @@ fn send_privacy(state: &mut WindowState) {
 
 /// 相对鼠标开关：开时向查看器窗口注册 RawInput 捕获相对位移（WM_INPUT），关时注销。
 unsafe fn set_relative_mouse(state: &mut WindowState, hwnd: HWND, on: bool) {
-    state.mouse_rel = on;
+    // P1-12：绝不使用 RIDEV_CAPTUREMOUSE（缺 RIDEV_NOLEGACY 时 Win32 直接拒绝注册，
+    // 导致光标隐藏但既无 RawInput 又屏蔽绝对移动，鼠标彻底失灵）。
     let dev = RAWINPUTDEVICE {
         // HID_USAGE_PAGE_GENERIC=0x01、HID_USAGE_GENERIC_MOUSE=0x02（标准常量，字面量避免额外模块依赖）。
         usUsagePage: 0x01,
         usUsage: 0x02,
-        dwFlags: if on { RIDEV_CAPTUREMOUSE } else { RIDEV_REMOVE },
+        dwFlags: if on {
+            RAWINPUTDEVICE_FLAGS(0)
+        } else {
+            RIDEV_REMOVE
+        },
         hwndTarget: if on { hwnd } else { HWND::default() },
     };
-    let _ = RegisterRawInputDevices(&[dev], std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+    let registered =
+        RegisterRawInputDevices(&[dev], std::mem::size_of::<RAWINPUTDEVICE>() as u32).is_ok();
+    if on && !registered {
+        state.mouse_rel = false;
+        let _ = ClipCursor(None);
+        return;
+    }
+    state.mouse_rel = on;
+    state.raw_mouse_paused = false;
+    if on {
+        // 把光标限制在查看器窗口客户区，避免相对移动把光标甩出窗口/跨屏。
+        let mut rc = windows::Win32::Foundation::RECT::default();
+        if GetClientRect(hwnd, &mut rc).is_ok() {
+            let mut tl = windows::Win32::Foundation::POINT { x: 0, y: 0 };
+            let mut br = windows::Win32::Foundation::POINT {
+                x: rc.right,
+                y: rc.bottom,
+            };
+            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut tl);
+            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut br);
+            let clip = windows::Win32::Foundation::RECT {
+                left: tl.x,
+                top: tl.y,
+                right: br.x,
+                bottom: br.y,
+            };
+            let _ = ClipCursor(Some(&clip));
+        }
+        let _ = SetCursor(None);
+    } else {
+        let _ = ClipCursor(None);
+        let arrow = LoadCursorW(None, IDC_ARROW).ok();
+        let _ = SetCursor(arrow);
+    }
 }
 
 /// 文件上传后台线程：读文件 → 等 Host 续传回执 → 分块发送 → SHA-256 收尾。
@@ -4483,6 +4674,8 @@ fn spawn_upload(
     std::thread::spawn(move || {
         use base64::Engine;
         use sha2::Digest;
+        use std::io::Read as _;
+        static UPLOAD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let hint = |m: String| {
             *metrics.action_hint.lock().unwrap() = m;
         };
@@ -4490,58 +4683,95 @@ fn spawn_upload(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "file".into());
-        let Ok(data) = std::fs::read(&path) else {
-            hint(format!("读取文件失败：{name}"));
-            return;
+        // 流式上传：先看元数据大小，绝不把整文件读进内存（512 MiB 上限防 OOM）。
+        let meta = match std::fs::metadata(&path) {
+            Ok(m) if m.is_file() => m,
+            _ => {
+                hint(format!("读取文件失败：{name}"));
+                return;
+            }
         };
-        if data.len() as u64 > crate::file_transfer::MAX_FILE_BYTES {
+        let total = meta.len();
+        if total > crate::file_transfer::MAX_FILE_BYTES {
             hint(format!("文件过大（上限 512 MiB）：{name}"));
             return;
         }
+        let Ok(mut file) = std::fs::File::open(&path) else {
+            hint(format!("读取文件失败：{name}"));
+            return;
+        };
         let tid = format!(
-            "up-{}-{}",
+            "up-{}-{}-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis())
                 .unwrap_or(0),
+            UPLOAD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             name.len()
         );
         hint(format!("正在上传 {name} …"));
-        let _ = ctrl_tx.try_send(ControlMsg::FileUploadBegin {
-            transfer_id: tid.clone(),
-            name: name.clone(),
-            total_bytes: data.len() as u64,
-            resume: true,
-        });
+        if ctrl_tx
+            .blocking_send(ControlMsg::FileUploadBegin {
+                transfer_id: tid.clone(),
+                name: name.clone(),
+                total_bytes: total,
+                resume: true,
+            })
+            .is_err()
+        {
+            hint(format!("上传通道已关闭：{name}"));
+            return;
+        }
         // 等 Host 续传回执（accepted_offset）；5 秒没等到就当 0 偏移从头传。
         let mut offset: u64 = 0;
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while std::time::Instant::now() < deadline {
-            if let Some((id, off)) = metrics.upload_ack.lock().unwrap().clone() {
-                if id == tid {
-                    offset = off;
-                    break;
-                }
+            if let Some(off) = metrics.upload_ack.lock().unwrap().remove(&tid) {
+                offset = off.min(total);
+                break;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        let mut pos = (offset as usize).min(data.len());
-        while pos < data.len() {
-            let end = (pos + 48 * 1024).min(data.len());
-            let msg = ControlMsg::FileUploadChunk {
-                transfer_id: tid.clone(),
-                offset: pos as u64,
-                data_b64: base64::engine::general_purpose::STANDARD.encode(&data[pos..end]),
+        let mut hasher = sha2::Sha256::new();
+        let mut buf = vec![0u8; 48 * 1024];
+        let mut read_pos: u64 = 0;
+        let mut send_pos: u64 = offset;
+        loop {
+            let n = match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) => {
+                    hint(format!("读取文件失败：{name}（{e}）"));
+                    return;
+                }
             };
-            if ctrl_tx.blocking_send(msg).is_err() {
-                hint(format!("上传通道已关闭：{name}"));
-                return;
+            hasher.update(&buf[..n]);
+            let chunk_start = if read_pos + n as u64 <= send_pos {
+                read_pos += n as u64;
+                continue;
+            } else if send_pos > read_pos {
+                (send_pos - read_pos) as usize
+            } else {
+                0
+            };
+            let chunk = &buf[chunk_start..n];
+            if !chunk.is_empty() {
+                let msg = ControlMsg::FileUploadChunk {
+                    transfer_id: tid.clone(),
+                    offset: send_pos,
+                    data_b64: base64::engine::general_purpose::STANDARD.encode(chunk),
+                };
+                if ctrl_tx.blocking_send(msg).is_err() {
+                    hint(format!("上传通道已关闭：{name}"));
+                    return;
+                }
+                send_pos += chunk.len() as u64;
             }
-            pos = end;
+            read_pos += n as u64;
         }
-        let digest = sha2::Sha256::digest(&data);
+        let digest = hasher.finalize();
         let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        let _ = ctrl_tx.try_send(ControlMsg::FileUploadFinish {
+        let _ = ctrl_tx.blocking_send(ControlMsg::FileUploadFinish {
             transfer_id: tid,
             sha256: Some(hex),
         });
@@ -4930,11 +5160,9 @@ unsafe fn dispatch_viewer_command(
     if cmd == ID_CAPTURE_HOTKEYS {
         state.settings.capture_hotkeys = !state.settings.capture_hotkeys;
         save_viewer_settings(&state.settings);
-        HOOK_CAPTURE_HOTKEYS.store(
-            state.settings.capture_hotkeys && state.metrics.allow_control.load(Ordering::Relaxed),
-            Ordering::SeqCst,
-        );
-        HOOK_WIN_HELD.store(false, Ordering::SeqCst);
+        if let Some(g) = &state.hook_guard {
+            g.set_capture(state.settings.capture_hotkeys && state.can_control());
+        }
         *state.metrics.action_hint.lock().unwrap() = if state.settings.capture_hotkeys {
             "快捷键已锁定在被控端（Win / Alt+Tab 等仅在被控端生效）".into()
         } else {
@@ -4992,7 +5220,7 @@ unsafe fn dispatch_viewer_command(
     }
     if cmd == ID_LOCAL_MUTE {
         state.local_mute = !state.local_mute;
-        crate::win::audio::set_player_muted(state.local_mute);
+        state.metrics.audio_control.set_muted(state.local_mute);
         state.refresh_panel(false);
         focus_main(hwnd);
         return;
@@ -5176,9 +5404,14 @@ unsafe fn dispatch_viewer_command(
                         name.len()
                     );
                     let _ = state.ctrl_tx.try_send(ControlMsg::FileDownloadRequest {
-                        transfer_id: tid,
+                        transfer_id: tid.clone(),
                         name: name.clone(),
                     });
+                    let mut pending = state.metrics.download_requests.lock().unwrap();
+                    if pending.len() >= 8 {
+                        pending.remove(0);
+                    }
+                    pending.push((tid, name.clone()));
                 }
             }
         }
@@ -5300,6 +5533,14 @@ unsafe extern "system" fn viewer_wnd_proc(
             LRESULT(title_bg_brush().0 as isize)
         }
         WM_DPICHANGED => {
+            // P1-18：跨缩放屏拖动后同步面板缩放、工具栏高度与 D2D DPI，避免菜单命中错位。
+            let new_dpi = ((wparam.0 >> 16) & 0xFFFF) as f32;
+            if new_dpi >= 96.0 {
+                let scale = (new_dpi / 96.0).clamp(1.0, 2.5);
+                state.panel_scale = scale;
+                state.toolbar_h_px =
+                    (TOOLBAR_HEIGHT_DIP * scale).round().max(TOP_BAR_H as f32) as i32;
+            }
             let suggested = lparam.0 as *const RECT;
             if !suggested.is_null() {
                 let r = *suggested;
@@ -5312,7 +5553,18 @@ unsafe extern "system" fn viewer_wnd_proc(
                     r.bottom - r.top,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
+                let mut cr = RECT::default();
+                if GetClientRect(hwnd, &mut cr).is_ok() {
+                    state.client_w = (cr.right - cr.left).max(0) as u32;
+                    state.client_h = (cr.bottom - cr.top).max(0) as u32;
+                    state.update_viewport();
+                }
             }
+            state.sync_video_area();
+            state.sync_title_bar();
+            state.sync_overlays();
+            state.sync_dropdown_window();
+            state.invalidate_chrome();
             LRESULT(0)
         }
         // 视频区鼠标（移动/按键）全部由视频子窗口处理（坐标系=视频区）。
@@ -5345,6 +5597,12 @@ unsafe extern "system" fn viewer_wnd_proc(
             let vk = (wparam.0 & 0xFFFF) as u16;
             let scan_code = ((lparam.0 >> 16) & 0xFF) as u16;
             let extended = ((lparam.0 >> 24) & 1) != 0;
+            // P1-12：相对鼠标（游戏）模式按 Esc 立即退出并恢复绝对鼠标与本地光标。
+            if state.mouse_rel && msg == WM_KEYDOWN && vk == 0x1B {
+                set_relative_mouse(state, hwnd, false);
+                state.refresh_panel(false);
+                return LRESULT(0);
+            }
             // 自定义组合键录制：吞掉本次按键，合成 修饰键 + 主键 保存（与网页版同语义）。
             if state.recording_combo {
                 const MOD_VKS: [u16; 5] = [0x10, 0x11, 0x12, 0x5B, 0x5C];
@@ -5450,18 +5708,16 @@ unsafe extern "system" fn viewer_wnd_proc(
             let gains_child = !gaining.is_invalid()
                 && (gaining == hwnd || GetParent(gaining).map(|p| p == hwnd).unwrap_or(false));
             if !gains_child {
-                if let Some(st) = state.mic_stop.take() {
-                    st.store(true, Ordering::SeqCst);
-                }
+                state.stop_mic_and_notify();
                 state.release_all();
+                let _ = ClipCursor(None);
             }
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
-            if let Some(st) = state.mic_stop.take() {
-                st.store(true, Ordering::SeqCst);
-            }
+            state.stop_mic_and_notify();
             state.release_all();
+            let _ = ClipCursor(None);
             LRESULT(0)
         }
         WM_ACTIVATE => {
@@ -5476,10 +5732,9 @@ unsafe extern "system" fn viewer_wnd_proc(
                         || state.menu_hwnd == Some(other)
                         || state.hud_hwnd == Some(other));
                 if !is_own_overlay {
-                    if let Some(st) = state.mic_stop.take() {
-                        st.store(true, Ordering::SeqCst);
-                    }
+                    state.stop_mic_and_notify();
                     state.release_all();
+                    let _ = ClipCursor(None);
                     state.open_menu = None;
                     if let Some(m) = state.menu_hwnd {
                         let _ = ShowWindow(m, SW_HIDE);
@@ -5530,15 +5785,22 @@ unsafe extern "system" fn viewer_wnd_proc(
                 }
             } else if wparam.0 == TIMER_FS_HIDE_ID {
                 let _ = KillTimer(Some(hwnd), TIMER_FS_HIDE_ID);
-            } else if wparam.0 == TIMER_WATCHDOG_ID
-                && state.render_shared.decoded_total.load(Ordering::Relaxed) == 0
-            {
-                let sec = state.opened_at.elapsed().as_secs();
-                if sec != state.last_wait_paint_sec {
-                    state.last_wait_paint_sec = sec;
-                    if let Some(vh) = state.video_hwnd {
-                        let _ =
-                            windows::Win32::Graphics::Gdi::InvalidateRect(Some(vh), None, false);
+            } else if wparam.0 == TIMER_WATCHDOG_ID {
+                // 权限可能由远端 Permissions 消息随时变更：定时同步钩子捕获状态。
+                if let Some(g) = &state.hook_guard {
+                    g.set_capture(state.settings.capture_hotkeys && state.can_control());
+                }
+                if state.render_shared.decoded_total.load(Ordering::Relaxed) == 0 {
+                    let sec = state.opened_at.elapsed().as_secs();
+                    if sec != state.last_wait_paint_sec {
+                        state.last_wait_paint_sec = sec;
+                        if let Some(vh) = state.video_hwnd {
+                            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(
+                                Some(vh),
+                                None,
+                                false,
+                            );
+                        }
                     }
                 }
             }
@@ -5573,7 +5835,10 @@ unsafe extern "system" fn viewer_wnd_proc(
                     }
                     ID_SLIDER_VOL => {
                         state.settings.audio_vol = pos.clamp(0, 100) as u32;
-                        crate::win::audio::set_player_volume(state.settings.audio_vol);
+                        state
+                            .metrics
+                            .audio_control
+                            .set_volume(state.settings.audio_vol);
                         save_viewer_settings(&state.settings);
                         state.refresh_panel(false);
                     }
@@ -5625,10 +5890,10 @@ unsafe extern "system" fn viewer_wnd_proc(
         }
         WM_APP_FRAME => LRESULT(0),
         WM_CLOSE => {
-            if let Some(st) = state.mic_stop.take() {
-                st.store(true, Ordering::SeqCst);
-            }
+            state.stop_mic_and_notify();
             state.release_all();
+            let _ = ClipCursor(None);
+            let _ = SetCursor(LoadCursorW(None, IDC_ARROW).ok());
             state.closed_sent = true;
             let _ = state.ctrl_tx.try_send(ControlMsg::Stop {
                 reason: "native_viewer_closed".into(),

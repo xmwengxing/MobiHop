@@ -231,29 +231,51 @@ fn run_mic_playback(
             &mut queue,
         );
         if rc != 0 {
+            stop.store(true, Ordering::SeqCst);
+            if let Ok(h) = decode_handle {
+                let _ = h.join();
+            }
             return Err(format!("AudioQueueNewOutput failed rc={rc}"));
         }
+        // 回调自 AudioQueueStart 起才会并发运行：此前一次性把 state 初始化完整（queue + buffers），
+        // 避免注册回调后与音频线程并发修改 PlayerState 的数据竞争。
         state.queue = queue;
-        // 分配 4 个播放 buffer 并预入队
+        // 分配 4 个播放 buffer，并预填 4800 字节静音后入队：
+        // 传 0 字节 buffer 会被 AudioQueue 拒绝/永不回调，导致整条播放流静默死流。
         for i in 0..4 {
             let mut buf: AudioQueueBufferRef = ptr::null_mut();
             let brc = AudioQueueAllocateBuffer(queue, 4800, &mut buf);
             if brc != 0 || buf.is_null() {
                 continue;
             }
-            (*buf).audio_data_byte_size = 0;
+            let data = (*buf).audio_data as *mut u8;
+            if !data.is_null() && (*buf).audio_data_bytes_capacity >= 4800 {
+                ptr::write_bytes(data, 0, 4800);
+                (*buf).audio_data_byte_size = 4800;
+            }
             state.buffers[i] = buf;
-            // 首次填充由回调完成；这里先入队空 buffer 让回调开始驱动
             let _ = AudioQueueEnqueueBuffer(queue, buf, 0, ptr::null());
+        }
+        if state.buffers.iter().all(|b| b.is_null()) {
+            let _ = AudioQueueDispose(queue, true);
+            stop.store(true, Ordering::SeqCst);
+            if let Ok(h) = decode_handle {
+                let _ = h.join();
+            }
+            return Err("AudioQueueAllocateBuffer failed for all buffers".into());
         }
         let prime_rc = AudioQueueStart(queue, ptr::null());
         if prime_rc != 0 {
             let _ = AudioQueueDispose(queue, true);
+            stop.store(true, Ordering::SeqCst);
+            if let Ok(h) = decode_handle {
+                let _ = h.join();
+            }
             return Err(format!("AudioQueueStart failed rc={prime_rc}"));
         }
         let _ = AudioQueuePrime(queue, 4, ptr::null_mut());
 
-        // 驱动线程在此等待停止信号（AudioQueue 在内部实时线程回调）
+        // 主线程仅等待停止信号（音频帧填充在 AudioQueue 实时回调线程内完成）。
         while !stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -262,6 +284,7 @@ fn run_mic_playback(
         if let Ok(h) = decode_handle {
             let _ = h.join();
         }
+        drop(state);
         Ok(())
     }
 }

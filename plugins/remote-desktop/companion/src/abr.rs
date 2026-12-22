@@ -61,8 +61,8 @@ impl AbrController {
                 fps: cfg.max_fps,
             },
             cfg,
-            last_change: now - Duration::from_secs(10),
-            last_congestion: now - Duration::from_secs(10),
+            last_change: now.checked_sub(Duration::from_secs(10)).unwrap_or(now),
+            last_congestion: now.checked_sub(Duration::from_secs(10)).unwrap_or(now),
         }
     }
 
@@ -624,9 +624,15 @@ impl AdaptiveController {
             ladder.push(*full.last().expect("阶梯不能为空"));
         }
         let want = width as u64 * height as u64 * fps.max(1) as u64;
+        // P1-10：选档同时约束宽/高/帧率，避免 1080p 源按「面积×帧率」被选成 720p120。
         let best = ladder
             .iter()
-            .position(|p| p.width as u64 * p.height as u64 * p.fps as u64 <= want)
+            .position(|p| p.width <= width && p.height <= height && p.fps <= fps.max(1))
+            .or_else(|| {
+                ladder
+                    .iter()
+                    .position(|p| p.width as u64 * p.height as u64 * p.fps as u64 <= want)
+            })
             .unwrap_or(ladder.len().saturating_sub(1));
         let worst = ladder.len().saturating_sub(1).max(best);
         // 初始不人为强压 30fps（由实际拥塞/队列延迟探针驱动降帧），避免局域网起步锁 30fps。
@@ -639,8 +645,8 @@ impl AdaptiveController {
             worst_index: worst,
             index: best,
             scale: 1.0,
-            last_change: now - Duration::from_secs(60),
-            last_congestion: now - Duration::from_secs(60),
+            last_change: now.checked_sub(Duration::from_secs(60)).unwrap_or(now),
+            last_congestion: now.checked_sub(Duration::from_secs(60)).unwrap_or(now),
             last_step_down: None,
             decode_over_streak: 0,
             encode_over_streak: 0,
@@ -677,8 +683,8 @@ impl AdaptiveController {
             worst_index,
             index: best_index,
             scale: 1.0,
-            last_change: now - Duration::from_secs(60),
-            last_congestion: now - Duration::from_secs(60),
+            last_change: now.checked_sub(Duration::from_secs(60)).unwrap_or(now),
+            last_congestion: now.checked_sub(Duration::from_secs(60)).unwrap_or(now),
             last_step_down: None,
             decode_over_streak: 0,
             encode_over_streak: 0,
@@ -919,7 +925,10 @@ impl AdaptiveController {
 
         // 5) 稳定无拥塞窗口：先清拥塞连窗，允许低延迟下逐步放回 fps_cap
         self.congestion_streak = 0;
-        if delay_healthy {
+        // P1-10：TCP 等无 queue_delay_ms 样本的链路，只要 RTT 稳定偏低同样允许恢复 fps_cap。
+        let rtt_healthy_for_fps =
+            s.queue_delay_ms.is_none() && s.rtt_ms.is_some_and(|r| r <= self.cfg.low_rtt_ms);
+        if delay_healthy || rtt_healthy_for_fps {
             self.fps_good = (self.fps_good + 1).min(3);
             if self.fps_good >= 2 && self.fps_cap < self.ladder[self.best_index].fps {
                 let before = self.current();
@@ -955,7 +964,7 @@ impl AdaptiveController {
         } else if self.index > self.best_index && !reconfig_cool {
             let up = self.step_up_index();
             let blocked = self.last_step_down.is_some_and(|(idx, at)| {
-                up >= idx && now.saturating_duration_since(at) < self.cfg.retry_backoff
+                up <= idx && now.saturating_duration_since(at) < self.cfg.retry_backoff
             });
             if blocked {
                 return None;
@@ -1090,7 +1099,7 @@ impl AdaptiveController {
             }
             let up = self.step_up_index();
             let blocked = self.last_step_down.is_some_and(|(idx, at)| {
-                up >= idx && now.saturating_duration_since(at) < self.cfg.retry_backoff
+                up <= idx && now.saturating_duration_since(at) < self.cfg.retry_backoff
             });
             if blocked {
                 return None;

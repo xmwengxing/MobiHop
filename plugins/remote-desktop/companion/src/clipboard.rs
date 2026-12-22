@@ -262,14 +262,23 @@ pub fn decode_uri_list(content: &str) -> Vec<std::path::PathBuf> {
         let Some(rest) = uri.strip_prefix("file://") else {
             continue;
         };
-        // file://host/path -> /path；file:///path -> /path；file:/path -> /path
-        let path_part = if rest.starts_with('/') {
-            rest.to_string()
-        } else if let Some(slash) = rest.find('/') {
-            rest[slash..].to_string()
-        } else {
-            rest.to_string()
+        // 仅接受本机 file:// URI：file:///path、file://localhost/path；拒绝 file://remotehost/path 被误当本地文件。
+        let Some((authority, path_part)) = rest
+            .split_once('/')
+            .map(|(a, p)| (a, format!("/{p}")))
+            .or_else(|| {
+                if rest.starts_with('/') {
+                    Some(("", rest.to_string()))
+                } else {
+                    None
+                }
+            })
+        else {
+            continue;
         };
+        if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+            continue;
+        }
         let decoded = percent_decode(&path_part);
         if !decoded.is_empty() {
             out.push(std::path::PathBuf::from(decoded));
@@ -377,10 +386,15 @@ mod win_clip {
         global_free: GlobalFreeFn,
         global_lock: GlobalLockFn,
         global_unlock: GlobalUnlockFn,
+        global_size: Option<GlobalSizeFn>,
+        close_desktop: Option<CloseDesktopFn>,
         drag_query_file: Option<DragQueryFileWFn>,
         open_input_desktop: Option<OpenInputDesktopFn>,
         set_thread_desktop: Option<SetThreadDesktopFn>,
     }
+
+    type GlobalSizeFn = unsafe extern "system" fn(*const core::ffi::c_void) -> usize;
+    type CloseDesktopFn = unsafe extern "system" fn(usize) -> i32;
 
     thread_local! {
         static CLIP_THREAD_ATTACHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -394,13 +408,29 @@ mod win_clip {
                 return;
             }
             attached.set(true);
+            // P1-20：只附着 Default 输入桌面；锁屏/UAC 期间输入桌面是 Winlogon，
+            // 若盲目附着会把工作线程切到安全桌面且解锁后无法自动恢复。
+            let on_default = crate::win::dxgi::input_desktop_name()
+                .map(|name| name.eq_ignore_ascii_case("default"))
+                .unwrap_or(false);
+            if !on_default {
+                attached.set(false);
+                return;
+            }
             if let (Some(open_input), Some(set_thread)) =
                 (a.open_input_desktop, a.set_thread_desktop)
             {
                 unsafe {
-                    let desktop = open_input(0, 0, 0x01FF);
+                    // 最小权限：读对象 | 写对象 | 切换桌面
+                    let desktop = open_input(0, 0, 0x0181);
                     if desktop != 0 {
                         let _ = set_thread(desktop);
+                        // 线程已附着，桌面句柄可立即关闭，避免每次线程重复泄漏 HDESK。
+                        if let Some(close_desktop) = a.close_desktop {
+                            let _ = close_desktop(desktop);
+                        }
+                    } else {
+                        attached.set(false);
                     }
                 }
             }
@@ -428,6 +458,8 @@ mod win_clip {
                 global_free: sym(k32, s!("GlobalFree"))?,
                 global_lock: sym(k32, s!("GlobalLock"))?,
                 global_unlock: sym(k32, s!("GlobalUnlock"))?,
+                global_size: sym(k32, s!("GlobalSize")),
+                close_desktop: sym(user, s!("CloseDesktop")),
                 drag_query_file: shell.and_then(|m| sym(m, s!("DragQueryFileW"))),
                 open_input_desktop: sym(user, s!("OpenInputDesktop")),
                 set_thread_desktop: sym(user, s!("SetThreadDesktop")),
@@ -455,7 +487,13 @@ mod win_clip {
                 }
                 let mut len = 0usize;
                 let max_units = super::MAX_CLIPBOARD_TEXT_BYTES / 2;
-                while len < max_units && *ptr_u16.add(len) != 0 {
+                // P1-20：GlobalSize 给出真实可读字节上界，避免畸形/竞态句柄越界读。
+                let alloc_units = a
+                    .global_size
+                    .map(|f| (f(handle as *const core::ffi::c_void)) / 2)
+                    .unwrap_or(max_units);
+                let bound = max_units.min(alloc_units);
+                while len < bound && *ptr_u16.add(len) != 0 {
                     len += 1;
                 }
                 let slice = std::slice::from_raw_parts(ptr_u16, len);
@@ -596,14 +634,42 @@ mod linux_clip {
     }
 
     fn run_output(cmd: &str, args: &[&str]) -> Result<Vec<u8>, String> {
-        let out = Command::new(cmd)
+        use std::io::Read;
+        let mut child = Command::new(cmd)
             .args(args)
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
             .map_err(|e| format!("{cmd} unavailable: {e}"))?;
-        if out.status.success() {
-            Ok(out.stdout)
+        let mut stdout = child.stdout.take();
+        let reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(out) = stdout.as_mut() {
+                let _ = out.read_to_end(&mut buf);
+            }
+            buf
+        });
+        // P1-21：xclip/xsel 在剪贴板无所有者时可能永久等待，最多等 800ms 后强制结束。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Err(format!("{cmd} timed out"));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => break Err(format!("{cmd} wait failed: {e}")),
+            }
+        }?;
+        let out = reader.join().unwrap_or_default();
+        if status.success() {
+            Ok(out)
         } else {
-            Err(format!("{cmd} failed with status {}", out.status))
+            Err(format!("{cmd} failed with status {status}"))
         }
     }
 
@@ -773,7 +839,8 @@ mod macos_clip {
             }
             _ => {}
         }
-        let script = "use scripting additions\ntry\n  set the clipboard to (the clipboard as «class utf8»)\n  return the clipboard as string\non error\n  return \"\"\nend try";
+        // P1-22：不得用 `set the clipboard` 改写用户剪贴板，只读取文本类型。
+        let script = "use scripting additions\ntry\n  return (the clipboard as text)\non error\n  return \"\"\nend try";
         let out = Command::new("osascript")
             .args(["-e", script])
             .output()
@@ -857,28 +924,32 @@ return resultText"#;
     }
 
     pub fn write_files(paths: &[PathBuf]) -> Result<(), String> {
-        // 通过 osascript 把路径列表设置为 NSPasteboard 的文件 URL，让 Finder Cmd+V 可直接粘贴。
-        // 路径里的双引号/反斜杠做 AppleScript 字符串转义；含换行符的路径交由上层过滤。
-        let mut files_expr = String::new();
-        for (i, p) in paths.iter().enumerate() {
+        // P1-22：通过 `osascript -- argv` 传参，避免路径拼接进 AppleScript 字符串产生语法/注入风险。
+        let script = r#"use scripting additions
+on run argv
+  set itemsList to {}
+  repeat with p in argv
+    set end of itemsList to POSIX file (contents of p)
+  end repeat
+  set the clipboard to itemsList
+  return "ok"
+end run"#;
+        let valid_paths: Vec<String> = Vec::new();
+        let mut valid_paths = Vec::new();
+        for p in paths {
             let Some(s) = p.to_str() else { continue };
             if s.contains('\n') || s.contains('\r') {
                 continue;
             }
-            let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
-            if i > 0 {
-                files_expr.push_str(", ");
-            }
-            files_expr.push_str(&format!("POSIX file \"{escaped}\""));
+            valid_paths.push(s.to_string());
         }
-        if files_expr.is_empty() {
+        if valid_paths.is_empty() {
             return Err("no encodable file paths for clipboard".into());
         }
-        let script = format!(
-            "use scripting additions\nset the clipboard to {{{files_expr}}}\nreturn \"ok\""
-        );
         let out = Command::new("osascript")
-            .args(["-e", &script])
+            .arg("-e")
+            .arg(script)
+            .args(&valid_paths)
             .output()
             .map_err(|e| format!("osascript unavailable: {e}"))?;
         if out.status.success() {
@@ -942,13 +1013,13 @@ mod tests {
 
     #[test]
     fn uri_list_decode_skips_comments_and_remote_hosts() {
-        let content = "# comment\nfile:///tmp/a.txt\nfile://nas/share/b.bin\nhttp://example.com/x\n\nfile:///tmp/%E4%B8%AD%E6%96%87.txt\n";
+        let content = "# comment\nfile:///tmp/a.txt\nfile://nas/share/b.bin\nfile://localhost/tmp/local.txt\nhttp://example.com/x\n\nfile:///tmp/%E4%B8%AD%E6%96%87.txt\n";
         let decoded = decode_uri_list(content);
         assert_eq!(
             decoded,
             vec![
                 std::path::PathBuf::from("/tmp/a.txt"),
-                std::path::PathBuf::from("/share/b.bin"),
+                std::path::PathBuf::from("/tmp/local.txt"),
                 std::path::PathBuf::from("/tmp/中文.txt"),
             ]
         );

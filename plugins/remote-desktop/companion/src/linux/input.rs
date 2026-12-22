@@ -79,6 +79,27 @@ pub fn dom_code_to_keysym(code: &str) -> Option<c_ulong> {
             }
         }
     }
+    if let Some(d) = code.strip_prefix("Numpad") {
+        let sym = match d {
+            "0" => 0xFFB0,
+            "1" => 0xFFB1,
+            "2" => 0xFFB2,
+            "3" => 0xFFB3,
+            "4" => 0xFFB4,
+            "5" => 0xFFB5,
+            "6" => 0xFFB6,
+            "7" => 0xFFB7,
+            "8" => 0xFFB8,
+            "9" => 0xFFB9,
+            "Add" => 0xFFAB,
+            "Subtract" => 0xFFAD,
+            "Multiply" => 0xFFAA,
+            "Divide" => 0xFFAF,
+            "Decimal" => 0xFFAE,
+            _ => return None,
+        };
+        return Some(sym);
+    }
     let sym: c_ulong = match code {
         "Backspace" => 0xFF08,
         "Tab" => 0xFF09,
@@ -122,7 +143,9 @@ pub fn dom_code_to_keysym(code: &str) -> Option<c_ulong> {
 }
 
 pub struct X11InputBackend {
-    display: DisplayInfo,
+    displays: Vec<DisplayInfo>,
+    active: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    active_fallback: DisplayInfo,
     dpy: *mut c_void,
 }
 
@@ -130,16 +153,41 @@ unsafe impl Send for X11InputBackend {}
 
 impl X11InputBackend {
     pub fn for_display(display: &DisplayInfo) -> Result<Self, String> {
+        Self::for_displays(
+            vec![display.clone()],
+            std::sync::Arc::new(std::sync::atomic::AtomicU32::new(display.index)),
+        )
+    }
+
+    pub fn for_displays(
+        displays: Vec<DisplayInfo>,
+        active: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    ) -> Result<Self, String> {
         let api =
             xtest_api().ok_or_else(|| "libX11.so.6 / libXtst.so.6 unavailable".to_string())?;
         let dpy = unsafe { (api.open_display)(ptr::null()) };
         if dpy.is_null() {
             return Err("cannot open X11 display for XTest input".into());
         }
+        let active_fallback = displays
+            .first()
+            .cloned()
+            .ok_or_else(|| "no displays available for X11 input".to_string())?;
         Ok(Self {
-            display: display.clone(),
+            displays,
+            active,
+            active_fallback,
             dpy,
         })
+    }
+
+    fn current_display(&self) -> DisplayInfo {
+        let idx = self.active.load(std::sync::atomic::Ordering::Acquire);
+        self.displays
+            .iter()
+            .find(|d| d.index == idx)
+            .cloned()
+            .unwrap_or_else(|| self.active_fallback.clone())
     }
 }
 
@@ -156,14 +204,15 @@ impl Drop for X11InputBackend {
 impl InputBackend for X11InputBackend {
     fn apply(&mut self, event: &InputEvent) -> Result<(), String> {
         let api = xtest_api().ok_or_else(|| "XTest unavailable".to_string())?;
+        let display = self.current_display();
         unsafe {
             match event {
                 InputEvent::MouseMove { x, y } => {
-                    let px = self.display.x
-                        + (x.clamp(0.0, 1.0) * self.display.width.saturating_sub(1) as f64).round()
+                    let px = display.x
+                        + (x.clamp(0.0, 1.0) * display.width.saturating_sub(1) as f64).round()
                             as i32;
-                    let py = self.display.y
-                        + (y.clamp(0.0, 1.0) * self.display.height.saturating_sub(1) as f64).round()
+                    let py = display.y
+                        + (y.clamp(0.0, 1.0) * display.height.saturating_sub(1) as f64).round()
                             as i32;
                     (api.fake_motion)(self.dpy, -1, px, py, 0);
                 }
@@ -188,15 +237,25 @@ impl InputBackend for X11InputBackend {
                     (api.fake_button)(self.dpy, btn, i32::from(*down), 0);
                 }
                 InputEvent::MouseWheel { dx, dy } => {
+                    let notches = |delta: i32| -> i32 {
+                        let steps = (delta.abs() + 119) / 120;
+                        steps.clamp(1, 10) * delta.signum()
+                    };
                     if *dy != 0 {
-                        let btn = if *dy > 0 { 4 } else { 5 };
-                        (api.fake_button)(self.dpy, btn, 1, 0);
-                        (api.fake_button)(self.dpy, btn, 0, 0);
+                        let n = notches(*dy);
+                        let btn = if n > 0 { 4 } else { 5 };
+                        for _ in 0..n.abs() {
+                            (api.fake_button)(self.dpy, btn, 1, 0);
+                            (api.fake_button)(self.dpy, btn, 0, 0);
+                        }
                     }
                     if *dx != 0 {
-                        let btn = if *dx > 0 { 7 } else { 6 };
-                        (api.fake_button)(self.dpy, btn, 1, 0);
-                        (api.fake_button)(self.dpy, btn, 0, 0);
+                        let n = notches(*dx);
+                        let btn = if n > 0 { 7 } else { 6 };
+                        for _ in 0..n.abs() {
+                            (api.fake_button)(self.dpy, btn, 1, 0);
+                            (api.fake_button)(self.dpy, btn, 0, 0);
+                        }
                     }
                 }
                 InputEvent::Key { code, down } => {

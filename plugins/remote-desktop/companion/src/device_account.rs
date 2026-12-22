@@ -59,42 +59,65 @@ pub enum DeviceAccountOutcome {
 /// `PASSWORD_LOCKOUT_MS` 毫秒），但**不存口令**：口令交给操作系统账号系统裁决。
 pub struct DeviceAccountGate {
     verifier: Arc<dyn DeviceAccountVerifier>,
-    failures: u32,
-    locked_until_ms: u64,
+    /// 按来源地址（空串 = 默认/兼容旧调用）维护失败计数与锁定截止时刻，
+    /// 防止单一来源触发全局锁定把合法用户一起拒之门外。
+    failures: std::collections::HashMap<String, u32>,
+    locked_until_ms: std::collections::HashMap<String, u64>,
+    /// 同一来源连续触发锁定的次数（用于指数退避）；解锁后不清零，认证成功后清零。
+    lockout_strikes: std::collections::HashMap<String, u32>,
 }
 
 impl DeviceAccountGate {
     pub fn new(verifier: Arc<dyn DeviceAccountVerifier>) -> Self {
         Self {
             verifier,
-            failures: 0,
-            locked_until_ms: 0,
+            failures: std::collections::HashMap::new(),
+            locked_until_ms: std::collections::HashMap::new(),
+            lockout_strikes: std::collections::HashMap::new(),
         }
     }
 
-    /// 校验一次账号/密码。
-    ///
-    /// - `now_ms` = 当前 epoch 毫秒（便于单测注入时间）；
-    /// - 凭据只在本函数栈上短暂存在，调用方负责在返回后清零自己那份副本。
+    /// 校验一次账号/密码（默认来源键，兼容旧调用与单测）。
     pub fn verify(&mut self, username: &str, password: &str, now_ms: u64) -> DeviceAccountOutcome {
-        if now_ms < self.locked_until_ms {
+        self.verify_for("", username, password, now_ms)
+    }
+
+    /// 按来源地址隔离的校验：失败计数、锁定窗口与指数退避都只作用于该来源。
+    pub fn verify_for(
+        &mut self,
+        peer_key: &str,
+        username: &str,
+        password: &str,
+        now_ms: u64,
+    ) -> DeviceAccountOutcome {
+        let key = peer_key;
+        let locked = self.locked_until_ms.get(key).copied().unwrap_or(0);
+        if now_ms < locked {
             return DeviceAccountOutcome::LockedOut;
         }
-        if self.locked_until_ms > 0 && now_ms >= self.locked_until_ms {
-            // 锁定窗口已过：失败计数归零，重新开始计。
-            self.failures = 0;
-            self.locked_until_ms = 0;
+        if locked > 0 && now_ms >= locked {
+            // 锁定窗口已过：失败计数归零，重新开始计（锁定次数保留用于指数退避）。
+            self.failures.remove(key);
+            self.locked_until_ms.remove(key);
         }
         match self.verifier.verify(username, password) {
             Ok(()) => {
-                self.failures = 0;
-                self.locked_until_ms = 0;
+                self.failures.remove(key);
+                self.locked_until_ms.remove(key);
+                self.lockout_strikes.remove(key);
                 DeviceAccountOutcome::Accepted
             }
             Err(DeviceAccountError::InvalidCredentials) => {
-                self.failures += 1;
-                if self.failures >= MAX_PASSWORD_FAILURES {
-                    self.locked_until_ms = now_ms.saturating_add(PASSWORD_LOCKOUT_MS);
+                let count = self.failures.entry(key.to_string()).or_insert(0);
+                *count += 1;
+                let failures = *count;
+                if failures >= MAX_PASSWORD_FAILURES {
+                    let strikes = self.lockout_strikes.entry(key.to_string()).or_insert(0);
+                    let extra = (*strikes).min(6);
+                    *strikes = strikes.saturating_add(1);
+                    let duration = PASSWORD_LOCKOUT_MS.saturating_mul(1u64 << extra);
+                    self.locked_until_ms
+                        .insert(key.to_string(), now_ms.saturating_add(duration));
                     DeviceAccountOutcome::LockedOut
                 } else {
                     DeviceAccountOutcome::InvalidCredentials
@@ -107,14 +130,16 @@ impl DeviceAccountGate {
         }
     }
 
-    /// 当前是否处于锁定窗口。
+    /// 当前是否处于锁定窗口（默认来源键）。
     pub fn is_locked(&self, now_ms: u64) -> bool {
-        now_ms < self.locked_until_ms
+        self.locked_until_ms
+            .get("")
+            .is_some_and(|until| now_ms < *until)
     }
 
-    /// 连续失败次数（诊断用）。
+    /// 连续失败次数（诊断用，默认来源键）。
     pub fn failures(&self) -> u32 {
-        self.failures
+        self.failures.get("").copied().unwrap_or(0)
     }
 }
 

@@ -1555,7 +1555,7 @@ async fn ensure_remote_desktop_host_synced(state: &ApiState, force_start: bool) 
     // 收集组网内全部其它节点的虚拟 IP 作为互信直控名单
     let mut trusted_peers: Vec<String> = Vec::new();
     for desc in state.view.descriptors().await {
-        if desc.node_id == self_desc.node_id {
+        if desc.node_id == self_desc.node_id || state.view.is_relay_node(desc.node_id) {
             continue;
         }
         if let Some(ip) = desc.virtual_ipv4 {
@@ -1593,6 +1593,14 @@ async fn ensure_remote_desktop_host_synced(state: &ApiState, force_start: bool) 
         .get("auth_account")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let auth_password = cfg
+        .get("auth_password")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let prevent_sleep = cfg
+        .get("prevent_sleep")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
     let allow_assist = cfg
         .get("allow_assist")
         .and_then(Value::as_bool)
@@ -1614,6 +1622,15 @@ async fn ensure_remote_desktop_host_synced(state: &ApiState, force_start: bool) 
 
     let host_running = status_val.get("host").is_some_and(|h| !h.is_null());
     if !host_running {
+        if !force_start
+            && status_val
+                .get("hostStoppedManually")
+                .and_then(Value::as_bool)
+                == Some(true)
+        {
+            // 用户手动停止了被控：后台巡检尊重该决定，不自动拉起（显式启用/打开时 force_start 可再拉起）。
+            return true;
+        }
         if let Some(blocker) = status_val.get("hostStartBlocker").filter(|b| !b.is_null()) {
             // 服务会话（session 0）下采集不可用：丢弃该 companion 进程，返回 false 交给重试；
             // 用户登录交互会话后，巡检/开机加载会重新拉起 companion 并 relaunch 到桌面会话。
@@ -1641,6 +1658,8 @@ async fn ensure_remote_desktop_host_synced(state: &ApiState, force_start: bool) 
             "allowAssist": allow_assist,
             "allowDeviceAccountAuth": auth_account,
             "allowPowerActions": allow_power,
+            "autoGeneratePassword": restrict_direct && auth_password,
+            "preventSleep": prevent_sleep,
         });
         let h2 = handler.clone();
         match tokio::task::spawn_blocking(move || {
@@ -1683,9 +1702,31 @@ async fn ensure_remote_desktop_host_synced(state: &ApiState, force_start: bool) 
             .pointer("/host/inbound")
             .and_then(Value::as_array)
             .is_some_and(|a| !a.is_empty());
-        if !has_inbound && !restrict_direct && cur_count != trusted_peers.len() {
+        let want_mesh_trust = !restrict_direct;
+        let cur_mesh_trust = status_val
+            .pointer("/host/allow_mesh_trust")
+            .and_then(Value::as_bool)
+            .unwrap_or(!restrict_direct);
+        let cur_device_auth = status_val
+            .pointer("/host/allow_device_account_auth")
+            .and_then(Value::as_bool)
+            .unwrap_or(auth_account);
+        let cur_password = status_val
+            .pointer("/host/direct_mode")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let want_password = restrict_direct && auth_password;
+        if !has_inbound
+            && (cur_count != trusted_peers.len()
+                || cur_mesh_trust != want_mesh_trust
+                || cur_device_auth != auth_account
+                || cur_password != want_password)
+        {
             let upd_args = json!({
-                "trustedPeerVips": trusted_peers,
+                "trustedPeerVips": if restrict_direct { Vec::<String>::new() } else { trusted_peers },
+                "allowMeshTrust": want_mesh_trust,
+                "allowDeviceAccountAuth": auth_account,
+                "authPassword": want_password,
             });
             let h2 = handler.clone();
             let _ = tokio::task::spawn_blocking(move || {

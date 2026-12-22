@@ -108,6 +108,14 @@ type XGetImageFn = unsafe extern "C" fn(
     c_int,
 ) -> *mut XImage;
 
+type XSetErrorHandlerFn = unsafe extern "C" fn(
+    Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>,
+) -> *const c_void;
+static X11_ERROR_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+unsafe extern "C" fn x11_error_handler(_display: *mut c_void, _event: *mut c_void) -> c_int {
+    X11_ERROR_SEEN.store(true, std::sync::atomic::Ordering::SeqCst);
+    0
+}
 type XrrGetResFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> *mut XrrScreenResources;
 type XrrFreeResFn = unsafe extern "C" fn(*mut XrrScreenResources);
 type XrrGetOutputPrimaryFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_ulong;
@@ -137,6 +145,7 @@ struct X11Api {
     display_height: XDisplayHeightFn,
     display_width_mm: XDisplayWidthMmFn,
     get_image: XGetImageFn,
+    set_error_handler: Option<XSetErrorHandlerFn>,
     xrr: Option<XrrApi>,
 }
 
@@ -182,6 +191,7 @@ fn x11_api() -> Option<&'static X11Api> {
             display_height: dl_sym(x11, b"XDisplayHeight\0")?,
             display_width_mm: dl_sym(x11, b"XDisplayWidthMM\0")?,
             get_image: dl_sym(x11, b"XGetImage\0")?,
+            set_error_handler: dl_sym(x11, b"XSetErrorHandler\0"),
             xrr,
         })
     })
@@ -384,6 +394,11 @@ impl FrameSource for X11Capturer {
     fn next_frame(&mut self, _timeout_ms: u32) -> Result<FrameStatus, CaptureError> {
         let api = x11_api().ok_or(CaptureError::Unsupported("libX11.so.6 not available"))?;
         unsafe {
+            // 安装非致命 X11 错误处理器：分辨率切换/热插拔引发 BadMatch 时不再被 Xlib 默认 handler exit(1)。
+            X11_ERROR_SEEN.store(false, std::sync::atomic::Ordering::SeqCst);
+            let prev_handler = api
+                .set_error_handler
+                .map(|set| set(Some(x11_error_handler)));
             let img = (api.get_image)(
                 self.dpy,
                 self.root,
@@ -394,6 +409,20 @@ impl FrameSource for X11Capturer {
                 ALL_PLANES,
                 ZPIXMAP,
             );
+            if let (Some(set), Some(prev)) = (api.set_error_handler, prev_handler) {
+                if !prev.is_null() {
+                    // XSetErrorHandler 参数无法直接还原旧处理器指针，恢复为默认处理器即可。
+                    let _ = set(None);
+                }
+            }
+            if X11_ERROR_SEEN.load(std::sync::atomic::Ordering::SeqCst) {
+                if !img.is_null() {
+                    if let Some(destroy) = (*img).f.destroy_image {
+                        let _ = destroy(img);
+                    }
+                }
+                return Err(CaptureError::AccessLost);
+            }
             if img.is_null() {
                 return Err(CaptureError::AccessLost);
             }

@@ -442,33 +442,47 @@ impl Reassembler {
             let missing: Vec<u16> = (block_start..block_end)
                 .filter(|i| !entry.parts.contains_key(i))
                 .collect();
+            // 组内已有数据片的最大长度：校验片必须不短于该长度，否则恢复会越界。
+            let max_data_len = (block_start..block_end)
+                .filter_map(|i| entry.parts.get(&i))
+                .map(|p| p.len())
+                .max()
+                .unwrap_or(0);
             if missing.len() == 1 {
                 let miss = missing[0];
                 let recovered = if let Some(p0) = entry.parity.get(&(block_start, 0)).cloned() {
-                    let mut rec = p0;
-                    for i in block_start..block_end {
-                        if let Some(part) = entry.parts.get(&i) {
-                            for (j, b) in part.iter().enumerate() {
-                                rec[j] ^= *b;
+                    if p0.len() < max_data_len {
+                        None
+                    } else {
+                        let mut rec = p0;
+                        for i in block_start..block_end {
+                            if let Some(part) = entry.parts.get(&i) {
+                                for (j, b) in part.iter().enumerate() {
+                                    rec[j] ^= *b;
+                                }
                             }
                         }
+                        Some(rec)
                     }
-                    Some(rec)
                 } else if let Some(p1) = entry.parity.get(&(block_start, 1)).cloned() {
-                    let mut acc = p1;
-                    for i in block_start..block_end {
-                        if let Some(part) = entry.parts.get(&i) {
-                            let coeff = gf_coeff(1, i as usize);
-                            for (j, b) in part.iter().enumerate() {
-                                acc[j] ^= gf_mul(*b, coeff);
+                    if p1.len() < max_data_len {
+                        None
+                    } else {
+                        let mut acc = p1;
+                        for i in block_start..block_end {
+                            if let Some(part) = entry.parts.get(&i) {
+                                let coeff = gf_coeff(1, i as usize);
+                                for (j, b) in part.iter().enumerate() {
+                                    acc[j] ^= gf_mul(*b, coeff);
+                                }
                             }
                         }
+                        let c = gf_coeff(1, miss as usize);
+                        for v in acc.iter_mut() {
+                            *v = gf_div(*v, c);
+                        }
+                        Some(acc)
                     }
-                    let c = gf_coeff(1, miss as usize);
-                    for v in acc.iter_mut() {
-                        *v = gf_div(*v, c);
-                    }
-                    Some(acc)
                 } else {
                     None
                 };
@@ -484,6 +498,9 @@ impl Reassembler {
                 let p0 = entry.parity.get(&(block_start, 0)).cloned();
                 let p1 = entry.parity.get(&(block_start, 1)).cloned();
                 if let (Some(p0), Some(p1)) = (p0, p1) {
+                    if p0.len() != p1.len() || p0.len() < max_data_len {
+                        continue;
+                    }
                     let (a, b) = (missing[0], missing[1]);
                     let (ca, cb) = (gf_coeff(1, a as usize), gf_coeff(1, b as usize));
                     let denom = ca ^ cb;

@@ -320,6 +320,7 @@ pub fn slider_value_from_x(x_dip: f32, menu_w_dip: f32, min: i32, max: i32) -> i
 pub struct D2dSurface {
     target: Option<ID2D1HwndRenderTarget>,
     size: (u32, u32),
+    dpi: f32,
 }
 
 impl Default for D2dSurface {
@@ -333,12 +334,14 @@ impl D2dSurface {
         Self {
             target: None,
             size: (0, 0),
+            dpi: 0.0,
         }
     }
 
     pub fn reset(&mut self) {
         self.target = None;
         self.size = (0, 0);
+        self.dpi = 0.0;
     }
 
     fn ensure_target(
@@ -377,18 +380,22 @@ impl D2dSurface {
             }
             self.target = Some(rt);
             self.size = (w, h);
-        } else if self.size != (w, h) {
+            self.dpi = dpi;
+        } else if self.size != (w, h) || (self.dpi - dpi).abs() > 0.01 {
             if let Some(rt) = &self.target {
-                let _ = unsafe {
-                    rt.Resize(&D2D_SIZE_U {
-                        width: w,
-                        height: h,
-                    })
-                };
+                if self.size != (w, h) {
+                    let _ = unsafe {
+                        rt.Resize(&D2D_SIZE_U {
+                            width: w,
+                            height: h,
+                        })
+                    };
+                }
                 unsafe {
                     rt.SetDpi(dpi, dpi);
                 }
                 self.size = (w, h);
+                self.dpi = dpi;
             }
         }
         self.target.as_ref()

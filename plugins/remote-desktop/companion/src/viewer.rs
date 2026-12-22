@@ -427,8 +427,24 @@ impl ViewerHandle {
         if let Some(native) = self.native.take() {
             native.notify_stop();
         }
+        // P1-9：先经控制通道请求远端释放全部按键并结束会话，再给任务短暂时间走正常收尾
+        // （释放按键、写统计、发 Stop），超时才 abort，避免直接 abort 跳过清理。
+        if let Some(tx) = &self.ctrl_tx {
+            let _ = tx.try_send(ControlMsg::ReleaseAll);
+            let _ = tx.try_send(ControlMsg::Stop {
+                reason: "viewer_stopped".into(),
+            });
+        }
         if let Some(task) = self.task.take() {
-            task.abort();
+            for _ in 0..100 {
+                if task.is_finished() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if !task.is_finished() {
+                task.abort();
+            }
         }
     }
 }
@@ -561,11 +577,53 @@ pub async fn open_viewer_with_mode(
     result
 }
 
+fn known_hosts_path() -> std::path::PathBuf {
+    if let Some(p) = std::env::var_os("MHOP_RD_KNOWN_HOSTS") {
+        return std::path::PathBuf::from(p);
+    }
+    crate::session::default_identity_path().with_file_name("known-hosts.json")
+}
+
+/// P1-2：直连 known-hosts TOFU 固定。首次连接记录对端 SPKI 指纹；之后指纹突变直接拒绝
+/// （在发送任何访问密码 / 系统账号口令之前中止），阻止非组网路径上的主动 MITM。
+fn verify_or_pin_host_key(addr: &std::net::SocketAddr, peer_fp: &str) -> Result<(), String> {
+    if peer_fp.is_empty() {
+        return Err("host_key_missing: peer certificate fingerprint unavailable".into());
+    }
+    let key = addr.to_string();
+    let path = known_hosts_path();
+    let mut map: serde_json::Map<String, Value> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    if let Some(existing) = map.get(&key).and_then(Value::as_str) {
+        if existing.eq_ignore_ascii_case(peer_fp) {
+            return Ok(());
+        }
+        let short = |s: &str| s.chars().take(24).collect::<String>();
+        return Err(format!(
+            "host_key_changed: peer identity fingerprint changed (pinned {}, got {})",
+            short(existing),
+            short(peer_fp)
+        ));
+    }
+    map.insert(key, Value::String(peer_fp.to_string()));
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+    if std::fs::write(&tmp, serde_json::to_string(&map).unwrap_or_default()).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+    Ok(())
+}
+
 /// RD14：按 MobiHop 虚拟 IP + 端口 + 设备访问密码直连同网设备（TLS 1.3 TOFU + 密码鉴权，绝不回显密码）。
 ///
 /// RD20：直连也支持**被控端操作系统账号/密码**：`auth.mode = DeviceAccount` 时
 /// `username` 为被控端操作系统账号，口令仍走 `password` 字段（握手层只有一条凭据通道）。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DirectAuth {
     /// 凭据（设备访问密码，或被控端操作系统账号口令）。绝不回显、绝不落盘。
     pub password: String,
@@ -575,6 +633,17 @@ pub struct DirectAuth {
     pub mode: AuthMode,
     /// RD21：仅观看会话（桌面墙单击进入）。`MeshTrusted` 模式下 `password` 可为空。
     pub watch_only: bool,
+}
+
+impl std::fmt::Debug for DirectAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectAuth")
+            .field("password", &"<redacted>")
+            .field("username", &self.username.as_ref().map(|_| "<redacted>"))
+            .field("mode", &self.mode)
+            .field("watch_only", &self.watch_only)
+            .finish()
+    }
 }
 
 impl Drop for DirectAuth {
@@ -636,6 +705,8 @@ pub async fn open_viewer_direct(
         let (channel, peer_fp) = connect_direct(transport, remote_addr, None)
             .await
             .map_err(|e| format!("connect_failed: {e}"))?;
+        // 先校验已知主机指纹，再发送任何凭据（密码/账号口令）。
+        verify_or_pin_host_key(&remote_addr, &peer_fp)?;
 
         // 认证模式只在**非 Legacy** 时显式声明；Legacy 与旧 Viewer 完全一致（不带新字段）。
         let auth_mode = match auth.mode {
@@ -943,7 +1014,9 @@ async fn finish_viewer_handshake(
         .map_err(|e| format!("viewer local_addr: {e}"))?;
     let viewer_url = format!("http://127.0.0.1:{}/", local_addr.port());
     let expected_origin = format!("http://127.0.0.1:{}", local_addr.port());
+    let expected_host = format!("127.0.0.1:{}", local_addr.port());
     let local_token = random_token_128();
+    let stop_token = random_token_128();
 
     let welcome_json = json!({
         "type": "welcome",
@@ -967,11 +1040,15 @@ async fn finish_viewer_handshake(
             run_local_server(
                 http_listener,
                 expected_origin,
+                expected_host,
                 local_token,
+                stop_token,
                 welcome_json,
                 channel,
                 stop,
                 stats,
+                preview,
+                watch_only,
             )
             .await;
         })
@@ -1035,6 +1112,7 @@ fn try_start_native_viewer(
         present_wait_p95_ms: Mutex::new(None),
         rtt_ms: Mutex::new(None),
         allow_control: AtomicBool::new(allow_control),
+        audio_control: Arc::new(crate::win::audio::PlayerControl::new()),
         active_windows: AtomicU32::new(0),
         displays: Mutex::new(Vec::new()),
         active_display: Mutex::new(None),
@@ -1046,10 +1124,11 @@ fn try_start_native_viewer(
         transport: Mutex::new(None),
         clipboard: Mutex::new((String::new(), 0)),
         file_list: Mutex::new((String::new(), Vec::new(), 0)),
-        upload_ack: Mutex::new(None),
+        upload_ack: Mutex::new(std::collections::HashMap::new()),
         action_hint: Mutex::new(String::new()),
         audio_state_text: Mutex::new(String::new()),
         mic_state_text: Mutex::new(String::new()),
+        download_requests: Mutex::new(Vec::new()),
     });
     let host_dead = Arc::new(AtomicBool::new(false));
     let handle =
@@ -1098,14 +1177,119 @@ pub(crate) fn download_dir() -> Option<std::path::PathBuf> {
             );
         }
     }
-    if let Some(public_dir) = std::env::var_os("PUBLIC") {
-        return Some(
-            std::path::PathBuf::from(public_dir)
-                .join("Downloads")
-                .join("MobiHop"),
-        );
+    // 服务账户 / 无用户环境时不再回退全体用户可写的 Public\Downloads（本地低权用户可预置
+    // Junction/Reparse Point 诱发 High Integrity 任意文件写入），改落当前用户私有临时目录。
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    Some(base.join("MobiHop").join("Downloads"))
+}
+
+struct NativeDownload {
+    name: String,
+    next_offset: u64,
+    total_bytes: u64,
+}
+
+/// 判断路径是否符号链接 / Windows Reparse Point（含目录联接）。
+fn path_is_link(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
     }
-    Some(std::env::temp_dir().join("MobiHop-Downloads"))
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// 以阻塞方式把一块下载数据写入 `<name>.part`，EOF 时校验总长度与 SHA-256 后原子重命名。
+fn native_download_chunk(
+    dir: std::path::PathBuf,
+    name: &str,
+    offset: u64,
+    bytes: Vec<u8>,
+    eof: bool,
+    total_bytes: u64,
+    expected_sha: &str,
+) -> Result<Option<std::path::PathBuf>, String> {
+    use sha2::Digest as _;
+    use std::io::{Read, Seek, SeekFrom, Write};
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create download dir failed: {e}"))?;
+    let root = std::fs::canonicalize(&dir).map_err(|e| format!("canonicalize dir failed: {e}"))?;
+    if path_is_link(&root) {
+        return Err("download dir is a symlink/reparse point".into());
+    }
+    let safe_name = crate::file_transfer::sanitize_filename(name)?;
+    let final_path = root.join(&safe_name);
+    if final_path.parent() != Some(root.as_path()) {
+        return Err("resolved path escapes download dir".into());
+    }
+    if path_is_link(&final_path) {
+        return Err("target file is a symlink/reparse point".into());
+    }
+    let part_path = root.join(format!("{safe_name}.part"));
+    if path_is_link(&part_path) {
+        return Err("part file is a symlink/reparse point".into());
+    }
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(offset == 0)
+            .open(&part_path)
+            .map_err(|e| format!("open part file failed: {e}"))?;
+        f.seek(SeekFrom::Start(offset))
+            .map_err(|e| format!("seek part failed: {e}"))?;
+        f.write_all(&bytes)
+            .map_err(|e| format!("write part failed: {e}"))?;
+        f.flush().map_err(|e| format!("flush part failed: {e}"))?;
+    }
+    let on_disk = std::fs::metadata(&part_path)
+        .map_err(|e| format!("stat part failed: {e}"))?
+        .len();
+    if !eof {
+        if on_disk > total_bytes {
+            let _ = std::fs::remove_file(&part_path);
+            return Err("download exceeds declared total size".into());
+        }
+        return Ok(None);
+    }
+    if on_disk != total_bytes {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(format!(
+            "incomplete download: got {on_disk} of {total_bytes} bytes"
+        ));
+    }
+    let mut f = std::fs::File::open(&part_path).map_err(|e| e.to_string())?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    drop(f);
+    let actual: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if !expected_sha.is_empty() && !expected_sha.eq_ignore_ascii_case(&actual) {
+        let _ = std::fs::remove_file(&part_path);
+        return Err("sha256 mismatch".into());
+    }
+    std::fs::rename(&part_path, &final_path).map_err(|e| format!("finalize failed: {e}"))?;
+    Ok(Some(final_path))
 }
 
 #[cfg(windows)]
@@ -1147,10 +1331,31 @@ async fn run_native_session(
     let mut awaiting_keyframe = true;
     let started = tokio::time::Instant::now();
     let mut last_pong = started;
+    // P0-1：仅接收本地原生查看器主动发起的下载任务，逐块校验 offset/total/sha256 后原子落盘。
+    let mut active_downloads: std::collections::HashMap<String, NativeDownload> =
+        std::collections::HashMap::new();
 
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
+        }
+        {
+            let mut reqs = metrics.download_requests.lock().unwrap();
+            for (tid, name) in reqs.drain(..) {
+                if active_downloads.len() >= 4 || active_downloads.contains_key(&tid) {
+                    continue;
+                }
+                if let Ok(safe_name) = crate::file_transfer::sanitize_filename(&name) {
+                    active_downloads.insert(
+                        tid,
+                        NativeDownload {
+                            name: safe_name,
+                            next_offset: 0,
+                            total_bytes: 0,
+                        },
+                    );
+                }
+            }
         }
         tokio::select! {
             _ = stop_poll.tick() => {
@@ -1159,14 +1364,15 @@ async fn run_native_session(
                 }
             }
             _ = clip_poll.tick() => {
-                if let Ok(text) = crate::clipboard::read_system_text() {
-                    if !text.is_empty() {
-                        if let Ok(Some(sha256)) = clip_deduper.check_and_mark(&text) {
-                            let _ = ctrl_tx.try_send(ControlMsg::ClipboardSync { text, sha256 });
+                // P0-2 / P1-13：仅观看会话绝不自动外泄本机剪贴板文本与文件；具备控制权才同步。
+                if metrics.allow_control.load(Ordering::Relaxed) {
+                    if let Ok(text) = crate::clipboard::read_system_text() {
+                        if !text.is_empty() {
+                            if let Ok(Some(sha256)) = clip_deduper.check_and_mark(&text) {
+                                let _ = ctrl_tx.try_send(ControlMsg::ClipboardSync { text, sha256 });
+                            }
                         }
                     }
-                }
-                if metrics.allow_control.load(Ordering::Relaxed) {
                     if let Ok(clip_files) = crate::clipboard::read_system_files() {
                         if let Some(eligible) = file_clip_deduper.check_and_mark(&clip_files) {
                             let tx_up = ctrl_tx.clone();
@@ -1175,6 +1381,7 @@ async fn run_native_session(
                             tokio::spawn(async move {
                                 use base64::Engine;
                                 use sha2::Digest;
+                                use std::io::Read as _;
                                 for (idx, path) in eligible.into_iter().enumerate() {
                                     if stop_up.load(Ordering::Relaxed) {
                                         break;
@@ -1183,9 +1390,19 @@ async fn run_native_session(
                                         .file_name()
                                         .map(|n| n.to_string_lossy().into_owned())
                                         .unwrap_or_else(|| "file".into());
-                                    let Ok(data) = std::fs::read(&path) else {
+                                    let Ok(meta) = std::fs::metadata(&path) else {
                                         continue;
                                     };
+                                    if !meta.is_file()
+                                        || meta.len() == 0
+                                        || meta.len() > crate::file_transfer::MAX_FILE_BYTES
+                                    {
+                                        continue;
+                                    }
+                                    let Ok(mut file) = std::fs::File::open(&path) else {
+                                        continue;
+                                    };
+                                    let total = meta.len();
                                     let tid = format!(
                                         "clipup-{}-{idx}",
                                         std::time::SystemTime::now()
@@ -1199,7 +1416,7 @@ async fn run_native_session(
                                         .send(ControlMsg::FileUploadBegin {
                                             transfer_id: tid.clone(),
                                             name: name.clone(),
-                                            total_bytes: data.len() as u64,
+                                            total_bytes: total,
                                             resume: false,
                                         })
                                         .await
@@ -1207,18 +1424,29 @@ async fn run_native_session(
                                     {
                                         break;
                                     }
-                                    let mut pos = 0usize;
-                                    while pos < data.len() {
+                                    let mut hasher = sha2::Sha256::new();
+                                    let mut pos = 0u64;
+                                    let mut buf = vec![0u8; 48 * 1024];
+                                    let mut aborted = false;
+                                    loop {
                                         if stop_up.load(Ordering::Relaxed) {
                                             return;
                                         }
-                                        let end = (pos + 48 * 1024).min(data.len());
+                                        let n = match file.read(&mut buf) {
+                                            Ok(0) => break,
+                                            Ok(n) => n,
+                                            Err(_) => {
+                                                aborted = true;
+                                                break;
+                                            }
+                                        };
+                                        hasher.update(&buf[..n]);
                                         let b64 = base64::engine::general_purpose::STANDARD
-                                            .encode(&data[pos..end]);
+                                            .encode(&buf[..n]);
                                         if tx_up
                                             .send(ControlMsg::FileUploadChunk {
                                                 transfer_id: tid.clone(),
-                                                offset: pos as u64,
+                                                offset: pos,
                                                 data_b64: b64,
                                             })
                                             .await
@@ -1226,9 +1454,17 @@ async fn run_native_session(
                                         {
                                             return;
                                         }
-                                        pos = end;
+                                        pos += n as u64;
                                     }
-                                    let digest = sha2::Sha256::digest(&data);
+                                    if aborted || pos != total {
+                                        let _ = tx_up
+                                            .send(ControlMsg::FileTransferCancel {
+                                                transfer_id: tid,
+                                            })
+                                            .await;
+                                        continue;
+                                    }
+                                    let digest = hasher.finalize();
                                     let hex: String =
                                         digest.iter().map(|b| format!("{b:02x}")).collect();
                                     let _ = tx_up
@@ -1371,8 +1607,11 @@ async fn run_native_session(
                         transfer_id,
                         accepted_offset,
                     } => {
-                        *metrics.upload_ack.lock().unwrap() =
-                            Some((transfer_id, accepted_offset));
+                        metrics
+                            .upload_ack
+                            .lock()
+                            .unwrap()
+                            .insert(transfer_id, accepted_offset);
                     }
                     ControlMsg::FileTransferDone {
                         ok,
@@ -1387,53 +1626,105 @@ async fn run_native_session(
                         };
                     }
                     ControlMsg::FileDownloadChunk {
+                        transfer_id,
                         name,
                         offset,
+                        total_bytes,
                         data_b64,
                         eof,
-                        ..
+                        sha256,
                     } => {
-                        // 下载落盘到 %USERPROFILE%\Downloads\MobiHop\<name>
-                        // （按 offset 定位写，乱序/续传都安全；文件名已在 Host 侧校验）。
-                        if !data_b64.is_empty() {
-                            let bytes = base64::engine::general_purpose::STANDARD
-                                .decode(data_b64.as_bytes())
-                                .unwrap_or_default();
-                            if !bytes.is_empty() {
-                                if let Some(dir) = download_dir() {
-                                    let _ = std::fs::create_dir_all(&dir);
-                                    let path = dir.join(&name);
-                                    use std::io::{Seek, SeekFrom, Write};
-                                    if let Ok(mut f) = std::fs::OpenOptions::new()
-                                        .create(true)
-                                        .write(true)
-                                        .truncate(offset == 0)
-                                        .open(&path)
-                                    {
-                                        let _ = f.seek(SeekFrom::Start(offset));
-                                        let _ = f.write_all(&bytes);
-                                    }
-                                }
+                        // 仅接受本地已发起且名称一致的下载任务；任何未请求推送一律拒收。
+                        let reject = match active_downloads.get(&transfer_id) {
+                            Some(dl) if dl.name == name => {
+                                total_bytes > crate::file_transfer::MAX_FILE_BYTES
+                                    || (dl.total_bytes != 0 && dl.total_bytes != total_bytes)
+                                    || offset != dl.next_offset
                             }
+                            _ => true,
+                        };
+                        if reject {
+                            active_downloads.remove(&transfer_id);
+                            let _ = ctrl_tx.try_send(ControlMsg::FileTransferCancel {
+                                transfer_id: transfer_id.clone(),
+                            });
+                            crate::log_diag(&format!(
+                                "[rd-download] rejected unexpected chunk transfer_id={transfer_id}"
+                            ));
+                            continue;
                         }
-                        if eof {
-                            if let Some(dir) = download_dir() {
-                                let path = dir.join(&name);
-                                if path.is_file() {
-                                    file_clip_deduper.mark_remote(std::slice::from_ref(&path));
-                                    if let Err(e) = crate::clipboard::write_system_files(&[path]) {
-                                        crate::log_diag(&format!(
-                                            "[rd-clip-file] viewer write_system_files failed: {e}"
-                                        ));
-                                    } else {
-                                        crate::log_diag(&format!(
-                                            "[rd-clip-file] viewer staged to clipboard: {name}"
-                                        ));
+                        let bytes = if data_b64.is_empty() {
+                            Vec::new()
+                        } else {
+                            match base64::engine::general_purpose::STANDARD.decode(data_b64.as_bytes())
+                            {
+                                Ok(b) => b,
+                                Err(_) => {
+                                    active_downloads.remove(&transfer_id);
+                                    let _ = ctrl_tx.try_send(ControlMsg::FileTransferCancel {
+                                        transfer_id: transfer_id.clone(),
+                                    });
+                                    continue;
+                                }
+                            }
+                        };
+                        let Some(dir) = download_dir() else {
+                            active_downloads.remove(&transfer_id);
+                            continue;
+                        };
+                        let chunk_len = bytes.len() as u64;
+                        let safe_name = name.clone();
+                        let expected_sha = sha256.clone().unwrap_or_default();
+                        let write_res = tokio::task::spawn_blocking(move || {
+                            native_download_chunk(
+                                dir,
+                                &safe_name,
+                                offset,
+                                bytes,
+                                eof,
+                                total_bytes,
+                                &expected_sha,
+                            )
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("download task join failed".to_string()));
+                        match write_res {
+                            Ok(finalized) => {
+                                if let Some(dl) = active_downloads.get_mut(&transfer_id) {
+                                    dl.next_offset = offset.saturating_add(chunk_len);
+                                    if dl.total_bytes == 0 {
+                                        dl.total_bytes = total_bytes;
+                                    }
+                                }
+                                if eof {
+                                    active_downloads.remove(&transfer_id);
+                                    if let Some(path) = finalized {
+                                        file_clip_deduper.mark_remote(std::slice::from_ref(&path));
+                                        if let Err(e) =
+                                            crate::clipboard::write_system_files(&[path])
+                                        {
+                                            crate::log_diag(&format!(
+                                                "[rd-clip-file] viewer write_system_files failed: {e}"
+                                            ));
+                                        } else {
+                                            crate::log_diag(&format!(
+                                                "[rd-clip-file] viewer staged to clipboard: {name}"
+                                            ));
+                                        }
+                                        *metrics.action_hint.lock().unwrap() = format!(
+                                            "已同步远端文件：{name}（可直接 Ctrl+V 粘贴）"
+                                        );
                                     }
                                 }
                             }
-                            *metrics.action_hint.lock().unwrap() =
-                                format!("已同步远端文件：{name}（可直接 Ctrl+V 粘贴）");
+                            Err(e) => {
+                                active_downloads.remove(&transfer_id);
+                                let _ = ctrl_tx.try_send(ControlMsg::FileTransferCancel {
+                                    transfer_id: transfer_id.clone(),
+                                });
+                                *metrics.action_hint.lock().unwrap() =
+                                    format!("下载校验失败：{e}");
+                            }
                         }
                     }
                     ControlMsg::AudioState {
@@ -1466,7 +1757,13 @@ async fn run_native_session(
                         {
                             if audio_tx.is_none() {
                                 let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(16);
-                                if crate::win::audio::spawn_audio_player(stop.clone(), rx).is_ok() {
+                                if crate::win::audio::spawn_audio_player_with_control(
+                                    stop.clone(),
+                                    rx,
+                                    Some(metrics.audio_control.clone()),
+                                )
+                                .is_ok()
+                                {
                                     audio_tx = Some(tx);
                                 }
                             }
@@ -1544,18 +1841,58 @@ async fn run_native_session(
     native.notify_stop();
 }
 
+const LOCAL_HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(3);
+const LOCAL_HTTP_MAX_LINE: usize = 8 * 1024;
+const LOCAL_HTTP_MAX_HEADERS: usize = 32 * 1024;
+const LOCAL_HTTP_MAX_BODY: usize = 4 * 1024;
+
+struct LocalServerShared {
+    expected_origin: String,
+    expected_host: String,
+    local_token: String,
+    stop_token: String,
+    welcome_json: String,
+    preview: bool,
+    watch_only: bool,
+    ctrl_tx: tokio::sync::mpsc::Sender<ControlMsg>,
+    stop: Arc<AtomicBool>,
+    stats: Arc<ViewerStats>,
+    ws_video_rx: tokio::sync::Mutex<Option<tokio::sync::mpsc::Receiver<WireVideoFrame>>>,
+    ws_stat_rx: tokio::sync::Mutex<Option<tokio::sync::mpsc::Receiver<String>>>,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_local_server(
     listener: TcpListener,
     expected_origin: String,
-    mut local_token: String,
+    expected_host: String,
+    local_token: String,
+    stop_token: String,
     welcome_json: String,
     channel: crate::transport::PeerChannel,
     stop: Arc<AtomicBool>,
     stats: Arc<ViewerStats>,
+    preview: bool,
+    watch_only: bool,
 ) {
+    let mut local_token = local_token;
     // 后台保持消耗 video_rx 直到浏览器连上，同时定期 Ping 测 RTT。
-    let (ws_video_tx, mut ws_video_rx) = tokio::sync::mpsc::channel::<WireVideoFrame>(32);
-    let (ws_stat_tx, mut ws_stat_rx) = tokio::sync::mpsc::channel::<String>(8);
+    let (ws_video_tx, ws_video_rx) = tokio::sync::mpsc::channel::<WireVideoFrame>(32);
+    let (ws_stat_tx, ws_stat_rx) = tokio::sync::mpsc::channel::<String>(8);
+    let shared = Arc::new(LocalServerShared {
+        expected_origin,
+        expected_host,
+        local_token: local_token.clone(),
+        stop_token,
+        welcome_json,
+        preview,
+        watch_only,
+        ctrl_tx: channel.ctrl_tx.clone(),
+        stop: stop.clone(),
+        stats: stats.clone(),
+        ws_video_rx: tokio::sync::Mutex::new(Some(ws_video_rx)),
+        ws_stat_rx: tokio::sync::Mutex::new(Some(ws_stat_rx)),
+    });
 
     let ctrl_tx_bg = channel.ctrl_tx.clone();
     let stop_bg = stop.clone();
@@ -1750,8 +2087,9 @@ async fn run_local_server(
                             eof,
                             sha256,
                         } => {
-                            let _ = ws_stat_tx
-                                .send(
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                ws_stat_tx.send(
                                     json!({
                                         "type": "file_download_chunk",
                                         "transfer_id": transfer_id,
@@ -1763,8 +2101,9 @@ async fn run_local_server(
                                         "sha256": sha256,
                                     })
                                     .to_string(),
-                                )
-                                .await;
+                                ),
+                            )
+                            .await;
                         }
                         ControlMsg::CursorShape {
                             visible,
@@ -1915,28 +2254,52 @@ async fn run_local_server(
         };
         let Ok((stream, _)) = accepted else { continue };
         let _ = stream.set_nodelay(true);
+        let shared_conn = shared.clone();
+        tokio::spawn(async move {
+            handle_local_conn(shared_conn, stream).await;
+        });
+    }
+
+    async fn handle_local_conn(shared: Arc<LocalServerShared>, stream: TcpStream) {
         let req = match read_http_request(stream).await {
             Ok(r) => r,
-            Err(_) => continue,
+            Err(_) => return,
         };
+        // DNS Rebinding 防御：本地查看器所有路由必须严格匹配本机 Host。
+        if !shared
+            .expected_host
+            .eq_ignore_ascii_case(req.header("host").unwrap_or(""))
+        {
+            let mut s = req.stream;
+            let _ = s
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            return;
+        }
         match req.path.as_str() {
             "/" => {
                 // 版本/阶段由构建时注入，避免 viewer.html 再出现硬编码的过期角标。
-                let csp = page_csp(req.query.as_deref());
+                let csp = page_csp(req.query.as_deref(), shared.preview);
                 let html = VIEWER_HTML
-                    .replace("__MRD_LOCAL_TOKEN__", &local_token)
+                    .replace("__MRD_LOCAL_TOKEN__", &shared.local_token)
+                    .replace("__MRD_STOP_TOKEN__", &shared.stop_token)
                     .replace("__MRD_VERSION__", env!("CARGO_PKG_VERSION"))
                     .replace("__MRD_PHASE__", crate::PHASE);
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\n\
-                     Content-Type: text/html; charset=utf-8\r\n\
-                     Content-Length: {}\r\n\
-                     Cache-Control: no-store\r\n\
-                     Content-Security-Policy: {}\r\n\
-                     X-Content-Type-Options: nosniff\r\n\
-                     Connection: close\r\n\r\n{}",
+                 Content-Type: text/html; charset=utf-8\r\n\
+                 Content-Length: {}\r\n\
+                 Cache-Control: no-store\r\n\
+                 Content-Security-Policy: {}\r\n\
+                 X-Content-Type-Options: nosniff\r\n\
+                 X-Frame-Options: {}\r\n\
+                 Referrer-Policy: no-referrer\r\n\
+                 Connection: close\r\n\r\n{}",
                     html.len(),
                     csp,
+                    if shared.preview { "SAMEORIGIN" } else { "DENY" },
                     html
                 );
                 let mut s = req.stream;
@@ -1944,26 +2307,30 @@ async fn run_local_server(
             }
             "/ws" => {
                 // 严格 Origin 校验，防御同机恶意网页（T6）；桌面墙 sandbox 缩略页
-                // （opaque origin）仅对 preview=1 的只读预览会话放行 Origin: null。
-                let origin_ok =
-                    ws_origin_allowed(req.header("origin"), &expected_origin, req.query.as_deref());
+                // （opaque origin）仅当服务端权威标志 preview=true 时放行 Origin: null。
+                let origin_ok = ws_origin_allowed(
+                    req.header("origin"),
+                    &shared.expected_origin,
+                    shared.preview,
+                    req.query.as_deref(),
+                );
                 let Some(ws_key) = req.header("sec-websocket-key").map(str::to_string) else {
                     let mut s = req.stream;
                     let _ = s
                         .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
                         .await;
-                    continue;
+                    return;
                 };
                 if !origin_ok {
                     let mut s = req.stream;
                     let _ = s
                         .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
                         .await;
-                    continue;
+                    return;
                 }
                 let mut stream = req.stream;
                 if ws_handshake(&mut stream, &ws_key).await.is_err() {
-                    continue;
+                    return;
                 }
                 // 首条消息必须是携带一次性 local_token 的 auth 帧
                 let authed =
@@ -1974,7 +2341,7 @@ async fn run_local_server(
                             .ok()
                             .and_then(|v| {
                                 if v.get("type")?.as_str()? == "auth" {
-                                    Some(ct_eq_str(v.get("token")?.as_str()?, &local_token))
+                                    Some(ct_eq_str(v.get("token")?.as_str()?, &shared.local_token))
                                 } else {
                                     Some(false)
                                 }
@@ -1983,23 +2350,25 @@ async fn run_local_server(
                         _ => false,
                     };
                 if !authed {
-                    let _ = ws_write_frame(
-                        &mut stream,
-                        0x8,
-                        b"", // close
-                    )
-                    .await;
-                    continue;
+                    let _ = ws_write_frame(&mut stream, 0x8, b"").await;
+                    return;
                 }
-                local_token.zeroize();
+                // 首帧认证通过后 local_token 才消费；stop_token 独立于 local_token，供 /stop 并发使用。
+                let (Some(mut ws_video_rx), Some(mut ws_stat_rx)) = (
+                    shared.ws_video_rx.lock().await.take(),
+                    shared.ws_stat_rx.lock().await.take(),
+                ) else {
+                    let _ = ws_write_frame(&mut stream, 0x8, b"").await;
+                    return;
+                };
                 // RD21.21：浏览器计数守卫（窗口关闭归零后重复连接可替换本会话而非报错）。
-                let _browser_guard = BrowserGuard::enter(&stats);
-
-                let _ = ws_write_frame(&mut stream, 0x1, welcome_json.as_bytes()).await;
+                let _browser_guard = BrowserGuard::enter(&shared.stats);
+                let _ = ws_write_frame(&mut stream, 0x1, shared.welcome_json.as_bytes()).await;
                 let (mut r, mut w) = stream.into_split();
-                let ctrl_tx_ws = channel.ctrl_tx.clone();
-                let stop_ws = stop.clone();
-                let stats_ws = stats.clone();
+                let ctrl_tx_ws = shared.ctrl_tx.clone();
+                let stop_ws = shared.stop.clone();
+                let stats_ws = shared.stats.clone();
+                let can_control = !shared.preview && !shared.watch_only;
 
                 // 浏览器 -> Host（输入 / 关键帧请求 / 停止）
                 let read_task = tokio::spawn(async move {
@@ -2009,7 +2378,35 @@ async fn run_local_server(
                                 let Ok(v) = serde_json::from_str::<Value>(&txt) else {
                                     continue;
                                 };
-                                match v.get("type").and_then(Value::as_str) {
+                                let msg_type = v.get("type").and_then(Value::as_str);
+                                // 服务端权威只读约束：预览会话与仅观看会话硬拒一切输入 / 远端写操作。
+                                if !can_control
+                                    && matches!(
+                                        msg_type,
+                                        Some(
+                                            "input"
+                                                | "system_action"
+                                                | "clipboard_request"
+                                                | "clipboard_sync"
+                                                | "file_list_request"
+                                                | "file_upload_begin"
+                                                | "file_upload_chunk"
+                                                | "file_upload_finish"
+                                                | "file_transfer_cancel"
+                                                | "file_download_request"
+                                                | "audio_control"
+                                                | "mic_control"
+                                                | "mic_frame"
+                                                | "privacy_control"
+                                                | "gamepad_input"
+                                                | "switch_display"
+                                                | "update_stream_config"
+                                        )
+                                    )
+                                {
+                                    continue;
+                                }
+                                match msg_type {
                                     Some("request_keyframe") => {
                                         let _ = ctrl_tx_ws.try_send(ControlMsg::RequestKeyframe);
                                     }
@@ -2302,7 +2699,9 @@ async fn run_local_server(
 
                 // Host -> 浏览器（视频二进制帧 + 统计文本帧）
                 loop {
-                    if stop.load(Ordering::Relaxed) || !stats.connected.load(Ordering::Relaxed) {
+                    if shared.stop.load(Ordering::Relaxed)
+                        || !shared.stats.connected.load(Ordering::Relaxed)
+                    {
                         break;
                     }
                     tokio::select! {
@@ -2326,20 +2725,26 @@ async fn run_local_server(
                 }
                 read_task.abort();
                 let _ = read_task.await;
-                break;
+                shared.stop.store(true, Ordering::SeqCst);
             }
             // 页面关闭（原生窗口 / 浏览器标签页都一样）时用 sendBeacon 通知本机停止会话。
-            // 只监听 127.0.0.1、只接受 POST、令牌常量时间比对：别的本机网页拿不到令牌就关不掉会话。
+            // 独立 stop_token 经 POST Body 传递 + Origin/Host 校验，且与 WS 会话并发响应。
             "/stop" => {
+                let origin_ok = match req.header("origin") {
+                    Some(o) => o.eq_ignore_ascii_case(&shared.expected_origin),
+                    None => true,
+                };
+                let body_tok = {
+                    let body = String::from_utf8_lossy(&req.body);
+                    body.trim().strip_prefix("token=").unwrap_or("").to_string()
+                };
                 let token_ok = req.method.eq_ignore_ascii_case("POST")
-                    && req
-                        .query
-                        .as_deref()
-                        .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("token=")))
-                        .is_some_and(|t| ct_eq_str(t, &local_token));
+                    && origin_ok
+                    && !body_tok.is_empty()
+                    && ct_eq_str(&body_tok, &shared.stop_token);
                 let mut s = req.stream;
                 let resp: &[u8] = if token_ok {
-                    stop.store(true, Ordering::SeqCst);
+                    shared.stop.store(true, Ordering::SeqCst);
                     b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
                 } else {
                     b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
@@ -2396,10 +2801,12 @@ async fn send_input_with_backpressure(tx: &tokio::sync::mpsc::Sender<ControlMsg>
 
 struct HttpReq {
     method: String,
-    /// 请求目标里 `?` 之后的原始查询串（目前只有 `/stop` 用它带一次性本地令牌）。
+    /// 请求目标里 `?` 之后的原始查询串。
     query: Option<String>,
     path: String,
     headers: Vec<(String, String)>,
+    /// 有界请求体（仅 `/stop` 的 `token=...` 使用，上限 4 KiB）。
+    body: Vec<u8>,
     stream: TcpStream,
 }
 
@@ -2413,14 +2820,23 @@ impl HttpReq {
 }
 
 async fn read_http_request(stream: TcpStream) -> Result<HttpReq, String> {
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    let n = tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut line))
+    tokio::time::timeout(LOCAL_HTTP_HEADER_TIMEOUT, read_http_request_inner(stream))
         .await
         .map_err(|_| "http timeout")?
+}
+
+async fn read_http_request_inner(stream: TcpStream) -> Result<HttpReq, String> {
+    let mut reader = BufReader::new(stream.take(LOCAL_HTTP_MAX_HEADERS as u64));
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .await
         .map_err(|e| e.to_string())?;
     if n == 0 {
         return Err("eof".into());
+    }
+    if line.len() > LOCAL_HTTP_MAX_LINE || !line.ends_with('\n') {
+        return Err("request line too long".into());
     }
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("GET").to_string();
@@ -2431,28 +2847,52 @@ async fn read_http_request(stream: TcpStream) -> Result<HttpReq, String> {
     };
     let path = raw_path.to_string();
     let mut headers = Vec::new();
+    let mut total = n;
+    let mut content_length = 0usize;
     loop {
         line.clear();
         let n = reader
             .read_line(&mut line)
             .await
             .map_err(|e| e.to_string())?;
+        total += n;
+        if total > LOCAL_HTTP_MAX_HEADERS || line.len() > LOCAL_HTTP_MAX_LINE {
+            return Err("header too large".into());
+        }
         if n == 0 || line == "\r\n" || line == "\n" {
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
-            headers.push((k.trim().to_string(), v.trim().to_string()));
+            let k = k.trim();
+            let v = v.trim();
+            if k.eq_ignore_ascii_case("content-length") {
+                content_length = v
+                    .parse::<usize>()
+                    .map_err(|_| "bad content-length".to_string())?
+                    .min(LOCAL_HTTP_MAX_BODY);
+            }
+            headers.push((k.to_string(), v.to_string()));
         }
         if headers.len() > 64 {
             return Err("too many headers".into());
         }
     }
+    let mut body = Vec::new();
+    if content_length > 0 {
+        let mut limited = (&mut reader).take(content_length as u64);
+        limited
+            .read_to_end(&mut body)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let stream = reader.into_inner().into_inner();
     Ok(HttpReq {
         method,
         query,
         path,
         headers,
-        stream: reader.into_inner(),
+        body,
+        stream,
     })
 }
 
@@ -2570,23 +3010,27 @@ const EMBED_FRAME: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'
 /// `/ws` 的 Origin 校验：普通查看器必须同源；桌面墙缩略页跑在 sandbox iframe 里
 /// （opaque origin），浏览器发送 `Origin: null`，仅在 WS 目标带 `preview=1` 时放行。
 /// 预览会话是只读（watchOnly），且仍须通过一次性 `local_token` 认证，不会接收输入。
-fn ws_origin_allowed(origin: Option<&str>, expected_origin: &str, query: Option<&str>) -> bool {
+fn ws_origin_allowed(
+    origin: Option<&str>,
+    expected_origin: &str,
+    preview: bool,
+    _query: Option<&str>,
+) -> bool {
     let origin = origin.unwrap_or("");
     if origin.eq_ignore_ascii_case(expected_origin) {
         return true;
     }
-    let preview = query
-        .map(|q| q.split('&').any(|kv| kv == "preview=1"))
-        .unwrap_or(false);
+    // 只有服务端权威标志 preview=true（桌面墙缩略预览）才允许 opaque Origin: null，
+    // 且该会话已由服务端硬拒所有控制类消息，不能通过 URL Query 自行“升级”为预览。
     preview && origin.eq_ignore_ascii_case("null")
 }
 
-fn page_csp(query: Option<&str>) -> &'static str {
+fn page_csp(query: Option<&str>, preview: bool) -> &'static str {
     const DENY_FRAME: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; frame-ancestors 'none'";
     let embed = query
         .map(|q| q.split('&').any(|kv| kv == "embed=1"))
         .unwrap_or(false);
-    if embed {
+    if embed && preview {
         EMBED_FRAME
     } else {
         DENY_FRAME
@@ -2695,20 +3139,18 @@ mod tests {
 
         // 1) 跨源 Origin 连接 /ws 必须返回 403 Forbidden
         let mut evil = TcpStream::connect(viewer.local_addr).await.unwrap();
-        evil.write_all(
-            b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
-        )
-        .await
-        .unwrap();
+        let evil_req = format!(
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        evil.write_all(evil_req.as_bytes()).await.unwrap();
         let mut resp = [0u8; 64];
         let n = evil.read(&mut resp).await.unwrap();
         assert!(String::from_utf8_lossy(&resp[..n]).contains("403 Forbidden"));
 
         // 2) GET / 获取 HTML 并提取一次性 local_token（检查强 CSP）
         let mut http = TcpStream::connect(viewer.local_addr).await.unwrap();
-        http.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            .await
-            .unwrap();
+        let get_req = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        http.write_all(get_req.as_bytes()).await.unwrap();
         let mut html_resp = Vec::new();
         http.read_to_end(&mut html_resp).await.unwrap();
         let html_str = String::from_utf8_lossy(&html_resp);
@@ -2722,21 +3164,28 @@ mod tests {
         let end = html_str[start..].find('"').unwrap() + start;
         let local_token = &html_str[start..end];
 
-        // 2b) 桌面墙格子：embed=1 的页面去掉 frame-ancestors（插件面板是 sandbox opaque origin），
-        //     且必须带预览参数（1 fps / 480×270）供 iframe 内页面自行下发。
+        // 2b) 非预览会话即使 URL 带 embed=1 也不得撤掉 frame-ancestors（服务端权威 preview 标志）。
         let mut embed_http = TcpStream::connect(viewer.local_addr).await.unwrap();
-        embed_http
-            .write_all(b"GET /?preview=1&embed=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            .await
-            .unwrap();
+        let embed_req =
+            format!("GET /?preview=1&embed=1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        embed_http.write_all(embed_req.as_bytes()).await.unwrap();
         let mut embed_resp = Vec::new();
         embed_http.read_to_end(&mut embed_resp).await.unwrap();
         let embed_str = String::from_utf8_lossy(&embed_resp);
         assert!(embed_str.contains("Content-Security-Policy:"));
-        assert!(!embed_str.contains("frame-ancestors"));
+        assert!(embed_str.contains("frame-ancestors 'none'"));
         assert!(embed_str.contains("PREVIEW_MODE"));
         assert!(embed_str.contains("max_fps: 1"));
-        assert!(embed_str.contains("ws://127.0.0.1:*"));
+
+        // 2c) 非本机 Host（DNS Rebinding）必须被拒绝
+        let mut bad_host = TcpStream::connect(viewer.local_addr).await.unwrap();
+        bad_host
+            .write_all(b"GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n")
+            .await
+            .unwrap();
+        let mut bad_resp = Vec::new();
+        bad_host.read_to_end(&mut bad_resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&bad_resp).contains("403 Forbidden"));
 
         // 3) 合法 Origin + 合法 local_token 建立 WS 并收到 welcome 与视频帧
         let mut ws = TcpStream::connect(viewer.local_addr).await.unwrap();
@@ -2932,10 +3381,12 @@ mod tests {
 
     #[test]
     fn page_csp_denies_framing_except_for_embed_wall_tiles() {
-        assert!(page_csp(None).contains("frame-ancestors 'none'"));
-        assert!(page_csp(Some("preview=1")).contains("frame-ancestors 'none'"));
-        // 桌面墙的 iframe（embed=1）必须去掉 frame-ancestors：插件面板是 opaque origin 的 sandbox iframe。
-        let embed = page_csp(Some("preview=1&embed=1"));
+        assert!(page_csp(None, false).contains("frame-ancestors 'none'"));
+        assert!(page_csp(Some("preview=1"), false).contains("frame-ancestors 'none'"));
+        // 非预览会话即使带 embed=1 也不能撤掉 frame-ancestors（防 URL 自行“升级”）。
+        assert!(page_csp(Some("embed=1"), false).contains("frame-ancestors 'none'"));
+        // 只有服务端权威 preview=true 的桌面墙 iframe 才去掉 frame-ancestors。
+        let embed = page_csp(Some("embed=1"), true);
         assert!(!embed.contains("frame-ancestors"));
         assert!(embed.contains("connect-src 'self'"));
         // opaque origin 下 'self' 匹配不到自身，必须显式放行回环 WebSocket。
@@ -2946,22 +3397,30 @@ mod tests {
     #[test]
     fn ws_origin_allows_null_only_for_preview_sessions() {
         let expected = "http://127.0.0.1:5000";
-        assert!(ws_origin_allowed(Some(expected), expected, None));
+        assert!(ws_origin_allowed(Some(expected), expected, false, None));
         assert!(ws_origin_allowed(
             Some(expected),
             expected,
+            true,
             Some("preview=1")
         ));
-        assert!(!ws_origin_allowed(Some("null"), expected, None));
-        assert!(!ws_origin_allowed(Some("null"), expected, Some("embed=1")));
+        assert!(!ws_origin_allowed(Some("null"), expected, false, None));
+        assert!(!ws_origin_allowed(
+            Some("null"),
+            expected,
+            false,
+            Some("preview=1&embed=1")
+        ));
         assert!(ws_origin_allowed(
             Some("null"),
             expected,
-            Some("preview=1&embed=1")
+            true,
+            Some("embed=1")
         ));
         assert!(!ws_origin_allowed(
             Some("http://evil.example"),
             expected,
+            true,
             Some("preview=1")
         ));
     }

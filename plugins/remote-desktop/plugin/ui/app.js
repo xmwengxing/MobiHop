@@ -96,6 +96,7 @@
     wallActive: new Map(), // host -> {el, key}：已有远程会话/正在打开时的占位卡片
     wallOpening: new Set(), // 正在从桌面墙打开远程窗口的 host（避免预览会话与正式会话冲突）
     credFor: null, // 展开凭据框的设备 IP
+    lastAuth: {}, // 最近一次成功连接使用的凭据（仅内存保存，用于电源动作回退）
     credDraft: { mode: "access_password", username: "", password: "" },
     powerConfirm: null, // {ip, action}
     inboundConfirm: null, // inbound session id
@@ -113,8 +114,24 @@
 
   const $ = (id) => document.getElementById(id);
 
+  // P1-4：首次收到宿主消息后锁定父窗来源（回环 HTTP 或 Tauri 壳），此后只向该来源投递。
+  let parentOrigin = "*";
+  function isTrustedParentOrigin(origin) {
+    if (!origin || origin === "null") return false;
+    try {
+      const u = new URL(origin);
+      if (u.protocol === "tauri:") return true;
+      if (u.protocol === "http:" || u.protocol === "https:") {
+        return u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "tauri.localhost" || u.hostname === "[::1]";
+      }
+    } catch (_) {
+      return false;
+    }
+    return false;
+  }
+
   function post(message) {
-    parent.postMessage(message, "*");
+    parent.postMessage(message, parentOrigin);
   }
 
   function requestToHost(method, params, timeoutMs) {
@@ -286,7 +303,7 @@
   }
   function trustedVips() {
     return (state.peers || [])
-      .filter((p) => p && p.online && (p.virtualIpv4 || p.virtualIpv6))
+      .filter((p) => p && p.online && !p.isSelf && !p.isRelay && (p.virtualIpv4 || p.virtualIpv6))
       .map((p) => p.virtualIpv4 || p.virtualIpv6);
   }
   function peerName(peer) {
@@ -296,8 +313,19 @@
   function peerByIp(ip) {
     return (state.peers || []).find((p) => p && (p.virtualIpv4 === ip || p.virtualIpv6 === ip)) || null;
   }
+  function addrIpPort(addr) {
+    const s = String(addr || "").trim();
+    let m = /^\[([^\]]+)\]:(\d+)$/.exec(s);
+    if (m) return { ip: m[1], port: Number(m[2]) };
+    const first = s.indexOf(":");
+    const last = s.lastIndexOf(":");
+    if (first > 0 && first === last) {
+      return { ip: s.slice(0, last), port: Number(s.slice(last + 1)) };
+    }
+    return { ip: s, port: 0 };
+  }
   function outboundForIp(ip) {
-    return outboundViewers().find((v) => v && String(v.remote_addr || "").startsWith(ip + ":")) || null;
+    return outboundViewers().find((v) => v && addrIpPort(v.remote_addr).ip === ip) || null;
   }
 
   // ---------- 配置（插件 config，沙箱可写自己声明的非敏感项） ----------
@@ -514,9 +542,10 @@
     state._busyKeySince = Date.now();
     // 代际守卫：用户点「取消连接」后递增代次，迟到的结果一律作废（会话若建成则立刻停掉）。
     const gen = ++state.connectGen;
+    const cred = options && options.cred ? options.cred : null;
     showActionMsg("正在连接 " + name + "（" + ip + "）…", "");
+    renderDevices();
     try {
-      const cred = options && options.cred ? options.cred : null;
       const { res, opened, reason, nativeWindow } = await connectToPeer(ip, name, { ...options, cred });
       if (gen !== state.connectGen) {
         if (res && res.sessionId) {
@@ -525,6 +554,7 @@
         return;
       }
       state.credDraft.password = "";
+      if (cred) state.lastAuth[ip] = { authMode: cred.mode || "access_password", username: cred.username || "", password: cred.password || "" };
       if (opened) {
         if (nativeWindow) {
           showActionMsg("已连接并打开原生远程桌面窗口：" + name + "。", "");
@@ -558,6 +588,7 @@
       }
     } finally {
       if (state.busyKey === busyKey) state.busyKey = "";
+      renderDevices();
       if (gen === state.connectGen) await refresh();
     }
   }
@@ -602,19 +633,30 @@
   async function toggleFavorite(peer) {
     const ip = peer.virtualIpv4 || peer.virtualIpv6 || "";
     if (!ip) return;
+    const prev = state.favorites.slice();
     if (isFavorite(ip)) {
       state.favorites = state.favorites.filter((f) => f.host !== ip);
       await stopWallTile(ip);
-      await saveConfig({});
-      showActionMsg("已从桌面墙移除 " + peerName(peer) + "。", "");
+      try {
+        await saveConfig({});
+        showActionMsg("已从桌面墙移除 " + peerName(peer) + "。", "");
+      } catch (e) {
+        state.favorites = prev;
+        showActionMsg("", "保存桌面墙失败：" + errorText(e));
+      }
     } else {
       if (state.favorites.length >= WALL_MAX) {
         showActionMsg("", "桌面墙已满（9/9），先移除一台再收藏。设备仍可从列表直接打开。");
         return;
       }
       state.favorites.push({ host: ip, name: peerName(peer) });
-      await saveConfig({});
-      showActionMsg("已加入桌面墙：" + peerName(peer) + "。", "");
+      try {
+        await saveConfig({});
+        showActionMsg("已加入桌面墙：" + peerName(peer) + "。", "");
+      } catch (e) {
+        state.favorites = prev;
+        showActionMsg("", "保存桌面墙失败：" + errorText(e));
+      }
     }
     renderWall();
     renderDevices();
@@ -1073,21 +1115,32 @@
         const menu = el("div", "power-menu");
         menu.appendChild(el("span", null, "确认" + (action === "restart" ? "重启" : "关机") + " " + name + "？对方关机后本页无法再连。"));
         menu.appendChild(smallBtn("确认执行", "danger", busy, async () => {
+          const auth = state.lastAuth[ip] || null;
+          if (!auth && state.config.restrictDirect) {
+            state.powerConfirm = null;
+            state.credFor = ip;
+            showActionMsg("", "本机已开启限制直控：请先在设备行填写访问密码或系统账号完成一次连接，再执行电源动作。");
+            renderDevices();
+            return;
+          }
           state.busyKey = "power:" + ip;
           try {
-            const res = await nativeCall("desktop_power_action", {
-              host: ip,
-              port: peerPort(),
-              action,
-              authMode: "mesh_trusted",
-            }, LONG_CALL_TIMEOUT_MS);
+            const mode = auth ? (auth.authMode === "device_account" ? "device_account" : "access_password") : "mesh_trusted";
+            const args = { host: ip, port: peerPort(), action, authMode: mode };
+            if (mode !== "mesh_trusted" && auth && auth.password) args.password = auth.password;
+            if (mode === "device_account" && auth && auth.username) args.username = auth.username;
+            const res = await nativeCall("desktop_power_action", args, LONG_CALL_TIMEOUT_MS);
             if (res && res.ok) {
               showActionMsg("已请求对方" + (action === "restart" ? "重启" : "关机") + "：" + name + "。", "");
             } else {
-              showActionMsg("", explainAuthFailure((res && res.message) || "") || ((res && res.message) || "对方拒绝了电源动作"));
+              const raw = (res && res.message) || "对方拒绝了电源动作";
+              if (!auth && explainAuthFailure(raw)) state.credFor = ip;
+              showActionMsg("", explainAuthFailure(raw) || raw);
             }
           } catch (e) {
-            showActionMsg("", explainAuthFailure(errorText(e)) || errorText(e));
+            const raw = errorText(e);
+            if (!auth && explainAuthFailure(raw)) state.credFor = ip;
+            showActionMsg("", explainAuthFailure(raw) || raw);
           } finally {
             state.powerConfirm = null;
             state.busyKey = "";
@@ -1170,7 +1223,7 @@
     const inbound = inboundSessions();
     $("inbound-empty").classList.toggle("hidden", inbound.length > 0);
     for (const session of inbound) {
-      const ip = String(session.peer_addr || "").split(":")[0];
+      const ip = addrIpPort(session.peer_addr).ip;
       const peer = peerByIp(ip);
       const name = peer ? peerName(peer) : ip;
       const controlling = Array.isArray(session.permissions) && session.permissions.includes("control");
@@ -1276,15 +1329,16 @@
     const blocker = state.companion && state.companion.hostStartBlocker;
     const active = hasActiveSession();
     $("guard-banner").classList.toggle("hidden", !active);
-    // 会话守卫：活跃会话期间锁定鉴权类与端口（companion 侧同步拒绝，见执行方案 §2 需求 7 状态机）。
-    for (const id of ["cfg-restrict", "cfg-authpw", "cfg-authacct", "cfg-assist", "cfg-power", "cfg-prevent-sleep", "cfg-port"]) {
+    // 会话守卫：活跃会话期间锁定鉴权类、协助/电源开关与端口（companion 侧同步拒绝，
+    // 见执行方案 §2 需求 7 状态机）；画质预设与防止休眠可改并立即生效。
+    for (const id of ["cfg-restrict", "cfg-authpw", "cfg-authacct", "cfg-assist", "cfg-power", "cfg-port"]) {
       $(id).disabled = active;
     }
-    $("btn-save-settings").disabled = active;
+    $("btn-save-settings").disabled = false;
 
     if (host) {
       $("host-state-text").textContent = "运行中（" + (host.state || "") + "）";
-      const portNum = String(host.listen_addr || "").split(":").pop();
+      const portNum = addrIpPort(host.listen_addr).port || String(host.listen_addr || "").split(":").pop();
       $("host-addr-out").textContent = (state.virtualIp || "本机虚拟IP") + ":" + (portNum || peerPort());
       $("host-blocker").textContent = "";
       const pwVisible = Boolean(state.ephemeralHostPassword);
@@ -1320,7 +1374,7 @@
       const inbound = inboundSessions();
       $("host-stop-confirm-text").textContent = inbound.length
         ? inbound.map((s) => {
-            const ip = String(s.peer_addr || "").split(":")[0];
+            const ip = addrIpPort(s.peer_addr).ip;
             const peer = peerByIp(ip);
             return (peer ? peerName(peer) : ip) + " 正在" + (s.permissions && s.permissions.includes("control") ? "控制" : "查看") + "本机，停止将断开对方。确认停止？";
           }).join(" ")
@@ -1537,13 +1591,24 @@
       $("cfg-saved-note").textContent = "已保存";
       if (hostRunning()) {
         try {
-          await nativeCall("desktop_host_settings_update", {
-            allowAssist: values.allowAssist,
-            allowPowerActions: values.allowPower,
+          const active = hasActiveSession();
+          const upd = {
             preventSleep: values.preventSleep,
-            trustedPeerVips: values.restrictDirect ? [] : trustedVips(),
             preset: values.defaultPreset,
-          });
+          };
+          if (!active) {
+            upd.allowAssist = values.allowAssist;
+            upd.allowPowerActions = values.allowPower;
+            upd.trustedPeerVips = values.restrictDirect ? [] : trustedVips();
+            upd.allowMeshTrust = !values.restrictDirect;
+            upd.allowDeviceAccountAuth = Boolean(values.restrictDirect && values.authAccount);
+            upd.authPassword = Boolean(values.restrictDirect && values.authPassword);
+          }
+          const updRes = await nativeCall("desktop_host_settings_update", upd);
+          if (updRes && updRes.accessPassword) {
+            state.ephemeralHostPassword = String(updRes.accessPassword);
+            state.hostPasswordVisible = true;
+          }
         } catch (e) {
           showActionMsg("", "设置已保存，但热更新被拒绝：" + errorText(e));
           await refresh();
@@ -1718,6 +1783,12 @@
 
   window.addEventListener("message", (event) => {
     if (event.source !== parent) return;
+    if (!isTrustedParentOrigin(event.origin)) return;
+    if (parentOrigin === "*") {
+      parentOrigin = event.origin;
+    } else if (event.origin !== parentOrigin) {
+      return;
+    }
     const data = event.data;
     if (!data || typeof data !== "object" || Array.isArray(data)) return;
 

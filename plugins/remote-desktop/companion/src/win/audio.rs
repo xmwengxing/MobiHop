@@ -39,6 +39,33 @@ use crate::audio::{
 pub static PLAYER_VOLUME_PERCENT: AtomicU32 = AtomicU32::new(100);
 pub static PLAYER_MUTED: AtomicBool = AtomicBool::new(false);
 
+/// P1-11：按会话实例持有的播放增益状态，避免多个原生查看器窗口互相覆盖音量/静音。
+#[derive(Default)]
+pub struct PlayerControl {
+    volume: AtomicU32,
+    muted: AtomicBool,
+}
+impl PlayerControl {
+    pub fn new() -> Self {
+        Self {
+            volume: AtomicU32::new(100),
+            muted: AtomicBool::new(false),
+        }
+    }
+    pub fn set_volume(&self, percent: u32) {
+        self.volume.store(percent.min(100), Ordering::Relaxed);
+    }
+    pub fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::Relaxed);
+    }
+    pub fn volume(&self) -> u32 {
+        self.volume.load(Ordering::Relaxed)
+    }
+    pub fn is_muted(&self) -> bool {
+        self.muted.load(Ordering::Relaxed)
+    }
+}
+
 pub fn set_player_volume(percent: u32) {
     PLAYER_VOLUME_PERCENT.store(percent.min(100), Ordering::Relaxed);
 }
@@ -70,20 +97,54 @@ impl LoopbackCaptureMode {
     }
 }
 
-struct ComInitGuard;
+struct ComInitGuard {
+    should_uninit: bool,
+}
 impl ComInitGuard {
     fn init() -> Self {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
-        Self
+        // P1-14：RPC_E_CHANGED_MODE 表示线程已以其他套间初始化，必须不调用 CoUninitialize，
+        // 否则会把 Linux/调用方已有的 STA 套间拆掉。
+        let should_uninit = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+        Self { should_uninit }
     }
 }
 impl Drop for ComInitGuard {
     fn drop(&mut self) {
-        unsafe {
-            CoUninitialize();
+        if self.should_uninit {
+            unsafe {
+                CoUninitialize();
+            }
         }
+    }
+}
+
+/// P1-14：解析 WAVE_FORMAT_EXTENSIBLE 的真实 SubFormat（PCM / IEEE_FLOAT），
+/// 避免把 32-bit 整型 PCM 误当 float 解码产生爆音，支持 24-bit PCM。
+unsafe fn effective_wave_tag(fmt: *const WAVEFORMATEX) -> u16 {
+    let tag = (*fmt).wFormatTag;
+    if tag != WAVE_FORMAT_EXTENSIBLE || (*fmt).cbSize < 22 {
+        return tag;
+    }
+    let total = 18 + (*fmt).cbSize as usize;
+    let bytes = std::slice::from_raw_parts(fmt as *const u8, total);
+    if bytes.len() < 40 {
+        return tag;
+    }
+    let sub = &bytes[24..40];
+    const PCM_GUID: [u8; 16] = [
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b,
+        0x71,
+    ];
+    const FLOAT_GUID: [u8; 16] = [
+        0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b,
+        0x71,
+    ];
+    if sub == PCM_GUID {
+        WAVE_FORMAT_PCM
+    } else if sub == FLOAT_GUID {
+        WAVE_FORMAT_IEEE_FLOAT
+    } else {
+        0
     }
 }
 
@@ -237,7 +298,7 @@ unsafe fn init_endpoint_loopback_capture() -> Result<InitializedCapture, String>
     let in_rate = fmt.nSamplesPerSec;
     let in_channels = fmt.nChannels as usize;
     let bits = fmt.wBitsPerSample;
-    let tag = fmt.wFormatTag;
+    let tag = effective_wave_tag(mix_ptr);
 
     let hns_buffer: i64 = 500_000;
     let init_res = client.Initialize(
@@ -278,10 +339,11 @@ pub fn spawn_loopback_capture(
 ) -> Result<(std::thread::JoinHandle<()>, LoopbackCaptureMode), String> {
     let (ready_tx, ready_rx) =
         std::sync::mpsc::sync_channel::<Result<LoopbackCaptureMode, String>>(1);
+    let stop_thread = stop.clone();
     let handle = std::thread::Builder::new()
         .name("mrd-win-audio".into())
         .spawn(move || {
-            let _ = run_loopback_loop(stop, tx, ready_tx);
+            let _ = run_loopback_loop(stop_thread, tx, ready_tx);
         })
         .map_err(|e| format!("spawn audio thread failed: {e}"))?;
     match ready_rx.recv_timeout(Duration::from_secs(3)) {
@@ -290,7 +352,11 @@ pub fn spawn_loopback_capture(
             let _ = handle.join();
             Err(e)
         }
-        Err(_) => Err("audio capture startup timed out".into()),
+        Err(_) => {
+            // P1-14：启动超时必须置 stop，避免后台线程随后初始化成功变成孤儿线程。
+            stop.store(true, Ordering::SeqCst);
+            Err("audio capture startup timed out".into())
+        }
     }
 }
 
@@ -301,7 +367,7 @@ fn run_loopback_loop(
 ) -> Result<(), String> {
     let _com = ComInitGuard::init();
     unsafe {
-        let cap = match init_process_loopback_capture(
+        let mut cap = match init_process_loopback_capture(
             std::process::id(),
             PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
         ) {
@@ -319,74 +385,148 @@ fn run_loopback_loop(
         let mut pcm_accum: Vec<i16> = Vec::with_capacity(AUDIO_FRAME_SAMPLES * 4);
         let mut f32_scratch: Vec<f32> = Vec::new();
         let frame_i16_len = AUDIO_FRAME_SAMPLES * 2;
-        let direct_pcm16 = cap.tag == WAVE_FORMAT_PCM
-            && cap.bits == 16
-            && cap.in_channels == 2
-            && cap.in_rate == AUDIO_SAMPLE_RATE;
 
-        while !stop.load(Ordering::Relaxed) {
-            let mut packet_len = cap.capture.GetNextPacketSize().unwrap_or(0);
-            if packet_len == 0 {
-                std::thread::sleep(Duration::from_millis(8));
-                continue;
-            }
-            while packet_len > 0 && !stop.load(Ordering::Relaxed) {
-                let mut data_ptr = std::ptr::null_mut();
-                let mut num_frames = 0u32;
-                let mut flags = 0u32;
-                if cap
-                    .capture
-                    .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
-                    .is_err()
-                {
-                    break;
+        'capture: loop {
+            let direct_pcm16 = cap.tag == WAVE_FORMAT_PCM
+                && cap.bits == 16
+                && cap.in_channels == 2
+                && cap.in_rate == AUDIO_SAMPLE_RATE;
+            let mut reinit = false;
+            while !stop.load(Ordering::Relaxed) {
+                let mut packet_len = match cap.capture.GetNextPacketSize() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        reinit = true;
+                        break;
+                    }
+                };
+                if packet_len == 0 {
+                    std::thread::sleep(Duration::from_millis(8));
+                    continue;
                 }
-                let total_samples = num_frames as usize * cap.in_channels;
-                // AUDCLNT_BUFFERFLAGS_SILENT = 0x2
-                if (flags & 0x2) == 0 && !data_ptr.is_null() && total_samples > 0 {
-                    if direct_pcm16 {
-                        let slice =
-                            std::slice::from_raw_parts(data_ptr as *const i16, total_samples);
-                        pcm_accum.extend_from_slice(slice);
-                    } else {
-                        f32_scratch.clear();
-                        if (cap.tag == WAVE_FORMAT_IEEE_FLOAT || cap.tag == WAVE_FORMAT_EXTENSIBLE)
-                            && cap.bits == 32
-                        {
-                            let slice =
-                                std::slice::from_raw_parts(data_ptr as *const f32, total_samples);
-                            f32_scratch.extend_from_slice(slice);
-                        } else if (cap.tag == WAVE_FORMAT_PCM || cap.tag == WAVE_FORMAT_EXTENSIBLE)
-                            && cap.bits == 16
-                        {
+                while packet_len > 0 && !stop.load(Ordering::Relaxed) {
+                    let mut data_ptr = std::ptr::null_mut();
+                    let mut num_frames = 0u32;
+                    let mut flags = 0u32;
+                    if cap
+                        .capture
+                        .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
+                        .is_err()
+                    {
+                        // P1-14：设备热插拔 / 默认设备切换会让 WASAPI 返回
+                        // AUDCLNT_E_DEVICE_INVALIDATED；重建采集客户端而不是永久死流。
+                        reinit = true;
+                        break;
+                    }
+                    let total_samples = num_frames as usize * cap.in_channels;
+                    // AUDCLNT_BUFFERFLAGS_SILENT = 0x2
+                    if (flags & 0x2) == 0 && !data_ptr.is_null() && total_samples > 0 {
+                        if direct_pcm16 {
                             let slice =
                                 std::slice::from_raw_parts(data_ptr as *const i16, total_samples);
-                            f32_scratch.extend(slice.iter().map(|&s| s as f32 / 32768.0));
-                        }
-                        if !f32_scratch.is_empty() {
-                            resample_f32_to_stereo_i16(
-                                &f32_scratch,
-                                cap.in_channels,
-                                cap.in_rate,
-                                AUDIO_SAMPLE_RATE,
-                                &mut pcm_accum,
-                            );
+                            pcm_accum.extend_from_slice(slice);
+                        } else {
+                            f32_scratch.clear();
+                            if cap.tag == WAVE_FORMAT_IEEE_FLOAT && cap.bits == 32 {
+                                let slice = std::slice::from_raw_parts(
+                                    data_ptr as *const f32,
+                                    total_samples,
+                                );
+                                f32_scratch.extend_from_slice(slice);
+                            } else if cap.tag == WAVE_FORMAT_PCM && cap.bits == 16 {
+                                let slice = std::slice::from_raw_parts(
+                                    data_ptr as *const i16,
+                                    total_samples,
+                                );
+                                f32_scratch.extend(slice.iter().map(|&s| s as f32 / 32768.0));
+                            } else if cap.tag == WAVE_FORMAT_PCM && cap.bits == 24 {
+                                let bytes = std::slice::from_raw_parts(
+                                    data_ptr as *const u8,
+                                    total_samples * 3,
+                                );
+                                f32_scratch.reserve(total_samples);
+                                for ch in bytes.as_chunks::<3>().0 {
+                                    let v = (ch[0] as i32)
+                                        | ((ch[1] as i32) << 8)
+                                        | ((ch[2] as i8 as i32) << 16);
+                                    f32_scratch.push(v as f32 / 8_388_608.0);
+                                }
+                            } else if cap.tag == WAVE_FORMAT_PCM && cap.bits == 32 {
+                                let slice = std::slice::from_raw_parts(
+                                    data_ptr as *const i32,
+                                    total_samples,
+                                );
+                                f32_scratch
+                                    .extend(slice.iter().map(|&s| s as f32 / 2_147_483_648.0));
+                            }
+                            if !f32_scratch.is_empty() {
+                                resample_f32_to_stereo_i16(
+                                    &f32_scratch,
+                                    cap.in_channels,
+                                    cap.in_rate,
+                                    AUDIO_SAMPLE_RATE,
+                                    &mut pcm_accum,
+                                );
+                            }
                         }
                     }
-                }
-                let _ = cap.capture.ReleaseBuffer(num_frames);
+                    let _ = cap.capture.ReleaseBuffer(num_frames);
 
-                while pcm_accum.len() >= frame_i16_len {
-                    let chunk: Vec<i16> = pcm_accum.drain(..frame_i16_len).collect();
-                    if !is_silent_pcm16(&chunk) {
-                        let pkt = encode_stereo_ima_adpcm(&chunk);
-                        let _ = tx.try_send(pkt);
+                    while pcm_accum.len() >= frame_i16_len {
+                        let chunk: Vec<i16> = pcm_accum.drain(..frame_i16_len).collect();
+                        if !is_silent_pcm16(&chunk) {
+                            let pkt = encode_stereo_ima_adpcm(&chunk);
+                            let _ = tx.try_send(pkt);
+                        }
+                    }
+                    packet_len = match cap.capture.GetNextPacketSize() {
+                        Ok(n) => n,
+                        Err(_) => {
+                            reinit = true;
+                            break;
+                        }
+                    };
+                }
+                if reinit {
+                    break;
+                }
+            }
+            let _ = cap.client.Stop();
+            if !reinit || stop.load(Ordering::Relaxed) {
+                break 'capture;
+            }
+            // 设备失效：重新选择 Process Loopback / 端点 Loopback 并恢复采集。
+            let rebuilt = match init_process_loopback_capture(
+                std::process::id(),
+                PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+            ) {
+                Ok(c) => Ok(c),
+                Err(_) => init_endpoint_loopback_capture(),
+            };
+            match rebuilt {
+                Ok(c) => {
+                    cap = c;
+                    pcm_accum.clear();
+                    f32_scratch.clear();
+                }
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(300));
+                    if stop.load(Ordering::Relaxed) {
+                        break 'capture;
+                    }
+                    if let Ok(c) = init_process_loopback_capture(
+                        std::process::id(),
+                        PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+                    )
+                    .or_else(|_| init_endpoint_loopback_capture())
+                    {
+                        cap = c;
+                    } else {
+                        break 'capture;
                     }
                 }
-                packet_len = cap.capture.GetNextPacketSize().unwrap_or(0);
             }
         }
-        let _ = cap.client.Stop();
     }
     Ok(())
 }
@@ -454,10 +594,19 @@ pub fn spawn_audio_player(
     stop: Arc<AtomicBool>,
     rx: std::sync::mpsc::Receiver<Vec<u8>>,
 ) -> Result<std::thread::JoinHandle<()>, String> {
+    // 兼容旧调用方（Host 麦克风播放）走全局控制量。
+    spawn_audio_player_with_control(stop, rx, None)
+}
+
+pub fn spawn_audio_player_with_control(
+    stop: Arc<AtomicBool>,
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    control: Option<Arc<PlayerControl>>,
+) -> Result<std::thread::JoinHandle<()>, String> {
     std::thread::Builder::new()
         .name("mrd-win-audio-play".into())
         .spawn(move || {
-            let _ = run_audio_playback(stop, rx);
+            let _ = run_audio_playback(stop, rx, control);
         })
         .map_err(|e| format!("spawn audio player thread failed: {e}"))
 }
@@ -465,6 +614,7 @@ pub fn spawn_audio_player(
 fn run_audio_playback(
     stop: Arc<AtomicBool>,
     rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    control: Option<Arc<PlayerControl>>,
 ) -> Result<(), String> {
     let _com = ComInitGuard::init();
     unsafe {
@@ -510,50 +660,70 @@ fn run_audio_playback(
             .Start()
             .map_err(|e| format!("IAudioClient::Start(render): {e}"))?;
 
+        // P1-14：已解码 PCM 用 VecDeque 排队，按设备真实可用帧数分段写入，
+        // 不贪婪丢包、不截断半帧（截断立体声半帧会产生持续咔哒声）。
+        let mut pcm_queue: std::collections::VecDeque<i16> = std::collections::VecDeque::new();
         while !stop.load(Ordering::Relaxed) {
-            let mut packet = match rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(p) => p,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            };
-            // 若积压超过 4 包（80 ms），丢弃过时包保低延迟
-            let mut drained = 0usize;
-            while let Ok(newer) = rx.try_recv() {
-                packet = newer;
-                drained += 1;
-                if drained >= 8 {
-                    break;
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(p) => {
+                    if let Ok(samples) = crate::audio::decode_stereo_ima_adpcm(&p) {
+                        pcm_queue.extend(samples);
+                    }
+                    // 继续排空积压（最多 32 包），全部保留在队列里而不是丢弃旧包。
+                    let mut drained = 0usize;
+                    while let Ok(newer) = rx.try_recv() {
+                        if let Ok(samples) = crate::audio::decode_stereo_ima_adpcm(&newer) {
+                            pcm_queue.extend(samples);
+                        }
+                        drained += 1;
+                        if drained >= 32 {
+                            break;
+                        }
+                    }
                 }
-            }
-            let Ok(mut pcm) = crate::audio::decode_stereo_ima_adpcm(&packet) else {
-                continue;
-            };
-            let frames = (pcm.len() / 2) as u32;
-            if frames == 0 {
-                continue;
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
             let padding = client.GetCurrentPadding().unwrap_or(0);
             let avail = buffer_frames.saturating_sub(padding);
-            let to_write = frames.min(avail);
+            let queued_frames = (pcm_queue.len() / 2) as u32;
+            let to_write = queued_frames.min(avail);
             if to_write == 0 {
+                if queued_frames == 0 {
+                    continue;
+                }
+                std::thread::sleep(Duration::from_millis(4));
                 continue;
             }
             if let Ok(dst) = render.GetBuffer(to_write) {
-                if PLAYER_MUTED.load(Ordering::Relaxed) {
+                let (muted, vol) = match &control {
+                    Some(c) => (c.is_muted(), c.volume() as i32),
+                    None => (
+                        PLAYER_MUTED.load(Ordering::Relaxed),
+                        PLAYER_VOLUME_PERCENT.load(Ordering::Relaxed) as i32,
+                    ),
+                };
+                if muted {
                     // 静音：写静音帧保持时钟推进（不写包会让环形缓冲欠载爆音恢复慢）。
                     std::ptr::write_bytes(dst.cast::<u8>(), 0, (to_write as usize) * 4);
-                } else {
-                    let vol = PLAYER_VOLUME_PERCENT.load(Ordering::Relaxed) as i32;
-                    if vol != 100 {
-                        for s in pcm.iter_mut() {
-                            *s = ((*s as i32 * vol) / 100).clamp(-32768, 32767) as i16;
-                        }
+                    for _ in 0..(to_write as usize * 2) {
+                        pcm_queue.pop_front();
                     }
-                    std::ptr::copy_nonoverlapping(
-                        pcm.as_ptr().cast::<u8>(),
-                        dst,
-                        (to_write as usize) * 4,
-                    );
+                } else {
+                    let dst_slice =
+                        std::slice::from_raw_parts_mut(dst.cast::<i16>(), (to_write as usize) * 2);
+                    for out in dst_slice.iter_mut() {
+                        let s = pcm_queue.pop_front().unwrap_or(0);
+                        *out = if vol == 100 {
+                            s
+                        } else {
+                            ((s as i32 * vol) / 100).clamp(-32768, 32767) as i16
+                        };
+                    }
+                }
+                // 队列超过 2 秒（192k 采样）时丢弃最旧数据防延迟累积。
+                while pcm_queue.len() > AUDIO_SAMPLE_RATE as usize * 2 * 2 {
+                    pcm_queue.pop_front();
                 }
                 let _ = render.ReleaseBuffer(to_write, 0);
             }
@@ -570,6 +740,7 @@ pub fn spawn_mic_capture(
     tx: mpsc::Sender<Vec<u8>>,
 ) -> Result<std::thread::JoinHandle<()>, String> {
     let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    let stop_thread = stop.clone();
     let handle = std::thread::Builder::new()
         .name("mrd-win-mic-cap".into())
         .spawn(move || {
@@ -585,6 +756,7 @@ pub fn spawn_mic_capture(
                     return;
                 }
             };
+            let stop = stop_thread;
             let mut pcm_buf: Vec<i16> = Vec::with_capacity(AUDIO_FRAME_SAMPLES * 4);
             let frame_i16s = AUDIO_FRAME_SAMPLES * 2;
             while !stop.load(Ordering::Relaxed) {
@@ -604,7 +776,9 @@ pub fn spawn_mic_capture(
                         {
                             break;
                         }
-                        if num_frames > 0 && !data_ptr.is_null() {
+                        // P1-14：AUDCLNT_BUFFERFLAGS_SILENT(0x2) 表示缓冲区已静音，
+                        // 底层数据未定义，不能当作真实采样编码发送噪声。
+                        if num_frames > 0 && !data_ptr.is_null() && (flags & 0x2) == 0 {
                             let samples = std::slice::from_raw_parts(
                                 data_ptr.cast::<i16>(),
                                 num_frames as usize * 2,
@@ -629,10 +803,17 @@ pub fn spawn_mic_capture(
         })
         .map_err(|e| format!("spawn_mic_capture: {e}"))?;
 
-    init_rx
-        .recv_timeout(Duration::from_secs(3))
-        .map_err(|_| "mic_capture_init_timeout".to_string())??;
-    Ok(handle)
+    match init_rx.recv_timeout(Duration::from_secs(3)) {
+        Ok(Ok(())) => Ok(handle),
+        Ok(Err(e)) => {
+            stop.store(true, Ordering::SeqCst);
+            Err(e)
+        }
+        Err(_) => {
+            stop.store(true, Ordering::SeqCst);
+            Err("mic_capture_init_timeout".to_string())
+        }
+    }
 }
 
 unsafe fn init_mic_capture_client() -> Result<(IAudioClient, IAudioCaptureClient), String> {

@@ -141,10 +141,27 @@ struct User32InputApi {
     enum_display_monitors: Option<EnumDisplayMonitorsFn>,
 }
 
+/// RAII 桌面句柄状态：线程退出（thread_local 析构）时自动 CloseDesktop，避免泄漏 HDESK。
+struct ThreadDesktop {
+    handle: usize,
+    close: Option<CloseDesktopFn>,
+}
+impl Drop for ThreadDesktop {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            if let Some(close) = self.close {
+                unsafe {
+                    let _ = close(self.handle);
+                }
+            }
+        }
+    }
+}
 thread_local! {
     /// 本线程当前附着的输入桌面句柄（0 表示尚未附着）。
     /// 锁屏/屏保/UAC/息屏唤醒后会切换桌面，旧句柄失效，失败时需重附着并关闭旧句柄。
-    static THREAD_DESKTOP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static THREAD_DESKTOP: std::cell::RefCell<ThreadDesktop> =
+        const { std::cell::RefCell::new(ThreadDesktop { handle: 0, close: None }) };
     /// 上次校验「线程桌面仍是当前输入桌面」的时刻（低频自检，避免每个输入事件都查）。
     static LAST_DESKTOP_CHECK: std::cell::Cell<Option<std::time::Instant>> =
         const { std::cell::Cell::new(None) };
@@ -167,15 +184,18 @@ fn reattach_thread_on_input_desktop(api: &User32InputApi) -> bool {
         return false;
     };
     unsafe {
-        // DESKTOP_ALL_ACCESS = 0x01FF
-        let desktop = open_input(0, 0, 0x01FF);
+        // 最小权限：DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_SWITCHDESKTOP。
+        let desktop = open_input(0, 0, 0x0181);
         if desktop == 0 {
             return false;
         }
         let ok = set_thread(desktop) != 0;
         if ok {
             THREAD_DESKTOP.with(|slot| {
-                let prev = slot.replace(desktop);
+                let mut state = slot.borrow_mut();
+                let prev = state.handle;
+                state.handle = desktop;
+                state.close = api.close_desktop;
                 if prev != 0 && prev != desktop {
                     if let Some(close_fn) = api.close_desktop {
                         let _ = close_fn(prev);
@@ -193,7 +213,7 @@ fn reattach_thread_on_input_desktop(api: &User32InputApi) -> bool {
 /// 是否仍与当前输入桌面一致（例如锁屏期间被剪贴板路径切到 Winlogon 桌面后，解锁即拉回
 /// Default），注入失败时仍由调用方立即触发重附着。
 fn ensure_thread_on_input_desktop(api: &User32InputApi) {
-    let already = THREAD_DESKTOP.with(|slot| slot.get() != 0);
+    let already = THREAD_DESKTOP.with(|slot| slot.borrow().handle != 0);
     if !already {
         let _ = reattach_thread_on_input_desktop(api);
         return;
@@ -281,8 +301,20 @@ pub fn execute_system_action(action: crate::session::SystemActionKind) -> Result
 }
 
 fn run_shutdown(args: &[&str], ok_msg: &str) -> Result<String, String> {
-    let sysdir = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-    let exe = format!("{sysdir}\\System32\\shutdown.exe");
+    // P1-20：不依赖可能被环境白名单清空的 SystemRoot，直接查系统目录。
+    extern "system" {
+        fn GetSystemDirectoryW(buf: *mut u16, len: u32) -> u32;
+    }
+    let mut buf = [0u16; 260];
+    let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let sysdir = if n > 0 && n < buf.len() {
+        String::from_utf16_lossy(&buf[..n])
+    } else {
+        std::env::var("SystemRoot")
+            .map(|r| format!("{r}\\System32"))
+            .unwrap_or_else(|_| "C:\\Windows\\System32".into())
+    };
+    let exe = format!("{sysdir}\\shutdown.exe");
     let status = std::process::Command::new(exe)
         .args(args)
         .status()

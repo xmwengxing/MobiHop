@@ -105,18 +105,20 @@ fn skylight_display_list() -> Vec<CGDirectDisplayId> {
         return Vec::new();
     }
     unsafe {
-        let Some(get_list) = sym::<
-            unsafe extern "C" fn(c_uint, *mut CGDirectDisplayId, *mut c_uint) -> CGError,
-        >(h, b"CGSGetDisplayList\0") else {
-            return Vec::new();
-        };
-        const MAX: c_uint = 32;
-        let mut ids = [0 as CGDirectDisplayId; MAX as usize];
-        let mut count: c_uint = 0;
-        if get_list(MAX, ids.as_mut_ptr(), &mut count) != 0 {
-            return Vec::new();
-        }
-        ids[..count.min(MAX) as usize].to_vec()
+        let result = (|| {
+            let get_list = sym::<
+                unsafe extern "C" fn(c_uint, *mut CGDirectDisplayId, *mut c_uint) -> CGError,
+            >(h, b"CGSGetDisplayList\0")?;
+            const MAX: c_uint = 32;
+            let mut ids = [0 as CGDirectDisplayId; MAX as usize];
+            let mut count: c_uint = 0;
+            if get_list(MAX, ids.as_mut_ptr(), &mut count) != 0 {
+                return None;
+            }
+            Some(ids[..count.min(MAX) as usize].to_vec())
+        })();
+        let _ = libc::dlclose(h);
+        result.unwrap_or_default()
     }
 }
 
@@ -193,6 +195,7 @@ unsafe extern "C" {
     fn CGImageGetWidth(img: *mut c_void) -> usize;
     fn CGImageGetHeight(img: *mut c_void) -> usize;
     fn CGImageGetBytesPerRow(img: *mut c_void) -> usize;
+    fn CGImageGetBitsPerPixel(img: *mut c_void) -> usize;
     fn CGImageGetDataProvider(img: *mut c_void) -> *mut c_void;
     fn CGDataProviderCopyData(provider: *mut c_void) -> *mut c_void;
     fn CFDataGetBytePtr(data: *mut c_void) -> *const u8;
@@ -214,11 +217,12 @@ pub fn grab_display_cg(display: CGDirectDisplayId, w: u32, h: u32) -> Option<Bgr
     if img.is_null() {
         return None;
     }
-    let (iw, ih, bpr) = unsafe {
+    let (iw, ih, bpr, bpp) = unsafe {
         (
             CGImageGetWidth(img),
             CGImageGetHeight(img),
             CGImageGetBytesPerRow(img),
+            CGImageGetBitsPerPixel(img),
         )
     };
     let provider = unsafe { CGImageGetDataProvider(img) };
@@ -231,9 +235,16 @@ pub fn grab_display_cg(display: CGDirectDisplayId, w: u32, h: u32) -> Option<Bgr
     if data.is_null() {
         return None;
     }
-    let len = unsafe { CFDataGetLength(data) } as usize;
+    let raw_len = unsafe { CFDataGetLength(data) };
     let ptr_ = unsafe { CFDataGetBytePtr(data) };
-    if ptr_.is_null() || len < iw * ih * 4 {
+    if ptr_.is_null() || iw == 0 || ih == 0 {
+        unsafe { CFRelease(data) };
+        return None;
+    }
+    // P0-11：严格校验像素格式与行步幅，避免对 CFData 缓冲区越界读。
+    let row_bytes = iw.checked_mul(4)?;
+    let needed = (ih - 1).checked_mul(bpr)?.checked_add(row_bytes)?;
+    if bpp != 32 || bpr < row_bytes || raw_len < 0 || (raw_len as usize) < needed {
         unsafe { CFRelease(data) };
         return None;
     }
@@ -243,7 +254,7 @@ pub fn grab_display_cg(display: CGDirectDisplayId, w: u32, h: u32) -> Option<Bgr
             std::ptr::copy_nonoverlapping(
                 ptr_.add(y * bpr),
                 frame.data.as_mut_ptr().add(y * iw * 4),
-                iw * 4,
+                row_bytes,
             );
         }
     }
@@ -268,6 +279,10 @@ pub unsafe fn cf_release(obj: *mut std::ffi::c_void) {
 /// TODO(RD17+): 改用 ScreenCaptureKit 的 `SCStream` 连续帧，减少每帧一次的 IPC 开销。
 pub struct ScreenCapturer {
     display_id: CGDirectDisplayId,
+    /// 抓图请求使用的逻辑点尺寸（固定不变，绝不用输出图像的物理像素尺寸回填，
+    /// 否则 Retina 2× 屏幕每帧区域都会翻倍直至 OOM）。
+    logical_width: u32,
+    logical_height: u32,
     frame: BgraFrame,
     has_frame: bool,
 }
@@ -294,7 +309,12 @@ impl ScreenCapturer {
         if rc != 0 {
             return Err(CaptureError::Os(format!("CGGetActiveDisplayList rc={rc}")));
         }
-        let id = ids[..count.min(MAX) as usize]
+        let mut display_ids = ids[..count.min(MAX) as usize].to_vec();
+        // 与 list_displays 一致：非交互/锁屏会话下 CoreGraphics 可能返回空表，回退 SkyLight。
+        if display_ids.is_empty() {
+            display_ids = skylight_display_list();
+        }
+        let id = display_ids
             .iter()
             .copied()
             .nth(display.output_index as usize)
@@ -302,6 +322,8 @@ impl ScreenCapturer {
         let (w, h) = (display.width & !1, display.height & !1);
         Ok(Self {
             display_id: id,
+            logical_width: w,
+            logical_height: h,
             frame: BgraFrame::new(w, h),
             has_frame: false,
         })
@@ -310,7 +332,7 @@ impl ScreenCapturer {
 
 impl FrameSource for ScreenCapturer {
     fn next_frame(&mut self, _timeout_ms: u32) -> Result<FrameStatus, CaptureError> {
-        let grab = grab_display_cg(self.display_id, self.frame.width, self.frame.height);
+        let grab = grab_display_cg(self.display_id, self.logical_width, self.logical_height);
         match grab {
             Some(f) => {
                 self.frame = f;

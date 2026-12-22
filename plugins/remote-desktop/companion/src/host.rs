@@ -294,11 +294,16 @@ struct SharedState {
     panel_url: Mutex<Option<String>>,
     transport: String,
     display: AtomicU32,
-    direct_mode: bool,
+    direct_mode: AtomicBool,
     /// RD20：是否允许被控端操作系统账号/密码入网（默认 false）。
-    allow_device_account_auth: bool,
+    allow_device_account_auth: AtomicBool,
     /// RD21：组网互信开关与信任集（源虚拟 IP 文本规范形）；热更新整表替换。
-    allow_mesh_trust: bool,
+    allow_mesh_trust: AtomicBool,
+    /// 访问密码闸门（热更新：可增删单个闸门；活跃会话期间的翻转由 lib 层守卫拒绝）。
+    password_gate: Mutex<Option<Arc<Mutex<PasswordGate>>>>,
+    /// RD20：设备账号校验后端与闸门（可懒创建，支持热开启设备账号认证）。
+    device_account_verifier: Option<Arc<dyn DeviceAccountVerifier>>,
+    device_account_gate: Mutex<Option<Arc<Mutex<DeviceAccountGate>>>>,
     trusted_vips: Mutex<HashSet<String>>,
     /// RD21：协助码入网开关、电源动作开关（可热更新；活跃会话期间的鉴权类变更由 lib 层守卫拒绝）。
     allow_assist: AtomicBool,
@@ -346,8 +351,8 @@ impl SharedState {
             transport: self.transport.clone(),
             display: self.display.load(Ordering::Relaxed),
             allow_control: self.control_enabled.load(Ordering::Acquire),
-            allow_device_account_auth: self.allow_device_account_auth,
-            allow_mesh_trust: self.allow_mesh_trust,
+            allow_device_account_auth: self.allow_device_account_auth.load(Ordering::Acquire),
+            allow_mesh_trust: self.allow_mesh_trust.load(Ordering::Acquire),
             trusted_peer_count: self.trusted_vips.lock().unwrap().len(),
             allow_assist: self.allow_assist.load(Ordering::Acquire),
             allow_power_actions: self.allow_power_actions.load(Ordering::Acquire),
@@ -369,7 +374,7 @@ impl SharedState {
             input_failed: self.input_failed.load(Ordering::Relaxed),
             last_input_error: self.last_input_error.lock().unwrap().clone(),
             input_diag: self.input_diag.lock().unwrap().clone(),
-            direct_mode: self.direct_mode,
+            direct_mode: self.direct_mode.load(Ordering::Acquire),
             expires_at_ms: self.deadline_ms.load(Ordering::Relaxed),
             invite_ttl_ms: self.invite_ttl_ms,
             frames_sent: self.frames_sent.load(Ordering::Relaxed),
@@ -591,6 +596,47 @@ impl HostHandle {
         )
     }
 
+    /// 当前是否配置了访问密码（热更新判定用）。
+    pub fn has_access_password(&self) -> bool {
+        self.shared.password_gate.lock().unwrap().is_some()
+    }
+
+    /// 热更新鉴权设置：组网互信开关、设备账号认证开关、访问密码（`Some(None)` 表示
+    /// 移除密码闸门，`Some(Some(pw))` 表示设置/轮换密码）。下一次建链握手立即按新值裁决。
+    pub fn update_auth_settings(
+        &self,
+        allow_mesh_trust: Option<bool>,
+        allow_device_account_auth: Option<bool>,
+        access_password: Option<Option<String>>,
+    ) -> Result<(), String> {
+        if let Some(v) = allow_mesh_trust {
+            self.shared.allow_mesh_trust.store(v, Ordering::Release);
+        }
+        if let Some(v) = allow_device_account_auth {
+            let mut slot = self.shared.device_account_gate.lock().unwrap();
+            if v && slot.is_none() {
+                *slot = self
+                    .shared
+                    .device_account_verifier
+                    .clone()
+                    .map(|verifier| Arc::new(Mutex::new(DeviceAccountGate::new(verifier))));
+            }
+            self.shared
+                .allow_device_account_auth
+                .store(v, Ordering::Release);
+        }
+        if let Some(pw_opt) = access_password {
+            let new_gate = match pw_opt {
+                Some(pw) => Some(Arc::new(Mutex::new(PasswordGate::new(&pw)?))),
+                None => None,
+            };
+            let enabled = new_gate.is_some();
+            *self.shared.password_gate.lock().unwrap() = new_gate;
+            self.shared.direct_mode.store(enabled, Ordering::Release);
+        }
+        Ok(())
+    }
+
     /// 热更新被控默认流参数（插件面板「初始画质预设」保存后立即生效，新连接即按此协商）。
     pub fn update_default_stream(
         &self,
@@ -721,6 +767,7 @@ struct AuthVerdict {
 fn verify_device_account(
     gate: &Option<Arc<Mutex<DeviceAccountGate>>>,
     allow_device_account_auth: bool,
+    peer_key: &str,
     username: Option<&str>,
     password: Option<&str>,
     now_ms: u64,
@@ -753,7 +800,7 @@ fn verify_device_account(
             os_code: None,
         };
     }
-    let outcome = gate.lock().unwrap().verify(user, pw, now_ms);
+    let outcome = gate.lock().unwrap().verify_for(peer_key, user, pw, now_ms);
     match outcome {
         DeviceAccountOutcome::Accepted => AuthVerdict {
             decision: AuthDecision::Accepted,
@@ -792,11 +839,14 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
         Some(pw) => Some(Arc::new(Mutex::new(PasswordGate::new(pw)?))),
         None => None,
     };
+    let device_account_verifier = opts
+        .device_account_verifier
+        .clone()
+        .or_else(crate::device_account::platform_verifier);
     // RD20：设备账号闸门只在**显式开启**时才创建；平台不支持时也不创建（该模式直接被拒）。
     let device_account_gate = if opts.allow_device_account_auth {
-        opts.device_account_verifier
+        device_account_verifier
             .clone()
-            .or_else(crate::device_account::platform_verifier)
             .map(|v| Arc::new(Mutex::new(DeviceAccountGate::new(v))))
     } else {
         None
@@ -804,7 +854,9 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
     let direct_mode = password_gate.is_some();
     let persistent = opts.persistent || direct_mode;
 
-    let cert = EphemeralCert::generate()?;
+    // P1-2：常驻直连 Host 使用持久化身份证书（SPKI 指纹跨重启稳定），
+    // Viewer 端据此做 known-hosts TOFU 固定，防止主动 MITM 窃取访问密码/系统口令。
+    let cert = EphemeralCert::load_or_generate(&crate::session::default_identity_path())?;
     let spki_fp = cert.fp.clone();
     let listener = Listener::bind(opts.transport, opts.bind_addr, &cert).await?;
     let listen_addr = listener.local_addr();
@@ -854,9 +906,12 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
         panel_url: Mutex::new(None),
         transport: opts.transport.as_str().to_string(),
         display: AtomicU32::new(opts.display),
-        direct_mode,
-        allow_device_account_auth: opts.allow_device_account_auth,
-        allow_mesh_trust: opts.allow_mesh_trust,
+        direct_mode: AtomicBool::new(direct_mode),
+        allow_device_account_auth: AtomicBool::new(opts.allow_device_account_auth),
+        allow_mesh_trust: AtomicBool::new(opts.allow_mesh_trust),
+        password_gate: Mutex::new(password_gate),
+        device_account_verifier,
+        device_account_gate: Mutex::new(device_account_gate),
         trusted_vips: Mutex::new(
             opts.trusted_peer_vips
                 .iter()
@@ -958,8 +1013,6 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
         let session_id = session_id.clone();
         // 闸门要与 HostHandle 共享：重新生成协助码时要整体轮换它。
         let gate = gate.clone();
-        // RD20：设备账号闸门（仅在显式开启时存在）。
-        let device_account_gate = device_account_gate.clone();
         tokio::spawn(async move {
             let listener = Arc::new(listener);
             let mut fail_streak = 0u32;
@@ -1008,71 +1061,46 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                 };
                 let peer = channel.peer_addr.to_string();
 
-                // 单会话保护：在常驻直连/组网模式（非回环测试）下，若同源 IP 重连
-                // （例如对端关窗后立刻再点控制，旧连接 Stop 尚未到达），先优雅通知旧同源会话退出并短等 1.5s 释放；
-                // 其余情况（不同 IP / 一次性邀请单会话）一律照常拒绝。
-                if persistent
-                    && !channel.peer_addr.ip().is_loopback()
-                    && shared.active_viewer.load(Ordering::Acquire)
-                {
+                // P1-3：有活跃会话时，仅放行「同源 IP 的常驻重连」进入认证阶段
+                // （认证通过后才会优雅抢占旧会话）；其余来源直接拒绝，未认证连接无法踢人。
+                if shared.active_viewer.load(Ordering::Acquire) {
                     let incoming_ip = channel.peer_addr.ip().to_string();
-                    let preempted = {
-                        let map = shared.inbound.lock().unwrap();
-                        let mut matched = false;
-                        for entry in map.values() {
-                            let existing_ip = entry
-                                .peer_addr
-                                .parse::<SocketAddr>()
-                                .map(|sa| sa.ip().to_string())
-                                .unwrap_or_else(|_| entry.peer_addr.clone());
-                            if existing_ip == incoming_ip {
-                                entry.stop.store(true, Ordering::SeqCst);
-                                let _ = entry.ctrl_tx.try_send(ControlMsg::Stop {
-                                    reason: "reconnected_by_same_peer".into(),
-                                });
-                                matched = true;
-                            }
-                        }
-                        matched
-                    };
-                    if preempted {
-                        crate::log_diag(&format!(
-                            "[rd-host] same-IP reconnect from {incoming_ip}, waiting for stale session teardown"
-                        ));
-                        let deadline = tokio::time::Instant::now() + Duration::from_millis(3000);
-                        while shared.active_viewer.load(Ordering::Acquire)
-                            && tokio::time::Instant::now() < deadline
-                        {
-                            tokio::time::sleep(Duration::from_millis(25)).await;
-                        }
+                    let same_ip = shared.inbound.lock().unwrap().values().any(|entry| {
+                        entry
+                            .peer_addr
+                            .parse::<SocketAddr>()
+                            .map(|sa| sa.ip().to_string())
+                            .unwrap_or_else(|_| entry.peer_addr.clone())
+                            == incoming_ip
+                    });
+                    let allow_same_ip_auth =
+                        persistent && !channel.peer_addr.ip().is_loopback() && same_ip;
+                    if !allow_same_ip_auth {
+                        shared.rejected_connections.fetch_add(1, Ordering::Relaxed);
+                        audit.record(AuditRecord {
+                            ts_ms: 0,
+                            event: "session_busy_rejected".into(),
+                            session_id: session_id.clone(),
+                            peer_addr: Some(peer),
+                            display: Some(opts.display),
+                            permissions: None,
+                            frames_sent: None,
+                            bytes_sent: None,
+                            reason: Some("session_busy".into()),
+                        });
+                        tokio::spawn(async move {
+                            let _ = channel
+                                .ctrl_tx
+                                .send(ControlMsg::Reject {
+                                    code: "session_busy".into(),
+                                    message: "host already has an active viewer session".into(),
+                                })
+                                .await;
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        });
+                        continue;
                     }
                 }
-                if shared.active_viewer.load(Ordering::Acquire) {
-                    shared.rejected_connections.fetch_add(1, Ordering::Relaxed);
-                    audit.record(AuditRecord {
-                        ts_ms: 0,
-                        event: "session_busy_rejected".into(),
-                        session_id: session_id.clone(),
-                        peer_addr: Some(peer),
-                        display: Some(opts.display),
-                        permissions: None,
-                        frames_sent: None,
-                        bytes_sent: None,
-                        reason: Some("session_busy".into()),
-                    });
-                    tokio::spawn(async move {
-                        let _ = channel
-                            .ctrl_tx
-                            .send(ControlMsg::Reject {
-                                code: "session_busy".into(),
-                                message: "host already has an active viewer session".into(),
-                            })
-                            .await;
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    });
-                    continue;
-                }
-
                 // 认证握手（5 秒超时）
                 let hello = tokio::time::timeout(Duration::from_secs(5), channel.ctrl_rx.recv())
                     .await
@@ -1138,19 +1166,48 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                         }
                     },
                 };
+                let gate_now = shared.device_account_gate.lock().unwrap().clone();
+                let password_gate_now = shared.password_gate.lock().unwrap().clone();
                 let verdict = match mode {
-                    AuthMode::DeviceAccount => verify_device_account(
-                        &device_account_gate,
-                        opts.allow_device_account_auth,
-                        username.as_deref(),
-                        password.as_deref(),
-                        now_ms,
-                    ),
+                    AuthMode::DeviceAccount => {
+                        let allow_now = shared.allow_device_account_auth.load(Ordering::Acquire);
+                        let peer_key = channel.peer_addr.ip().to_string();
+                        let gate_for_auth = gate_now.clone();
+                        let mut user_for_auth = username.clone();
+                        let mut pw_for_auth = password.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            let verdict = verify_device_account(
+                                &gate_for_auth,
+                                allow_now,
+                                &peer_key,
+                                user_for_auth.as_deref(),
+                                pw_for_auth.as_deref(),
+                                now_ms,
+                            );
+                            if let Some(u) = user_for_auth.as_mut() {
+                                u.zeroize();
+                            }
+                            if let Some(p) = pw_for_auth.as_mut() {
+                                p.zeroize();
+                            }
+                            verdict
+                        })
+                        .await
+                        {
+                            Ok(v) => v,
+                            Err(_) => AuthVerdict {
+                                decision: AuthDecision::InvalidToken,
+                                code_override: Some("device_account_unavailable"),
+                                audit: false,
+                                os_code: None,
+                            },
+                        }
+                    }
                     AuthMode::MeshTrusted => {
                         // RD21 组网互信：不验任何凭据，只认「监听绑组网 VIP + 源地址在信任集」。
                         // 信任集为空/开关关闭一律拒绝；拒绝原因用稳定码便于面板定位配置问题。
                         let src_ip = channel.peer_addr.ip().to_string();
-                        let trusted = shared.allow_mesh_trust
+                        let trusted = shared.allow_mesh_trust.load(Ordering::Acquire)
                             && shared.trusted_vips.lock().unwrap().contains(&src_ip);
                         AuthVerdict {
                             decision: if trusted {
@@ -1169,7 +1226,7 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                     }
                     AuthMode::AccessPassword => {
                         let pw = password.as_deref().filter(|s| !s.is_empty());
-                        match (pw, &password_gate) {
+                        match (pw, &password_gate_now) {
                             (Some(pw), Some(pg)) => AuthVerdict {
                                 decision: pg.lock().unwrap().verify(pw, now_ms),
                                 code_override: None,
@@ -1186,7 +1243,7 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                     }
                     AuthMode::Legacy => {
                         if let Some(pw) = password.as_deref().filter(|s| !s.is_empty()) {
-                            match &password_gate {
+                            match &password_gate_now {
                                 Some(pg) => AuthVerdict {
                                     decision: pg.lock().unwrap().verify(pw, now_ms),
                                     code_override: None,
@@ -1267,22 +1324,27 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                             reason: Some(code.clone()),
                         });
                     }
-                    // 失败退避限速（防快速暴力探测）
-                    tokio::time::sleep(Duration::from_millis(300 * fail_streak.min(5) as u64))
-                        .await;
+                    // 失败退避限速（防快速暴力探测）：延迟 Reject 放到独立任务里，
+                    // 不阻塞主接受循环（否则连续错误尝试会堵死所有新连接）。
+                    let reject_tx = channel.ctrl_tx.clone();
+                    let cod_for_reject = code.clone();
+                    let delay_ms = 300 * fail_streak.min(5) as u64;
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        let _ = reject_tx
+                            .send(ControlMsg::Reject {
+                                code: cod_for_reject.clone(),
+                                message: format!("authentication rejected: {cod_for_reject}"),
+                            })
+                            .await;
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    });
                     // RD20：系统级故障（如权限不足 / 域不可达）在本机状态里如实留痕，
                     // 但**只**留稳定错误码 + 原始系统码，绝不含账号名或凭据。
                     if let Some(os_code) = verdict.os_code {
                         *shared.last_error.lock().unwrap() =
                             Some(format!("device_account_unavailable:os_{os_code}"));
                     }
-                    let _ = channel
-                        .ctrl_tx
-                        .send(ControlMsg::Reject {
-                            code: code.clone(),
-                            message: format!("authentication rejected: {code}"),
-                        })
-                        .await;
                     if !persistent
                         && verdict.audit
                         && (verdict.decision == AuthDecision::LockedOut
@@ -1308,13 +1370,61 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                     }
                 }
 
-                // 认证通过：原子占位单会话。
+                // P1-3 认证通过后的单会话保护：同源 IP 重连先优雅通知旧会话退出并短等释放；
+                // 其它来源在已有活跃会话时明确拒绝 session_busy。
+                if shared.active_viewer.load(Ordering::Acquire)
+                    && persistent
+                    && !channel.peer_addr.ip().is_loopback()
+                {
+                    let incoming_ip = channel.peer_addr.ip().to_string();
+                    let preempted = {
+                        let map = shared.inbound.lock().unwrap();
+                        let mut matched = false;
+                        for entry in map.values() {
+                            let existing_ip = entry
+                                .peer_addr
+                                .parse::<SocketAddr>()
+                                .map(|sa| sa.ip().to_string())
+                                .unwrap_or_else(|_| entry.peer_addr.clone());
+                            if existing_ip == incoming_ip {
+                                entry.stop.store(true, Ordering::SeqCst);
+                                let _ = entry.ctrl_tx.try_send(ControlMsg::Stop {
+                                    reason: "reconnected_by_same_peer".into(),
+                                });
+                                matched = true;
+                            }
+                        }
+                        matched
+                    };
+                    if preempted {
+                        crate::log_diag(&format!(
+                            "[rd-host] same-IP reconnect from {incoming_ip}, waiting for stale session teardown"
+                        ));
+                        let deadline = tokio::time::Instant::now() + Duration::from_millis(3000);
+                        while shared.active_viewer.load(Ordering::Acquire)
+                            && tokio::time::Instant::now() < deadline
+                        {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                    }
+                }
                 if shared
                     .active_viewer
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                     .is_err()
                 {
                     shared.rejected_connections.fetch_add(1, Ordering::Relaxed);
+                    audit.record(AuditRecord {
+                        ts_ms: 0,
+                        event: "session_busy_rejected".into(),
+                        session_id: session_id.clone(),
+                        peer_addr: Some(peer),
+                        display: Some(opts.display),
+                        permissions: None,
+                        frames_sent: None,
+                        bytes_sent: None,
+                        reason: Some("session_busy".into()),
+                    });
                     let _ = channel
                         .ctrl_tx
                         .send(ControlMsg::Reject {
@@ -1768,9 +1878,11 @@ async fn run_streaming_session(
     let mut keyframe_requested = false;
     // RD21.14：关键帧请求限频（500ms 一次）：丢包期 Viewer 高频请求会逼编码器
     // 每帧关键帧，反噬码率并引发闪烁。
-    let mut last_keyframe_at = std::time::Instant::now() - Duration::from_secs(10);
+    let mut last_keyframe_at = std::time::Instant::now()
+        .checked_sub(Duration::from_secs(10))
+        .unwrap_or_else(std::time::Instant::now);
     // Viewer 回报的 RTT / 解码队列（`ControlMsg::ViewerStats`）。
-    let mut viewer_rtt_ms: Option<u64> = None;
+    let mut viewer_rtt_sample: Option<(u64, std::time::Instant)> = None;
     let mut viewer_decode_queue: Option<(u32, std::time::Instant)> = None;
     // RD21.15：查看器重组丢弃累计值与增量待处理标记（ABR 丢包信号）。
     let mut last_viewer_dropped: u64 = 0;
@@ -1791,7 +1903,9 @@ async fn run_streaming_session(
     if let Ok(initial_files) = crate::clipboard::read_system_files() {
         let _ = file_clip_deduper.check_and_mark(&initial_files);
     }
-    let mut file_mgr = crate::file_transfer::FileTransferManager::new(transfer_dir);
+    let file_mgr = std::sync::Arc::new(std::sync::Mutex::new(
+        crate::file_transfer::FileTransferManager::new(transfer_dir),
+    ));
     let mut audio_stop: Option<Arc<AtomicBool>> = None;
     let mut audio_rx: Option<tokio::sync::mpsc::Receiver<Vec<u8>>> = None;
     let mut audio_capture_mode: &'static str = "";
@@ -1809,9 +1923,10 @@ async fn run_streaming_session(
         crate::privacy::LocalInputLockGuard<crate::win::privacy::WinInputLockBackend>,
     > = None;
     let mut banner = crate::privacy::SmartYieldBanner::new(now_epoch_ms());
-    // RD17：系统级手柄注入器与会话同生命周期——会话结束（含收回控制、断线、Host 停止）即销毁，
-    // 不在系统里留下一个「一直插着」的虚拟手柄。
-    let mut gamepad = crate::gamepad::SystemGamepadInjector::probe();
+    // RD17 / P1-12：虚拟手柄改为首次收到 GamepadInput 且有控制权时按需惰性创建，
+    // 仅观看会话不再系统级插入 ViGEm/uinput 设备；会话结束即销毁。
+    let mut gamepad: Option<crate::gamepad::SystemGamepadInjector> = None;
+    let mut gamepad_probed = false;
     let mut tracker = InputTracker::new(SharedInputBackend(Arc::new(Mutex::new(
         backends.input_backend,
     ))));
@@ -1822,6 +1937,9 @@ async fn run_streaming_session(
     abr_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // 双向剪贴板自动同步：每 600ms 轮询被控端系统剪贴板文本变化，变化时自动推送给查看器。
     let mut clip_poll = tokio::time::interval(Duration::from_millis(600));
+    let mut privacy_poll = tokio::time::interval(Duration::from_millis(500));
+    #[cfg(windows)]
+    let mut privacy_exit_reported = false;
     clip_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
@@ -1843,8 +1961,36 @@ async fn run_streaming_session(
             break;
         }
         tokio::select! {
+            _ = privacy_poll.tick() => {
+                // P0-6：本地用户按 Ctrl+Alt+Shift+P 退出隐私屏后，及时清理失效句柄并同步 PrivacyState。
+                #[cfg(windows)]
+                {
+                    let exited = privacy_curtain.as_ref().is_some_and(|c| !c.is_active());
+                    if exited {
+                        drop(privacy_curtain.take());
+                        privacy_exit_reported = true;
+                        let _ = channel
+                            .ctrl_tx
+                            .send(ControlMsg::PrivacyState {
+                                privacy_screen: false,
+                                privacy_mode: crate::privacy::PrivacyScreenMode::Off,
+                                lock_local_input: local_input_lock.is_some(),
+                                supported: true,
+                                message: "隐私屏已由本机热键 Ctrl+Alt+Shift+P 退出".into(),
+                            })
+                            .await;
+                    } else if privacy_exit_reported && privacy_curtain.is_none() {
+                        privacy_exit_reported = false;
+                    }
+                }
+            }
             _ = clip_poll.tick() => {
-                if let Ok(text) = crate::clipboard::read_system_text() {
+                // P0-2：仅观看（无控制权）会话绝不自动推送宿主机剪贴板文本或收件箱文件。
+                if session_control.load(Ordering::Acquire) {
+                if let Ok(text) = tokio::task::spawn_blocking(crate::clipboard::read_system_text)
+                    .await
+                    .unwrap_or_else(|e| Err(format!("clipboard read task failed: {e}")))
+                {
                     if !text.is_empty() {
                         if let Ok(Some(sha256)) = clip_deduper.check_and_mark(&text) {
                             let _ = channel.ctrl_tx.try_send(ControlMsg::ClipboardSync {
@@ -1854,18 +2000,39 @@ async fn run_streaming_session(
                         }
                     }
                 }
-                if let Ok(clip_files) = crate::clipboard::read_system_files() {
+                if let Ok(clip_files) = tokio::task::spawn_blocking(crate::clipboard::read_system_files)
+                    .await
+                    .unwrap_or_else(|e| Err(format!("clipboard files task failed: {e}")))
+                {
                     if let Some(eligible) = file_clip_deduper.check_and_mark(&clip_files) {
-                        match file_mgr.stage_clipboard_files(&eligible) {
+                        let eligible_files = eligible.clone();
+                        let fm_stage = file_mgr.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            fm_stage
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .stage_clipboard_files(&eligible_files)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("stage clipboard files task failed: {e}")))
+                        {
                             Ok(staged) => {
                                 crate::log_diag(&format!(
                                     "[rd-clip-file] host pushing {} clipboard file(s) to viewer",
                                     staged.len()
                                 ));
                                 for name in staged {
-                                    if let Ok((mut file, total_bytes, sha)) =
-                                        file_mgr.open_download(&name)
-                                    {
+                                    let fm_open = file_mgr.clone();
+                                    let name_for_open = name.clone();
+                                    let opened = tokio::task::spawn_blocking(move || {
+                                        fm_open
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .open_download(&name_for_open)
+                                    })
+                                    .await
+                                    .unwrap_or_else(|e| Err(format!("open download task failed: {e}")));
+                                    if let Ok((file, total_bytes, sha)) = opened {
                                         let ctrl_dl = channel.ctrl_tx.clone();
                                         let qdelay_dl = channel.queue_delay_ms.clone();
                                         let congested_dl = net_congested.clone();
@@ -1874,7 +2041,8 @@ async fn run_streaming_session(
                                         let tid = format!("clipdl-{}-{}", now_epoch_ms(), name.len());
                                         tokio::spawn(async move {
                                             use base64::Engine;
-                                            use std::io::Read;
+                                            use tokio::io::AsyncReadExt;
+                                            let mut file = tokio::fs::File::from_std(file);
                                             let mut offset = 0u64;
                                             let mut buf =
                                                 vec![0u8; crate::file_transfer::FILE_CHUNK_BYTES];
@@ -1885,7 +2053,8 @@ async fn run_streaming_session(
                                                     break;
                                                 }
                                                 while (congested_dl.load(Ordering::Relaxed)
-                                                    || qdelay_dl.load(Ordering::Relaxed) >= 80
+                                                    || (qdelay_dl.load(Ordering::Relaxed) != u32::MAX
+                                                        && qdelay_dl.load(Ordering::Relaxed) >= 80)
                                                     || ctrl_dl.capacity() < 16)
                                                     && !stop_dl.load(Ordering::Relaxed)
                                                     && !gstop_dl.load(Ordering::Relaxed)
@@ -1893,7 +2062,7 @@ async fn run_streaming_session(
                                                     tokio::time::sleep(Duration::from_millis(40))
                                                         .await;
                                                 }
-                                                let n = file.read(&mut buf).unwrap_or(0);
+                                                let n = file.read(&mut buf).await.unwrap_or(0);
                                                 let eof =
                                                     n == 0 || offset + n as u64 >= total_bytes;
                                                 let b64 = base64::engine::general_purpose::STANDARD
@@ -1934,6 +2103,7 @@ async fn run_streaming_session(
                         }
                     }
                 }
+                }
             }
             _ = session_notify.notified() => {
                 let enabled = session_control.load(Ordering::Acquire);
@@ -1943,6 +2113,8 @@ async fn run_streaming_session(
                 if !enabled {
                     // 收回控制权限时立刻释放所有按住的键鼠、恢复静音、关闭隐私屏并解除本地键鼠锁定！
                     tracker.release_all();
+                    // 取消所有进行中的上传并清理 .part（撤权后不得继续落盘或改写剪贴板）。
+                    file_mgr.lock().unwrap_or_else(|e| e.into_inner()).cancel_all_uploads();
                     // 虚拟手柄同样复位到「全部松开」，否则远端游戏会卡在一个按住的方向上。
                     if let Some(pad) = gamepad.as_mut() {
                         let _ = pad.release();
@@ -2239,12 +2411,7 @@ async fn run_streaming_session(
                                     if let Some(c) = privacy_curtain.as_ref() {
                                         c.set_mode(requested_mode);
                                         active_mode = requested_mode;
-                                        messages.push(match requested_mode {
-                                            crate::privacy::PrivacyScreenMode::Screensaver => {
-                                                "privacy screensaver active (Ctrl+Alt+Shift+P to exit)".into()
-                                            }
-                                            _ => "display-off privacy curtain active (Ctrl+Alt+Shift+P to exit)".into(),
-                                        });
+                                        messages.push(privacy_curtain_active_msg(requested_mode));
                                     } else {
                                         match crate::win::privacy::WinPrivacyCurtain::start_with_mode(
                                             requested_mode,
@@ -2252,12 +2419,7 @@ async fn run_streaming_session(
                                             Ok(c) => {
                                                 privacy_curtain = Some(c);
                                                 active_mode = requested_mode;
-                                                messages.push(match requested_mode {
-                                                    crate::privacy::PrivacyScreenMode::Screensaver => {
-                                                        "privacy screensaver active (Ctrl+Alt+Shift+P to exit)".into()
-                                                    }
-                                                    _ => "display-off privacy curtain active (Ctrl+Alt+Shift+P to exit)".into(),
-                                                });
+                                                messages.push(privacy_curtain_active_msg(requested_mode));
                                             }
                                             Err(e) => {
                                                 supported = false;
@@ -2265,23 +2427,32 @@ async fn run_streaming_session(
                                             }
                                         }
                                     }
+                                    // P0-6：隐私屏激活期间禁止叠加 BlockInput —— 系统级输入阻断会拦截
+                                    // 本地紧急热键 Ctrl+Alt+Shift+P 导致无法从机主侧解除锁定。
+                                    if local_input_lock.is_some() {
+                                        drop(local_input_lock.take());
+                                        messages.push("local input lock released: BlockInput would block the emergency hotkey while privacy screen is active".into());
+                                    }
                                 } else {
                                     drop(privacy_curtain.take());
                                 }
 
-                                if lock_local_input {
+                                if lock_local_input && !active_mode.is_active() {
                                     if local_input_lock.is_none() {
                                         match crate::win::privacy::engage_local_input_lock() {
                                             Ok(g) => {
                                                 local_input_lock = Some(g);
                                                 lock_on = true;
-                                                messages.push("local input locked".into());
+                                                messages.push("local input locked (local user cannot use keyboard/mouse until control is released)".into());
                                             }
                                             Err(e) => messages.push(e),
                                         }
                                     } else {
                                         lock_on = true;
                                     }
+                                } else if lock_local_input && active_mode.is_active() {
+                                    lock_on = false;
+                                    messages.push("local input lock skipped while privacy screen is active (would block Ctrl+Alt+Shift+P)".into());
                                 } else {
                                     drop(local_input_lock.take());
                                 }
@@ -2420,7 +2591,21 @@ async fn run_streaming_session(
                             .await;
                     }
                     ControlMsg::ClipboardRequest => {
-                        match crate::clipboard::read_system_text() {
+                        if !session_control.load(Ordering::Acquire) {
+                            let _ = channel
+                                .ctrl_tx
+                                .send(ControlMsg::ActionResult {
+                                    action: "clipboard_pull".into(),
+                                    ok: false,
+                                    message: "control permission required to read host clipboard"
+                                        .into(),
+                                })
+                                .await;
+                        } else {
+                        match tokio::task::spawn_blocking(crate::clipboard::read_system_text)
+                            .await
+                            .unwrap_or_else(|e| Err(format!("clipboard read task failed: {e}")))
+                        {
                             Ok(text) => {
                                 let sha256 = crate::clipboard::text_sha256(&text);
                                 clip_deduper.mark_remote(sha256.clone());
@@ -2442,18 +2627,35 @@ async fn run_streaming_session(
                         }
                         // Phase 3：同步感知被控端剪贴板文件（Windows CF_HDROP），持有控制权时自动暂存到收件箱供下载。
                         if session_control.load(Ordering::Acquire) {
-                            if let Ok(clip_files) = crate::clipboard::read_system_files() {
+                            if let Ok(clip_files) = tokio::task::spawn_blocking(crate::clipboard::read_system_files)
+                                .await
+                                .unwrap_or_else(|e| Err(format!("clipboard files task failed: {e}")))
+                            {
                                 if !clip_files.is_empty() {
-                                    if let Ok(staged) = file_mgr.stage_clipboard_files(&clip_files) {
+                                    let fm_stage = file_mgr.clone();
+                                    let clip_files_for_stage = clip_files.clone();
+                                    let staged_res = tokio::task::spawn_blocking(move || {
+                                        fm_stage
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .stage_clipboard_files(&clip_files_for_stage)
+                                    })
+                                    .await
+                                    .unwrap_or_else(|e| Err(format!("stage clipboard task failed: {e}")));
+                                    if let Ok(staged) = staged_res {
                                         if !staged.is_empty() {
-                                            let entries = file_mgr.list_files().unwrap_or_default();
+                                            let fm_list = file_mgr.clone();
+                                            let entries = tokio::task::spawn_blocking(move || {
+                                                let guard = fm_list.lock().unwrap_or_else(|e| e.into_inner());
+                                                (guard.list_files().unwrap_or_default(), guard.root().to_string_lossy().into_owned())
+                                            })
+                                            .await
+                                            .unwrap_or_else(|_| (Vec::new(), String::new()));
+                                            let (entries, root_dir) = entries;
                                             let _ = channel
                                                 .ctrl_tx
                                                 .send(ControlMsg::FileListResponse {
-                                                    dir: file_mgr
-                                                        .root()
-                                                        .to_string_lossy()
-                                                        .into_owned(),
+                                                    dir: root_dir,
                                                     entries,
                                                 })
                                                 .await;
@@ -2474,6 +2676,7 @@ async fn run_streaming_session(
                                 }
                             }
                         }
+                        }
                     }
                     ControlMsg::ClipboardSync { text, sha256 } => {
                         if !session_control.load(Ordering::Acquire) {
@@ -2487,7 +2690,13 @@ async fn run_streaming_session(
                                 })
                                 .await;
                         } else {
-                            let (ok, message) = match crate::clipboard::write_system_text(&text) {
+                            let text_for_write = text.clone();
+                            let (ok, message) = match tokio::task::spawn_blocking(move || {
+                                crate::clipboard::write_system_text(&text_for_write)
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("clipboard write task failed: {e}")))
+                            {
                                 Ok(()) => {
                                     let h = if sha256.is_empty() {
                                         crate::clipboard::text_sha256(&text)
@@ -2510,14 +2719,31 @@ async fn run_streaming_session(
                         }
                     }
                     ControlMsg::FileListRequest => {
-                        let entries = file_mgr.list_files().unwrap_or_default();
+                        if !session_control.load(Ordering::Acquire) {
+                            let _ = channel
+                                .ctrl_tx
+                                .send(ControlMsg::ActionResult {
+                                    action: "file_list".into(),
+                                    ok: false,
+                                    message: "control permission required to list host inbox".into(),
+                                })
+                                .await;
+                        } else {
+                        let fm_list = file_mgr.clone();
+                        let (entries, root_dir) = tokio::task::spawn_blocking(move || {
+                            let guard = fm_list.lock().unwrap_or_else(|e| e.into_inner());
+                            (guard.list_files().unwrap_or_default(), guard.root().to_string_lossy().into_owned())
+                        })
+                        .await
+                        .unwrap_or_else(|_| (Vec::new(), String::new()));
                         let _ = channel
                             .ctrl_tx
                             .send(ControlMsg::FileListResponse {
-                                dir: file_mgr.root().to_string_lossy().into_owned(),
+                                dir: root_dir,
                                 entries,
                             })
                             .await;
+                        }
                     }
                     ControlMsg::FileUploadBegin {
                         transfer_id,
@@ -2537,12 +2763,18 @@ async fn run_streaming_session(
                                 })
                                 .await;
                         } else {
-                            match file_mgr.begin_upload(
-                                transfer_id.clone(),
-                                &name,
-                                total_bytes,
-                                resume,
-                            ) {
+                            let fm_begin = file_mgr.clone();
+                            let tid_begin = transfer_id.clone();
+                            let name_begin = name.clone();
+                            let begun = tokio::task::spawn_blocking(move || {
+                                fm_begin
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .begin_upload(tid_begin, &name_begin, total_bytes, resume)
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("begin upload task failed: {e}")));
+                            match begun {
                                 Ok(accepted_offset) => {
                                     let _ = channel
                                         .ctrl_tx
@@ -2572,11 +2804,35 @@ async fn run_streaming_session(
                         offset,
                         data_b64,
                     } => {
+                        if !session_control.load(Ordering::Acquire) {
+                            file_mgr.lock().unwrap_or_else(|e| e.into_inner()).cancel_upload(&transfer_id);
+                            let _ = channel
+                                .ctrl_tx
+                                .send(ControlMsg::FileTransferDone {
+                                    transfer_id,
+                                    ok: false,
+                                    saved_name: None,
+                                    sha256: None,
+                                    message: "control permission revoked during upload".into(),
+                                })
+                                .await;
+                            continue;
+                        }
                         use base64::Engine;
                         match base64::engine::general_purpose::STANDARD.decode(data_b64.as_bytes()) {
                             Ok(bytes) => {
-                                if let Err(e) = file_mgr.write_chunk(&transfer_id, offset, &bytes) {
-                                    file_mgr.cancel_upload(&transfer_id);
+                                let fm_write = file_mgr.clone();
+                                let tid_write = transfer_id.clone();
+                                let write_res = tokio::task::spawn_blocking(move || {
+                                    fm_write
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .write_chunk(&tid_write, offset, &bytes)
+                                })
+                                .await
+                                .unwrap_or_else(|e| Err(format!("write chunk task failed: {e}")));
+                                if let Err(e) = write_res {
+                                    file_mgr.lock().unwrap_or_else(|e| e.into_inner()).cancel_upload(&transfer_id);
                                     let _ = channel
                                         .ctrl_tx
                                         .send(ControlMsg::FileTransferDone {
@@ -2590,7 +2846,7 @@ async fn run_streaming_session(
                                 }
                             }
                             Err(_) => {
-                                file_mgr.cancel_upload(&transfer_id);
+                                file_mgr.lock().unwrap_or_else(|e| e.into_inner()).cancel_upload(&transfer_id);
                                 let _ = channel
                                     .ctrl_tx
                                     .send(ControlMsg::FileTransferDone {
@@ -2608,13 +2864,48 @@ async fn run_streaming_session(
                         transfer_id,
                         sha256,
                     } => {
-                        match file_mgr.finish_upload(&transfer_id, sha256.as_deref()) {
+                        if !session_control.load(Ordering::Acquire) {
+                            file_mgr.lock().unwrap_or_else(|e| e.into_inner()).cancel_upload(&transfer_id);
+                            let _ = channel
+                                .ctrl_tx
+                                .send(ControlMsg::FileTransferDone {
+                                    transfer_id,
+                                    ok: false,
+                                    saved_name: None,
+                                    sha256: None,
+                                    message: "control permission revoked during upload".into(),
+                                })
+                                .await;
+                            continue;
+                        }
+                        let fm_finish = file_mgr.clone();
+                        let tid_finish = transfer_id.clone();
+                        let sha_finish = sha256.clone();
+                        let finished = tokio::task::spawn_blocking(move || {
+                            fm_finish
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .finish_upload(&tid_finish, sha_finish.as_deref())
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("finish upload task failed: {e}")));
+                        match finished {
                             Ok((saved_name, size, actual_sha)) => {
                                 // Phase 3：上传完成后顺便将文件写入被控端 CF_HDROP 剪贴板（尽力而为），
                                 // 用户在远端桌面可直接 Ctrl+V 粘贴刚传入的文件，并标记去重防回环。
-                                let saved_path = file_mgr.root().join(&saved_name);
+                                let saved_path = file_mgr
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .root()
+                                    .join(&saved_name);
                                 file_clip_deduper.mark_remote(std::slice::from_ref(&saved_path));
-                                if let Err(e) = crate::clipboard::write_system_files(&[saved_path])
+                                let saved_for_clip = saved_path.clone();
+                                let clip_write = tokio::task::spawn_blocking(move || {
+                                    crate::clipboard::write_system_files(&[saved_for_clip])
+                                })
+                                .await
+                                .unwrap_or_else(|e| Err(format!("clipboard files write failed: {e}")));
+                                if let Err(e) = clip_write
                                 {
                                     crate::log_diag(&format!(
                                         "[rd-clip-file] host write_system_files failed: {e}"
@@ -2661,13 +2952,35 @@ async fn run_streaming_session(
                         }
                     }
                     ControlMsg::FileTransferCancel { transfer_id } => {
-                        file_mgr.cancel_upload(&transfer_id);
+                        file_mgr.lock().unwrap_or_else(|e| e.into_inner()).cancel_upload(&transfer_id);
                     }
                     ControlMsg::FileDownloadRequest { transfer_id, name } => {
+                        if !session_control.load(Ordering::Acquire) {
+                            let _ = channel
+                                .ctrl_tx
+                                .send(ControlMsg::ActionResult {
+                                    action: "file_download".into(),
+                                    ok: false,
+                                    message: "control permission required to download host files"
+                                        .into(),
+                                })
+                                .await;
+                            continue;
+                        }
                         use base64::Engine;
-                        use std::io::Read;
-                        match file_mgr.open_download(&name) {
-                            Ok((mut file, total_bytes, sha)) => {
+                        use tokio::io::AsyncReadExt;
+                        let fm_open = file_mgr.clone();
+                        let name_for_open = name.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            fm_open
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .open_download(&name_for_open)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("open download task failed: {e}"))) {
+                            Ok((file, total_bytes, sha)) => {
+                                let mut file = tokio::fs::File::from_std(file);
                                 // Phase B：文件下载在独立后台任务按块让路发送，拥塞/排队时主动退让，
                                 // 绝不阻塞主控制循环或饿死输入/音频/心跳。
                                 let ctrl_dl = channel.ctrl_tx.clone();
@@ -2691,14 +3004,15 @@ async fn run_streaming_session(
                                         }
                                         // 拥塞或控制队列偏满时让路给输入、心跳与音频
                                         while (congested_dl.load(Ordering::Relaxed)
-                                            || qdelay_dl.load(Ordering::Relaxed) >= 80
+                                            || (qdelay_dl.load(Ordering::Relaxed) != u32::MAX
+                                                && qdelay_dl.load(Ordering::Relaxed) >= 80)
                                             || ctrl_dl.capacity() < 16)
                                             && !stop_dl.load(Ordering::Relaxed)
                                             && !gstop_dl.load(Ordering::Relaxed)
                                         {
                                             tokio::time::sleep(Duration::from_millis(40)).await;
                                         }
-                                        let n = file.read(&mut buf).unwrap_or(0);
+                                        let n = file.read(&mut buf).await.unwrap_or(0);
                                         let eof = n == 0 || offset + n as u64 >= total_bytes;
                                         let b64 = base64::engine::general_purpose::STANDARD
                                             .encode(&buf[..n]);
@@ -2941,6 +3255,10 @@ async fn run_streaming_session(
                         // 只在真正持有控制权限时注入；没有虚拟手柄后端时后端返回 not_supported，
                         // 这里吞掉错误即可——Viewer 的开关本来就按 capabilities 位灰掉。
                         if session_control.load(Ordering::Acquire) {
+                            if gamepad.is_none() && !gamepad_probed {
+                                gamepad_probed = true;
+                                gamepad = crate::gamepad::SystemGamepadInjector::probe();
+                            }
                             if let Some(pad) = gamepad.as_mut() {
                                 let _ = pad.report(&state);
                             }
@@ -2960,9 +3278,10 @@ async fn run_streaming_session(
                         decode_queue,
                         dropped_frames,
                     } => {
-                        // RD18：Viewer 回报的 RTT / 解码队列，喂给自适应控制器。
-                        if rtt_ms.is_some() {
-                            viewer_rtt_ms = rtt_ms;
+                        // P1-10：ViewerStats 每 ~2s 上报一次，ABR tick 每 250ms 采样——必须记录样本时间戳，
+        // 只在有效期内消费一次，避免同一抖动样本被重复喂入 8 次导致连降多档且永不过期。
+                        if let Some(r) = rtt_ms {
+                            viewer_rtt_sample = Some((r, std::time::Instant::now()));
                         }
                         if decode_queue.is_some() {
                             viewer_decode_queue = decode_queue.map(|q| (q, std::time::Instant::now()));
@@ -3023,7 +3342,9 @@ async fn run_streaming_session(
                         congestion: drops_now > last_drops
                             || send_failed
                             || std::mem::take(&mut viewer_dropped_pending),
-                        rtt_ms: viewer_rtt_ms,
+                        rtt_ms: viewer_rtt_sample
+                            .filter(|(_, at)| now.saturating_duration_since(*at) < Duration::from_secs(3))
+                            .map(|(r, _)| r),
                         // 字段名沿用 max 历史命名，实际喂窗口均值（见 abr.rs 阈值相对帧预算）。
                         encode_ms_max: encode_ms_mean,
                         decode_queue: fresh_decode_queue,
@@ -3189,6 +3510,20 @@ async fn run_streaming_session(
     });
 }
 
+/// 构造隐私屏激活提示文案：仅当紧急热键确实注册成功时才宣称可按热键退出。
+#[cfg(windows)]
+fn privacy_curtain_active_msg(mode: crate::privacy::PrivacyScreenMode) -> String {
+    let base = match mode {
+        crate::privacy::PrivacyScreenMode::Screensaver => "privacy screensaver active",
+        _ => "display-off privacy curtain active",
+    };
+    if crate::win::privacy::emergency_hotkey_registered() {
+        format!("{base} (Ctrl+Alt+Shift+P to exit)")
+    } else {
+        format!("{base} (emergency hotkey registration failed; exit from the viewer)")
+    }
+}
+
 /// 启动平台系统音频 Loopback 采集（Windows Process/Endpoint Loopback / Linux `parec`）。
 fn start_platform_audio(
     stop: Arc<AtomicBool>,
@@ -3330,12 +3665,13 @@ pub fn linux_backends(display: u32) -> Result<(crate::video::DisplayInfo, HostBa
             hdr: false,
         })
         .collect();
+    let all_displays = displays.clone();
     let info = displays
         .into_iter()
         .find(|d| d.index == display)
         .ok_or_else(|| format!("no_such_display: display {display} does not exist"))?;
-    let input_backend = X11InputBackend::for_display(&info)?;
     let active_display = Arc::new(AtomicU32::new(display));
+    let input_backend = X11InputBackend::for_displays(all_displays, active_display.clone())?;
     let ad_src = active_display.clone();
     Ok((
         info,
@@ -3387,8 +3723,8 @@ pub fn macos_backends(display: u32) -> Result<(crate::video::DisplayInfo, HostBa
         .ok_or_else(|| format!("no_such_display: display {display} does not exist"))?;
     // 缺屏幕录制权限时不要假装能开播：构造采集源时就会报 secure_desktop。
     ScreenCapturer::new(&info).map_err(|e| format!("{}: {e}", e.code()))?;
-    let input_backend = CGEventInputBackend::for_display(&info)?;
     let active_display = Arc::new(AtomicU32::new(display));
+    let input_backend = CGEventInputBackend::for_displays(all.clone(), active_display.clone())?;
     let ad_src = active_display.clone();
     Ok((
         info,
@@ -3654,16 +3990,18 @@ mod tests {
 
         // 1) 无 token 访问 /api/state 必须 403
         let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        s.write_all(b"GET /api/state HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            .await
-            .unwrap();
+        s.write_all(
+            format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
         let mut buf = [0u8; 64];
         let n = s.read(&mut buf).await.unwrap();
         assert!(String::from_utf8_lossy(&buf[..n]).contains("403 Forbidden"));
 
         // 2) GET / 取面板 token
         let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        s.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        s.write_all(format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes())
             .await
             .unwrap();
         let mut html = Vec::new();

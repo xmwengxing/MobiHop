@@ -21,23 +21,35 @@ type CGEventCreateMouseFn =
 type CGEventCreateKeyboardFn = unsafe extern "C" fn(CGEventSourceRef, u16, bool) -> CGEventRef;
 type CGEventPostFn = unsafe extern "C" fn(c_int, CGEventRef);
 type CGEventCreateScrollWheelEventFn =
-    unsafe extern "C" fn(CGEventSourceRef, c_int, u32, i32) -> CGEventRef;
+    unsafe extern "C" fn(CGEventSourceRef, c_int, u32, i32, ...) -> CGEventRef;
+type CGEventSetFlagsFn = unsafe extern "C" fn(CGEventRef, u64);
+type CGEventSetIntegerValueFieldFn = unsafe extern "C" fn(CGEventRef, u32, i64);
 type CGWarpMouseCursorPositionFn = unsafe extern "C" fn(CGPoint) -> c_int;
 
 /// `CGEventType` 里我们需要的取值。
-const MOUSE_MOVED: c_int = 5;
 const LEFT_DOWN: c_int = 1;
 const LEFT_UP: c_int = 2;
 const RIGHT_DOWN: c_int = 3;
 const RIGHT_UP: c_int = 4;
+const MOUSE_MOVED: c_int = 5;
+const LEFT_DRAGGED: c_int = 6;
+const RIGHT_DRAGGED: c_int = 7;
+const OTHER_DRAGGED: c_int = 27;
 const OTHER_DOWN: c_int = 25;
 const OTHER_UP: c_int = 26;
+/// `CGEventField::kCGMouseEventButtonNumber` 等常量。
+const MOUSE_EVENT_BUTTON_NUMBER: u32 = 3;
+const SCROLL_WHEEL1: u32 = 11;
+const SCROLL_WHEEL2: u32 = 12;
+/// `CGEventFlags` 修饰键掩码。
+const FLAG_SHIFT: u64 = 1 << 17;
+const FLAG_CONTROL: u64 = 1 << 18;
+const FLAG_ALTERNATE: u64 = 1 << 19;
+const FLAG_COMMAND: u64 = 1 << 20;
 /// `CGEventTapLocation::cghidEventTap`。
 const HID_TAP: c_int = 0;
 /// `CGEventSourceStateID::hidSystemState`。
 const HID_SYSTEM_STATE: c_int = 1;
-/// `CGMouseButton::left`。
-const LEFT_BUTTON: c_int = 0;
 
 struct CGEventApi {
     preflight_post: Option<CGPreflightPostEventAccessFn>,
@@ -45,6 +57,8 @@ struct CGEventApi {
     create_mouse: CGEventCreateMouseFn,
     create_keyboard: CGEventCreateKeyboardFn,
     create_scroll: Option<CGEventCreateScrollWheelEventFn>,
+    set_flags: Option<CGEventSetFlagsFn>,
+    set_field: Option<CGEventSetIntegerValueFieldFn>,
     post: CGEventPostFn,
     warp: CGWarpMouseCursorPositionFn,
 }
@@ -73,6 +87,8 @@ fn api() -> Option<&'static CGEventApi> {
                 create_mouse: sym(h, b"CGEventCreateMouseEvent\0")?,
                 create_keyboard: sym(h, b"CGEventCreateKeyboardEvent\0")?,
                 create_scroll: sym(h, b"CGEventCreateScrollWheelEvent\0"),
+                set_flags: sym(h, b"CGEventSetFlags\0"),
+                set_field: sym(h, b"CGEventSetIntegerValueField\0"),
                 post: sym(h, b"CGEventPost\0")?,
                 warp: sym(h, b"CGWarpMouseCursorPosition\0")?,
             })
@@ -194,31 +210,58 @@ pub fn dom_code_to_vk(code: &str) -> Option<u16> {
 }
 /// macOS 输入注入后端（CoreGraphics CGEvent）。
 pub struct CGEventInputBackend {
-    display: DisplayInfo,
+    displays: Vec<DisplayInfo>,
+    active: std::sync::Arc<std::sync::atomic::AtomicU32>,
     cursor: CGPoint,
+    flags: u64,
+    pressed: Option<MouseButton>,
 }
 
 impl CGEventInputBackend {
     pub fn for_display(display: &DisplayInfo) -> Result<Self, String> {
+        Self::for_displays(
+            vec![display.clone()],
+            std::sync::Arc::new(std::sync::atomic::AtomicU32::new(display.index)),
+        )
+    }
+
+    pub fn for_displays(
+        displays: Vec<DisplayInfo>,
+        active: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    ) -> Result<Self, String> {
         if api().is_none() {
             return Err("CoreGraphics.framework unavailable".into());
         }
-        // 目标显示器左上角即虚拟桌面坐标原点偏移。
+        let d = displays
+            .first()
+            .ok_or_else(|| "no displays available for CGEvent input".to_string())?;
         Ok(Self {
-            display: display.clone(),
             cursor: CGPoint {
-                x: display.x as f64 + display.width as f64 / 2.0,
-                y: display.y as f64 + display.height as f64 / 2.0,
+                x: d.x as f64 + d.width as f64 / 2.0,
+                y: d.y as f64 + d.height as f64 / 2.0,
             },
+            displays,
+            active,
+            flags: 0,
+            pressed: None,
         })
     }
 
-    fn absolute(&self, nx: f64, ny: f64) -> CGPoint {
-        let w = self.display.width.saturating_sub(1).max(1) as f64;
-        let h = self.display.height.saturating_sub(1).max(1) as f64;
+    fn current_display(&self) -> DisplayInfo {
+        let idx = self.active.load(std::sync::atomic::Ordering::Acquire);
+        self.displays
+            .iter()
+            .find(|d| d.index == idx)
+            .cloned()
+            .unwrap_or_else(|| self.displays[0].clone())
+    }
+
+    fn absolute(&self, display: &DisplayInfo, nx: f64, ny: f64) -> CGPoint {
+        let w = display.width.saturating_sub(1).max(1) as f64;
+        let h = display.height.saturating_sub(1).max(1) as f64;
         CGPoint {
-            x: self.display.x as f64 + nx.clamp(0.0, 1.0) * w,
-            y: self.display.y as f64 + ny.clamp(0.0, 1.0) * h,
+            x: display.x as f64 + nx.clamp(0.0, 1.0) * w,
+            y: display.y as f64 + ny.clamp(0.0, 1.0) * h,
         }
     }
 }
@@ -230,62 +273,136 @@ impl InputBackend for CGEventInputBackend {
             return Err("macOS accessibility (CGEvent post) permission not granted".into());
         }
         let source = unsafe { (a.source_create)(HID_SYSTEM_STATE) };
+        let display = self.current_display();
         macro_rules! post {
             ($ev:expr) => {
                 if !$ev.is_null() {
+                    if let Some(set) = a.set_flags {
+                        unsafe { set($ev, self.flags) };
+                    }
                     unsafe { (a.post)(HID_TAP, $ev) };
                     unsafe { crate::macos::screen::cf_release($ev) };
                 }
             };
         }
+        let mouse_index = |b: MouseButton| -> i32 {
+            match b {
+                MouseButton::Left => 0,
+                MouseButton::Right => 1,
+                MouseButton::Middle => 2,
+                MouseButton::Back => 3,
+                MouseButton::Forward => 4,
+            }
+        };
         match event {
             InputEvent::MouseMove { x, y } => {
-                let p = self.absolute(*x, *y);
-                let ev = unsafe { (a.create_mouse)(source, MOUSE_MOVED, p, LEFT_BUTTON) };
+                let p = self.absolute(&display, *x, *y);
+                let (ty, btn) = match self.pressed {
+                    Some(MouseButton::Left) => (LEFT_DRAGGED, 0),
+                    Some(MouseButton::Right) => (RIGHT_DRAGGED, 1),
+                    Some(b) => (OTHER_DRAGGED, mouse_index(b)),
+                    None => (MOUSE_MOVED, 0),
+                };
+                let ev = unsafe { (a.create_mouse)(source, ty, p, btn) };
                 post!(ev);
-                // CGEvent 只「投递」不动光标，配合 warp 保证指针真到目标位置。
                 unsafe { (a.warp)(p) };
                 self.cursor = p;
             }
             InputEvent::MouseMoveRel { dx, dy } => {
                 let p = CGPoint {
-                    x: self.cursor.x + f64::from(*dx),
-                    y: self.cursor.y + f64::from(*dy),
+                    x: (self.cursor.x + f64::from(*dx)).clamp(
+                        display.x as f64,
+                        (display.x + display.width as i32 - 1) as f64,
+                    ),
+                    y: (self.cursor.y + f64::from(*dy)).clamp(
+                        display.y as f64,
+                        (display.y + display.height as i32 - 1) as f64,
+                    ),
                 };
-                let ev = unsafe { (a.create_mouse)(source, MOUSE_MOVED, p, LEFT_BUTTON) };
+                let (ty, btn) = match self.pressed {
+                    Some(MouseButton::Left) => (LEFT_DRAGGED, 0),
+                    Some(MouseButton::Right) => (RIGHT_DRAGGED, 1),
+                    Some(b) => (OTHER_DRAGGED, mouse_index(b)),
+                    None => (MOUSE_MOVED, 0),
+                };
+                let ev = unsafe { (a.create_mouse)(source, ty, p, btn) };
                 post!(ev);
                 unsafe { (a.warp)(p) };
                 self.cursor = p;
             }
             InputEvent::MouseButton { button, down } => {
-                let (ty, btn) = match (button, down) {
-                    (MouseButton::Left, true) => (LEFT_DOWN, LEFT_BUTTON),
-                    (MouseButton::Left, false) => (LEFT_UP, LEFT_BUTTON),
-                    (MouseButton::Right, true) => (RIGHT_DOWN, 1),
-                    (MouseButton::Right, false) => (RIGHT_UP, 1),
-                    (_, true) => (OTHER_DOWN, 2),
-                    (_, false) => (OTHER_UP, 2),
+                let btn = mouse_index(*button);
+                let ty = match (button, down) {
+                    (MouseButton::Left, true) => LEFT_DOWN,
+                    (MouseButton::Left, false) => LEFT_UP,
+                    (MouseButton::Right, true) => RIGHT_DOWN,
+                    (MouseButton::Right, false) => RIGHT_UP,
+                    (_, true) => OTHER_DOWN,
+                    (_, false) => OTHER_UP,
                 };
                 let ev = unsafe { (a.create_mouse)(source, ty, self.cursor, btn) };
+                if !ev.is_null() {
+                    if let Some(set) = a.set_field {
+                        unsafe { set(ev, MOUSE_EVENT_BUTTON_NUMBER, i64::from(btn)) };
+                    }
+                }
                 post!(ev);
+                if *down {
+                    self.pressed = Some(*button);
+                } else if self.pressed == Some(*button) {
+                    self.pressed = None;
+                }
             }
             InputEvent::MouseWheel { dx, dy } => {
                 if let Some(make) = a.create_scroll {
-                    // 每格 ±120 记作 1 个单位，与 WebView 的 wheel notch 对齐。
-                    let wheel = -(*dy as f64 / 120.0).round() as i32;
-                    let horiz = (*dx as f64 / 120.0).round() as i32;
-                    if wheel != 0 || horiz != 0 {
-                        let ev = unsafe { make(source, 0, 1, wheel) };
+                    // 单位 1 = line；每格 ±120 记作 1 格，水平/垂直同时存在时一次构造双轴事件。
+                    let vert = -(*dy as f64 / 120.0).round() as i32;
+                    let horiz = -(*dx as f64 / 120.0).round() as i32;
+                    let ev = match (vert != 0, horiz != 0) {
+                        (true, true) => unsafe { make(source, 1, 2, vert, horiz) },
+                        (true, false) => unsafe { make(source, 1, 1, vert) },
+                        (false, true) => unsafe { make(source, 1, 1, horiz) },
+                        (false, false) => std::ptr::null_mut(),
+                    };
+                    if !ev.is_null() {
+                        if let Some(set) = a.set_field {
+                            if vert != 0 && horiz != 0 {
+                                unsafe {
+                                    set(ev, SCROLL_WHEEL1, i64::from(vert));
+                                    set(ev, SCROLL_WHEEL2, i64::from(horiz));
+                                }
+                            } else if horiz != 0 {
+                                unsafe { set(ev, SCROLL_WHEEL1, i64::from(horiz)) };
+                            }
+                        }
                         post!(ev);
                     }
                 }
             }
             InputEvent::Key { code, down } => {
                 let Some(vk) = dom_code_to_vk(code) else {
+                    if !source.is_null() {
+                        unsafe { crate::macos::screen::cf_release(source) };
+                    }
                     return Ok(());
                 };
                 let ev = unsafe { (a.create_keyboard)(source, vk, *down) };
                 post!(ev);
+                // 记录修饰键状态，后续鼠标/键盘事件携带 CGEventFlags，避免远端丢失 Shift/Ctrl/Alt/Cmd。
+                let bit = match vk {
+                    0x38 | 0x3C => Some(FLAG_SHIFT),
+                    0x3B | 0x3E => Some(FLAG_CONTROL),
+                    0x3A | 0x3D => Some(FLAG_ALTERNATE),
+                    0x37 | 0x36 => Some(FLAG_COMMAND),
+                    _ => None,
+                };
+                if let Some(bit) = bit {
+                    if *down {
+                        self.flags |= bit;
+                    } else {
+                        self.flags &= !bit;
+                    }
+                }
             }
         }
         if !source.is_null() {

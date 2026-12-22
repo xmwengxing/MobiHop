@@ -10,7 +10,9 @@ use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use std::path::{Path, PathBuf};
+
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use ring::rand::{SecureRandom, SystemRandom};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -386,7 +388,85 @@ impl Drop for EphemeralCert {
     }
 }
 
+/// 常驻直连 Host 身份证书的默认落盘路径（按用户隔离，权限 0600）。
+pub fn default_identity_path() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .or_else(|| std::env::var_os("TEMP").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("MobiHop")
+        .join("remote-desktop")
+        .join("host-identity.json")
+}
+
 impl EphemeralCert {
+    /// 由已有的 DER 证书与私钥恢复（用于持久化宿主身份，避免每次重启指纹变化）。
+    pub fn from_der(cert_der: Vec<u8>, key_der: Vec<u8>) -> Result<Self, String> {
+        let cert_der = CertificateDer::from(cert_der);
+        let spki_sha256 =
+            cert_spki_sha256(cert_der.as_ref()).ok_or("failed to parse persisted cert SPKI")?;
+        let fp = format_spki_pin(&spki_sha256);
+        Ok(Self {
+            cert_der,
+            key_der,
+            spki_sha256,
+            fp,
+        })
+    }
+
+    /// 加载持久化身份证书；不存在或损坏时生成新的并原子落盘。
+    pub fn load_or_generate(path: &Path) -> Result<Self, String> {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                let cert_b64 = value.get("cert").and_then(Value::as_str).unwrap_or("");
+                let key_b64 = value.get("key").and_then(Value::as_str).unwrap_or("");
+                if let (Ok(cert), Ok(mut key)) =
+                    (STANDARD.decode(cert_b64), STANDARD.decode(key_b64))
+                {
+                    if !cert.is_empty() && !key.is_empty() {
+                        match Self::from_der(cert, key.clone()) {
+                            Ok(identity) => {
+                                key.zeroize();
+                                return Ok(identity);
+                            }
+                            Err(_) => key.zeroize(),
+                        }
+                    }
+                }
+            }
+        }
+        let fresh = Self::generate()?;
+        fresh.save(path)?;
+        Ok(fresh)
+    }
+
+    /// 保存身份证书（先写临时文件再原子重命名；Unix 上权限 0600）。
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create identity dir failed: {e}"))?;
+        }
+        let payload = serde_json::json!({
+            "cert": STANDARD.encode(self.cert_der.as_ref()),
+            "key": STANDARD.encode(&self.key_der),
+        });
+        let tmp = path.with_extension(format!(
+            "json.tmp-{}-{}",
+            std::process::id(),
+            random_token_128().chars().take(8).collect::<String>()
+        ));
+        std::fs::write(&tmp, serde_json::to_string(&payload).unwrap_or_default())
+            .map_err(|e| format!("write identity failed: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, path).map_err(|e| format!("save identity failed: {e}"))?;
+        Ok(())
+    }
+
     pub fn generate() -> Result<Self, String> {
         let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
             .map_err(|e| format!("generate session key: {e}"))?;

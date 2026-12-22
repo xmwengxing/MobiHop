@@ -22,19 +22,27 @@ pub struct WindowsDeviceAccountVerifier;
 
 impl DeviceAccountVerifier for WindowsDeviceAccountVerifier {
     fn verify(&self, username: &str, password: &str) -> Result<(), DeviceAccountError> {
-        let (domain, user) = split_account(username);
+        // 含 NUL 的账号/口令会被截断成另一份凭据，直接按无效凭据拒绝。
+        if username.contains('\0') || password.contains('\0') {
+            return Err(DeviceAccountError::InvalidCredentials);
+        }
+        let (domain, user) = account_parts(username);
         // 口令只以 UTF-16 缓冲存在于栈上，调用结束前立刻清零。
         let mut pw_w = wide(password);
         let mut user_w = wide(&user);
-        let mut domain_w = wide(&domain);
+        let mut domain_w = domain.as_deref().map(wide);
 
         let mut token: HANDLE = HANDLE::default();
-        // SAFETY: 三个 LPCWSTR 指针均指向本函数栈上以 NUL 结尾的缓冲区，函数返回前不失效；
+        let domain_ptr = match &domain_w {
+            Some(buf) => PCWSTR(buf.as_ptr()),
+            None => PCWSTR::null(),
+        };
+        // SAFETY: LPCWSTR 指针均指向本函数栈上以 NUL 结尾的缓冲区，函数返回前不失效；
         // `LogonUserW` 不会保存这些指针。
         let result = unsafe {
             LogonUserW(
                 PCWSTR(user_w.as_ptr()),
-                PCWSTR(domain_w.as_ptr()),
+                domain_ptr,
                 PCWSTR(pw_w.as_ptr()),
                 LOGON32_LOGON_NETWORK,
                 LOGON32_PROVIDER_DEFAULT,
@@ -44,7 +52,9 @@ impl DeviceAccountVerifier for WindowsDeviceAccountVerifier {
 
         pw_w.zeroize();
         user_w.zeroize();
-        domain_w.zeroize();
+        if let Some(buf) = domain_w.as_mut() {
+            buf.zeroize();
+        }
 
         match result {
             Ok(()) => {
@@ -67,19 +77,19 @@ impl DeviceAccountVerifier for WindowsDeviceAccountVerifier {
 /// - `DOMAIN\user` → `("DOMAIN", "user")`；
 /// - `user@domain` → `("domain", "user")`；
 /// - 其它（纯 `user`）→ 本地账号，domain 用 `.`（Windows 约定的本机）。
-fn split_account(username: &str) -> (String, String) {
+fn account_parts(username: &str) -> (Option<String>, String) {
     let trimmed = username.trim();
     if let Some((domain, user)) = trimmed.split_once('\\') {
         if !domain.is_empty() && !user.is_empty() {
-            return (domain.to_string(), user.to_string());
+            return (Some(domain.to_string()), user.to_string());
         }
     }
-    if let Some((user, domain)) = trimmed.split_once('@') {
-        if !domain.is_empty() && !user.is_empty() {
-            return (domain.to_string(), user.to_string());
-        }
+    // UPN（user@domain）必须整体作为 user 传入并令 lpszDomain 为 NULL，
+    // 拆成 (domain, user) 会破坏微软账号 / Entra ID 登录。
+    if trimmed.contains('@') {
+        return (None, trimmed.to_string());
     }
-    (".".to_string(), trimmed.to_string())
+    (".".to_string().into(), trimmed.to_string())
 }
 
 /// 生成以 NUL 结尾的 UTF-16 缓冲区。
@@ -99,9 +109,11 @@ fn map_win32_error(hr: u32) -> DeviceAccountError {
     match win32 {
         // ERROR_LOGON_FAILURE：账号或口令错误（两者不可区分）。
         1326 => DeviceAccountError::InvalidCredentials,
-        // ERROR_ACCOUNT_DISABLED / ERROR_ACCOUNT_LOCKED_OUT / ERROR_ACCOUNT_EXPIRED：
-        // 只有账号存在才会出现，同样归为凭据无效，避免枚举信号。
-        1330 | 1331 | 1907 => DeviceAccountError::InvalidCredentials,
+        // 只有账号存在才会出现的错误：停用/锁定/过期/须改密/登录时段/工作站/登录类型受限，
+        // 一律归为凭据无效，避免成为账号枚举信号。
+        1327 | 1328 | 1329 | 1330 | 1331 | 1385 | 1793 | 1907 | 1909 => {
+            DeviceAccountError::InvalidCredentials
+        }
         // ERROR_PRIVILEGE_NOT_HELD：服务 / session 0 缺少相应权限——不是密码错。
         1314 => DeviceAccountError::Backend {
             code: "privilege_not_held",
@@ -117,8 +129,9 @@ fn map_win32_error(hr: u32) -> DeviceAccountError {
             code: "invalid_parameter",
             os_code: Some(win32 as i32),
         },
-        // ERROR_BAD_NETPATH / ERROR_NO_LOGON_SERVERS：域不可达——不是密码错。
-        53 | 1219 => DeviceAccountError::Backend {
+        // ERROR_BAD_NETPATH / ERROR_NO_SUCH_LOGON_SESSION / ERROR_NO_LOGON_SERVERS：
+        // 域不可达——不是密码错。
+        53 | 1219 | 1311 => DeviceAccountError::Backend {
             code: "domain_unreachable",
             os_code: Some(win32 as i32),
         },
@@ -139,24 +152,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn account_splitting_supports_domain_backslash_at_and_local() {
+    fn account_splitting_supports_domain_backslash_upn_and_local() {
         assert_eq!(
-            split_account("CORP\\alice"),
-            ("CORP".to_string(), "alice".to_string())
+            account_parts("CORP\\alice"),
+            (Some("CORP".to_string()), "alice".to_string())
         );
+        // UPN 整体作为用户名传入，domain 为 None（传 NULL）。
         assert_eq!(
-            split_account("alice@corp.example"),
-            ("corp.example".to_string(), "alice".to_string())
+            account_parts("alice@corp.example"),
+            (None, "alice@corp.example".to_string())
         );
         // 纯账号名 = 本地账号（domain 用 "."）。
         assert_eq!(
-            split_account("alice"),
-            (".".to_string(), "alice".to_string())
+            account_parts("alice"),
+            (Some(".".to_string()), "alice".to_string())
         );
         // 前后空白先裁掉；畸形写法退化为本地账号，不做任何猜测。
         assert_eq!(
-            split_account("  alice  "),
-            (".".to_string(), "alice".to_string())
+            account_parts("  alice  "),
+            (Some(".".to_string()), "alice".to_string())
         );
     }
 
@@ -168,7 +182,7 @@ mod tests {
             DeviceAccountError::InvalidCredentials
         );
         // 账号停用 / 锁定 / 过期同样归为凭据无效（不给枚举信号）。
-        for code in [1330u32, 1331, 1907] {
+        for code in [1327u32, 1328, 1329, 1330, 1331, 1385, 1793, 1907, 1909] {
             assert_eq!(
                 map_win32_error(0x8007_0000 | code),
                 DeviceAccountError::InvalidCredentials

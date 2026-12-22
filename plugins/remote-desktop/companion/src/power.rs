@@ -146,6 +146,7 @@ mod platform {
 
 #[cfg(target_os = "linux")]
 mod platform {
+    use std::os::unix::process::CommandExt;
     use std::process::{Child, Command, Stdio};
 
     /// 用 `systemd-inhibit` 阻塞 idle / sleep 抑制锁；无 systemd-inhibit 时优雅降级为无操作。
@@ -165,20 +166,26 @@ mod platform {
                 }
             }
             self.child = None;
-            match Command::new("systemd-inhibit")
-                .args([
-                    "--what=idle:sleep",
-                    "--who=MobiHop",
-                    "--why=Remote desktop host active",
-                    "--mode=block",
-                    "sleep",
-                    "infinity",
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
+            let mut cmd = Command::new("systemd-inhibit");
+            cmd.args([
+                "--what=idle:sleep",
+                "--who=MobiHop",
+                "--why=Remote desktop host active",
+                "--mode=block",
+                "sleep",
+                "infinity",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+            // P1-21：父进程异常退出时由内核发送 SIGTERM，避免 systemd-inhibit 孤儿化导致永不休眠。
+            unsafe {
+                cmd.pre_exec(|| {
+                    let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                    Ok(())
+                });
+            }
+            match cmd.spawn() {
                 Ok(child) => {
                     self.child = Some(child);
                     true
@@ -222,7 +229,14 @@ mod platform {
             }
             self.child = None;
             match Command::new("caffeinate")
-                .args(["-d", "-i", "-m", "-s"])
+                .args([
+                    "-d",
+                    "-i",
+                    "-m",
+                    "-s",
+                    "-w",
+                    &std::process::id().to_string(),
+                ])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())

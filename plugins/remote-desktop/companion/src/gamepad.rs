@@ -194,28 +194,68 @@ mod vigem {
             .clone()
     }
 
-    /// ViGEmClient 的句柄类型是 `PVOID`（`void*`）：客户端/目标一律按 `*mut c_void` 对接。
+    /// `XUSB_REPORT`（`ViGEmClient.h`，8 字节，按值传给 `vigem_target_x360_update`）。
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct XusbReport {
+        w_buttons: u16,
+        b_left_trigger: u8,
+        b_right_trigger: u8,
+        s_thumb_lx: i16,
+        s_thumb_ly: i16,
+        s_thumb_rx: i16,
+        s_thumb_ry: i16,
+    }
+
+    // ViGEmClient 真实导出签名（见 Nefarius `ViGEmClient.h`）：
+    //   PVIGEM_CLIENT vigem_alloc(void);
+    //   void vigem_free(PVIGEM_CLIENT);
+    //   VIGEM_ERROR vigem_connect(PVIGEM_CLIENT);
+    //   void vigem_disconnect(PVIGEM_CLIENT);
+    //   PVIGEM_TARGET vigem_target_x360_alloc(void);
+    //   VIGEM_ERROR vigem_target_add(PVIGEM_CLIENT, PVIGEM_TARGET);
+    //   VIGEM_ERROR vigem_target_x360_register_notification(PVIGEM_CLIENT, PVIGEM_TARGET,
+    //       PVIGEM_X360_NOTIFICATION, PVIGEM_USER_DATA);
+    //   VIGEM_ERROR vigem_target_x360_update(PVIGEM_CLIENT, PVIGEM_TARGET, XUSB_REPORT);
+    //   VIGEM_ERROR vigem_target_remove(PVIGEM_CLIENT, PVIGEM_TARGET);
+    //   void vigem_target_free(PVIGEM_TARGET);
     type Client = *mut std::ffi::c_void;
     type Target = *mut std::ffi::c_void;
-    type ConnectFn = unsafe extern "system" fn(u32, *mut Client) -> u32;
-    type DisconnectFn = unsafe extern "system" fn(Client) -> u32;
+    type AllocClientFn = unsafe extern "system" fn() -> Client;
+    type FreeClientFn = unsafe extern "system" fn(Client);
+    type ConnectFn = unsafe extern "system" fn(Client) -> i32;
+    type DisconnectFn = unsafe extern "system" fn(Client);
     type TargetAllocFn = unsafe extern "system" fn() -> Target;
-    type TargetAddFn = unsafe extern "system" fn(Client, Target, *mut *mut std::ffi::c_void) -> u32;
-    type TargetAutoSubmitFn = unsafe extern "system" fn(Target, bool) -> u32;
-    type TargetSetStateFn =
-        unsafe extern "system" fn(Target, u16, u8, u8, i16, i16, i16, i16) -> u32;
-    type TargetRemoveFn = unsafe extern "system" fn(Client, Target) -> u32;
-    type TargetFreeFn = unsafe extern "system" fn(Target) -> bool;
+    type TargetAddFn = unsafe extern "system" fn(Client, Target) -> i32;
+    type X360NotificationFn =
+        unsafe extern "system" fn(Client, Target, u8, u8, u8, *mut std::ffi::c_void);
+    type RegisterNotificationFn =
+        unsafe extern "system" fn(Client, Target, X360NotificationFn, *mut std::ffi::c_void) -> i32;
+    type TargetSetStateFn = unsafe extern "system" fn(Client, Target, XusbReport) -> i32;
+    type TargetRemoveFn = unsafe extern "system" fn(Client, Target) -> i32;
+    type TargetFreeFn = unsafe extern "system" fn(Target);
 
-    /// `VIGEM_ERROR_NONE`：ViGEm 把成功的返回值定在 `0x20000000`，任何更小的值都是错误码。
-    const VIGEM_ERROR_NONE: u32 = 0x2000_0000;
+    /// `VIGEM_ERROR` 是有符号枚举，成功值 `0x20000000`；只有严格相等才是成功。
+    const VIGEM_ERROR_NONE: i32 = 0x2000_0000;
+
+    unsafe extern "system" fn noop_x360_notification(
+        _client: Client,
+        _target: Target,
+        _large_motor: u8,
+        _small_motor: u8,
+        _led_number: u8,
+        _user_data: *mut std::ffi::c_void,
+    ) {
+    }
 
     struct VigemApi {
+        alloc: AllocClientFn,
+        free: FreeClientFn,
         connect: ConnectFn,
         disconnect: DisconnectFn,
         target_alloc: TargetAllocFn,
         target_add: TargetAddFn,
-        target_auto_submit: TargetAutoSubmitFn,
+        register_notification: RegisterNotificationFn,
         target_set_state: TargetSetStateFn,
         target_remove: TargetRemoveFn,
         target_free: TargetFreeFn,
@@ -237,11 +277,13 @@ mod vigem {
                 .collect();
             let module = unsafe { LoadLibraryW(windows::core::PCWSTR(wide.as_ptr())) }.ok()?;
             Some(VigemApi {
+                alloc: sym(module, s!("vigem_alloc"))?,
+                free: sym(module, s!("vigem_free"))?,
                 connect: sym(module, s!("vigem_connect"))?,
                 disconnect: sym(module, s!("vigem_disconnect"))?,
                 target_alloc: sym(module, s!("vigem_target_x360_alloc"))?,
                 target_add: sym(module, s!("vigem_target_add"))?,
-                target_auto_submit: sym(module, s!("vigem_target_x360_register_notification"))?,
+                register_notification: sym(module, s!("vigem_target_x360_register_notification"))?,
                 target_set_state: sym(module, s!("vigem_target_x360_update"))?,
                 target_remove: sym(module, s!("vigem_target_remove"))?,
                 target_free: sym(module, s!("vigem_target_free"))?,
@@ -297,31 +339,46 @@ mod vigem {
             let Some(api) = api() else {
                 return Err("ViGEmClient.dll not available".into());
             };
-            let mut client: *mut std::ffi::c_void = std::ptr::null_mut();
-            let rc = unsafe { (api.connect)(1, &mut client) };
-            if rc < VIGEM_ERROR_NONE || client.is_null() {
+            let client = unsafe { (api.alloc)() };
+            if client.is_null() {
+                return Err("vigem_alloc failed".into());
+            }
+            let rc = unsafe { (api.connect)(client) };
+            if rc != VIGEM_ERROR_NONE {
+                unsafe { (api.free)(client) };
                 return Err(format!("vigem_connect failed: {rc:#x}"));
             }
             let target = unsafe { (api.target_alloc)() };
             if target.is_null() {
-                unsafe { (api.disconnect)(client) };
+                unsafe {
+                    (api.disconnect)(client);
+                    (api.free)(client);
+                }
                 return Err("vigem_target_x360_alloc failed".into());
             }
-            let rc = unsafe { (api.target_add)(client, target, std::ptr::null_mut()) };
-            if rc < VIGEM_ERROR_NONE {
+            let rc = unsafe { (api.target_add)(client, target) };
+            if rc != VIGEM_ERROR_NONE {
                 unsafe {
                     (api.target_free)(target);
                     (api.disconnect)(client);
+                    (api.free)(client);
                 }
                 return Err(format!("vigem_target_add failed: {rc:#x}"));
             }
-            // 自动提交：每次 update 直接生效，不需要额外事件线程。
-            let rc = unsafe { (api.target_auto_submit)(target, true) };
-            if rc < VIGEM_ERROR_NONE {
+            let rc = unsafe {
+                (api.register_notification)(
+                    client,
+                    target,
+                    noop_x360_notification,
+                    std::ptr::null_mut(),
+                )
+            };
+            if rc != VIGEM_ERROR_NONE {
                 unsafe {
                     (api.target_remove)(client, target);
                     (api.target_free)(target);
                     (api.disconnect)(client);
+                    (api.free)(client);
                 }
                 return Err(format!("register_notification failed: {rc:#x}"));
             }
@@ -332,19 +389,17 @@ mod vigem {
             let Some(api) = api() else {
                 return Err("ViGEmClient.dll unloaded".into());
             };
-            let rc = unsafe {
-                (api.target_set_state)(
-                    self.target,
-                    buttons,
-                    xinput_trigger(report.lt),
-                    xinput_trigger(report.rt),
-                    report.lx,
-                    report.ly,
-                    report.rx,
-                    report.ry,
-                )
+            let xusb = XusbReport {
+                w_buttons: buttons,
+                b_left_trigger: xinput_trigger(report.lt),
+                b_right_trigger: xinput_trigger(report.rt),
+                s_thumb_lx: report.lx,
+                s_thumb_ly: report.ly,
+                s_thumb_rx: report.rx,
+                s_thumb_ry: report.ry,
             };
-            if rc < VIGEM_ERROR_NONE {
+            let rc = unsafe { (api.target_set_state)(self.client, self.target, xusb) };
+            if rc != VIGEM_ERROR_NONE {
                 return Err(format!("vigem_target_x360_update failed: {rc:#x}"));
             }
             Ok(())
@@ -384,6 +439,7 @@ mod vigem {
                 (api.target_remove)(self.client, self.target);
                 (api.target_free)(self.target);
                 (api.disconnect)(self.client);
+                (api.free)(self.client);
             }
         }
     }
@@ -490,17 +546,23 @@ mod linux {
     const BUS_USB: u16 = 0x03;
     const UINPUT_MAX_NAME_SIZE: usize = 80;
 
+    #[cfg(target_pointer_width = "64")]
+    const INPUT_EVENT_TIME_BYTES: usize = 16; // struct timeval { long tv_sec; long tv_usec; }
+    #[cfg(not(target_pointer_width = "64"))]
+    const INPUT_EVENT_TIME_BYTES: usize = 8;
+
+    /// `<linux/input.h>` `struct input_event`：timeval + u16 type + u16 code + s32 value。
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct InputEvent {
-        time: u64,
+        time: [u8; INPUT_EVENT_TIME_BYTES],
         type_: u16,
         code: u16,
         value: i32,
-        _pad: [u8; 4],
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct InputId {
         bustype: u16,
         vendor: u16,
@@ -508,31 +570,68 @@ mod linux {
         version: u16,
     }
 
+    /// `<linux/uinput.h>` `struct uinput_setup`：input_id(8) + name(80) + ff_effects_max(4) = 92 字节。
+    /// 旧实现错误地拼入了 `uinput_user_dev` 的 absmax/absmin 等数组（1116 字节），
+    /// 导致内核按 0x45c 尺寸拷贝到 92 字节栈对象，必然栈越界/EINVAL。
     #[repr(C)]
     struct UInputSetup {
         id: InputId,
         name: [u8; UINPUT_MAX_NAME_SIZE],
         ff_effects_max: u32,
-        absmax: [i32; 64],
-        absmin: [i32; 64],
-        absfuzz: [i32; 64],
-        absflat: [i32; 64],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct InputAbsInfo {
+        value: i32,
+        minimum: i32,
+        maximum: i32,
+        fuzz: i32,
+        flat: i32,
+        resolution: i32,
+    }
+
+    #[repr(C)]
+    struct UInputAbsSetup {
+        code: u16,
+        _pad: u16,
+        absinfo: InputAbsInfo,
     }
 
     extern "C" {
         fn ioctl(fd: i32, request: std::os::raw::c_ulong, ...) -> i32;
     }
 
-    // 这些是 <linux/uinput.h> 里 `_IOW(UINPUT_IOCTL_BASE, n, int)` 的真实编码：
-    // dir=WRITE(1)<<30 | size=4<<16 | 'U'(0x55)<<8 | n。早先写成 0x4000_0064（size=0、
-    // type=0）时内核一律返回 EINVAL，Linux 虚拟手柄因此永远创建失败。
+    // 这些是 <linux/uinput.h> 里 `_IOW(UINPUT_IOCTL_BASE, n, T)` 的真实编码：
+    // dir=WRITE(1)<<30 | size(T)<<16 | 'U'(0x55)<<8 | n。
     const UI_SET_EVBIT: std::os::raw::c_ulong = 0x4004_5564;
     const UI_SET_KEYBIT: std::os::raw::c_ulong = 0x4004_5565;
     const UI_SET_ABSBIT: std::os::raw::c_ulong = 0x4004_5567;
-    // `_IOW(UINPUT_IOCTL_BASE, 3, struct uinput_setup)`：结构体 1116 字节 = 0x45c。
+    /// `_IOW('U', 3, struct uinput_setup)`：92 = 0x5c 字节。
     const UI_DEV_SETUP: std::os::raw::c_ulong = 0x405c_5503;
+    /// `_IOW('U', 4, struct uinput_abs_setup)`：28 = 0x1c 字节。
+    const UI_ABS_SETUP: std::os::raw::c_ulong = 0x401c_5504;
     const UI_DEV_CREATE: std::os::raw::c_ulong = 0x5501;
     const UI_DEV_DESTROY: std::os::raw::c_ulong = 0x5502;
+
+    /// 统一的「PAD 位 → Linux 按键码」表：顺序同时决定 `pressed` 位图下标，
+    /// 避免 BTN_DPAD_* (0x220+) 用 `1 << (code - BTN_SOUTH)` 溢出 u16 位图。
+    const PAD_KEYS: [(u32, u16); 14] = [
+        (PAD_A, BTN_SOUTH),
+        (PAD_B, BTN_EAST),
+        (PAD_X, BTN_WEST),
+        (PAD_Y, BTN_NORTH),
+        (PAD_LB, BTN_TL),
+        (PAD_RB, BTN_TR),
+        (PAD_BACK, BTN_SELECT),
+        (PAD_START, BTN_START),
+        (PAD_LS, BTN_THUMBL),
+        (PAD_RS, BTN_THUMBR),
+        (PAD_DPAD_UP, BTN_DPAD_UP),
+        (PAD_DPAD_DOWN, BTN_DPAD_DOWN),
+        (PAD_DPAD_LEFT, BTN_DPAD_LEFT),
+        (PAD_DPAD_RIGHT, BTN_DPAD_RIGHT),
+    ];
 
     /// `/dev/uinput` 存在且当前进程能写（探测用完立即关闭 fd，不创建设备）。
     pub fn uinput_usable() -> bool {
@@ -546,25 +645,9 @@ mod linux {
 
     fn bits_from_u32(mask: u32) -> u16 {
         let mut out = 0u16;
-        let pairs = [
-            (PAD_A, BTN_SOUTH),
-            (PAD_B, BTN_EAST),
-            (PAD_X, BTN_WEST),
-            (PAD_Y, BTN_NORTH),
-            (PAD_LB, BTN_TL),
-            (PAD_RB, BTN_TR),
-            (PAD_BACK, BTN_SELECT),
-            (PAD_START, BTN_START),
-            (PAD_LS, BTN_THUMBL),
-            (PAD_RS, BTN_THUMBR),
-            (PAD_DPAD_UP, BTN_DPAD_UP),
-            (PAD_DPAD_DOWN, BTN_DPAD_DOWN),
-            (PAD_DPAD_LEFT, BTN_DPAD_LEFT),
-            (PAD_DPAD_RIGHT, BTN_DPAD_RIGHT),
-        ];
-        for (bit, code) in pairs {
+        for (i, (bit, _code)) in PAD_KEYS.iter().enumerate() {
             if mask & bit != 0 {
-                out |= 1 << (code - BTN_SOUTH);
+                out |= 1u16 << i;
             }
         }
         out
@@ -588,21 +671,16 @@ mod linux {
                 .open("/dev/uinput")
                 .map_err(|e| format!("/dev/uinput open failed: {e}"))?;
             let fd = dev.as_raw_fd();
-            let keys = [
-                BTN_SOUTH,
-                BTN_EAST,
-                BTN_NORTH,
-                BTN_WEST,
-                BTN_TL,
-                BTN_TR,
-                BTN_SELECT,
-                BTN_START,
-                BTN_THUMBL,
-                BTN_THUMBR,
-                BTN_DPAD_UP,
-                BTN_DPAD_DOWN,
-                BTN_DPAD_LEFT,
-                BTN_DPAD_RIGHT,
+            let keys: Vec<u16> = PAD_KEYS.iter().map(|(_, code)| *code).collect();
+            let axes: [(u16, i32, i32); 8] = [
+                (ABS_X, -32768, 32767),
+                (ABS_Y, -32768, 32767),
+                (ABS_RX, -32768, 32767),
+                (ABS_RY, -32768, 32767),
+                (ABS_Z, 0, 255),
+                (ABS_RZ, 0, 255),
+                (ABS_HAT0X, -1, 1),
+                (ABS_HAT0Y, -1, 1),
             ];
             unsafe {
                 if ioctl(fd, UI_SET_EVBIT, EV_KEY as std::os::raw::c_ulong) < 0 {
@@ -611,14 +689,29 @@ mod linux {
                 if ioctl(fd, UI_SET_EVBIT, EV_ABS as std::os::raw::c_ulong) < 0 {
                     return Err("UI_SET_EVBIT(EV_ABS) failed".into());
                 }
-                for code in keys {
-                    if ioctl(fd, UI_SET_KEYBIT, code as std::os::raw::c_ulong) < 0 {
+                for code in &keys {
+                    if ioctl(fd, UI_SET_KEYBIT, *code as std::os::raw::c_ulong) < 0 {
                         return Err(format!("UI_SET_KEYBIT({code:#x}) failed"));
                     }
                 }
-                for abs in [ABS_X, ABS_Y, ABS_RX, ABS_RY, ABS_Z, ABS_RZ] {
+                for (abs, min, max) in axes {
                     if ioctl(fd, UI_SET_ABSBIT, abs as std::os::raw::c_ulong) < 0 {
                         return Err(format!("UI_SET_ABSBIT({abs}) failed"));
+                    }
+                    let abs_setup = UInputAbsSetup {
+                        code: abs,
+                        _pad: 0,
+                        absinfo: InputAbsInfo {
+                            value: 0,
+                            minimum: min,
+                            maximum: max,
+                            fuzz: 0,
+                            flat: 0,
+                            resolution: 0,
+                        },
+                    };
+                    if ioctl(fd, UI_ABS_SETUP, &abs_setup) < 0 {
+                        return Err(format!("UI_ABS_SETUP({abs}) failed"));
                     }
                 }
                 let mut setup = UInputSetup {
@@ -630,25 +723,11 @@ mod linux {
                     },
                     name: [0; UINPUT_MAX_NAME_SIZE],
                     ff_effects_max: 0,
-                    absmax: [0; 64],
-                    absmin: [0; 64],
-                    absfuzz: [0; 64],
-                    absflat: [0; 64],
                 };
                 let name = b"MobiHop Virtual Gamepad";
                 for (i, b) in name.iter().enumerate() {
                     setup.name[i] = *b;
                 }
-                setup.absmax[ABS_X as usize] = 32767;
-                setup.absmin[ABS_X as usize] = -32768;
-                setup.absmax[ABS_Y as usize] = 32767;
-                setup.absmin[ABS_Y as usize] = -32768;
-                setup.absmax[ABS_RX as usize] = 32767;
-                setup.absmin[ABS_RX as usize] = -32768;
-                setup.absmax[ABS_RY as usize] = 32767;
-                setup.absmin[ABS_RY as usize] = -32768;
-                setup.absmax[ABS_Z as usize] = 255;
-                setup.absmax[ABS_RZ as usize] = 255;
                 if ioctl(fd, UI_DEV_SETUP, &setup) < 0 {
                     return Err("UI_DEV_SETUP failed".into());
                 }
@@ -661,11 +740,10 @@ mod linux {
 
         fn emit(&mut self, type_: u16, code: u16, value: i32) -> Result<(), String> {
             let ev = InputEvent {
-                time: 0,
+                time: [0u8; INPUT_EVENT_TIME_BYTES],
                 type_,
                 code,
                 value,
-                _pad: [0; 4],
             };
             let bytes = unsafe {
                 std::slice::from_raw_parts(
@@ -673,11 +751,9 @@ mod linux {
                     std::mem::size_of::<InputEvent>(),
                 )
             };
-            let n = self.dev.write(bytes);
-            match n {
-                Ok(_) => Ok(()),
-                Err(e) => Err(format!("uinput write failed: {e}")),
-            }
+            self.dev
+                .write_all(bytes)
+                .map_err(|e| format!("uinput write failed: {e}"))
         }
 
         fn sync(&mut self) -> Result<(), String> {
@@ -685,23 +761,7 @@ mod linux {
         }
 
         fn set_keys(&mut self, next: u16) -> Result<(), String> {
-            let all = [
-                BTN_SOUTH,
-                BTN_EAST,
-                BTN_NORTH,
-                BTN_WEST,
-                BTN_TL,
-                BTN_TR,
-                BTN_SELECT,
-                BTN_START,
-                BTN_THUMBL,
-                BTN_THUMBR,
-                BTN_DPAD_UP,
-                BTN_DPAD_DOWN,
-                BTN_DPAD_LEFT,
-                BTN_DPAD_RIGHT,
-            ];
-            for (i, code) in all.iter().enumerate() {
+            for (i, (_, code)) in PAD_KEYS.iter().enumerate() {
                 let before = (self.pressed >> i) & 1;
                 let now = (next >> i) & 1;
                 if before != now {
@@ -738,8 +798,14 @@ mod linux {
 
         fn release(&mut self) -> Result<(), String> {
             self.set_keys(0)?;
+            self.emit(EV_ABS, ABS_X, 0)?;
+            self.emit(EV_ABS, ABS_Y, 0)?;
+            self.emit(EV_ABS, ABS_RX, 0)?;
+            self.emit(EV_ABS, ABS_RY, 0)?;
             self.emit(EV_ABS, ABS_Z, 0)?;
             self.emit(EV_ABS, ABS_RZ, 0)?;
+            self.emit(EV_ABS, ABS_HAT0X, 0)?;
+            self.emit(EV_ABS, ABS_HAT0Y, 0)?;
             self.sync()
         }
     }
