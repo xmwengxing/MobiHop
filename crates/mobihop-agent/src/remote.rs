@@ -287,11 +287,14 @@ pub struct RemoteAgentEndpoint {
     dynamic_tools: Mutex<HashMap<String, DynamicTool>>,
 }
 
+/// 远端动态工具的同步处理器（运行在请求执行的 `spawn_blocking` 线程上）。
+pub type DynamicToolHandler = Arc<dyn Fn(&Value) -> ToolResult + Send + Sync>;
+
 /// 远端可调用的动态工具条目。
 #[derive(Clone)]
 struct DynamicTool {
     permission: ToolPermission,
-    handler: Arc<dyn crate::mcp::LocalToolHandler>,
+    handler: DynamicToolHandler,
 }
 
 /// 幂等缓存条目：记住某次 `tools/call` 的结果。
@@ -447,7 +450,7 @@ impl RemoteAgentEndpoint {
         &self,
         name: &str,
         permission: ToolPermission,
-        handler: Arc<dyn crate::mcp::LocalToolHandler>,
+        handler: DynamicToolHandler,
     ) -> bool {
         if self.registry.tools().iter().any(|t| t.name == name) {
             return false;
@@ -1670,12 +1673,9 @@ impl RemoteAgentEndpoint {
             return Err((code, message));
         }
 
-        // 执行：插件动态工具走插件宿主，内置工具走沙箱执行器。
+        // 执行：插件动态工具同步走插件宿主（当前已在请求阻塞线程上），内置工具走沙箱执行器。
         let result = match &dynamic_tool {
-            Some(tool) => match tokio::runtime::Handle::try_current() {
-                Ok(handle) => handle.block_on(tool.handler.call(&args)),
-                Err(_) => ToolResult::err("插件工具远程执行需要 Tokio 运行时"),
-            },
+            Some(tool) => (tool.handler)(&args),
             None => {
                 let tool_args: ToolArgs = serde_json::from_value(args.clone()).unwrap_or_default();
                 self.executor
@@ -2144,7 +2144,6 @@ mod tests {
             }],
             command_filter: CommandFilter::default(),
             allow_clipboard: false,
-            allow_port_tunnel: false,
             ..Default::default()
         };
         let mut registry = ToolRegistry::new();
@@ -2353,7 +2352,6 @@ mod tests {
             }],
             command_filter: CommandFilter::default(),
             allow_clipboard: false,
-            allow_port_tunnel: false,
             ..Default::default()
         };
         let mut registry = ToolRegistry::new();
@@ -2989,7 +2987,6 @@ mod tests {
             }],
             command_filter: CommandFilter::default(),
             allow_clipboard: false,
-            allow_port_tunnel: false,
             ..Default::default()
         };
         let mut registry = ToolRegistry::new();
@@ -3028,7 +3025,6 @@ mod tests {
             }],
             command_filter: CommandFilter::default(),
             allow_clipboard: false,
-            allow_port_tunnel: false,
             ..Default::default()
         };
         let mut registry = ToolRegistry::new();
@@ -3442,5 +3438,70 @@ mod tests {
         let out = done_inbound.expect("收齐后必须产出一帧完整请求");
         let decoded: AgentRpcFrame = serde_json::from_slice(&out.payload).unwrap();
         assert_eq!(decoded, frame);
+    }
+
+    #[test]
+    fn plugin_dynamic_tool_executes_remotely_and_unregisters() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let caller = NodeId([3; 8]);
+        let (ep, _dir) = endpoint(vec![caller]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_handler = calls.clone();
+        let permission = crate::sandbox::ToolPermission::Read;
+        assert!(ep.register_dynamic_tool(
+            "plugin_echo",
+            permission,
+            Arc::new(move |args| {
+                calls_for_handler.fetch_add(1, Ordering::SeqCst);
+                ToolResult::ok(format!(
+                    "echo:{}",
+                    args.get("text").and_then(Value::as_str).unwrap_or("")
+                ))
+            }),
+        ));
+        // 与内置同名必须拒绝覆盖。
+        assert!(!ep.register_dynamic_tool(
+            "fs_read",
+            permission,
+            Arc::new(|_| ToolResult::ok("should not replace builtin")),
+        ));
+
+        let req = serde_json::json!({
+            "Request": {
+                "id": 71,
+                "method": "tools/call",
+                "params": {
+                    "name": "plugin_echo",
+                    "agent": "plugin-tester",
+                    "callId": "call-plugin-1",
+                    "arguments": { "text": "hello" }
+                }
+            }
+        });
+        let mut out = Vec::new();
+        ep.handle(&inbound(caller, req), |f| out.push(f));
+        assert_eq!(out.len(), 1);
+        match &out[0] {
+            AgentRpcFrame::Response(r) => {
+                let result = r.result.as_ref().expect("应返回结果");
+                assert_eq!(result["ok"], true);
+                assert_eq!(result["output"], "echo:hello");
+            }
+            other => panic!("插件动态工具应执行成功，实际 {other:?}"),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        assert!(ep.unregister_dynamic_tool("plugin_echo"));
+        let req = serde_json::json!({
+            "Request": { "id": 72, "method": "tools/call", "params": { "name": "plugin_echo" } }
+        });
+        let mut out = Vec::new();
+        ep.handle(&inbound(caller, req), |f| out.push(f));
+        match &out[0] {
+            AgentRpcFrame::Error(e) => {
+                assert_eq!(e.code, error_codes::METHOD_NOT_FOUND);
+            }
+            other => panic!("注销后应返回未暴露错误，实际 {other:?}"),
+        }
     }
 }

@@ -228,6 +228,20 @@ pub trait ApprovalControl: Send + Sync {
     fn authorize_gated(&self, _operation: &str, _detail: &str) -> Result<(), ApprovalError> {
         Ok(())
     }
+
+    /// Phase 3：ACP 权限请求桥接统一审批队列。
+    ///
+    /// 返回 `Some(true)` 放行、`Some(false)` 拒绝/超时，`None` 表示当前节点未挂载审批运行时
+    /// （调用方必须按拒绝处理，不得静默放行）。
+    async fn authorize_acp_permission(
+        &self,
+        _session_id: &str,
+        _description: &str,
+        _params: &serde_json::Value,
+        _timeout_ms: u64,
+    ) -> Option<bool> {
+        None
+    }
 }
 
 /// 动作字符串（给 UI 的筛选/配色用）。

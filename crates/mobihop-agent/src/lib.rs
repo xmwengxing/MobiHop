@@ -4,7 +4,7 @@
 //!
 //! 组成：
 //! - [`sandbox`]：零信任沙箱策略（目录白名单 + 命令过滤）；
-//! - [`tools`]：内置跨平台受控工具（`fs_*` / `shell_exec` / `clipboard_sync` / `port_tunnel`）；
+//! - [`tools`]：内置跨平台受控工具（`fs_*` / `shell_exec` / `clipboard_sync`）；
 //! - [`audit`]：结构化审计日志（调用方 NodeId / 时间戳 / 工具名 / 参数摘要）；
 //! - [`registry`]：工具注册表与能力宣告（`<node_alias>__<tool_name>` 命名空间）；
 //! - [`identity`]：Agent 独立身份模型（设备 / Agent / 资源 principal，P5.1b）；

@@ -65,9 +65,6 @@ pub struct SandboxPolicy {
     /// 是否允许剪贴板操作。
     #[serde(default)]
     pub allow_clipboard: bool,
-    /// 是否允许端口隧道。
-    #[serde(default)]
-    pub allow_port_tunnel: bool,
     /// E-6：子进程超时（毫秒）；`None` = 执行器缺省 30s。
     #[serde(default)]
     pub command_timeout_ms: Option<u64>,
@@ -916,7 +913,6 @@ mod tests {
             ],
             command_filter: CommandFilter::default(),
             allow_clipboard: false,
-            allow_port_tunnel: false,
             ..Default::default()
         }
     }

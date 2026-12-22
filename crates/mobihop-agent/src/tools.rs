@@ -6,7 +6,7 @@
 //! [`SandboxPolicy`](crate::sandbox::SandboxPolicy)：
 //! - `fs_read` / `fs_write` / `fs_search` → 受 `allowed_dirs` 约束；
 //! - `shell_exec` → 受 `command_filter` 约束；
-//! - `clipboard_sync` / `port_tunnel` → 默认**关闭**，需显式启用。
+//! - `clipboard_sync` → 默认**关闭**，需显式启用。
 //!
 //! **执行纪律**：所有子进程都带**超时**与**输出上限**，避免远端 Agent
 //! 用一个命令耗尽本机资源（这也是「Agent 流量属数据面、不得阻塞」纪律的延伸）。
@@ -147,7 +147,6 @@ impl ToolExecutor {
             "fs_search" => self.fs_search(args),
             "shell_exec" => self.shell_exec_with_cancel(args, cancel),
             "clipboard_sync" => self.clipboard_sync(args),
-            "port_tunnel" => self.port_tunnel(args),
             other => ToolResult::err(format!("未知工具: {other}")),
         }
     }
@@ -408,15 +407,6 @@ impl ToolExecutor {
             Ok(()) => ToolResult::ok(format!("已写入系统剪贴板 {} 字符", text.chars().count())),
             Err(e) => ToolResult::err(format!("剪贴板写入失败: {e}")),
         }
-    }
-
-    /// 端口隧道（默认关闭）。
-    pub fn port_tunnel(&self, _args: &ToolArgs) -> ToolResult {
-        if !self.policy.allow_port_tunnel {
-            return ToolResult::err("功能未启用: port_tunnel（需显式开启 allow_port_tunnel）");
-        }
-        // 真正的隧道转发属 H2（需要长连接与本地监听）；H1 仅给出明确拒绝而非半成品。
-        ToolResult::err("port_tunnel 的实际转发实现属 H2 范围，H1 未启用")
     }
 }
 
@@ -987,7 +977,6 @@ mod tests {
                 allow_write_commands: false,
             },
             allow_clipboard: false,
-            allow_port_tunnel: false,
             ..Default::default()
         };
         // 把根目录塞进执行器（测试用）。
@@ -1678,10 +1667,12 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_and_tunnel_disabled_by_default() {
+    fn clipboard_disabled_by_default_and_port_tunnel_removed() {
         let (e, _dir) = exec();
         assert!(!e.clipboard_sync(&ToolArgs::default()).ok);
-        assert!(!e.port_tunnel(&ToolArgs::default()).ok);
+        let r = e.call("port_tunnel", &ToolArgs::default());
+        assert!(!r.ok);
+        assert!(r.error.unwrap().contains("未知工具"));
     }
 
     #[test]

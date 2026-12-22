@@ -29,7 +29,7 @@ use std::time::Duration;
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequestParts, Path as AxumPath, Query, Request, State};
-use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
 use mobihop_host::{HostPermission, HostRuntime};
@@ -125,6 +125,153 @@ async fn gateway_inner(
 /// 目标只取自已登记反代视图（IP 字面量连接，零 SSRF / 零 DNS rebinding）。
 /// `forward_cookies = false` 保留本地控制面网关的严格剥离；Mesh 网关传 `true` 配合
 /// 控制端 `rh-*.localhost` 独立子域 host-only Cookie 隔离。
+/// 流式转发的请求体硬上限（不再整包缓冲，只限制异常大上传）。
+pub(crate) const MAX_STREAMED_REQUEST_BODY: u64 = 64 * 1024 * 1024;
+const BODY_IO_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 客户端请求体的边界信息（转发前决定 Content-Length / chunked）。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BodyFraming {
+    pub content_length: Option<u64>,
+    pub chunked: bool,
+}
+
+#[derive(Debug)]
+pub(crate) enum BodyForwardError {
+    TooLarge,
+    Mismatch { expected: u64, actual: u64 },
+    Timeout,
+    Io(String),
+}
+
+impl BodyForwardError {
+    pub(crate) fn describe(&self) -> String {
+        match self {
+            Self::TooLarge => format!(
+                "请求体超过上限（{} MiB）",
+                MAX_STREAMED_REQUEST_BODY / (1024 * 1024)
+            ),
+            Self::Mismatch { expected, actual } => {
+                format!("请求体长度不匹配（声明 {expected}，实际 {actual}）")
+            }
+            Self::Timeout => "读取或转发请求体超时".into(),
+            Self::Io(error) => format!("转发请求体失败: {error}"),
+        }
+    }
+}
+
+/// 解析请求体 framing；同时带 CL 与 TE 视为请求走私直接拒绝。
+pub(crate) fn request_body_framing(
+    headers: &HeaderMap,
+    method: &Method,
+) -> Result<BodyFraming, String> {
+    let has_te = headers.contains_key(header::TRANSFER_ENCODING);
+    let raw_cl = headers
+        .get(header::CONTENT_LENGTH)
+        .map(|v| v.to_str().map_err(|_| "Content-Length 非法".to_string()))
+        .transpose()?;
+    if has_te && raw_cl.is_some() {
+        return Err("请求同时携带 Content-Length 与 Transfer-Encoding".into());
+    }
+    if let Some(raw) = raw_cl {
+        let length = raw
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| "Content-Length 非法".to_string())?;
+        if length > MAX_STREAMED_REQUEST_BODY {
+            return Err(format!(
+                "请求体超过上限（{} MiB）",
+                MAX_STREAMED_REQUEST_BODY / (1024 * 1024)
+            ));
+        }
+        return Ok(BodyFraming {
+            content_length: Some(length),
+            chunked: false,
+        });
+    }
+    let method_has_body = !matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE");
+    if has_te || method_has_body {
+        return Ok(BodyFraming {
+            content_length: None,
+            chunked: true,
+        });
+    }
+    Ok(BodyFraming {
+        content_length: Some(0),
+        chunked: false,
+    })
+}
+
+/// 把 Axum 请求体**边读边写**到上游连接：内存占用与请求体大小无关。
+pub(crate) async fn forward_request_body(
+    stream: &mut tokio::net::TcpStream,
+    body: Body,
+    framing: BodyFraming,
+) -> Result<u64, BodyForwardError> {
+    async fn write_some(
+        stream: &mut tokio::net::TcpStream,
+        bytes: &[u8],
+    ) -> Result<(), BodyForwardError> {
+        tokio::time::timeout(BODY_IO_TIMEOUT, stream.write_all(bytes))
+            .await
+            .map_err(|_| BodyForwardError::Timeout)?
+            .map_err(|e| BodyForwardError::Io(e.to_string()))
+    }
+
+    let expected = framing.content_length;
+    let mut total = 0u64;
+    let mut data = body.into_data_stream();
+    loop {
+        let next = tokio::time::timeout(BODY_IO_TIMEOUT, data.next())
+            .await
+            .map_err(|_| BodyForwardError::Timeout)?;
+        let Some(item) = next else {
+            break;
+        };
+        let chunk = item.map_err(|e| BodyForwardError::Io(e.to_string()))?;
+        if chunk.is_empty() {
+            continue;
+        }
+        let next_total = total.saturating_add(chunk.len() as u64);
+        if next_total > MAX_STREAMED_REQUEST_BODY {
+            return Err(BodyForwardError::TooLarge);
+        }
+        if let Some(expected) = expected {
+            if next_total > expected {
+                return Err(BodyForwardError::Mismatch {
+                    expected,
+                    actual: next_total,
+                });
+            }
+        }
+        if framing.chunked {
+            let header = format!("{:x}\r\n", chunk.len());
+            write_some(stream, header.as_bytes()).await?;
+            write_some(stream, &chunk).await?;
+            write_some(stream, b"\r\n").await?;
+        } else {
+            write_some(stream, &chunk).await?;
+        }
+        total = next_total;
+    }
+    if let Some(expected) = expected {
+        if total != expected {
+            return Err(BodyForwardError::Mismatch {
+                expected,
+                actual: total,
+            });
+        }
+    }
+    if framing.chunked {
+        write_some(stream, b"0\r\n\r\n").await?;
+    }
+    tokio::time::timeout(BODY_IO_TIMEOUT, stream.flush())
+        .await
+        .map_err(|_| BodyForwardError::Timeout)?
+        .map_err(|e| BodyForwardError::Io(e.to_string()))?;
+    Ok(total)
+}
+
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(crate) async fn forward_with_session_token(
     host: &Arc<HostRuntime>,
@@ -175,6 +322,7 @@ pub(crate) async fn forward_with_session_token(
     };
 
     // 4) 升级请求（WebSocket）：走帧级桥接（ISS-P1-01①）。
+    let framing = request_body_framing(&headers, &method).map_err(ApiError::BadRequest)?;
     let (mut parts, body) = request.into_parts();
     if is_upgrade_request(&headers) {
         let ws =
@@ -202,11 +350,8 @@ pub(crate) async fn forward_with_session_token(
         }));
     }
 
-    // 5) 普通 HTTP：读取请求体（网关不是数据面，设 1 MiB 上限）。
+    // 5) 普通 HTTP：请求体**流式**转发到上游，不再整包缓冲（内存占用有界）。
     let _ = parts;
-    let body_bytes = axum::body::to_bytes(body, 1024 * 1024)
-        .await
-        .map_err(|e| ApiError::BadRequest(format!("读取请求体失败: {e}")))?;
 
     // 6) 构造最小 HTTP/1.1 请求（strip hop-by-hop，Host 改为回环监听器）。
     let mut request = format!(
@@ -222,25 +367,35 @@ pub(crate) async fn forward_with_session_token(
             request.push_str(&format!("{}: {}\r\n", name, v));
         }
     }
-    request.push_str(&format!("Content-Length: {}\r\n\r\n", body_bytes.len()));
+    if let Some(length) = framing.content_length {
+        request.push_str(&format!("Content-Length: {length}\r\n\r\n"));
+    } else {
+        request.push_str("Transfer-Encoding: chunked\r\n\r\n");
+    }
 
     // 7) 连接回环监听器并转发（IP 字面量，无 DNS）。
-    let mut stream = tokio::net::TcpStream::connect(&ctx.addr)
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::net::TcpStream::connect(&ctx.addr),
+    )
+    .await
+    .map_err(|_| ApiError::Unavailable("连接回环反代超时".into()))?
+    .map_err(|e| {
+        if let Some(cb) = &on_audit {
+            cb(&claims, &id, "connect_failed");
+        }
+        ApiError::Unavailable(format!("连接回环反代失败: {e}"))
+    })?;
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        stream.write_all(request.as_bytes()),
+    )
+    .await
+    .map_err(|_| ApiError::Unavailable("转发请求头超时".into()))?
+    .map_err(|e| ApiError::Unavailable(format!("转发请求失败: {e}")))?;
+    forward_request_body(&mut stream, body, framing)
         .await
-        .map_err(|e| {
-            if let Some(cb) = &on_audit {
-                cb(&claims, &id, "connect_failed");
-            }
-            ApiError::Unavailable(format!("连接回环反代失败: {e}"))
-        })?;
-    stream
-        .write_all(request.as_bytes())
-        .await
-        .map_err(|e| ApiError::Unavailable(format!("转发请求失败: {e}")))?;
-    stream
-        .write_all(&body_bytes)
-        .await
-        .map_err(|e| ApiError::Unavailable(format!("转发请求体失败: {e}")))?;
+        .map_err(|e| ApiError::BadRequest(e.describe()))?;
 
     // 8) 读响应头（最大 64 KiB）。
     let head = read_head(&mut stream).await?;
@@ -966,5 +1121,80 @@ mod p0_11_tests {
         assert!(!skip_forward_request_header("cookie", true));
         assert!(!skip_forward_request_header("authorization", true));
         assert!(skip_forward_request_header("host", true));
+    }
+
+    fn test_framing(content_length: Option<u64>, chunked: bool) -> BodyFraming {
+        BodyFraming {
+            content_length,
+            chunked,
+        }
+    }
+
+    /// Phase 3 收尾：大于旧 1 MiB 缓冲上限的请求体按 Content-Length 流式转发。
+    #[tokio::test]
+    async fn streaming_body_forwards_large_content_length_upload() {
+        let payload = vec![b'x'; 2 * 1024 * 1024 + 17];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reader = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            socket.read_to_end(&mut received).await.unwrap();
+            received
+        });
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let sent = forward_request_body(
+            &mut client,
+            Body::from(payload.clone()),
+            test_framing(Some(payload.len() as u64), false),
+        )
+        .await
+        .unwrap();
+        client.shutdown().await.unwrap();
+        assert_eq!(sent, payload.len() as u64);
+        assert_eq!(reader.await.unwrap(), payload);
+    }
+
+    /// Phase 3 收尾：未知长度请求体按 chunked 边读边写并正确收尾。
+    #[tokio::test]
+    async fn streaming_body_chunk_encodes_streamed_upload() {
+        let chunks: Vec<Result<Bytes, std::io::Error>> = vec![
+            Ok(Bytes::from(vec![b'a'; 700_000])),
+            Ok(Bytes::from(vec![b'b'; 700_000])),
+            Ok(Bytes::from(vec![b'c'; 17])),
+        ];
+        let body = Body::from_stream(futures_util::stream::iter(chunks));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reader = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            socket.read_to_end(&mut received).await.unwrap();
+            received
+        });
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let sent = forward_request_body(&mut client, body, test_framing(None, true))
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+        let wire = reader.await.unwrap();
+        assert_eq!(sent, 1_400_017);
+        assert!(wire.ends_with(b"0\r\n\r\n"));
+        let text = String::from_utf8_lossy(&wire);
+        let mut rest = text.as_ref();
+        let mut decoded = Vec::new();
+        while let Some(pos) = rest.find("\r\n") {
+            let size = usize::from_str_radix(&rest[..pos], 16).unwrap();
+            rest = &rest[pos + 2..];
+            if size == 0 {
+                break;
+            }
+            decoded.extend_from_slice(&rest.as_bytes()[..size]);
+            rest = &rest[size + 2..];
+        }
+        let mut expected = vec![b'a'; 700_000];
+        expected.extend(vec![b'b'; 700_000]);
+        expected.extend(vec![b'c'; 17]);
+        assert_eq!(decoded, expected);
     }
 }

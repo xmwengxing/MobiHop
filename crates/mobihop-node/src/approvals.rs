@@ -173,6 +173,55 @@ impl ApprovalControl for LocalApprovalControl {
             ))),
         }
     }
+
+    /// Phase 3：ACP 权限请求进入同一审批队列；批准一次只放行一次，拒绝/超时一律取消。
+    async fn authorize_acp_permission(
+        &self,
+        session_id: &str,
+        description: &str,
+        params: &serde_json::Value,
+        timeout_ms: u64,
+    ) -> Option<bool> {
+        use mobihop_agent::authorization::{AuthAction, AuthorizationContext, RuntimeDecision};
+        use mobihop_agent::identity::{AgentPrincipal, ResourcePrincipal};
+
+        let ctx = AuthorizationContext {
+            caller: AgentPrincipal::new(
+                "acp-host",
+                self.node_id.unwrap_or(mobihop_proto::NodeId([0; 8])),
+            ),
+            target: ResourcePrincipal::new(format!("acp:{session_id}"), "acp"),
+            action: AuthAction::Admin,
+            now_ms: now_ms(),
+            params: Some(params.clone()),
+        };
+        let reason = format!("ACP 会话 {session_id} 请求权限：{description}");
+        match self.runtime.authorize_gated_operation(&ctx, &reason) {
+            RuntimeDecision::Allow => Some(true),
+            RuntimeDecision::Deny { .. } => Some(false),
+            RuntimeDecision::Pending { approval_id } => {
+                let approved = self
+                    .runtime
+                    .wait_for_decision(
+                        &approval_id,
+                        std::time::Duration::from_millis(timeout_ms.max(1)),
+                    )
+                    .await?;
+                if !approved {
+                    return Some(false);
+                }
+                // 消费掉刚批准的一次性记录，避免同一授权被后续请求复用。
+                let retry = AuthorizationContext {
+                    now_ms: now_ms(),
+                    ..ctx
+                };
+                Some(matches!(
+                    self.runtime.authorize_gated_operation(&retry, &reason),
+                    RuntimeDecision::Allow
+                ))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -336,5 +385,52 @@ mod tests {
         });
         assert!(control.update_policy(bad).is_err());
         assert_eq!(rt.policy().name, "hot-swapped", "非法策略不得改动运行态");
+    }
+
+    /// Phase 3：ACP 权限请求挂起等待统一审批，批准后返回放行且一次性记录被消费。
+    #[tokio::test]
+    async fn acp_permission_waits_for_unified_approval() {
+        let rt = runtime();
+        let control = Arc::new(LocalApprovalControl::new(rt.clone()));
+        let waiter = {
+            let control = control.clone();
+            tokio::spawn(async move {
+                control
+                    .authorize_acp_permission(
+                        "sess-1",
+                        "运行命令（execute）",
+                        &serde_json::json!({ "toolCall": { "title": "运行命令" } }),
+                        5_000,
+                    )
+                    .await
+            })
+        };
+        let mut approval_id = None;
+        for _ in 0..100 {
+            if let Some(item) = control
+                .approvals(10)
+                .approvals
+                .into_iter()
+                .find(|a| a.state == "pending" && a.target == "acp:sess-1")
+            {
+                approval_id = Some(item.id);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let id = approval_id.expect("ACP 权限请求应进入统一审批队列");
+        assert!(control.approvals(10).approvals.iter().any(|a| a
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("运行命令")));
+        control.decide(&id, true, "ops").unwrap();
+        assert_eq!(waiter.await.unwrap(), Some(true));
+        assert!(control
+            .approvals(10)
+            .approvals
+            .iter()
+            .any(|a| a.id == id && a.state == "consumed"));
+        let _ = rt;
     }
 }

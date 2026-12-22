@@ -36,6 +36,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{watch, Mutex as AsyncMutex};
 
+use crate::host_gateway::{forward_request_body, request_body_framing, BodyForwardError};
+
 /// 同时存活的远程 WebUI 桥接授权上限。
 pub const MAX_REMOTE_WEB_GRANTS: usize = 16;
 /// 单个授权的最长有效期（30 分钟，再与 SessionToken 到期取小）。
@@ -542,6 +544,17 @@ async fn handle_bridge_request(
 
     // 1) WebSocket 升级分支（受到期 + 撤销守卫）。
     let method = request.method().clone();
+    let framing = match request_body_framing(&headers, &method) {
+        Ok(f) => f,
+        Err(message) => {
+            let status = if message.contains("超过上限") {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return deny(status, &message);
+        }
+    };
     let (mut parts, body) = request.into_parts();
     if is_upgrade_request(&headers) {
         let ws =
@@ -565,17 +578,8 @@ async fn handle_bridge_request(
         });
     }
 
-    // 2) 普通 HTTP / SSE 分支：转发至远端 Mesh Session 网关，带撤销/到期流守卫。
+    // 2) 普通 HTTP / SSE 分支：请求体完全流式转发，不再整包缓冲（内存占用有界）。
     let _ = parts;
-    let body_bytes = match axum::body::to_bytes(body, 1024 * 1024).await {
-        Ok(b) => b,
-        Err(e) => {
-            return deny(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                &format!("读取请求体失败（上限 1 MiB）: {e}"),
-            )
-        }
-    };
 
     let gw_host = grant.gateway_addr.to_string();
     let mut raw_req = format!(
@@ -607,7 +611,11 @@ async fn handle_bridge_request(
             raw_req.push_str(&format!("{name}: {v}\r\n"));
         }
     }
-    raw_req.push_str(&format!("Content-Length: {}\r\n\r\n", body_bytes.len()));
+    if let Some(length) = framing.content_length {
+        raw_req.push_str(&format!("Content-Length: {length}\r\n\r\n"));
+    } else {
+        raw_req.push_str("Transfer-Encoding: chunked\r\n\r\n");
+    }
 
     let mut stop = grant.stop_signal();
     let mut stream = tokio::select! {
@@ -621,16 +629,25 @@ async fn handle_bridge_request(
             }
         }
     };
-    let write_result = tokio::time::timeout(Duration::from_secs(30), async {
-        stream.write_all(raw_req.as_bytes()).await?;
-        stream.write_all(&body_bytes).await
-    })
-    .await;
-    if !matches!(write_result, Ok(Ok(()))) {
-        return deny(
-            StatusCode::GATEWAY_TIMEOUT,
-            "向远程 Mesh 网关发送请求超时或失败",
-        );
+    let send_result = tokio::select! {
+        biased;
+        _ = &mut stop => return deny(StatusCode::GONE, "远程 WebUI 授权已失效"),
+        res = async {
+            tokio::time::timeout(Duration::from_secs(30), stream.write_all(raw_req.as_bytes()))
+                .await
+                .map_err(|_| BodyForwardError::Timeout)?
+                .map_err(|e| BodyForwardError::Io(e.to_string()))?;
+            forward_request_body(&mut stream, body, framing).await
+        } => res,
+    };
+    if let Err(e) = send_result {
+        let status = match &e {
+            BodyForwardError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            BodyForwardError::Mismatch { .. } => StatusCode::BAD_REQUEST,
+            BodyForwardError::Timeout => StatusCode::GATEWAY_TIMEOUT,
+            BodyForwardError::Io(_) => StatusCode::BAD_GATEWAY,
+        };
+        return deny(status, &e.describe());
     }
 
     let head = tokio::select! {

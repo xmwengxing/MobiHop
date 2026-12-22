@@ -113,7 +113,15 @@ impl PluginToolRegistrar for PluginToolBridge {
             );
             if ok {
                 if let Some(endpoint) = &self.remote_endpoint {
-                    if !endpoint.register_dynamic_tool(&tool.name, tool.permission, handler) {
+                    let host = self.host.clone();
+                    let remote_plugin = plugin_id.to_string();
+                    let remote_name = tool.name.clone();
+                    let remote_handler: mobihop_agent::remote::DynamicToolHandler =
+                        Arc::new(move |args| {
+                            call_plugin_tool_sync(&host, &remote_plugin, &remote_name, args)
+                        });
+                    if !endpoint.register_dynamic_tool(&tool.name, tool.permission, remote_handler)
+                    {
                         tracing::warn!(
                             plugin = %plugin_id,
                             tool = %tool.name,
@@ -155,6 +163,19 @@ impl PluginToolRegistrar for PluginToolBridge {
     }
 }
 
+fn call_plugin_tool_sync(
+    host: &Arc<Mutex<mhop_plugin_host::WasmPluginHost>>,
+    plugin_id: &str,
+    name: &str,
+    args: &Value,
+) -> ToolResult {
+    let mut host = host.lock().unwrap_or_else(|e| e.into_inner());
+    match host.call_plugin_tool(plugin_id, name, &args.to_string()) {
+        Ok(text) => ToolResult::ok(text),
+        Err(error) => ToolResult::err(format!("插件工具调用失败: {error}")),
+    }
+}
+
 /// 一次插件工具调用的处理器（同步宿主调用放进 `spawn_blocking`）。
 struct PluginToolHandler {
     host: Arc<Mutex<mhop_plugin_host::WasmPluginHost>>,
@@ -168,15 +189,13 @@ impl LocalToolHandler for PluginToolHandler {
             let host = self.host.clone();
             let plugin = self.plugin_id.clone();
             let name = self.name.clone();
-            let args_json = args.to_string();
+            let args = args.clone();
             let result = tokio::task::spawn_blocking(move || {
-                let mut host = host.lock().unwrap_or_else(|e| e.into_inner());
-                host.call_plugin_tool(&plugin, &name, &args_json)
+                call_plugin_tool_sync(&host, &plugin, &name, &args)
             })
             .await;
             match result {
-                Ok(Ok(text)) => ToolResult::ok(text),
-                Ok(Err(error)) => ToolResult::err(format!("插件工具调用失败: {error}")),
+                Ok(result) => result,
                 Err(error) => ToolResult::err(format!("插件工具调用任务失败: {error}")),
             }
         })

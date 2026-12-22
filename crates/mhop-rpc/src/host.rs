@@ -1224,6 +1224,31 @@ async fn session_resize(
 ///
 /// 第一次调用会先做 `initialize` + `session/new` 握手；后续复用同一智能体会话。
 /// 非 ACP 会话返回 409（如实说明，不退化成往终端塞字节）。
+/// ACP 权限请求等待人工审批的上限（略短于 Agent 协议 0x07 的默认 60s 等待）。
+const ACP_PERMISSION_APPROVAL_WAIT_MS: u64 = 55_000;
+
+/// 从 ACP `session/request_permission` 参数提取给人看的审批摘要（不展开参数原文）。
+fn acp_permission_description(params: &serde_json::Value) -> String {
+    let tool_call = params.get("toolCall").unwrap_or(params);
+    let title = tool_call
+        .get("title")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let kind = tool_call
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let summary = match (title, kind) {
+        (Some(title), Some(kind)) if title != kind => format!("{title}（{kind}）"),
+        (Some(title), _) => title.to_string(),
+        (None, Some(kind)) => format!("工具权限：{kind}"),
+        (None, None) => "ACP 工具权限请求".to_string(),
+    };
+    summary.chars().take(200).collect()
+}
+
 async fn session_prompt(
     State(state): State<Arc<ApiState>>,
     headers: HeaderMap,
@@ -1252,12 +1277,36 @@ async fn session_prompt(
 
     // 取（或建）该会话的 ACP 客户端。
     let entries = host.acp_entries();
+    let acp_approval_control = state.approval_control_available();
+    let acp_approval_session = id.clone();
     let entry = {
         let mut map = entries.lock().unwrap_or_else(|e| e.into_inner());
         map.entry(id.clone())
             .or_insert_with(|| {
-                let client = mobihop_host::acp::AcpClient::new(host.sessions_handle(), id.clone())
-                    .expect("会话存在（上面已 get 成功）");
+                let mut client =
+                    mobihop_host::acp::AcpClient::new(host.sessions_handle(), id.clone())
+                        .expect("会话存在（上面已 get 成功）");
+                if let Some(control) = acp_approval_control {
+                    let session_key = acp_approval_session.clone();
+                    client = client.with_permission_handler(Arc::new(move |params| {
+                        let control = control.clone();
+                        let session_key = session_key.clone();
+                        Box::pin(async move {
+                            let description = acp_permission_description(&params);
+                            matches!(
+                                control
+                                    .authorize_acp_permission(
+                                        &session_key,
+                                        &description,
+                                        &params,
+                                        ACP_PERMISSION_APPROVAL_WAIT_MS,
+                                    )
+                                    .await,
+                                Some(true)
+                            )
+                        })
+                    }));
+                }
                 mobihop_host::AcpEntry {
                     client: Arc::new(tokio::sync::Mutex::new(client)),
                     acp_session_id: std::sync::Mutex::new(None),

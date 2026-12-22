@@ -881,6 +881,11 @@ impl ApiState {
         let _ = self.approvals.set(control);
     }
 
+    /// Phase 3：ACP 权限请求桥接读取已挂载的统一审批运行时（未挂载时为 `None`）。
+    pub(crate) fn approval_control_available(&self) -> Option<Arc<dyn ApprovalControl>> {
+        self.approvals.get().cloned()
+    }
+
     /// Phase G1：注入智能体 Host 运行时（幂等；未注入时 `/host/*` 返回 503）。
     pub fn attach_host_runtime(&self, runtime: Arc<mobihop_host::HostRuntime>) {
         let _ = self.host.set(runtime);

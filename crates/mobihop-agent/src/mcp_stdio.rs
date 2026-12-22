@@ -332,7 +332,6 @@ mod tests {
             }],
             command_filter: CommandFilter::default(),
             allow_clipboard: false,
-            allow_port_tunnel: false,
             ..Default::default()
         };
         let b = McpBridge::new(
