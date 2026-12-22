@@ -570,6 +570,7 @@ impl NodeHarnessHost {
 /// P0-3（SSRF 防护）：解析并校验本机回环 HTTP(S) URL，返回端口。
 ///
 /// 仅接受 `http://` / `https://`、无用户信息、主机为 `localhost` / `127.0.0.0/8` / `::1`。
+#[cfg(any(feature = "agent", test))]
 fn parse_loopback_http_port(raw: &str) -> Result<u16, String> {
     let trimmed = raw.trim();
     let (scheme, rest) = trimmed
@@ -621,6 +622,7 @@ fn parse_loopback_http_port(raw: &str) -> Result<u16, String> {
 
 /// P0-3（SSRF 防护）：受远端触发的 WebUI 反代目标必须是本机回环 HTTP(S) URL，
 /// 且端口必须落在 harness 的默认端口白名单内（白名单为空 ⇒ 拒绝，fail-closed）。
+#[cfg(any(feature = "agent", test))]
 fn validate_loopback_web_target(
     target: &str,
     allowed_ports: &[u16],

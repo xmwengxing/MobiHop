@@ -190,6 +190,9 @@ pub struct AgentTool {
     pub tool_name: String,
     pub description: String,
     pub permission: String,
+    /// 工具参数 JSON Schema（供控制台生成结构化表单）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<serde_json::Value>,
 }
 
 /// MCP 配置片段（`GET /api/v1/agent/mcp-config`）。
@@ -409,6 +412,9 @@ pub struct FuseResponse {
     pub ok: bool,
     /// 已中止的任务数。
     pub aborted: usize,
+    /// 已确认取消的活跃 MCP 远端调用数。
+    #[serde(default)]
+    pub mcp_calls_aborted: usize,
 }
 
 /// STUN 探测响应（`POST /api/v1/stun/probe`）。

@@ -561,7 +561,11 @@ export const pluginsGuiEn: Record<keyof typeof pluginsGuiZh, string> = {
   'pg.gui.agents.tasksUnreadable': 'Task status unavailable.',
   'pg.gui.agents.awaitingApproval': 'Awaiting approval',
   'pg.gui.agents.viewTasks': 'View full task queue',
-  'pg.gui.agents.viewApprovals': 'View approvals',
+  'pg.gui.agents.viewApprovals': 'View approvals ({count})',
+  'pg.gui.agents.fuseDoneWithMcp': 'Aborted {count} task(s) and cancelled {mcpCount} remote MCP call(s).',
+  'pg.gui.agents.viewTools': 'Tool federation & exposure',
+  'pg.gui.agents.viewMcp': 'Connect AI clients (MCP)',
+  'pg.gui.agents.viewDiagnose': 'Health, stats & timeline',
 
   // === Quick Panel Remote Sessions (GuiRemotePage.tsx) ===
   'pg.guiRemote.state.created': 'Created',

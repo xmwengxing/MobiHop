@@ -1428,6 +1428,8 @@ export type AgentTaskActionName = 'approve' | 'deny' | 'cancel';
 export interface AgentFuseResult {
   ok: boolean;
   aborted: number;
+  /** 已确认取消的活跃 MCP 远端调用数。 */
+  mcpCallsAborted?: number;
 }
 export type NodeRuntimeAction = 'start' | 'stop' | 'restart';
 /** 节点运行状态（`GET /api/v1/node/runtime`）。停止只暂停业务数据面，控制 API 保持在线。 */
@@ -1645,6 +1647,18 @@ export interface SandboxConfig {
 }
 
 /** 全网汇聚的联邦工具条目。 */
+/** 工具参数的 JSON Schema 子集（用于控制台生成结构化表单）。 */
+export interface AgentToolJsonSchema {
+  type?: string;
+  description?: string;
+  properties?: Record<string, AgentToolJsonSchema>;
+  required?: string[];
+  minimum?: number;
+  maximum?: number;
+  default?: unknown;
+  enum?: unknown[];
+}
+
 export interface FederatedTool {
   /** 工具所属节点的别名。 */
   nodeAlias: string;
@@ -1654,6 +1668,8 @@ export interface FederatedTool {
   description: string;
   /** 权限级别，例如 `read-only` / `read-write` / `execute`。 */
   permission: string;
+  /** 工具参数 JSON Schema。 */
+  inputSchema?: AgentToolJsonSchema;
 }
 
 /** `GET /api/v1/agent/tools` 响应体。 */

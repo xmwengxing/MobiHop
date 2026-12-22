@@ -544,6 +544,40 @@ impl McpBridge {
             .clone()
     }
 
+    /// 紧急熔断：向所有进行中的远端 MCP 调用发送取消，返回远端确认取消的数量。
+    ///
+    /// 只统计 `cancel_remote` 明确返回 `true` 的调用；传输层不支持取消时如实计 0，
+    /// 不把“发出尝试”伪装成“已中止”。
+    pub async fn abort_remote_calls(&self) -> usize {
+        let inflight: Vec<(String, String, String)> = {
+            let map = self
+                .inflight_remote
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.iter()
+                .map(|(local_id, (node_id, remote_id))| {
+                    (local_id.clone(), node_id.clone(), remote_id.clone())
+                })
+                .collect()
+        };
+        let mut aborted = 0usize;
+        for (local_id, node_id, remote_id) in inflight {
+            let cancelled = self
+                .transport
+                .cancel_remote(&node_id, &self.self_node_id, &remote_id)
+                .await
+                .unwrap_or(false);
+            if cancelled {
+                aborted += 1;
+            }
+            self.inflight_remote
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&local_id);
+        }
+        aborted
+    }
+
     /// G-5：记录一次客户端活动（**只用于观测**，不参与鉴权与路由）。
     ///
     /// `key` 由传输层给出：HTTP 用 `mcp-session-id`（无状态请求用 `http-stateless`），

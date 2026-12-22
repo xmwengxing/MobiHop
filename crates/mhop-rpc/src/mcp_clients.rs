@@ -372,6 +372,91 @@ pub fn inject(home: &Path, client_id: &str, entry: &Value) -> Result<InjectOutco
     }
 }
 
+/// 移除 `mobihop` MCP 条目（只删本模块自己的条目；写前备份；原子替换）。
+pub fn remove(home: &Path, client_id: &str) -> Result<InjectOutcome, String> {
+    let target = find_target(client_id).ok_or_else(|| format!("未知客户端：{client_id}"))?;
+    if !target.injectable {
+        return Err(format!(
+            "{} 的配置路径不固定，不支持一键移除，请手动编辑",
+            target.label
+        ));
+    }
+    let path = target_path(home, &target).ok_or_else(|| "客户端路径为空".to_string())?;
+    if !path.is_file() {
+        return Ok(InjectOutcome {
+            outcome: "unchanged".into(),
+            path: path.display().to_string(),
+            backup: None,
+        });
+    }
+    match target.config_format {
+        ClientConfigFormat::JsonMcpServers => remove_json_key(&path, "mcpServers"),
+        ClientConfigFormat::JsonOpencodeMcp => remove_json_key(&path, "mcp"),
+        ClientConfigFormat::TomlMcpServers => remove_codex_toml(&path),
+    }
+}
+
+fn remove_json_key(path: &Path, container_key: &str) -> Result<InjectOutcome, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("读取失败：{e}"))?;
+    let mut root: Value = serde_json::from_str(&text).map_err(|e| format!("不是合法 JSON：{e}"))?;
+    let Some(object) = root.as_object_mut() else {
+        return Err("配置根节点不是 JSON 对象，拒绝覆盖".into());
+    };
+    let removed = object
+        .get_mut(container_key)
+        .and_then(Value::as_object_mut)
+        .is_some_and(|servers| servers.remove("mobihop").is_some());
+    if !removed {
+        return Ok(InjectOutcome {
+            outcome: "unchanged".into(),
+            path: path.display().to_string(),
+            backup: None,
+        });
+    }
+    let backup_path = path.with_extension("mobihop-bak.json");
+    std::fs::write(&backup_path, &text).map_err(|e| format!("写备份失败：{e}"))?;
+    let rendered = serde_json::to_string_pretty(&root).map_err(|e| format!("序列化失败：{e}"))?;
+    let tmp = path.with_extension("mobihop-tmp.json");
+    std::fs::write(&tmp, format!("{rendered}\n")).map_err(|e| format!("写临时文件失败：{e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("原子替换失败：{e}"))?;
+    Ok(InjectOutcome {
+        outcome: "removed".into(),
+        path: path.display().to_string(),
+        backup: Some(backup_path.display().to_string()),
+    })
+}
+
+fn remove_codex_toml(path: &Path) -> Result<InjectOutcome, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("读取失败：{e}"))?;
+    let mut doc: toml_edit::DocumentMut =
+        text.parse().map_err(|e| format!("不是合法 TOML：{e}"))?;
+    let removed = doc
+        .get_mut("mcp_servers")
+        .and_then(toml_edit::Item::as_table_mut)
+        .is_some_and(|servers| servers.remove("mobihop").is_some());
+    if !removed {
+        return Ok(InjectOutcome {
+            outcome: "unchanged".into(),
+            path: path.display().to_string(),
+            backup: None,
+        });
+    }
+    let backup_path = path.with_extension("mobihop-bak.toml");
+    std::fs::write(&backup_path, &text).map_err(|e| format!("写备份失败：{e}"))?;
+    let mut rendered = doc.to_string();
+    if !rendered.ends_with('\n') {
+        rendered.push('\n');
+    }
+    let tmp = path.with_extension("mobihop-tmp.toml");
+    std::fs::write(&tmp, rendered).map_err(|e| format!("写临时文件失败：{e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("原子替换失败：{e}"))?;
+    Ok(InjectOutcome {
+        outcome: "removed".into(),
+        path: path.display().to_string(),
+        backup: Some(backup_path.display().to_string()),
+    })
+}
+
 fn to_opencode_entry(entry: &Value) -> Result<Value, String> {
     let command = entry
         .get("command")
@@ -731,5 +816,48 @@ mod tests {
         assert!(claude.exists);
         assert!(!claude.configured);
         assert!(claude.error.as_deref().unwrap().contains("不是合法 JSON"));
+    }
+
+    #[test]
+    fn remove_only_deletes_our_entry_and_keeps_other_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".claude.json");
+        std::fs::write(
+            &path,
+            r#"{"otherKey":{"keep":true},"mcpServers":{"other":{"command":"x"}}}"#,
+        )
+        .unwrap();
+        inject(dir.path(), "claude-code", &entry()).unwrap();
+        let outcome = remove(dir.path(), "claude-code").unwrap();
+        assert_eq!(outcome.outcome, "removed");
+        assert!(outcome.backup.is_some());
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(after["otherKey"]["keep"], true);
+        assert_eq!(after["mcpServers"]["other"]["command"], "x");
+        assert!(after["mcpServers"].get("mobihop").is_none());
+        // 再次移除：unchanged，不再写备份。
+        let again = remove(dir.path(), "claude-code").unwrap();
+        assert_eq!(again.outcome, "unchanged");
+        assert!(again.backup.is_none());
+    }
+
+    #[test]
+    fn remove_codex_toml_preserves_comments_and_other_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let codex_dir = dir.path().join(".codex");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        let path = codex_dir.join("config.toml");
+        std::fs::write(
+            &path,
+            "# user comment\nmodel = \"o3\"\n\n[mcp_servers.other]\ncommand = \"uvx\"\n",
+        )
+        .unwrap();
+        inject(dir.path(), "codex", &entry()).unwrap();
+        let outcome = remove(dir.path(), "codex").unwrap();
+        assert_eq!(outcome.outcome, "removed");
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.contains("# user comment"), "{after}");
+        assert!(after.contains("[mcp_servers.other]"), "{after}");
+        assert!(!after.contains("mobihop"), "{after}");
     }
 }

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ArrowRight, ShieldAlert } from 'lucide-react';
 import { ApiError, fetchAgentInventory, fetchAgentTasks, fetchLatestDoctorReport, fetchStatus, fuseAgentTasks, optimizeDoctor, runDoctor } from '../../api/client';
 import { isMockEnabled } from '../../api/config';
@@ -301,6 +301,16 @@ export function GuiAgentsPage({ socket }: SocketProps) {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string>();
   const canFuse = caps.canWrite('agent.fuse');
+  // Phase 6：接入 WS 事件自动刷新设备与任务状态。
+  const agentsWsTick = `${socket.agentCalls[0]?.atMs ?? ''}|${socket.approvals[0]?.atMs ?? ''}`;
+  const lastAgentsWsTickRef = useRef(agentsWsTick);
+  useEffect(() => {
+    if (lastAgentsWsTickRef.current === agentsWsTick) return;
+    lastAgentsWsTickRef.current = agentsWsTick;
+    if (!backend.online) return;
+    inventory.reload();
+    tasks.reload();
+  }, [agentsWsTick]);
   async function fuse() {
     if (busy || !canFuse) return;
     setBusy(true);
@@ -312,13 +322,17 @@ export function GuiAgentsPage({ socket }: SocketProps) {
         tone: 'danger',
       }))) return;
       const result = await fuseAgentTasks();
-      setMessage(result.ok ? tPg('pg.gui.agents.fuseDone', { count: result.aborted }, locale) : tPg('pg.gui.agents.fuseUnconfirmed', undefined, locale));
+      setMessage(result.ok
+        ? tPg('pg.gui.agents.fuseDoneWithMcp', { count: result.aborted, mcpCount: result.mcpCallsAborted ?? 0 }, locale)
+        : tPg('pg.gui.agents.fuseUnconfirmed', undefined, locale));
       bumpRefreshVersion();
     } catch (cause) { setMessage(cause instanceof Error ? cause.message : String(cause)); }
     finally { setBusy(false); }
   }
   const list = backend.online && !inventory.error ? inventory.data?.devices : null;
   const taskList = backend.online && !tasks.error ? tasks.data?.tasks : null;
+  const pendingCount = (taskList?.filter(({ state }) => state === 'awaiting_approval').length ?? 0)
+    + (backend.online ? socket.approvals.length : 0);
   return <div className="space-y-3">
     <Section title={tPg('pg.gui.agents.devicesTitle', undefined, locale)}>
       {list?.length ? <ul className="divide-y divide-slate-700 text-sm">{list.map((device) => <li key={device.nodeId} className="break-all py-2">
@@ -332,8 +346,15 @@ export function GuiAgentsPage({ socket }: SocketProps) {
       {taskList?.length ? <ul className="mb-3 space-y-1 text-xs text-slate-300">{taskList.filter(({ state }) => state === 'awaiting_approval').slice(0, 5).map((task) => <li key={task.id}>{task.targetAlias} · {task.tool} · {tPg('pg.gui.agents.awaitingApproval', undefined, locale)}</li>)}</ul> : null}
       {message ? <p className="mb-2 text-sm" role="status">{message}</p> : null}
       <EventStream agentCalls={backend.online ? socket.agentCalls.slice(0, 8) : []} approvals={backend.online ? socket.approvals.slice(0, 8) : []} />
-      <SurfaceLink surface="webui" to="agents-tasks" className="console-link">{tPg('pg.gui.agents.viewTasks', undefined, locale)}</SurfaceLink>
-      <SurfaceLink surface="webui" to="security-approvals" className="console-link">{tPg('pg.gui.agents.viewApprovals', undefined, locale)}</SurfaceLink>
+      <div className="flex flex-wrap items-center gap-3">
+        <SurfaceLink surface="webui" to="agents-tools" className="console-link">{tPg('pg.gui.agents.viewTools', undefined, locale)}</SurfaceLink>
+        <SurfaceLink surface="webui" to="agents-mcp" className="console-link">{tPg('pg.gui.agents.viewMcp', undefined, locale)}</SurfaceLink>
+        <SurfaceLink surface="webui" to="agents-tasks" className="console-link">{tPg('pg.gui.agents.viewTasks', undefined, locale)}</SurfaceLink>
+        <SurfaceLink surface="webui" to="agents-diagnose" className="console-link">{tPg('pg.gui.agents.viewDiagnose', undefined, locale)}</SurfaceLink>
+        <SurfaceLink surface="webui" to="security-approvals" className="console-link">
+          {tPg('pg.gui.agents.viewApprovals', { count: pendingCount }, locale)}
+        </SurfaceLink>
+      </div>
     </Section>
     {confirmDialog}
   </div>;

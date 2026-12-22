@@ -6,28 +6,25 @@
  * 2. 管理命令过滤黑名单；
  * 3. B-5：管理命令策略（只读模式 + 显式白名单）—— 原来页面看不到这两项，用户无从判断
  *    「只读模式是否开启、白名单里有什么」；
- * 4. B-6：管理允许调用本机工具的调用方白名单（空 = 拒绝一切远端调用）；
- * 5. B-7：查看本机对外宣告的智能体工具与有效别名，并可显式宣告内置四件套；
- * 6. 查看历史审计日志（表格 + 过滤）。
+ * 4. 查看历史审计日志（表格 + 过滤）。
  *
  * 数据来源：
- * - REST `GET/PUT /api/v1/agent/sandbox`（白名单 + 黑名单 + 命令策略 + 调用方 + 宣告）
+ * - REST `GET/PUT /api/v1/agent/sandbox`（白名单 + 黑名单 + 命令策略）
  * - REST `GET /api/v1/agent/audit`（历史审计日志）
+ * 调用方白名单与内置工具暴露已归位到「安全 → 信任模式」与「智能体协同 → 工具联邦」。
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Ban,
   FileKey,
   FolderOpen,
   History,
   Plus,
-  RefreshCw,
   Save,
   ScrollText,
   ShieldAlert,
   ShieldCheck,
-  Users,
   Trash2,
 } from 'lucide-react';
 import { fetchAuditLog, fetchSandbox, saveSandbox } from '../api/client';
@@ -35,7 +32,6 @@ import type { AuditEntry, SandboxAllowedDir, SandboxDirMode } from '../api/types
 import { Section, StateBanner, ToggleSwitch, useConfirm } from '../components';
 import { useApi } from '../hooks/useApi';
 import { useCapabilities } from '../hooks/useCapabilities';
-import { usePeersOverview } from '../hooks/usePeersOverview';
 import { useUnsavedChanges } from '../hooks/useUnsavedChanges';
 import { useI18n, type MessageParams } from '../i18n';
 import { tAgents, type AgentsMessageKey } from '../i18n/agents';
@@ -200,28 +196,6 @@ export function SandboxSecurityView({ tab }: { tab: string }) {
   const [confirm, confirmDialog] = useConfirm();
   const sandboxQuery = useApi(() => fetchSandbox());
   const auditQuery = useApi(() => fetchAuditLog());
-  /** 组网设备列表：调用方白名单优先从真实设备中选择，不让用户手抄 NodeId。 */
-  const { peers, localPeer, query: peersQuery } = usePeersOverview();
-  const deviceCandidates = useMemo(
-    () =>
-      peers.filter(
-        (peer) =>
-          /^[0-9a-fA-F]{16}$/.test(peer.nodeId)
-          && peer.nodeId !== localPeer?.nodeId
-          && peer.nextHop !== null,
-      ),
-    [peers, localPeer],
-  );
-  const callerLabel = useCallback(
-    (nodeId: string) => {
-      const peer = peers.find((item) => item.nodeId.toLowerCase() === nodeId.toLowerCase());
-      if (!peer) return null;
-      const name = peer.alias || peer.hostname;
-      const vip = peer.virtualIpv4 || tAgents('sandbox.noVip', undefined, locale);
-      return locale === 'en-US' ? `${name} (${vip})` : `${name}（${vip}）`;
-    },
-    [peers, locale],
-  );
 
   /** 本地草稿状态（编辑中，未保存）。 */
   const [dirs, setDirs] = useState<SandboxAllowedDir[]>([]);
@@ -229,32 +203,30 @@ export function SandboxSecurityView({ tab }: { tab: string }) {
   /** B-5：命令策略草稿（`null` = 未改动，后端保持原值）。 */
   const [commandReadOnly, setCommandReadOnly] = useState<boolean | null>(null);
   const [commandAllowList, setCommandAllowList] = useState<string[] | null>(null);
-  /** B-6：调用方白名单草稿（`null` = 未改动）。 */
-  const [allowedCallers, setAllowedCallers] = useState<string[] | null>(null);
-  /**
-   * B-7：显式宣告开关草稿（`null` = 未改动）。
-   *
-   * **不能**用后端回显的 `capabilitiesExplicit` 初始化：那样每次保存沙箱都会把
-   * `advertiseBuiltinTools=true` 发回去，把用户在 TOML 里自定义的工具清单覆盖成
-   * 内置四件套。只有用户真的拨动开关才发这个字段。
-   */
-  const [advertiseDraft, setAdvertiseDraft] = useState<boolean | null>(null);
   const [newPath, setNewPath] = useState('');
   const [newMode, setNewMode] = useState<SandboxDirMode>('read-only');
   const [newCommand, setNewCommand] = useState('');
   const [newAllowCommand, setNewAllowCommand] = useState('');
-  const [newCaller, setNewCaller] = useState('');
-  const [selectedCaller, setSelectedCaller] = useState('');
-  const [showManualCaller, setShowManualCaller] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveMsg, setSaveMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [modified, setModified] = useState(false);
   const canWrite = caps.canWrite('sandbox.policy') && !!sandboxQuery.data && !sandboxQuery.error && !sandboxQuery.refreshing && !saving;
   useUnsavedChanges(
     modified ||
-      Boolean(selectedCaller || newPath.trim() || newCommand.trim() || newAllowCommand.trim() || newCaller.trim()) ||
+      Boolean(newPath.trim() || newCommand.trim() || newAllowCommand.trim()) ||
       saving,
   );
+
+  const unsavedCount = useMemo(() => {
+    const server = sandboxQuery.data;
+    if (!server) return 0;
+    let count = 0;
+    if (JSON.stringify(server.allowedDirs) !== JSON.stringify(dirs)) count += 1;
+    if (JSON.stringify(server.blockedCommands) !== JSON.stringify(blocked)) count += 1;
+    if ((server.commandReadOnly ?? null) !== commandReadOnly) count += 1;
+    if (JSON.stringify(server.commandAllowList ?? null) !== JSON.stringify(commandAllowList)) count += 1;
+    return count;
+  }, [sandboxQuery.data, dirs, blocked, commandReadOnly, commandAllowList]);
 
   /** 审计日志过滤条件。 */
   const [resultFilter, setResultFilter] = useState<ResultFilter>('all');
@@ -267,12 +239,21 @@ export function SandboxSecurityView({ tab }: { tab: string }) {
     setBlocked(sandboxQuery.data.blockedCommands);
     setCommandReadOnly(sandboxQuery.data.commandReadOnly ?? null);
     setCommandAllowList(sandboxQuery.data.commandAllowList ?? null);
-    setAllowedCallers(sandboxQuery.data.allowedCallers ?? null);
   }, [sandboxQuery.data, modified]);
+
+  /** 放弃未保存草稿并从后端恢复。 */
+  const handleDiscard = () => {
+    setModified(false);
+    setNewPath('');
+    setNewCommand('');
+    setNewAllowCommand('');
+    setSaveMsg(null);
+    sandboxQuery.reload();
+  };
 
   /** 保存沙箱配置。 */
   const handleSave = async () => {
-    if (!canWrite || !modified || selectedCaller || newPath.trim() || newCommand.trim() || newAllowCommand.trim() || newCaller.trim()) return;
+    if (!canWrite || !modified || newPath.trim() || newCommand.trim() || newAllowCommand.trim()) return;
     if (!(await confirm({ title: ta('sandbox.saveConfirmTitle'), message: ta('sandbox.saveConfirmMessage'), confirmText: ta('sandbox.saveConfirmText') }))) return;
     setSaving(true);
     setSaveMsg(null);
@@ -282,15 +263,11 @@ export function SandboxSecurityView({ tab }: { tab: string }) {
         blockedCommands: blocked,
         commandReadOnly,
         commandAllowList,
-        allowedCallers,
-        advertiseBuiltinTools: advertiseDraft,
       });
       setDirs(saved.allowedDirs);
       setBlocked(saved.blockedCommands);
       setCommandReadOnly(saved.commandReadOnly ?? null);
       setCommandAllowList(saved.commandAllowList ?? null);
-      setAllowedCallers(saved.allowedCallers ?? null);
-      setAdvertiseDraft(null);
       setModified(false);
       setSaveMsg({ kind: 'ok', text: ta('sandbox.saved') });
       sandboxQuery.reload();
@@ -341,40 +318,6 @@ export function SandboxSecurityView({ tab }: { tab: string }) {
     setNewAllowCommand('');
   };
 
-  /** B-6：从组网设备列表添加调用方。 */
-  const handleAddSelectedCaller = () => {
-    const raw = selectedCaller.trim();
-    if (!raw || !canWrite) return;
-    const current = allowedCallers ?? [];
-    if (current.some((entry) => entry.toLowerCase() === raw.toLowerCase())) {
-      setSaveMsg({ kind: 'err', text: ta('sandbox.dupDeviceCaller') });
-      return;
-    }
-    setAllowedCallers([...current, raw.toLowerCase()]);
-    setModified(true);
-    setSelectedCaller('');
-    setSaveMsg(null);
-  };
-
-  /** B-6：手动添加调用方 NodeId（离线 / 尚未入网的设备）。 */
-  const handleAddCaller = () => {
-    const raw = newCaller.trim();
-    if (!raw || !canWrite) return;
-    if (!/^[0-9a-fA-F]{16}$/.test(raw)) {
-      setSaveMsg({ kind: 'err', text: ta('sandbox.badNodeId') });
-      return;
-    }
-    const current = allowedCallers ?? [];
-    if (current.some((entry) => entry.toLowerCase() === raw.toLowerCase())) {
-      setSaveMsg({ kind: 'err', text: ta('sandbox.dupCaller') });
-      return;
-    }
-    setAllowedCallers([...current, raw.toLowerCase()]);
-    setModified(true);
-    setNewCaller('');
-    setSaveMsg(null);
-  };
-
   /** 过滤后的审计记录。 */
   const filteredAudit = useMemo(() => {
     const entries = auditQuery.data?.entries ?? [];
@@ -398,28 +341,6 @@ export function SandboxSecurityView({ tab }: { tab: string }) {
         title={ta('sandbox.dirsTitle')}
         description={ta('sandbox.dirsDesc')}
         icon={<FileKey className="h-4 w-4" />}
-        actions={
-          <>
-            {saveMsg ? (
-              <span
-                role="status"
-                className={`text-xs ${saveMsg.kind === 'ok' ? 'text-emerald-300' : 'text-rose-300'}`}
-              >
-                {saveMsg.text}
-              </span>
-            ) : null}
-            <button
-              type="button"
-              onClick={handleSave}
-              disabled={!canWrite || !modified || !!(selectedCaller || newPath.trim() || newCommand.trim() || newAllowCommand.trim() || newCaller.trim())}
-              aria-label={ta('sandbox.saveAria')}
-              className="inline-flex items-center gap-1.5 rounded-md bg-gradient-to-r from-cyan-500/20 to-violet-500/20 px-2.5 py-1.5 text-xs font-medium text-cyan-100 ring-1 ring-inset ring-cyan-500/30 hover:from-cyan-500/30 hover:to-violet-500/30 disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              <Save aria-hidden="true" className="h-3.5 w-3.5" />
-              {saving ? ta('common.saving') : ta('sandbox.saveBtn')}
-            </button>
-          </>
-        }
       >
         {sandboxQuery.loading ? (
           <StateBanner kind="loading" message={ta('sandbox.loading')} />
@@ -553,7 +474,6 @@ export function SandboxSecurityView({ tab }: { tab: string }) {
           )}
         </fieldset>
       </Section>
-      {modified || selectedCaller || newPath || newCommand || newAllowCommand || newCaller ? <button type="button" className="console-button" disabled={saving} onClick={() => { setModified(false); setSelectedCaller(''); setNewPath(''); setNewCommand(''); setNewAllowCommand(''); setNewCaller(''); setAdvertiseDraft(null); setSaveMsg(null); sandboxQuery.reload(); }}>{ta('sandbox.discardDraft')}</button> : null}
       </> : null}
 
       {tab === 'sandbox' ? <>
@@ -634,195 +554,46 @@ export function SandboxSecurityView({ tab }: { tab: string }) {
           )}
         </fieldset>
       </Section>
-
-      {/* B-6：调用方白名单 —— 原先只能手改 TOML，且改完要重启。 */}
-      <Section
-        id="sandbox-callers"
-        title={ta('sandbox.callersTitle')}
-        description={ta('sandbox.callersDesc')}
-        icon={<Users className="h-4 w-4" />}
-      >
-        <fieldset className="space-y-3" disabled={!canWrite}>
-          {/* 主路径：直接从组网设备中勾选，不再要求用户手抄 NodeId。 */}
-          <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
-            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <p className="text-xs font-medium text-slate-200">{ta('sandbox.callersPickTitle')}</p>
-                <p className="mt-0.5 text-[11px] text-slate-500">
-                  {ta('sandbox.callersPickDesc')}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={peersQuery.reload}
-                disabled={peersQuery.loading || peersQuery.refreshing}
-                className="console-button text-[11px]"
-              >
-                <RefreshCw aria-hidden="true" className="h-3.5 w-3.5" />
-                {ta('sandbox.refreshDevices')}
-              </button>
-            </div>
-            <div className="flex flex-wrap items-end gap-2">
-              <div className="min-w-[240px] flex-1">
-                <label htmlFor="caller-device" className="mb-1 block text-[11px] uppercase tracking-wider text-slate-500">
-                  {ta('sandbox.meshDeviceLabel')}
-                </label>
-                <select
-                  id="caller-device"
-                  value={selectedCaller}
-                  onChange={(e) => setSelectedCaller(e.target.value)}
-                  className="w-full rounded-md border border-slate-700 bg-slate-950/80 px-2.5 py-1.5 text-xs text-slate-200 focus:border-cyan-500/60 focus:outline-none"
-                >
-                  <option value="">
-                    {peersQuery.loading
-                      ? ta('sandbox.loadingDevices')
-                      : deviceCandidates.length === 0
-                        ? ta('sandbox.noDeviceCandidates')
-                        : ta('sandbox.selectDeviceCount', { count: deviceCandidates.length })}
-                  </option>
-                  {deviceCandidates.map((peer) => {
-                    const id = peer.nodeId.toLowerCase();
-                    const included = (allowedCallers ?? []).includes(id);
-                    return (
-                      <option key={peer.nodeId} value={id} disabled={included && peer.nodeId !== selectedCaller}>
-                        {(peer.alias || peer.hostname) + (peer.virtualIpv4 ? ` · ${peer.virtualIpv4}` : '') + (peer.up ? '' : ta('sandbox.deviceOfflineSuffix')) + (included ? ta('sandbox.deviceIncludedSuffix') : '')}
-                      </option>
-                    );
-                  })}
-                </select>
-              </div>
-              <button
-                type="button"
-                onClick={handleAddSelectedCaller}
-                disabled={!selectedCaller}
-                aria-label={ta('sandbox.addSelectedCallerAria')}
-                className="inline-flex items-center gap-1.5 rounded-md border border-cyan-500/40 px-2.5 py-1.5 text-xs text-cyan-200 hover:bg-cyan-500/10 disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                <Plus aria-hidden="true" className="h-3.5 w-3.5" />
-                {ta('sandbox.addCallerBtn')}
-              </button>
-            </div>
-            {selectedCaller ? (
-              <p className="mt-2 break-all font-mono text-[11px] text-slate-500">
-                NodeId: {selectedCaller}
+      {/* Phase 6：底部吸顶统一保存栏（未保存变更数 + 保存/放弃 + 就地错误）。 */}
+      <div className="sticky bottom-0 z-20 -mx-1 mt-2 rounded-xl border border-slate-700 bg-slate-950/95 px-4 py-3 shadow-2xl backdrop-blur">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
+            {saveMsg ? (
+              <p role="status" className={`text-xs ${saveMsg.kind === 'ok' ? 'text-emerald-300' : 'text-rose-300'}`}>
+                {saveMsg.text}
               </p>
+            ) : (
+              <p className="text-xs text-slate-300">
+                {unsavedCount > 0
+                  ? ta('sandbox.stickyUnsaved', { count: unsavedCount })
+                  : ta('sandbox.stickyClean')}
+              </p>
+            )}
+            {newPath.trim() || newCommand.trim() || newAllowCommand.trim() ? (
+              <p className="mt-0.5 text-[11px] text-amber-300">{ta('sandbox.stickyPendingInput')}</p>
             ) : null}
           </div>
-
-          {/* 次要路径：设备尚未上线或不在当前设备列表时手动输入。 */}
-          <div className="rounded-lg border border-dashed border-slate-700 bg-slate-950/40 p-3">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => setShowManualCaller((v) => !v)}
-              aria-expanded={showManualCaller}
-              className="text-[11px] font-medium text-slate-400 hover:text-slate-200"
+              onClick={handleDiscard}
+              disabled={saving || (!modified && unsavedCount === 0 && !newPath.trim() && !newCommand.trim() && !newAllowCommand.trim())}
+              className="console-button"
             >
-              {showManualCaller ? ta('sandbox.hideManualCaller') : ta('sandbox.showManualCaller')}
+              {ta('sandbox.discardDraft')}
             </button>
-            {showManualCaller ? (
-              <div className="mt-2 flex flex-wrap items-end gap-2">
-                <div className="min-w-[220px] flex-1">
-                  <label htmlFor="new-caller" className="mb-1 block text-[11px] uppercase tracking-wider text-slate-500">
-                    {ta('sandbox.manualCallerLabel')}
-                  </label>
-                  <input
-                    id="new-caller"
-                    type="text"
-                    value={newCaller}
-                    onChange={(e) => setNewCaller(e.target.value)}
-                    onKeyDown={(e) => { if (e.key === 'Enter') handleAddCaller(); }}
-                    placeholder="aabbccddeeff0011"
-                    className="w-full rounded-md border border-slate-700 bg-slate-950/80 px-2.5 py-1.5 font-mono text-xs text-slate-200 placeholder:text-slate-600 focus:border-cyan-500/60 focus:outline-none"
-                  />
-                </div>
-                <button
-                  type="button"
-                  onClick={handleAddCaller}
-                  aria-label={ta('sandbox.addManualCallerAria')}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-cyan-500/40 px-2.5 py-1.5 text-xs text-cyan-200 hover:bg-cyan-500/10"
-                >
-                  <Plus aria-hidden="true" className="h-3.5 w-3.5" />
-                  {ta('sandbox.manualAddBtn')}
-                </button>
-              </div>
-            ) : null}
+            <button
+              type="button"
+              onClick={handleSave}
+              disabled={!canWrite || unsavedCount === 0 || Boolean(newPath.trim() || newCommand.trim() || newAllowCommand.trim())}
+              className="console-button console-primary"
+            >
+              <Save aria-hidden="true" className="h-3.5 w-3.5" />
+              {saving ? ta('common.saving') : ta('sandbox.saveButton')}
+            </button>
           </div>
-
-          {(allowedCallers ?? []).length === 0 ? (
-            <StateBanner
-              kind="empty"
-              message={ta('sandbox.callersEmpty')}
-              detail={ta('sandbox.callersEmptyDetail')}
-            />
-          ) : (
-            <ul className="space-y-2">
-              {(allowedCallers ?? []).map((caller) => (
-                <li key={caller} className="flex items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-950/50 px-3 py-2">
-                  <div className="min-w-0">
-                    <code className="break-all font-mono text-xs text-violet-200">{caller}</code>
-                    {callerLabel(caller) ? (
-                      <p className="mt-0.5 text-[11px] text-slate-400">{callerLabel(caller)}</p>
-                    ) : (
-                      <p className="mt-0.5 text-[11px] text-slate-500">{ta('sandbox.callerUnknown')}</p>
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => { setModified(true); setAllowedCallers((prev) => (prev ?? []).filter((entry) => entry !== caller)); }}
-                    aria-label={ta('sandbox.removeCallerAria', { caller })}
-                    className="shrink-0 rounded-md p-1.5 text-slate-500 transition-colors hover:bg-rose-500/10 hover:text-rose-300"
-                  >
-                    <Trash2 aria-hidden="true" className="h-4 w-4" />
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-        </fieldset>
-      </Section>
-
-      {/* B-1 / B-7：对外宣告的工具与有效别名（自动化值可追溯）。 */}
-      <Section
-        id="sandbox-advertise"
-        title={ta('sandbox.advertiseTitle')}
-        description={ta('sandbox.advertiseDesc', { alias: sandboxQuery.data?.selfAlias || ta('sandbox.loadingPlaceholder') })}
-        icon={<FileKey className="h-4 w-4" />}
-      >
-        <div className="space-y-3">
-          <p className="text-xs text-slate-400">
-            {ta('sandbox.currentAdvertised')}
-            {(sandboxQuery.data?.advertisedTools ?? []).length === 0 ? (
-              <span className="ml-1 text-amber-300">{ta('sandbox.noneAdvertised')}</span>
-            ) : (
-              <span className="ml-1 font-mono text-cyan-300">
-                {(sandboxQuery.data?.advertisedTools ?? [])
-                  .map((tool) => `${sandboxQuery.data?.selfAlias ?? ta('common.local')}__${tool}`)
-                  .join(ta('common.sep'))}
-              </span>
-            )}
-          </p>
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-950/50 px-3 py-2.5">
-            <div className="min-w-0">
-              <p className="text-xs text-slate-200">{ta('sandbox.advertiseBuiltinTitle')}</p>
-              <p className="text-[11px] text-slate-500">
-                {(advertiseDraft ?? sandboxQuery.data?.capabilitiesExplicit)
-                  ? ta('sandbox.advertiseBuiltinOn')
-                  : ta('sandbox.advertiseBuiltinOff')}
-              </p>
-            </div>
-            <ToggleSwitch
-              checked={(advertiseDraft ?? sandboxQuery.data?.capabilitiesExplicit) === true}
-              onChange={(next) => { setAdvertiseDraft(next); setModified(true); }}
-              label={ta('sandbox.advertiseBuiltinTitle')}
-              tone="violet"
-              size="sm"
-            />
-          </div>
-          <p className="text-[11px] leading-relaxed text-slate-500">
-            {ta('sandbox.advertiseNote')}
-          </p>
         </div>
-      </Section>
+      </div>
       </> : null}
 
       {tab === 'audit' ? <Section

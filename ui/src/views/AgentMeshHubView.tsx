@@ -11,7 +11,7 @@
  * 所有状态与数字均来自真实接口；没有数据时展示原因与下一步入口，不伪造成功。
  */
 
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   AlertOctagon,
   ArrowRight,
@@ -34,18 +34,27 @@ import {
   Wrench,
   XCircle,
 } from 'lucide-react';
-import { buildRemoteWorkspaceHash, listHarnesses } from '../api/remoteAgent';
+import {
+  buildRemoteWorkspaceHash,
+  isActiveSessionState,
+  listHarnesses,
+  listHostSessions,
+  listRemotePeers,
+  sessionAction,
+  actRemoteSession,
+} from '../api/remoteAgent';
 import {
   actOnAgentTask,
   createAgentTask,
   fetchAgentInventory,
   fetchAgentTasks,
   fetchAgentTools,
+  fetchMcpClients,
   fetchMcpConfig,
   fetchSandbox,
   fuseAgentTasks,
-  requestRemoteToken,
   saveAgentPolicy,
+  saveSandbox,
 } from '../api/client';
 import type {
   AgentPolicy,
@@ -257,18 +266,12 @@ function SetupStep({
 }
 
 /** 设备卡片：把关键状态和下一步动作放在一屏内。 */
-function DeviceCard({
-  device,
-  onRequestToken,
-}: {
-  device: AgentDevice;
-  onRequestToken: (target: string, sessionId: string) => void;
-}) {
+function DeviceCard({ device }: { device: AgentDevice }) {
   const { locale } = useI18n();
   const ta = (key: AgentsMessageKey, params?: MessageParams) => tAgents(key, params, locale);
   const label = device.alias || `node-${device.nodeId.slice(0, 8)}`;
   const tools = device.tools ?? [];
-  const visibleTools = tools.slice(0, 5);
+  const targetParam = encodeURIComponent(device.nodeId);
   return (
     <article className="flex flex-col gap-3 rounded-xl border border-slate-800 bg-slate-950/60 p-4">
       <header className="flex flex-wrap items-start justify-between gap-2">
@@ -317,24 +320,31 @@ function DeviceCard({
       ) : null}
 
       {tools.length > 0 ? (
-        <div className="flex flex-wrap gap-1">
-          {visibleTools.map((tool) => (
-            <span
-              key={tool.name}
-              title={`${tool.description}${tool.requiresApproval ? ta('agentHub.device.requiresApprovalTitle') : ''}`}
-              className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-400"
+        <ul className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+          {tools.map((tool) => (
+            <li
+              key={`${device.nodeId}:${tool.name}`}
+              className="flex items-start justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/40 px-2.5 py-1.5"
             >
-              {tool.name}
-              <span className="ml-1 text-slate-600">{PERMISSION_LABEL_KEY[tool.permission] ? ta(PERMISSION_LABEL_KEY[tool.permission]) : tool.permission}</span>
-              {tool.requiresApproval ? <span className="ml-1 text-amber-300">{ta('agentHub.device.approvalTag')}</span> : null}
-            </span>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-1">
+                  <span className="font-mono text-[11px] text-slate-200">{tool.name}</span>
+                  <span className="rounded border border-slate-700 px-1 text-[10px] text-slate-400">
+                    {PERMISSION_LABEL_KEY[tool.permission] ? ta(PERMISSION_LABEL_KEY[tool.permission]) : tool.permission}
+                  </span>
+                  {tool.requiresApproval ? <span className="text-[10px] text-amber-300">{ta('agentHub.device.approvalTag')}</span> : null}
+                </div>
+                {tool.description ? <p className="mt-0.5 text-[10px] leading-relaxed text-slate-500">{tool.description}</p> : null}
+              </div>
+              <a
+                href={`#agents-tasks&targetNodeId=${targetParam}&tool=${encodeURIComponent(tool.name)}`}
+                className="shrink-0 rounded border border-cyan-500/40 px-1.5 py-0.5 text-[10px] text-cyan-200 hover:bg-cyan-500/10"
+              >
+                {ta('agentHub.device.testCall')}
+              </a>
+            </li>
           ))}
-          {tools.length > visibleTools.length ? (
-            <span className="rounded border border-slate-800 px-1.5 py-0.5 text-[10px] text-slate-500">
-              +{tools.length - visibleTools.length}
-            </span>
-          ) : null}
-        </div>
+        </ul>
       ) : null}
 
       {(device.remoteSessions ?? []).length > 0 ? (
@@ -345,21 +355,12 @@ function DeviceCard({
               <span className="font-mono text-slate-300">{session.provider}</span>
               <span className="font-mono text-slate-500">{session.state}</span>
               {session.attachable ? (
-                <>
-                  <a
-                    href={buildRemoteWorkspaceHash(device.nodeId, session.id)}
-                    className="inline-flex min-h-9 items-center rounded border border-cyan-500/50 bg-cyan-500/15 px-2 py-1 text-xs text-cyan-200 hover:bg-cyan-500/25"
-                  >
-                    {ta('agentHub.device.openTerminal')}
-                  </a>
-                  <button
-                    type="button"
-                    onClick={() => onRequestToken(label, session.id)}
-                    className="inline-flex min-h-9 items-center rounded border border-slate-700 px-2 py-1 text-xs text-slate-300 hover:border-slate-600"
-                  >
-                    {ta('agentHub.device.requestTokenOnly')}
-                  </button>
-                </>
+                <a
+                  href={buildRemoteWorkspaceHash(device.nodeId, session.id)}
+                  className="inline-flex min-h-9 items-center rounded border border-cyan-500/50 bg-cyan-500/15 px-2 py-1 text-xs text-cyan-200 hover:bg-cyan-500/25"
+                >
+                  {ta('agentHub.device.openTerminal')}
+                </a>
               ) : (
                 <span className="text-slate-500">{ta('agentHub.device.ended')}</span>
               )}
@@ -370,7 +371,10 @@ function DeviceCard({
 
       <div className="mt-auto flex flex-wrap gap-2 border-t border-slate-800/80 pt-3">
         {device.callable ? (
-          <a href="#agents-tasks" className="console-button console-primary">
+          <a
+            href={`#agents-tasks&targetNodeId=${targetParam}`}
+            className="console-button console-primary"
+          >
             <PlayCircle aria-hidden="true" className="h-3.5 w-3.5" />
             {ta('agentHub.device.launchTask')}
           </a>
@@ -386,6 +390,40 @@ function DeviceCard({
   );
 }
 
+/** 读取 #agents-tasks / #agents-diagnose 深链中的预选与抽屉参数。 */
+function readAgentHashState(): {
+  targetNodeId: string;
+  tool: string;
+  drawer: string;
+  policyHash: boolean;
+} {
+  if (typeof location === 'undefined') return { targetNodeId: '', tool: '', drawer: '', policyHash: false };
+  const [rawKey, ...rest] = location.hash.replace(/^#/, '').split('&');
+  const key = (rawKey ?? '').trim().toLowerCase();
+  const params = new URLSearchParams(rest.join('&'));
+  return {
+    targetNodeId: params.get('targetNodeId')?.trim() ?? params.get('target')?.trim() ?? '',
+    tool: params.get('tool')?.trim() ?? '',
+    drawer: params.get('drawer')?.trim().toLowerCase() ?? '',
+    policyHash: key === 'agents-policy' || key === 'agent-policy',
+  };
+}
+
+const BUILTIN_TOOL_RISK: { name: string; risk: 'read' | 'write' | 'execute'; descriptionKey: AgentsMessageKey }[] = [
+  { name: 'fs_read', risk: 'read', descriptionKey: 'agentHub.exposure.builtinRead' },
+  { name: 'fs_search', risk: 'read', descriptionKey: 'agentHub.exposure.builtinRead' },
+  { name: 'fs_write', risk: 'write', descriptionKey: 'agentHub.exposure.builtinWrite' },
+  { name: 'shell_exec', risk: 'execute', descriptionKey: 'agentHub.exposure.builtinExecute' },
+];
+
+function riskOfTool(name: string): 'read' | 'write' | 'execute' {
+  const lower = name.toLowerCase();
+  if (/(read|search|list|stat|find|grep)/.test(lower)) return 'read';
+  if (/(exec|shell|cmd|run|terminal)/.test(lower)) return 'execute';
+  return 'write';
+}
+
+
 export function AgentMeshHubView({ socket, tab = 'tools' }: AgentMeshHubViewProps) {
   const { locale, formatTime: fmtTime } = useI18n();
   const ta = (key: AgentsMessageKey, params?: MessageParams) => tAgents(key, params, locale);
@@ -397,11 +435,18 @@ export function AgentMeshHubView({ socket, tab = 'tools' }: AgentMeshHubViewProp
   const tasksQuery = useApi(() => fetchAgentTasks(50));
   const sandboxQuery = useApi(() => fetchSandbox());
   const harnessQuery = useApi(() => listHarnesses(false));
+  const mcpClientsQuery = useApi(() => fetchMcpClients());
   const [fusing, setFusing] = useState(false);
   const [fuseResult, setFuseResult] = useState<string | null>(null);
+  const [fuseSessions, setFuseSessions] = useState<{ key: string; scope: 'local' | 'remote'; peer: string; id: string; label: string }[]>([]);
+  const [sessionBusy, setSessionBusy] = useState<string | null>(null);
   const [policyEdit, setPolicyDraft] = useState<AgentPolicy | null>(null);
   const [policyBusy, setPolicyBusy] = useState(false);
   const [policyNotice, setPolicyNotice] = useState<string | null>(null);
+  const [outboundOpen, setOutboundOpen] = useState(() => {
+    const h = readAgentHashState();
+    return h.policyHash || h.drawer === 'outbound';
+  });
   const [taskBusy, setTaskBusy] = useState<string | null>(null);
   const [taskNotice, setTaskNotice] = useState<string | null>(null);
   const [taskTarget, setTaskTarget] = useState('');
@@ -409,26 +454,12 @@ export function AgentMeshHubView({ socket, tab = 'tools' }: AgentMeshHubViewProp
   const [taskArgs, setTaskArgs] = useState('{}');
   const [taskTimeout, setTaskTimeout] = useState('');
   const [showTaskAdvanced, setShowTaskAdvanced] = useState(false);
+  const [showTaskJson, setShowTaskJson] = useState(false);
   const [clientId, setClientId] = useState<McpClient>(CLIENTS[0].id);
-  const [tokenNotice, setTokenNotice] = useState<string | null>(null);
-
-  /** E-2：向目标节点申请会话接管令牌（目标节点可按授权策略要求审批）。 */
-  async function requestToken(target: string, sessionId: string) {
-    if (!(await confirm({
-      title: ta('agentHub.token.confirmTitle'),
-      message: ta('agentHub.token.confirmMessage', { target, sessionId }),
-      confirmText: ta('agentHub.token.confirmText'),
-    }))) return;
-    setTokenNotice(null);
-    try {
-      const issued = await requestRemoteToken({ target, sessionId, permissions: ['terminal_read'] });
-      setTokenNotice(
-        ta('agentHub.token.issued', { minutes: Math.round(issued.expiresInMs / 60000), token: issued.token }),
-      );
-    } catch (err) {
-      setTokenNotice(ta('agentHub.token.failed', { error: err instanceof Error ? err.message : String(err) }));
-    }
-  }
+  const [exposeDraft, setExposeDraft] = useState<boolean | null>(null);
+  const [exposeSaving, setExposeSaving] = useState(false);
+  const [exposeNotice, setExposeNotice] = useState<string | null>(null);
+  const presetRef = useRef(false);
 
   const tools = useMemo(() => toolsQuery.data?.tools ?? [], [toolsQuery.data]);
   const inventory = inventoryQuery.error ? null : inventoryQuery.data;
@@ -454,6 +485,24 @@ export function AgentMeshHubView({ socket, tab = 'tools' }: AgentMeshHubViewProp
   const failedCount = terminal.filter((t) => ['failed', 'denied', 'timeout', 'offline'].includes(t.state)).length;
   const successRate = terminal.length === 0 ? null : Math.round(((terminal.length - failedCount) / terminal.length) * 100);
   const selectedDevice = inventory?.devices.find((d) => (d.alias ?? d.nodeId) === taskTarget);
+    const selectedFederatedTool = tools.find(
+    (t) =>
+      t.toolName === taskTool &&
+      t.nodeAlias === (selectedDevice?.alias ?? selectedDevice?.nodeId),
+  );
+  const schemaProps = Object.entries(selectedFederatedTool?.inputSchema?.properties ?? {});
+  const requiredFields = new Set(selectedFederatedTool?.inputSchema?.required ?? []);
+  const schemaAvailable = schemaProps.length > 0;
+  const parsedTaskArgs = useMemo((): Record<string, unknown> => {
+    try {
+      const parsed = JSON.parse(taskArgs || '{}');
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : {};
+    } catch {
+      return {};
+    }
+  }, [taskArgs]);
   const sharedHarnessCount = harnessQuery.data?.harnesses.filter(
     (h) => h.enabled && h.allowed && h.shareScope === 'mesh_shared',
   ).length ?? 0;
@@ -462,8 +511,46 @@ export function AgentMeshHubView({ socket, tab = 'tools' }: AgentMeshHubViewProp
   ).length ?? 0;
   const hubHarnessChecked = !harnessQuery.loading && !harnessQuery.error && harnessQuery.data != null;
   const sandboxChecked = !sandboxQuery.loading && !sandboxQuery.error && sandboxQuery.data != null;
-  const allowedCallerCount = sandboxQuery.data?.allowedCallers?.length ?? 0;
   const advertisedToolCount = sandboxQuery.data?.advertisedTools?.length ?? 0;
+  const mcpClients = mcpClientsQuery.error ? null : mcpClientsQuery.data;
+  const connectedMcpCount = mcpClients?.clients.length ?? 0;
+  const selfAlias = inventory?.selfAlias ?? sandboxQuery.data?.selfAlias ?? '';
+  const advertisedTools = sandboxQuery.data?.advertisedTools ?? [];
+  const localPluginTools = advertisedTools.filter(
+    (name) => !BUILTIN_TOOL_RISK.some((item) => item.name === name),
+  );
+
+  // Phase 6：WS 事件到达时自动刷新任务/设备/客户端状态，减少盲等和轮询。
+  const wsTick = `${socket.agentCalls[0]?.atMs ?? ''}|${socket.approvals[0]?.atMs ?? ''}|${socket.peerStates.map((p) => `${p.nodeId}:${p.up}`).join(',')}`;
+  const lastWsTickRef = useRef(wsTick);
+  useEffect(() => {
+    if (lastWsTickRef.current === wsTick) return;
+    lastWsTickRef.current = wsTick;
+    tasksQuery.reload();
+    inventoryQuery.reload();
+    mcpClientsQuery.reload();
+  }, [wsTick]);
+
+  // 进入 #agents-tasks 后消费深链预选（targetNodeId / tool）与 #agents-policy 抽屉标志。
+  useEffect(() => {
+    const hash = readAgentHashState();
+    if (hash.policyHash || hash.drawer === 'outbound') setOutboundOpen(true);
+    if (presetRef.current || !inventory) return;
+    if (!hash.targetNodeId && !hash.tool) return;
+    const device = inventory.devices.find(
+      (d) => d.nodeId === hash.targetNodeId || (d.alias ?? '') === hash.targetNodeId,
+    );
+    if (device && device.callable) {
+      const target = device.alias ?? device.nodeId;
+      setTaskTarget(target);
+      const tool = hash.tool && device.tools.some((item) => item.name === hash.tool)
+        ? hash.tool
+        : (device.tools[0]?.name ?? '');
+      setTaskTool(tool);
+      setTaskArgs('{}');
+      presetRef.current = true;
+    }
+  }, [inventory]);
 
   // 目标设备被移除 / 离线后，清掉失效选择，避免提交时才报错。
   useEffect(() => {
@@ -492,6 +579,7 @@ export function AgentMeshHubView({ socket, tab = 'tools' }: AgentMeshHubViewProp
     toolsQuery.reload();
     sandboxQuery.reload();
     harnessQuery.reload();
+    mcpClientsQuery.reload();
   };
 
   /** 应用一组易理解的策略预设（保留用户自己的工具白/黑名单）。 */
@@ -547,14 +635,56 @@ export function AgentMeshHubView({ socket, tab = 'tools' }: AgentMeshHubViewProp
       setTaskNotice(ta('agentHub.task.invalidJson'));
       return;
     }
+    if (!parsedArgs || typeof parsedArgs !== 'object' || Array.isArray(parsedArgs)) {
+      setTaskNotice(ta('agentHub.task.argsNotObject'));
+      return;
+    }
+    const argsObject = parsedArgs as Record<string, unknown>;
+    if (selectedFederatedTool?.inputSchema) {
+      for (const field of requiredFields) {
+        const value = argsObject[field];
+        if (value === undefined || value === null || value === '') {
+          setTaskNotice(ta('agentHub.task.requiredField', { field }));
+          return;
+        }
+      }
+      for (const [field, schema] of schemaProps) {
+        const value = argsObject[field];
+        if (value === undefined || value === null || value === '') continue;
+        if ((schema.type === 'integer' || schema.type === 'number') && (typeof value !== 'number' || Number.isNaN(value))) {
+          setTaskNotice(ta('agentHub.task.invalidNumber', { field }));
+          return;
+        }
+        if (schema.type === 'integer' && typeof value === 'number' && !Number.isInteger(value)) {
+          setTaskNotice(ta('agentHub.task.invalidInteger', { field }));
+          return;
+        }
+        if (schema.type === 'boolean' && typeof value !== 'boolean') {
+          setTaskNotice(ta('agentHub.task.invalidBoolean', { field }));
+          return;
+        }
+        if (schema.type === 'string' && typeof value !== 'string') {
+          setTaskNotice(ta('agentHub.task.invalidString', { field }));
+          return;
+        }
+      }
+    }
+    let timeoutMs: number | undefined;
+    if (taskTimeout.trim()) {
+      timeoutMs = Number(taskTimeout);
+      if (!Number.isFinite(timeoutMs) || !Number.isInteger(timeoutMs) || timeoutMs < 1000) {
+        setTaskNotice(ta('agentHub.task.invalidTimeout'));
+        return;
+      }
+    }
     setTaskBusy('create');
     setTaskNotice(null);
     try {
       const task = await createAgentTask({
         target: taskTarget,
         tool: taskTool,
-        arguments: parsedArgs,
-        ...(taskTimeout.trim() ? { timeoutMs: Number(taskTimeout) } : {}),
+        arguments: argsObject,
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       });
       setTaskNotice(
         task.state === 'awaiting_approval'
@@ -566,12 +696,144 @@ export function AgentMeshHubView({ socket, tab = 'tools' }: AgentMeshHubViewProp
       );
       tasksQuery.reload();
       inventoryQuery.reload();
-      setTaskArgs('');
+      setTaskArgs('{}');
       setTaskTimeout('');
     } catch (err) {
       setTaskNotice(ta('agentHub.task.createFailed', { error: err instanceof Error ? err.message : String(err) }));
     } finally {
       setTaskBusy(null);
+    }
+  }
+
+  function updateSchemaField(field: string, rawValue: string, checked?: boolean) {
+    const next = { ...parsedTaskArgs };
+    if (checked !== undefined) {
+      next[field] = checked;
+    } else if (rawValue === '') {
+      delete next[field];
+    } else {
+      const schema = schemaProps.find(([name]) => name === field)?.[1];
+      if (schema?.type === 'integer' || schema?.type === 'number') {
+        const num = Number(rawValue);
+        next[field] = Number.isNaN(num) ? rawValue : num;
+      } else if (schema?.type === 'boolean') {
+        next[field] = rawValue === 'true';
+      } else {
+        next[field] = rawValue;
+      }
+    }
+    setTaskArgs(JSON.stringify(next, null, 2));
+  }
+
+  async function handleFuse() {
+    if (!canFuse) return;
+    if (!(await confirm({
+      title: ta('agentHub.fuse.confirmTitle'),
+      message: ta('agentHub.fuse.confirmMessage'),
+      confirmText: ta('agentHub.fuse.confirmText'),
+      tone: 'danger',
+    }))) return;
+    setFusing(true);
+    setFuseResult(null);
+    setFuseSessions([]);
+    try {
+      const result = await fuseAgentTasks();
+      setFuseResult(ta('agentHub.fuse.done', {
+        count: result.aborted,
+        mcpCount: result.mcpCallsAborted ?? 0,
+      }));
+      tasksQuery.reload();
+      inventoryQuery.reload();
+      void loadFuseSessions();
+    } catch (err) {
+      setFuseResult(ta('agentHub.fuse.failed', { error: err instanceof Error ? err.message : String(err) }));
+    } finally {
+      setFusing(false);
+    }
+  }
+
+  async function loadFuseSessions() {
+    const list: { key: string; scope: 'local' | 'remote'; peer: string; id: string; label: string }[] = [];
+    try {
+      const local = await listHostSessions();
+      for (const s of local.sessions ?? []) {
+        if (isActiveSessionState(s.state)) {
+          list.push({ key: `local:${s.id}`, scope: 'local', peer: 'local', id: s.id, label: `${s.provider} · ${s.id.slice(0, 8)}` });
+        }
+      }
+    } catch {
+      /* 另一端失败不影响本端列表 */
+    }
+    try {
+      const peers = await listRemotePeers();
+      for (const peer of peers) {
+        for (const s of peer.sessions ?? []) {
+          if (isActiveSessionState(s.state)) {
+            list.push({
+              key: `remote:${peer.nodeId}:${s.id}`,
+              scope: 'remote',
+              peer: peer.nodeId,
+              id: s.id,
+              label: `${peer.alias || peer.nodeId.slice(0, 8)} · ${s.provider} · ${s.id.slice(0, 8)}`,
+            });
+          }
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+    setFuseSessions(list);
+  }
+
+  async function terminateFuseSession(item: { key: string; scope: 'local' | 'remote'; peer: string; id: string; label: string }) {
+    if (!(await confirm({
+      title: ta('agentHub.fuse.terminateSessionTitle', { label: item.label }),
+      message: ta('agentHub.fuse.terminateSessionMessage'),
+      confirmText: ta('agentHub.fuse.terminateSessionConfirm'),
+      tone: 'danger',
+    }))) return;
+    setSessionBusy(item.key);
+    try {
+      if (item.scope === 'local') await sessionAction(item.id, 'terminate');
+      else await actRemoteSession(item.peer, item.id, 'terminate');
+      setFuseSessions((prev) => prev.filter((s) => s.key !== item.key));
+      setFuseResult(ta('agentHub.fuse.sessionTerminated', { label: item.label }));
+      tasksQuery.reload();
+    } catch (err) {
+      setFuseResult(ta('agentHub.fuse.failed', { error: err instanceof Error ? err.message : String(err) }));
+    } finally {
+      setSessionBusy(null);
+    }
+  }
+
+  async function handleToggleExposure(next: boolean) {
+    const data = sandboxQuery.data;
+    if (!data || !canEdit) return;
+    if (!(await confirm({
+      title: ta('agentHub.exposure.confirmTitle'),
+      message: ta(next ? 'agentHub.exposure.confirmEnable' : 'agentHub.exposure.confirmDisable'),
+      confirmText: ta('agentHub.exposure.confirmText'),
+      tone: next ? 'primary' : 'danger',
+    }))) return;
+    setExposeSaving(true);
+    setExposeNotice(null);
+    try {
+      await saveSandbox({
+        allowedDirs: data.allowedDirs,
+        blockedCommands: data.blockedCommands,
+        commandReadOnly: data.commandReadOnly ?? null,
+        commandAllowList: data.commandAllowList ?? null,
+        allowedCallers: data.allowedCallers ?? null,
+        advertiseBuiltinTools: next,
+      });
+      setExposeDraft(next);
+      setExposeNotice(ta(next ? 'agentHub.exposure.enabled' : 'agentHub.exposure.disabled'));
+      sandboxQuery.reload();
+      toolsQuery.reload();
+    } catch (err) {
+      setExposeNotice(ta('agentHub.exposure.failed', { error: err instanceof Error ? err.message : String(err) }));
+    } finally {
+      setExposeSaving(false);
     }
   }
 
@@ -627,34 +889,6 @@ export function AgentMeshHubView({ socket, tab = 'tools' }: AgentMeshHubViewProp
   /** 正在执行的远程任务数量（用于熔断按钮的可用性提示）。 */
   const runningCount = socket.agentCalls.filter((c) => c.state === 'running').length;
 
-  /** 一键熔断。 */
-  const handleFuse = async () => {
-    if (!canFuse) return;
-    if (!(await confirm({ title: ta('agentHub.fuse.confirmTitle'), message: ta('agentHub.fuse.confirmMessage'), confirmText: ta('agentHub.fuse.confirmText'), tone: 'danger' }))) return;
-    setFusing(true);
-    setFuseResult(null);
-    try {
-      const res = await fuseAgentTasks();
-      // 后端如实返回已中止的任务数，不伪造成功。
-      setFuseResult(!res.ok ? ta('agentHub.fuse.unconfirmed') :
-        res.aborted > 0
-          ? ta('agentHub.fuse.aborted', { count: res.aborted })
-          : ta('agentHub.fuse.sentEmpty'),
-      );
-      tasksQuery.reload();
-    } catch (err) {
-      setFuseResult(err instanceof Error ? err.message : String(err));
-    } finally {
-      setFusing(false);
-    }
-  };
-
-  useEffect(() => {
-    if (!fuseResult) return;
-    const timer = setTimeout(() => setFuseResult(null), 5000);
-    return () => clearTimeout(timer);
-  }, [fuseResult]);
-
   /** 开始使用页的第一步状态（本机智能体能否被其他设备发现并授权调用）。 */
   const incomingStatus = (() => {
     if (!hubHarnessChecked && !sandboxChecked) {
@@ -663,7 +897,7 @@ export function AgentMeshHubView({ socket, tab = 'tools' }: AgentMeshHubViewProp
     if (harnessQuery.error || sandboxQuery.error) {
       return { tone: 'warn' as const, text: ta('agentHub.status.partialError') };
     }
-    if (sharedHarnessCount === 0) {
+    if (sharedHarnessCount === 0 && advertisedToolCount === 0) {
       return {
         tone: installedHarnessCount > 0 ? ('warn' as const) : ('muted' as const),
         text: installedHarnessCount > 0
@@ -671,18 +905,17 @@ export function AgentMeshHubView({ socket, tab = 'tools' }: AgentMeshHubViewProp
           : ta('agentHub.status.noneInstalled'),
       };
     }
-    if (allowedCallerCount === 0) {
+    if (advertisedToolCount === 0) {
       return {
         tone: 'warn' as const,
-        text: ta('agentHub.status.noAllowedCallers', { count: sharedHarnessCount }),
+        text: ta('agentHub.status.sharedNoExposed', { count: sharedHarnessCount }),
       };
     }
     return {
       tone: 'ok' as const,
-      text: ta('agentHub.status.incomingReady', {
-        shared: sharedHarnessCount,
-        callers: allowedCallerCount,
-        tools: advertisedToolCount || 4,
+      text: ta('agentHub.status.exposureReady', {
+        harnesses: sharedHarnessCount,
+        tools: advertisedToolCount,
       }),
     };
   })();
@@ -708,7 +941,7 @@ export function AgentMeshHubView({ socket, tab = 'tools' }: AgentMeshHubViewProp
                 <Clock3 aria-hidden="true" className="h-4 w-4" />
                 {ta('agentHub.tools.awaitingBefore')}<strong>{awaiting.length}</strong>{ta('agentHub.tools.awaitingAfter')}
               </span>
-              <a href="#agents-tasks" className="console-button">
+              <a href="#security-approvals" className="console-button">
                 {ta('agentHub.tools.goHandle')}
                 <ArrowRight aria-hidden="true" className="h-3.5 w-3.5" />
               </a>
@@ -739,7 +972,7 @@ export function AgentMeshHubView({ socket, tab = 'tools' }: AgentMeshHubViewProp
                   <Shield aria-hidden="true" className="h-3.5 w-3.5" />
                   {ta('agentHub.tools.step1Scan')}
                 </a>
-                <a href="#security-sandbox" className="console-button">
+                <a href="#agents-tools" className="console-button">
                   <Users aria-hidden="true" className="h-3.5 w-3.5" />
                   {ta('agentHub.tools.step1Callers')}
                 </a>
@@ -748,8 +981,24 @@ export function AgentMeshHubView({ socket, tab = 'tools' }: AgentMeshHubViewProp
                 index={2}
                 title={ta('agentHub.tools.step2Title')}
                 description={ta('agentHub.tools.step2Desc')}
-                status={ta('agentHub.tools.step2Status')}
-                tone="muted"
+                status={
+                  mcpClientsQuery.loading && !mcpClients
+                    ? ta('agentHub.status.mcpChecking')
+                    : mcpClientsQuery.error
+                      ? ta('agentHub.status.partialError')
+                      : connectedMcpCount > 0
+                        ? ta('agentHub.status.mcpConnected', { count: connectedMcpCount })
+                        : ta('agentHub.status.mcpNone')
+                }
+                tone={
+                  mcpClientsQuery.loading && !mcpClients
+                    ? 'muted'
+                    : mcpClientsQuery.error
+                      ? 'warn'
+                      : connectedMcpCount > 0
+                        ? 'ok'
+                        : 'warn'
+                }
               >
                 <a href="#agents-mcp" className="console-button console-primary">
                   <Plug aria-hidden="true" className="h-3.5 w-3.5" />
@@ -773,6 +1022,101 @@ export function AgentMeshHubView({ socket, tab = 'tools' }: AgentMeshHubViewProp
                 </a>
               </SetupStep>
             </div>
+          </Section>
+
+          {/* Phase 6：本机工具暴露面板（原 security-sandbox 的 advertiseBuiltinTools 归位）。 */}
+          <Section
+            id="agent-tool-exposure"
+            title={ta('agentHub.exposure.title')}
+            description={ta('agentHub.exposure.desc', { alias: selfAlias || '—' })}
+            icon={<Shield className="h-4 w-4" />}
+            actions={
+              <span className="rounded-md border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-slate-400">
+                {ta('agentHub.exposure.currentCount', { count: advertisedToolCount })}
+              </span>
+            }
+          >
+            {sandboxQuery.error ? (
+              <StateBanner kind="error" message={ta('agentHub.exposure.loadFailed')} detail={sandboxQuery.error} onRetry={sandboxQuery.reload} />
+            ) : (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-950/50 px-3 py-2.5">
+                  <div className="min-w-0">
+                    <p className="text-xs font-medium text-slate-200">{ta('agentHub.exposure.builtinTitle')}</p>
+                    <p className="mt-0.5 text-[11px] leading-relaxed text-slate-500">{ta('agentHub.exposure.builtinHint')}</p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className={`text-[11px] ${(exposeDraft ?? sandboxQuery.data?.capabilitiesExplicit) ? 'text-emerald-300' : 'text-slate-400'}`}>
+                      {(exposeDraft ?? sandboxQuery.data?.capabilitiesExplicit)
+                        ? ta('agentHub.exposure.statusOn')
+                        : ta('agentHub.exposure.statusOff')}
+                    </span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={(exposeDraft ?? sandboxQuery.data?.capabilitiesExplicit) === true}
+                      aria-label={ta('agentHub.exposure.builtinTitle')}
+                      disabled={!canEdit || exposeSaving || !sandboxQuery.data}
+                      onClick={() => void handleToggleExposure(!(exposeDraft ?? sandboxQuery.data?.capabilitiesExplicit))}
+                      className={`relative inline-flex h-6 w-11 items-center rounded-full border transition-colors disabled:opacity-50 ${
+                        (exposeDraft ?? sandboxQuery.data?.capabilitiesExplicit)
+                          ? 'border-emerald-500/50 bg-emerald-500/30'
+                          : 'border-slate-700 bg-slate-800'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-4 w-4 rounded-full bg-white transition-transform ${
+                          (exposeDraft ?? sandboxQuery.data?.capabilitiesExplicit) ? 'translate-x-[22px]' : 'translate-x-1'
+                        }`}
+                      />
+                    </button>
+                  </div>
+                </div>
+                {exposeNotice ? (
+                  <p role="status" className="mt-2 rounded-md border border-cyan-500/30 bg-cyan-500/5 px-3 py-2 text-[11px] text-cyan-100">
+                    {exposeNotice}
+                  </p>
+                ) : null}
+                <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
+                  {BUILTIN_TOOL_RISK.map((item) => (
+                    <div key={item.name} className="rounded-lg border border-slate-800 bg-slate-900/40 px-3 py-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-[11px] text-slate-200">{item.name}</span>
+                        <span className={`rounded border px-1.5 py-0.5 text-[10px] ${
+                          item.risk === 'read'
+                            ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+                            : item.risk === 'write'
+                              ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+                              : 'border-rose-500/40 bg-rose-500/10 text-rose-200'
+                        }`}>
+                          {ta(`agentHub.exposure.risk.${item.risk}` as AgentsMessageKey)}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-[10px] leading-relaxed text-slate-500">{ta(item.descriptionKey)}</p>
+                    </div>
+                  ))}
+                </div>
+                {localPluginTools.length > 0 ? (
+                  <div className="mt-3">
+                    <p className="mb-1.5 text-[11px] font-medium text-slate-400">{ta('agentHub.exposure.pluginHeading')}</p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {localPluginTools.map((name) => {
+                        const risk = riskOfTool(name);
+                        return (
+                          <span key={name} className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[10px] text-slate-300">
+                            {name}
+                            <span className={risk === 'read' ? 'text-emerald-300' : risk === 'write' ? 'text-amber-300' : 'text-rose-300'}>
+                              {ta(`agentHub.exposure.risk.${risk}` as AgentsMessageKey)}
+                            </span>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : null}
+                <p className="mt-3 text-[11px] leading-relaxed text-slate-500">{ta('agentHub.exposure.note')}</p>
+              </>
+            )}
           </Section>
 
           <Section
@@ -821,11 +1165,6 @@ export function AgentMeshHubView({ socket, tab = 'tools' }: AgentMeshHubViewProp
             description={ta('agentHub.devices.desc')}
             icon={<Terminal className="h-4 w-4" />}
           >
-            {tokenNotice ? (
-              <p role="status" className="mb-3 break-all rounded-md border border-cyan-500/30 bg-cyan-500/5 px-3 py-2 text-[11px] text-cyan-100">
-                {tokenNotice}
-              </p>
-            ) : null}
             {inventoryQuery.loading && !inventory ? (
               <StateBanner kind="loading" message={ta('agentHub.devices.loading')} />
             ) : !inventory || inventory.devices.length === 0 ? (
@@ -837,11 +1176,7 @@ export function AgentMeshHubView({ socket, tab = 'tools' }: AgentMeshHubViewProp
             ) : (
               <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
                 {inventory.devices.map((device) => (
-                  <DeviceCard
-                    key={device.nodeId}
-                    device={device}
-                    onRequestToken={(target, sessionId) => void requestToken(target, sessionId)}
-                  />
+                  <DeviceCard key={device.nodeId} device={device} />
                 ))}
               </div>
             )}
@@ -902,7 +1237,15 @@ export function AgentMeshHubView({ socket, tab = 'tools' }: AgentMeshHubViewProp
                 : ta('agentHub.tasksTab.descUnavailable')
             }
             icon={<PlayCircle className="h-4 w-4" />}
-            actions={<button type="button" className="console-button" onClick={tasksQuery.reload}>{ta('agentHub.tasksTab.refresh')}</button>}
+            actions={
+              <>
+                <button type="button" className="console-button" onClick={() => setOutboundOpen(true)}>
+                  <Settings2 aria-hidden="true" className="h-3.5 w-3.5" />
+                  {ta('agentHub.outbound.open')}
+                </button>
+                <button type="button" className="console-button" onClick={tasksQuery.reload}>{ta('agentHub.tasksTab.refresh')}</button>
+              </>
+            }
           >
             {taskNotice ? (
               <p role="status" className="mb-3 rounded-md border border-sky-500/30 bg-sky-500/5 px-3 py-2 text-[11px] text-sky-100/90">
@@ -958,17 +1301,74 @@ export function AgentMeshHubView({ socket, tab = 'tools' }: AgentMeshHubViewProp
                     {selectedDevice.tools.find((tool) => tool.name === taskTool)?.description}
                   </p>
                 ) : null}
-                <label className="mt-3 block text-xs text-slate-300">
-                  {ta('agentHub.tasksTab.argsLabel')}
-                  <textarea
-                    value={taskArgs}
-                    onChange={(e) => setTaskArgs(e.target.value)}
-                    rows={3}
-                    className="console-input mt-1 w-full font-mono"
-                    placeholder={ta('agentHub.tasksTab.argsPlaceholder')}
-                  />
-                </label>
-                <div className="mt-2">
+                {schemaAvailable && !showTaskJson ? (
+                  <div className="mt-3 rounded-lg border border-slate-800 bg-slate-900/30 p-3">
+                    <p className="mb-2 text-[11px] font-medium text-slate-400">{ta('agentHub.tasksTab.schemaFormHeading')}</p>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      {schemaProps.map(([field, fieldSchema]) => {
+                        const value = parsedTaskArgs[field];
+                        const required = requiredFields.has(field);
+                        const type = fieldSchema.type ?? 'string';
+                        return (
+                          <label key={field} className="block text-xs text-slate-300">
+                            <span className="flex items-center gap-1">
+                              <span className="font-mono">{field}</span>
+                              {required ? <span className="text-rose-300">*</span> : null}
+                              <span className="text-[10px] text-slate-500">{type}</span>
+                            </span>
+                            {type === 'boolean' ? (
+                              <select
+                                value={value === undefined ? '' : String(value)}
+                                onChange={(e) => updateSchemaField(field, e.target.value)}
+                                className="console-input mt-1 w-full"
+                              >
+                                <option value="">{ta('agentHub.tasksTab.unset')}</option>
+                                <option value="true">true</option>
+                                <option value="false">false</option>
+                              </select>
+                            ) : (
+                              <input
+                                type={type === 'integer' || type === 'number' ? 'number' : 'text'}
+                                step={type === 'integer' ? 1 : undefined}
+                                value={value === undefined || typeof value === 'object' ? '' : String(value)}
+                                onChange={(e) => updateSchemaField(field, e.target.value)}
+                                min={fieldSchema.minimum}
+                                max={fieldSchema.maximum}
+                                placeholder={fieldSchema.description ?? ''}
+                                className="console-input mt-1 w-full font-mono"
+                              />
+                            )}
+                            {fieldSchema.description ? (
+                              <span className="mt-1 block text-[10px] leading-relaxed text-slate-500">{fieldSchema.description}</span>
+                            ) : null}
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : (
+                  <label className="mt-3 block text-xs text-slate-300">
+                    {ta('agentHub.tasksTab.argsLabel')}
+                    <textarea
+                      value={taskArgs}
+                      onChange={(e) => setTaskArgs(e.target.value)}
+                      rows={4}
+                      className="console-input mt-1 w-full font-mono"
+                      placeholder={ta('agentHub.tasksTab.argsPlaceholder')}
+                    />
+                  </label>
+                )}
+                <div className="mt-2 flex flex-wrap items-center gap-3">
+                  {schemaAvailable ? (
+                    <button
+                      type="button"
+                      onClick={() => setShowTaskJson((v) => !v)}
+                      aria-pressed={showTaskJson}
+                      className="text-[11px] text-slate-400 hover:text-slate-200"
+                    >
+                      {showTaskJson ? ta('agentHub.tasksTab.useSchemaForm') : ta('agentHub.tasksTab.useJsonMode')}
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     onClick={() => setShowTaskAdvanced((v) => !v)}
@@ -977,6 +1377,8 @@ export function AgentMeshHubView({ socket, tab = 'tools' }: AgentMeshHubViewProp
                   >
                     {showTaskAdvanced ? ta('agentHub.tasksTab.hideAdvanced') : ta('agentHub.tasksTab.showAdvanced')}
                   </button>
+                </div>
+                <div className="mt-2">
                   {showTaskAdvanced ? (
                     <label className="mt-2 block max-w-xs text-xs text-slate-300">
                       {ta('agentHub.tasksTab.timeoutLabel')}
@@ -987,6 +1389,7 @@ export function AgentMeshHubView({ socket, tab = 'tools' }: AgentMeshHubViewProp
                         className="console-input mt-1 w-full font-mono"
                         placeholder={ta('agentHub.tasksTab.timeoutPlaceholder')}
                       />
+                      <span className="mt-1 block text-[10px] text-slate-500">{ta('agentHub.tasksTab.timeoutHint')}</span>
                     </label>
                   ) : null}
                 </div>
@@ -1006,15 +1409,6 @@ export function AgentMeshHubView({ socket, tab = 'tools' }: AgentMeshHubViewProp
                 </div>
               </div>
             )}
-
-            {awaiting.length > 0 ? (
-              <div className="mt-4">
-                <h3 className="mb-2 text-xs font-semibold text-amber-200">{ta('agentHub.tasksTab.awaitingHeading', { count: awaiting.length })}</h3>
-                <ul className="space-y-2">
-                  {awaiting.map((task) => renderTask(task))}
-                </ul>
-              </div>
-            ) : null}
 
             {tasks.length > 0 ? (
               <div className="mt-4">
@@ -1068,32 +1462,70 @@ export function AgentMeshHubView({ socket, tab = 'tools' }: AgentMeshHubViewProp
             }
           >
             {fuseResult ? (
-              <p role="status" className="mb-3 rounded-md border border-rose-500/30 bg-rose-500/5 px-3 py-2 text-xs text-rose-200">
-                <AlertOctagon aria-hidden="true" className="mr-1.5 inline h-3.5 w-3.5" />
-                {fuseResult}
-              </p>
+              <div role="status" className="mb-3 space-y-2 rounded-md border border-rose-500/30 bg-rose-500/5 px-3 py-2 text-xs text-rose-200">
+                <p>
+                  <AlertOctagon aria-hidden="true" className="mr-1.5 inline h-3.5 w-3.5" />
+                  {fuseResult}
+                </p>
+                {fuseSessions.length > 0 ? (
+                  <div className="space-y-1.5 border-t border-rose-500/20 pt-2">
+                    <p className="text-[11px] text-slate-400">{ta('agentHub.fuse.sessionsOptional')}</p>
+                    <ul className="space-y-1">
+                      {fuseSessions.map((item) => (
+                        <li key={item.key} className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-mono text-[11px] text-slate-200">{item.label}</span>
+                          <button
+                            type="button"
+                            disabled={sessionBusy !== null}
+                            onClick={() => void terminateFuseSession(item)}
+                            className="rounded border border-rose-500/40 px-2 py-0.5 text-[11px] text-rose-200 hover:bg-rose-500/10 disabled:opacity-50"
+                          >
+                            {sessionBusy === item.key ? ta('agentHub.fuse.terminating') : ta('agentHub.fuse.terminateSession')}
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : null}
+              </div>
             ) : null}
             <EventStream agentCalls={socket.agentCalls} approvals={[]} />
           </Section>
         </>
       ) : null}
 
-      {tab === 'policy' ? (
+      {outboundOpen ? (
+        <div
+          className="fixed inset-0 z-50 flex justify-end bg-black/50"
+          role="dialog"
+          aria-modal="true"
+          aria-label={ta('agentHub.outbound.title')}
+          onClick={() => setOutboundOpen(false)}
+        >
+          <aside
+            className="h-full w-full max-w-2xl overflow-y-auto border-l border-slate-800 bg-slate-950 p-4 shadow-2xl"
+            onClick={(event) => event.stopPropagation()}
+          >
         <Section
           id="agent-policy"
-          title={ta('agentHub.policyTab.title')}
-          description={ta('agentHub.policyTab.desc')}
+          title={ta('agentHub.outbound.title')}
+          description={ta('agentHub.outbound.desc')}
           icon={<Settings2 className="h-4 w-4" />}
           actions={
-            <button
-              type="button"
-              onClick={handleSavePolicy}
-              disabled={!policyEdit || !canEdit}
-              className="console-button console-primary"
-            >
-              <CheckCircle2 aria-hidden="true" className="h-3.5 w-3.5" />
-              {policyBusy ? ta('common.saving') : ta('agentHub.policyTab.save')}
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={handleSavePolicy}
+                disabled={!policyEdit || !canEdit}
+                className="console-button console-primary"
+              >
+                <CheckCircle2 aria-hidden="true" className="h-3.5 w-3.5" />
+                {policyBusy ? ta('common.saving') : ta('agentHub.policyTab.save')}
+              </button>
+              <button type="button" className="console-button" onClick={() => setOutboundOpen(false)}>
+                {ta('agentHub.outbound.close')}
+              </button>
+            </>
           }
         >
           <details className="mb-4 rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-[11px] leading-relaxed text-amber-200/90">
@@ -1249,6 +1681,8 @@ export function AgentMeshHubView({ socket, tab = 'tools' }: AgentMeshHubViewProp
           ) : null}
           <a className="console-link mt-3 inline-block" href="#security-sandbox">{ta('agentHub.policyTab.viewSandbox')}</a>
         </Section>
+          </aside>
+        </div>
       ) : null}
 
       {tab === 'diagnose' ? (

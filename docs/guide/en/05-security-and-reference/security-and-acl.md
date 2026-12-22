@@ -23,7 +23,7 @@ The page shows the access boundary and ACL rules and can simulate a request: cho
 
 ## Agent sandbox (`#security-sandbox`)
 
-The sandbox limits local directories (read-only / read-write) and blocks commands for agent execution. It reduces accidental damage and prompt-injection impact but **does not replace** OS account isolation: never run untrusted tasks as administrator. The same area is also reachable from [Agent hub](../03-agents-and-plugins/agent-hub.md).
+The sandbox limits local directories (read-only / read-write), command policy, and blocked commands for agent execution, with a sticky save bar at the bottom showing unsaved changes plus Save/Discard. Caller admission is governed by the mesh trust mode under **Access & ACL**, and built-in tool exposure lives under **Agent hub → Tool federation**. It reduces accidental damage and prompt-injection impact but **does not replace** OS account isolation: never run untrusted tasks as administrator. The same area is also reachable from [Agent hub](../03-agents-and-plugins/agent-hub.md).
 
 ## Audit (`#security-audit`)
 

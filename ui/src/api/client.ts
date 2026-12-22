@@ -909,6 +909,14 @@ export function injectMcpClient(client: string): Promise<McpInjectOutcome> {
   );
 }
 
+/** Phase 6：移除已注入的 `mobihop` MCP 条目（只删本条目 + 写前备份）。 */
+export function removeMcpClient(client: string): Promise<McpInjectOutcome> {
+  return apiDelete<McpInjectOutcome>(
+    `/api/v1/agent/mcp-clients/${encodeURIComponent(client)}/entry`,
+    { confirm: true },
+  );
+}
+
 /**
  * E-2：向目标节点申请会话接管令牌（目标节点可按授权策略要求人工审批）。
  *

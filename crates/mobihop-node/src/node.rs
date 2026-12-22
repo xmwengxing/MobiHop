@@ -4036,6 +4036,7 @@ pub(crate) async fn run_impl_scoped(
                 // C-1：Host 会话 / 反代 / 令牌操作写与智能体调用同一份审计（带哈希链）。
                 #[cfg(feature = "agent")]
                 api_state.attach_audit_log(agent_audit.clone());
+                #[cfg(feature = "agent")]
                 api_state.attach_audit_export(std::sync::Arc::new(
                     crate::audit_export::NodeAuditExportControl::new(
                         agent_audit.path().to_path_buf(),

@@ -18,6 +18,7 @@ import {
   fetchAgentStats,
   fetchMcpClients,
   injectMcpClient,
+  removeMcpClient,
   simulateAgentPolicy,
 } from '../api/client';
 import type {
@@ -75,6 +76,12 @@ export function AgentHealthCard() {
   }
 
   const problems = report?.checks.filter((c) => c.status !== 'ok') ?? [];
+
+  // Phase 6：进入页签自动体检，不需要先手动点一次。
+  useEffect(() => {
+    void run();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   return (
     <Section
@@ -291,6 +298,11 @@ export function AgentStatsCard() {
     }
   }
 
+  useEffect(() => {
+    void load('24h');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   return (
     <Section
       title={ta('agentOps.stats.title')}
@@ -343,7 +355,8 @@ export function AgentStatsCard() {
             />
           </dl>
           {stats.byTool.length > 0 ? (
-            <table className="w-full text-left text-[11px] text-slate-300">
+            <div className="overflow-x-auto">
+            <table className="w-full min-w-[520px] text-left text-[11px] text-slate-300">
               <thead className="text-[10px] uppercase tracking-wider text-slate-500">
                 <tr>
                   <th className="pb-1">{ta('agentOps.stats.colTool')}</th>
@@ -367,9 +380,44 @@ export function AgentStatsCard() {
                 ))}
               </tbody>
             </table>
+            </div>
           ) : (
             <p className="text-xs text-slate-500">{ta('agentOps.stats.empty')}</p>
           )}
+          {stats.byCaller.length > 0 ? (
+            <div className="space-y-1.5">
+              <h4 className="text-[11px] font-medium text-slate-400">{ta('agentOps.stats.callerHeading')}</h4>
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[520px] text-left text-[11px] text-slate-300">
+                  <thead className="text-[10px] uppercase tracking-wider text-slate-500">
+                    <tr>
+                      <th className="pb-1">{ta('agentOps.stats.colCaller')}</th>
+                      <th className="pb-1">{ta('agentOps.stats.colCalls')}</th>
+                      <th className="pb-1">{ta('agentOps.stats.done')}</th>
+                      <th className="pb-1">{ta('agentOps.stats.denied')}</th>
+                      <th className="pb-1">{ta('agentOps.stats.avgDuration')}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {stats.byCaller.slice(0, 8).map((row) => (
+                      <tr key={row.nodeId} className="border-t border-slate-800/70">
+                        <td className="py-1">
+                          <span className="text-slate-200">{row.alias || row.nodeId.slice(0, 8)}</span>
+                          <span className="ml-1 font-mono text-[10px] text-slate-500">{row.nodeId}</span>
+                        </td>
+                        <td className="py-1">{row.calls}</td>
+                        <td className="py-1">{row.done}</td>
+                        <td className="py-1">{row.denied}</td>
+                        <td className="py-1">
+                          {row.avgDurationMs != null ? `${row.avgDurationMs} ms` : '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          ) : null}
           <p className="text-[11px] text-slate-500">
             {stats.note}
             {stats.truncated ? ta('agentOps.stats.truncated') : ''}
@@ -381,30 +429,34 @@ export function AgentStatsCard() {
   );
 }
 
-/** F-4：调用时间线。 */
-function readCallIdFromHash(): string {
-  if (typeof location === 'undefined') return '';
+/** F-4：从 hash 深链读取 callId / remote（`#agents-diagnose&callId=...&remote=...`）。 */
+function readTimelineHashParams(): { callId: string; remote: string } {
+  if (typeof location === 'undefined') return { callId: '', remote: '' };
   const query = location.hash.split('&').slice(1).join('&');
-  if (!query) return '';
-  const value = new URLSearchParams(query).get('callId');
-  return value?.trim() ?? '';
+  if (!query) return { callId: '', remote: '' };
+  const params = new URLSearchParams(query);
+  return {
+    callId: params.get('callId')?.trim() ?? '',
+    remote: params.get('remote')?.trim() ?? '',
+  };
 }
 
 export function AgentCallTimelineCard() {
   const { locale } = useI18n();
   const ta = (key: AgentsMessageKey, params?: MessageParams) => tAgents(key, params, locale);
-  const [callId, setCallId] = useState(() => readCallIdFromHash());
-  const [remote, setRemote] = useState('');
+  const initial = readTimelineHashParams();
+  const [callId, setCallId] = useState(() => initial.callId);
+  const [remote, setRemote] = useState(() => initial.remote);
   const [timeline, setTimeline] = useState<AgentCallTimeline | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  async function run(target = callId) {
+  async function run(target = callId, remoteTarget = remote) {
     if (!target.trim()) return;
     setBusy(true);
     setError(null);
     try {
-      setTimeline(await fetchAgentCallTimeline(target.trim(), remote.trim() || undefined));
+      setTimeline(await fetchAgentCallTimeline(target.trim(), remoteTarget.trim() || undefined));
     } catch (e) {
       setTimeline(null);
       setError(e instanceof Error ? e.message : String(e));
@@ -413,9 +465,20 @@ export function AgentCallTimelineCard() {
     }
   }
 
-  // 从安全审计的 callId 深链（#agents-tasks&callId=...）进入时自动查询一次。
+  // 从安全审计 / 任务深链进入时自动查询一次；hash 变化时同步刷新。
   useEffect(() => {
-    if (readCallIdFromHash()) void run(readCallIdFromHash());
+    const sync = () => {
+      const next = readTimelineHashParams();
+      if (!next.callId) return;
+      setCallId(next.callId);
+      setRemote(next.remote);
+      void run(next.callId, next.remote);
+    };
+    sync();
+    if (typeof window !== 'undefined') window.addEventListener('hashchange', sync);
+    return () => {
+      if (typeof window !== 'undefined') window.removeEventListener('hashchange', sync);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -523,6 +586,14 @@ export function McpClientsCard() {
     }
   }
 
+  // 自动加载并周期刷新已连接客户端与最近调用次数。
+  useEffect(() => {
+    void load();
+    const timer = setInterval(() => { void load(); }, 15_000);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   return (
     <Section
       title={ta('agentOps.mcpClients.title')}
@@ -612,12 +683,20 @@ export function McpClientDiscoveryCard() {
     }
   }
 
+  // 进入页签自动扫描 8 大主流 AI 客户端，无需先手点扫描。
+  useEffect(() => {
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   async function inject(client: McpDetectedClient) {
     if (
       !(await confirm({
         title: ta('agentOps.discovery.confirmTitle', { label: client.label }),
         message: ta('agentOps.discovery.confirmMessage', { path: client.path ?? '' }),
-        confirmText: ta('agentOps.discovery.confirmText'),
+        confirmText: client.configured
+          ? ta('agentOps.discovery.confirmUpdateText')
+          : ta('agentOps.discovery.confirmText'),
       }))
     ) {
       return;
@@ -635,6 +714,39 @@ export function McpClientDiscoveryCard() {
               outcome: outcome.outcome,
               backup: outcome.backup ? ta('agentOps.discovery.backupSuffix', { backup: outcome.backup }) : '',
             }),
+      );
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function remove(client: McpDetectedClient) {
+    if (
+      !(await confirm({
+        title: ta('agentOps.discovery.removeConfirmTitle', { label: client.label }),
+        message: ta('agentOps.discovery.removeConfirmMessage', { path: client.path ?? '' }),
+        confirmText: ta('agentOps.discovery.removeConfirmText'),
+        tone: 'danger',
+      }))
+    ) {
+      return;
+    }
+    setBusy(`remove:${client.id}`);
+    setError(null);
+    setNotice(null);
+    try {
+      const outcome = await removeMcpClient(client.id);
+      setNotice(
+        outcome.outcome === 'removed'
+          ? ta('agentOps.discovery.removed', {
+              label: client.label,
+              path: outcome.path,
+              backup: outcome.backup ? ta('agentOps.discovery.backupSuffix', { backup: outcome.backup }) : '',
+            })
+          : ta('agentOps.discovery.removeUnchanged', { label: client.label }),
       );
       await load();
     } catch (e) {
@@ -707,15 +819,35 @@ export function McpClientDiscoveryCard() {
                       {ta('agentOps.discovery.missing')}
                     </span>
                   )}
-                  {client.injectable && client.exists ? (
-                    <button
-                      type="button"
-                      onClick={() => void inject(client)}
-                      disabled={busy !== null}
-                      className="ml-auto rounded border border-cyan-600/40 px-2 py-0.5 text-[11px] text-cyan-200 hover:bg-cyan-500/10 disabled:opacity-50"
-                    >
-                      {busy === client.id ? ta('agentOps.discovery.writing') : client.configured ? ta('agentOps.discovery.update') : ta('agentOps.discovery.inject')}
-                    </button>
+                  {client.injectable ? (
+                    <div className="ml-auto flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void inject(client)}
+                        disabled={busy !== null}
+                        className="rounded border border-cyan-600/40 px-2 py-0.5 text-[11px] text-cyan-200 hover:bg-cyan-500/10 disabled:opacity-50"
+                      >
+                        {busy === client.id
+                          ? ta('agentOps.discovery.writing')
+                          : client.configured
+                            ? ta('agentOps.discovery.update')
+                            : client.exists
+                              ? ta('agentOps.discovery.inject')
+                              : ta('agentOps.discovery.deploy')}
+                      </button>
+                      {client.configured ? (
+                        <button
+                          type="button"
+                          onClick={() => void remove(client)}
+                          disabled={busy !== null}
+                          className="rounded border border-rose-600/40 px-2 py-0.5 text-[11px] text-rose-200 hover:bg-rose-500/10 disabled:opacity-50"
+                        >
+                          {busy === `remove:${client.id}`
+                            ? ta('agentOps.discovery.removing')
+                            : ta('agentOps.discovery.remove')}
+                        </button>
+                      ) : null}
+                    </div>
                   ) : null}
                 </div>
                 {client.path ? (

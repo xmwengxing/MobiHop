@@ -11,31 +11,41 @@ You want local or remote AI tools to inspect MobiHop network state, diagnose lin
 
 ## Page structure
 
-### Tool catalog (`#agents-tools`)
+### Tool federation & local exposure (`#agents-tools`)
 
-The Tools page lists tools available to agents with parameter summaries and risk levels, answering "what can the AI actually do?". Read-only tools can usually run directly; tools that change networking or execute commands are gated by approvals, sandbox rules, or policy.
+The **Tool federation** page is organized as a live three-step guide: confirm real sharing/exposure state, confirm the real number of connected AI clients, then see callable remote devices.
+
+- **Local tool exposure**: explicitly advertise the four built-in tools (`fs_read`, `fs_search`, `fs_write`, `shell_exec`) and inspect currently advertised plugin tools with risk levels (Read / Write / Execute). This switch moved here from the sandbox page.
+- **Peer tool cards**: devices are keyed by unique `nodeId`; each tool card has a **Test call** action that jumps to `#agents-tasks` with the device and tool preselected. Raw token request buttons and plaintext token banners are removed.
+- Whether a caller is allowed is governed by the trust mode under **Security → Access & ACL** together with the local sandbox.
 
 ![Agent tool catalog](../../../assets/screenshots/en/12-agents-tools.webp)
 
-### MCP access (`#agents-mcp`)
+### Connect AI clients (`#agents-mcp`)
 
-The MCP page generates or shows MCP configuration for clients (local CLI, IDEs, or other MCP-capable tools). After copying it into a client, the agent discovers tools through one local endpoint. Before connecting:
+This is the single global MCP injection entry. Entering the tab automatically scans the eight mainstream local AI clients—no manual scan click needed.
 
-- Keep the client and server on loopback, or use explicitly authorized transport.
-- Configure approval policy for any tool with write capability.
-- Never commit configs containing tokens.
+- Supports the full lifecycle: **Generate & inject** (creates a minimal valid config when absent), **Update existing config**, and **Remove injection**.
+- Writes the absolute path of the `mobihop` executable instead of a bare command name that may fail in GUI/IDE environments.
+- Every write or removal creates a backup first; removal deletes only the `mobihop` entry and leaves other MCP servers intact.
+- Connected MCP clients and recent call counts load automatically below and refresh periodically.
 
 ![MCP configuration](../../../assets/screenshots/en/13-agents-mcp.webp)
 
-### Tasks, approvals, and kill switch (`#agents-tasks`)
+### Remote calls, outbound protection & kill switch (`#agents-tasks`)
 
-The Tasks page shows background agent task state, steps, and results. Actions requiring confirmation wait in Approvals for a human to approve or reject. The **Kill switch** aborts queued, waiting, and running tasks. Task history and audit records help with review, but are not packet captures.
+- After choosing a device and tool, arguments render as a structured form generated from the tool JSON Schema (required markers, types and limits), with a one-click switch to **Advanced JSON mode**. Timeout is validated as an integer number of milliseconds ≥ 1000.
+- Task states refresh in real time via WebSocket events (queued → awaiting peer approval → running → done/failed), and the task list renders once.
+- **Outbound protection** in the top-right opens a unified drawer for concurrency, timeout, retries, rate limit, daily budget, and allow/deny tool lists. It covers both local WebUI tasks and all cross-node calls from the MCP bridge. Legacy `#agents-policy` bookmarks redirect here and open the drawer automatically.
+- The **Emergency stop** aborts queued/pending/running scheduled tasks and active remote MCP calls, reporting actual counts; afterwards you may optionally terminate active terminal/WebUI sessions.
 
 ![Agent tasks and approvals](../../../assets/screenshots/en/14-agents-tasks.webp)
 
-### Policy, diagnose, and sandbox
+### Health & trace (`#agents-diagnose`)
 
-The sidebar also exposes policy, diagnose, and sandbox pages: allowed local directories (read-only / read-write), blocked commands, tool approval policy, and an environment diagnostic. A sandbox limits what the agent can reach when running commands; it does not replace OS permission isolation.
+Entering the tab automatically loads the health report. Stats include a by-tool view and a `byCaller` aggregation with responsive horizontal scrolling. The call timeline supports `#agents-diagnose&callId=...&remote=...` deep links and automatically queries the cross-node chain once.
+
+### Sandbox and approval center
 
 ## Expected result and verification
 

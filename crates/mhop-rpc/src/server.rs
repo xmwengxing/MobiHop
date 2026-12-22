@@ -1430,6 +1430,10 @@ pub fn build_router(state: Arc<ApiState>) -> Router {
             "/api/v1/agent/mcp-clients/{client}/inject",
             post(agent_mcp_client_inject),
         )
+        .route(
+            "/api/v1/agent/mcp-clients/{client}/entry",
+            delete(agent_mcp_client_remove),
+        )
         .route("/api/v1/agent/stats", get(agent_stats))
         .route("/api/v1/agent/calls/{call_id}", get(agent_call_timeline))
         .route("/api/v1/agent/inventory", get(agent_inventory))
@@ -4279,6 +4283,7 @@ async fn agent_tools(
                         tool_name,
                         description: t.description,
                         permission: t.permission.as_str().to_string(),
+                        input_schema: Some(t.input_schema),
                     }
                 })
                 .collect()
@@ -4438,6 +4443,36 @@ async fn agent_mcp_client_inject(
         ),
         None,
     );
+    Ok(Json(outcome))
+}
+
+/// H-9 + Phase 6：`DELETE /api/v1/agent/mcp-clients/{client}/entry` —— 移除注入条目（必须显式确认）。
+async fn agent_mcp_client_remove(
+    State(state): State<Arc<ApiState>>,
+    headers: axum::http::HeaderMap,
+    AxumPath(client): AxumPath<String>,
+    Json(req): Json<crate::mcp_clients::InjectRequest>,
+) -> Result<Json<crate::mcp_clients::InjectOutcome>, ApiError> {
+    authorize(&state, &headers, None)?;
+    if !req.confirm {
+        return Err(ApiError::BadRequest(
+            "修改客户端配置文件必须显式确认（confirm=true）".into(),
+        ));
+    }
+    let Some(home) = resolve_mcp_home(&state) else {
+        return Err(ApiError::Unavailable(
+            "无法解析家目录（HOME / USERPROFILE 都未设置）".into(),
+        ));
+    };
+    let outcome = crate::mcp_clients::remove(&home, &client).map_err(ApiError::BadRequest)?;
+    if outcome.outcome == "removed" {
+        state.record_event(
+            crate::events::EventKind::Config,
+            crate::events::Severity::Warn,
+            format!("已移除 MCP 客户端配置：{}", outcome.path),
+            None,
+        );
+    }
     Ok(Json(outcome))
 }
 
@@ -5235,6 +5270,10 @@ async fn agent_fuse(
     headers: axum::http::HeaderMap,
 ) -> Result<Json<FuseResponse>, ApiError> {
     authorize(&state, &headers, None)?;
+    let mcp_calls_aborted = match state.mcp_bridge.get() {
+        Some(bridge) => bridge.abort_remote_calls().await,
+        None => 0,
+    };
     if let Some(control) = state.agent_control.get() {
         let result = control.fuse().map_err(ApiError::from)?;
         let guard = state.aborted_tasks.lock();
@@ -5244,13 +5283,18 @@ async fn agent_fuse(
         return Ok(Json(FuseResponse {
             ok: result.ok,
             aborted: result.aborted,
+            mcp_calls_aborted,
         }));
     }
     let aborted = *state
         .aborted_tasks
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    Ok(Json(FuseResponse { ok: true, aborted }))
+    Ok(Json(FuseResponse {
+        ok: true,
+        aborted,
+        mcp_calls_aborted,
+    }))
 }
 
 /// 传输策略快照（`GET /api/v1/transport/policy`）。

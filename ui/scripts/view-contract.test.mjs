@@ -41,11 +41,12 @@ test('确认钩子必须在本组件 JSX 中挂载，而非只调用后等待不
   for (const name of ['NetworkPanel', 'TemporaryInviteCard', 'TemporaryAssistBanner', 'GuiAgentsPage', 'NodeSettingsView']) assert.ok(confirmed.has(name), name);
 });
 
-test('12 个完整控制台入口、30 个页内入口、6 个快速面板入口与旧书签', () => {
+test('12 个完整控制台入口、29 个页内入口、6 个快速面板入口与旧书签', () => {
   assert.equal(WEB_VIEWS.length, 12);
   assert.deepEqual([...new Set(WEB_VIEWS.map(({ group }) => group))], ['组网', '协同与扩展', '运维与安全', '系统']);
-  assert.equal(WEB_VIEWS.reduce((size, page) => size + webPageInfo(page.id).tabs.length, 0), 30);
+  assert.equal(WEB_VIEWS.reduce((size, page) => size + webPageInfo(page.id).tabs.length, 0), 29);
   assert.deepEqual(webPageInfo('remote').tabs.map(([id]) => id), ['workspace', 'harnesses']);
+  assert.deepEqual(webPageInfo('agents').tabs.map(([id]) => id), ['tools', 'mcp', 'tasks', 'diagnose']);
   assert.equal(GUI_VIEWS.length, 6);
   assert.deepEqual(GUI_VIEWS.map(({ label }) => label), ['概览', '网络管理', '插件列表', '远程会话', '智能体协同', '日志与事件']);
   // 「网络体检」不再占一级导航，但保留为深链页（概览「查看体检」仍直达）。
@@ -73,6 +74,7 @@ test('12 个完整控制台入口、30 个页内入口、6 个快速面板入口
     'network-arrivals': 'network-profiles', 'network-advanced': 'network-profiles', 'network-join': 'network-invites',
     wake: 'settings-wol', wol: 'settings-wol', 'wol-settings': 'settings-wol',
     'remote-approvals': 'security-approvals',
+    'agents-policy': 'agents-tasks', 'agent-policy': 'agents-tasks',
   };
   for (const [legacy, current] of Object.entries(bookmarks)) assert.equal(parseWebRoute(`#${legacy}`).fragment, current);
   assert.equal(parseGuiRoute('#events').fragment, 'logs');
@@ -311,27 +313,25 @@ test('两层策略模型的适用范围与「批准后需重试」必须写在�
   assert.match(card, /重试一次/);
 });
 
-test('沙箱页可查看并编辑命令策略、调用方白名单与对外宣告', () => {
+test('沙箱页只保留目录、命令策略与吸顶保存栏；调用方白名单与对外宣告已移出', () => {
   const view = read('src/views/SandboxSecurityView.tsx');
   const viewZh = readWithZh('src/views/SandboxSecurityView.tsx');
   const types = read('src/api/types.ts');
-  // B-5 / B-6 / B-7：契约字段必须在类型里（后端已扩展）。
+  // 后端仍兼容这些字段（供智能体协同/信任模式写入），但沙箱页不再编辑它们。
   assert.match(types, /commandReadOnly/);
   assert.match(types, /commandAllowList/);
   assert.match(types, /allowedCallers/);
   assert.match(types, /advertisedTools/);
   assert.match(types, /advertiseBuiltinTools/);
-  // 页面必须真的把这些字段发回去，而不是只读展示。
   assert.match(view, /commandReadOnly/);
   assert.match(view, /commandAllowList/);
-  assert.match(view, /allowedCallers/);
-  assert.match(view, /advertiseBuiltinTools/);
+  assert.doesNotMatch(view, /allowedCallers/);
+  assert.doesNotMatch(view, /advertiseBuiltinTools/);
+  assert.doesNotMatch(view, /usePeersOverview\(/);
+  assert.match(view, /sticky bottom-0/);
+  assert.match(view, /unsavedCount/);
   assert.match(viewZh, /命令策略/);
-  assert.match(viewZh, /允许调用本机工具的调用方/);
-  // 调用方白名单必须能从组网设备中选择，不再只支持手填 NodeId。
-  assert.match(view, /usePeersOverview\(/);
-  assert.match(view, /deviceCandidates/);
-  assert.match(viewZh, /从组网设备选择/);
+  assert.match(viewZh, /未保存的沙箱变更/);
 });
 
 test('远程 TUI 租约 holder 与 Session Token deviceId 必须一致', () => {
@@ -1011,7 +1011,7 @@ test('Phase 4 安全前端：信任/本机 ACL、审批租约与全局通知、�
   }
   assert.match(read('src/api/types.ts'), /principal\?: AuditPrincipal \| null/);
   assert.match(audit, /#agents-tasks&callId=/);
-  assert.match(read('src/components/AgentOpsCards.tsx'), /readCallIdFromHash\(\)/);
+  assert.match(read('src/components/AgentOpsCards.tsx'), /readTimelineHashParams\(\)/);
   assert.match(read('../crates/mhop-rpc/src/server.rs'), /"principal": entry\.principal/, '审计接口需要返回调用主体供按智能体筛选');
 });
 
@@ -1077,4 +1077,82 @@ test('Phase 5 远程智能体与快速面板前端重构：2 页签、直启/安
   const host = read('../crates/mobihop-host/src/harness.rs');
   assert.match(host, /deserialize_double_option/);
   assert.match(read('../crates/mhop-desktop/src/tray.rs'), /sanitize_console_fragment/);
+});
+
+test('Phase 6 智能体协同重构：4 页签、Schema 表单、出站保护抽屉、MCP 生命周期、熔断与追踪', () => {
+  const hub = read('src/views/AgentMeshHubView.tsx');
+  const ops = read('src/components/AgentOpsCards.tsx');
+  const gui = read('src/views/gui/GuiPages.tsx');
+  const client = read('src/api/client.ts');
+  const types = read('src/api/types.ts');
+
+  // 工具联邦：本机暴露面板、nodeId 唯一工具卡片、测试调用深链、无裸 Token 申请。
+  assert.match(hub, /BUILTIN_TOOL_RISK/);
+  assert.match(hub, /handleToggleExposure/);
+  assert.match(hub, /advertiseBuiltinTools: next/);
+  assert.match(hub, /agentHub\.exposure\.risk\./);
+  assert.match(hub, /\$\{device\.nodeId\}:\$\{tool\.name\}/);
+  assert.match(hub, /targetNodeId=/);
+  assert.match(hub, /agentHub\.device\.testCall/);
+  assert.doesNotMatch(hub, /requestRemoteToken/);
+  assert.doesNotMatch(hub, /tokenNotice/);
+  assert.match(hub, /agentHub\.status\.mcpConnected/);
+  assert.match(hub, /fetchMcpClients/);
+
+  // MCP：自动扫描、部署/更新/移除。
+  assert.match(ops, /useEffect\(\(\) => \{\s*void load\(\)/);
+  assert.match(ops, /removeMcpClient/);
+  assert.match(ops, /agentOps\.discovery\.deploy/);
+  assert.doesNotMatch(ops, /client\.injectable && client\.exists/);
+  assert.match(client, /removeMcpClient/);
+  assert.match(client, /\/api\/v1\/agent\/mcp-clients\/\$\{encodeURIComponent\(client\)\}\/entry/);
+
+  // 任务：Schema 结构化表单 + 高级 JSON、校验、出站保护抽屉、WS、熔断与可选终止会话。
+  assert.match(hub, /schemaProps/);
+  assert.match(hub, /useJsonMode/);
+  assert.match(hub, /invalidTimeout/);
+  assert.match(hub, /requiredField/);
+  assert.doesNotMatch(hub, /tab === 'policy'/);
+  assert.match(hub, /outboundOpen/);
+  assert.match(hub, /role="dialog"/);
+  assert.match(hub, /readAgentHashState/);
+  assert.match(hub, /policyHash/);
+  assert.match(hub, /agentHub\.outbound\.open/);
+  assert.match(hub, /wsTick/);
+  assert.match(hub, /handleFuse/);
+  assert.match(hub, /mcpCallsAborted/);
+  assert.match(hub, /terminateFuseSession/);
+  assert.match(hub, /isActiveSessionState/);
+  assert.match(types, /mcpCallsAborted\?: number/);
+  assert.match(types, /inputSchema\?: AgentToolJsonSchema/);
+  assert.match(hub, /awaiting\.length/);
+  assert.match(hub, /tasks\.map\(\(task\) => renderTask\(task\)\)/);
+  assert.doesNotMatch(hub, /awaiting\.map\(\(task\) => renderTask\(task\)\)/, '任务列表只渲染一次，不再在待审批与全部任务重复渲染');
+
+  // 诊断：自动体检/统计 byCaller/overflow、hash 同时读 callId+remote。
+  assert.match(ops, /byCaller\.length/);
+  assert.match(ops, /overflow-x-auto/);
+  assert.match(ops, /readTimelineHashParams/);
+  assert.match(ops, /params\.get\('remote'\)/);
+  assert.match(ops, /\s*void run\(\);/);
+
+  // 快速面板 /gui#agents 自动刷新、待审批角标与四个页签入口。
+  assert.match(gui, /agentsWsTick/);
+  assert.match(gui, /inventory\.reload\(\)/);
+  assert.match(gui, /pendingCount/);
+  assert.match(gui, /pg\.gui\.agents\.viewTools/);
+  assert.match(gui, /pg\.gui\.agents\.viewMcp/);
+  assert.match(gui, /pg\.gui\.agents\.viewDiagnose/);
+  assert.match(gui, /fuseDoneWithMcp/);
+
+  // 后端：MCP 移除、工具 Schema、熔断取消活跃 MCP 远端调用。
+  const server = read('../crates/mhop-rpc/src/server.rs');
+  assert.match(server, /agent_mcp_client_remove/);
+  assert.match(server, /delete\(agent_mcp_client_remove\)/);
+  assert.match(server, /input_schema: Some\(t\.input_schema\)/);
+  assert.match(server, /bridge\.abort_remote_calls\(\)\.await/);
+  assert.match(read('../crates/mhop-rpc/src/mcp_clients.rs'), /pub fn remove\(/);
+  assert.match(read('../crates/mhop-rpc/src/mcp_clients.rs'), /remove_codex_toml/);
+  assert.match(read('../crates/mobihop-agent/src/mcp.rs'), /pub async fn abort_remote_calls/);
+  assert.match(read('../crates/mhop-rpc/src/model.rs'), /mcp_calls_aborted/);
 });

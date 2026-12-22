@@ -27,9 +27,8 @@ const webPages = {
     ['transport', '传输策略', 'UDP WSS 阈值 降级 回切 冷却'],
   ] },
   agents: { label: '智能体协同', group: 'collaboration', description: '让 AI 客户端通过 MCP 调用全网工具，或直接向其他设备发起任务。', tabs: [
-    ['tools', '开始使用', '三步 概览 状态 设备 工具 共享 沙箱'], ['mcp', '接入 AI 客户端', 'MCP IDE Claude Code Cursor Windsurf Cline OpenCode Codex Gemini Qwen 一键接入'],
-    ['tasks', '任务与调用', '发起任务 审批 熔断 调度 活动 脉冲'], ['policy', '高级规则', '并发 超时 重试 限速 预算 白名单 黑名单'],
-    ['diagnose', '排障与统计', '体检 统计 时间线'],
+    ['tools', '工具联邦', '三步 概览 状态 设备 工具 共享 沙箱 暴露'], ['mcp', '接入 AI 客户端', 'MCP IDE Claude Code Cursor Windsurf Cline OpenCode Codex Gemini Qwen 一键接入'],
+    ['tasks', '跨机调用与任务', '发起任务 出站保护 熔断 调度 活动 脉冲'], ['diagnose', '体检与追踪', '体检 统计 时间线 追踪 按调用方'],
   ] },
   remote: { label: '远程智能体', group: 'collaboration', description: '管理全网设备的智能体 TUI 终端、WebUI 会话与本机智能体发现。', tabs: [
     ['workspace', '会话工作台', '远程终端 TUI WebUI OpenCode DeepSeek Claude Codex Gemini Qwen Pi Cursor Shell 会话'],
@@ -103,8 +102,8 @@ const webAliases: ReadonlyMap<string, WebFragment> = new Map([
   ['logs', 'diagnostics-logs'], ['events', 'diagnostics-events'], ['agent', 'agents'],
   ['remote-agent', 'remote'], ['remote-approvals', 'security-approvals'], ['sandbox', 'security-sandbox'], ['routing-cidr', 'routing-table'],
   ['agent-devices', 'agents-tools'], ['agent-overview', 'agents-tools'],
-  ['agent-federated-tools', 'agents-tools'], ['agent-tasks', 'agents-tasks'], ['agent-policy', 'agents-policy'],
-  ['agent-mcp-config', 'agents-mcp'], ['agent-pulse-monitor', 'agents-tasks'],
+  ['agent-federated-tools', 'agents-tools'], ['agent-tasks', 'agents-tasks'], ['agent-policy', 'agents-tasks'],
+  ['agents-policy', 'agents-tasks'], ['agent-diagnose', 'agents-diagnose'], ['agent-mcp-config', 'agents-mcp'], ['agent-pulse-monitor', 'agents-tasks'],
   // 网络管理 7→4 页签收口后的旧书签兼容：到达点与本机连接设置并入档案页，加入网络并入入网与邀请页。
   ['network-arrivals', 'network-profiles'], ['network-advanced', 'network-profiles'],
   ['network-join', 'network-invites'],

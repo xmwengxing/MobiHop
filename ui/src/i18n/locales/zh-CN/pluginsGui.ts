@@ -559,7 +559,11 @@ export const pluginsGuiZh = {
   'pg.gui.agents.tasksUnreadable': '任务状态暂不可读。',
   'pg.gui.agents.awaitingApproval': '待审批',
   'pg.gui.agents.viewTasks': '查看完整任务队列',
-  'pg.gui.agents.viewApprovals': '查看调用审批',
+  'pg.gui.agents.viewApprovals': '查看调用审批（{count}）',
+  'pg.gui.agents.fuseDoneWithMcp': '已中止 {count} 个任务，确认取消 {mcpCount} 个 MCP 远端调用。',
+  'pg.gui.agents.viewTools': '工具联邦与本机暴露',
+  'pg.gui.agents.viewMcp': '接入 AI 客户端（MCP）',
+  'pg.gui.agents.viewDiagnose': '体检、统计与追踪',
 
   // === 快速面板远程会话（GuiRemotePage.tsx） ===
   'pg.guiRemote.state.created': '已创建',

@@ -533,13 +533,51 @@ fn key_path(data_dir: &Path) -> PathBuf {
 fn load_or_generate_key(data_dir: &Path) -> HostResult<IdentityKey> {
     let path = key_path(data_dir);
     if path.exists() {
-        return read_key(&path);
+        return read_key_retry(&path);
     }
     std::fs::create_dir_all(data_dir)
         .map_err(|e| HostError::Internal(format!("创建 token 密钥目录失败: {e}")))?;
     let key = IdentityKey::generate();
-    // 密钥创建即 0600 + create_new + sync_all：避免先按 umask 创建再收紧的可读窗口，
-    // 也避免两个进程并发启动互相覆盖（后写者覆盖前写者会让先发出的 token 全失效）。
+    let hex_key = hex(&key.to_bytes());
+    // 先把完整内容写进同目录临时文件，再通过 hard_link 原子发布到最终文件名：
+    // 并发启动时任何线程/进程看到 `host-token.key` 都必然是完整的 64 位 hex，
+    // 不会读到 `create_new` 刚创建但尚未写入的空文件（半成品密钥）。
+    let tmp_path = data_dir.join(format!(
+        "{KEY_FILE}.{}.{}.tmp",
+        std::process::id(),
+        crate::random_hex(6)
+    ));
+    if let Err(err) = write_key_temp(&tmp_path, &hex_key) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    match std::fs::hard_link(&tmp_path, &path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Ok(key)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            // 另一个线程/进程先发布了密钥：直接读取它（原子发布保证内容完整）。
+            let _ = std::fs::remove_file(&tmp_path);
+            read_key_retry(&path)
+        }
+        Err(_) => {
+            // 少数文件系统不支持硬链接：回退到 create_new + 写入，并靠 read_key_retry
+            // 容忍并发窗口内短暂读到的空文件。
+            let _ = std::fs::remove_file(&tmp_path);
+            if create_key_file(&path, &hex_key)
+                .map_err(|e| HostError::Internal(format!("创建 host-token.key 失败: {e}")))?
+            {
+                Ok(key)
+            } else {
+                read_key_retry(&path)
+            }
+        }
+    }
+}
+
+fn write_key_temp(tmp_path: &Path, hex_key: &str) -> HostResult<()> {
+    use std::io::Write;
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -547,36 +585,63 @@ fn load_or_generate_key(data_dir: &Path) -> HostResult<IdentityKey> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    match opts.open(&path) {
+    let mut file = opts
+        .open(tmp_path)
+        .map_err(|e| HostError::Internal(format!("创建 host-token.key 临时文件失败: {e}")))?;
+    file.write_all(hex_key.as_bytes())
+        .map_err(|e| HostError::Internal(format!("写入 host-token.key 失败: {e}")))?;
+    file.sync_all()
+        .map_err(|e| HostError::Internal(format!("落盘 host-token.key 失败: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// 回退路径：以 `create_new` 独占创建并写入。返回 `Ok(true)` 表示本次创建成功，
+/// `Ok(false)` 表示文件已被并发者创建（调用方应读取现有文件）。
+fn create_key_file(path: &Path, hex_key: &str) -> std::io::Result<bool> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(path) {
         Ok(mut file) => {
-            use std::io::Write;
-            file.write_all(hex(&key.to_bytes()).as_bytes())
-                .map_err(|e| HostError::Internal(format!("写入 host-token.key 失败: {e}")))?;
-            file.sync_all()
-                .map_err(|e| HostError::Internal(format!("落盘 host-token.key 失败: {e}")))?;
+            file.write_all(hex_key.as_bytes())?;
+            file.sync_all()?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
             }
-            Ok(key)
+            Ok(true)
         }
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            // 并发启动另一个进程刚创建了密钥：短暂重试读取（对方可能还没写完）。
-            for _ in 0..50 {
-                if let Ok(existing) = read_key(&path) {
-                    return Ok(existing);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Err(HostError::Internal(
-                "并发创建的 host-token.key 在重试窗口内仍不可读或格式非法".into(),
-            ))
-        }
-        Err(err) => Err(HostError::Internal(format!(
-            "创建 host-token.key 失败: {err}"
-        ))),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(err),
     }
+}
+
+/// 读取密钥；若文件刚刚被并发创建、内容尚未就绪（空文件或半截），短暂重试。
+fn read_key_retry(path: &Path) -> HostResult<IdentityKey> {
+    let mut last_err = None;
+    for attempt in 0..50 {
+        match read_key(path) {
+            Ok(key) => return Ok(key),
+            Err(err) => last_err = Some(err),
+        }
+        if attempt < 49 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        HostError::Internal("并发创建的 host-token.key 在重试窗口内仍不可读".into())
+    }))
 }
 
 fn read_key(path: &Path) -> HostResult<IdentityKey> {
