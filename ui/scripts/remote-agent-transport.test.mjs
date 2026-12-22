@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { afterEach, test } from 'node:test';
 import * as client from '../src/api/remoteAgent.ts';
+import { Osc52Parser } from '../src/api/osc52.ts';
 
 // 只检验 URL 与租约标识，不创建连接；所有值均为测试夹具。
 const original = new Map(['localStorage', 'location'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
@@ -58,4 +59,17 @@ test('远程终端桥接 URL 走本机控制 API 代理端点并携带令牌摘�
 
   const ro = new URL(await client.remoteTerminalWsUrl('ubuntu-lab', 'default:ses-7', true));
   assert.equal(ro.searchParams.get('readOnly'), 'true');
+});
+
+test('OSC 52 剪贴板序列支持跨分片、BEL/ST 终止并保留普通输出', () => {
+  const parser = new Osc52Parser();
+  const encoded = Buffer.from('你好').toString('base64');
+  const first = parser.feed('hello \x1b]52;c;' + encoded.slice(0, 4));
+  assert.equal(first.visible, 'hello ');
+  assert.deepEqual(first.copies, []);
+  const second = parser.feed(encoded.slice(4) + '\x07 world\x1b]52;p;' + Buffer.from('ok').toString('base64') + '\x1b\\!');
+  assert.equal(second.visible, ' world!');
+  assert.deepEqual(second.copies, ['你好', 'ok']);
+  assert.deepEqual(parser.feed('x\x1b]52;c;?\x07query').copies, []);
+  assert.equal(parser.feed('x\x1b]52;c;?\x07query').visible, 'xquery');
 });

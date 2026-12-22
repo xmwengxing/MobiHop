@@ -8,14 +8,16 @@
  * - 写输入需要 Session Token 含 terminal_write **且**持有 Controller 租约；
  *   observer 只读，输入被禁用；
  * - 断线重连先拿回放缓冲（open 帧），不需要客户端补应答。
+ * - OSC 52 剪贴板序列在客户端解析；移动端提供底部快捷按键。
  */
 
-import { useCallback, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import { useI18n, type MessageParams } from '../i18n';
 import { tAgents, type AgentsMessageKey } from '../i18n/agents';
+import { Osc52Parser } from '../api/osc52';
 
 export interface TerminalFrame {
   type: 'open' | 'data' | 'input' | 'resize' | 'close' | 'heartbeat' | 'error';
@@ -90,10 +92,56 @@ export function TerminalViewer({ socket, writable, className, onFrame, onHandle 
   socketRef.current = socket;
   const frameCb = useRef(onFrame);
   frameCb.current = onFrame;
+  const oscParserRef = useRef(new Osc52Parser());
+  const decoderRef = useRef(new TextDecoder());
+  const noticeTimerRef = useRef<number | null>(null);
+  const [clipboardNotice, setClipboardNotice] = useState<string | null>(null);
+  const [shortcutsOpen, setShortcutsOpen] = useState(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return false;
+    return window.matchMedia('(pointer: coarse)').matches;
+  });
   /** 最近一次已发送给某个 WebSocket 的尺寸，避免同一尺寸反复 resize 造成 TUI 抖动。 */
   const lastResizeRef = useRef<{ socket: WebSocket; cols: number; rows: number } | null>(null);
   const rafRef = useRef<number | null>(null);
   const pendingForceRef = useRef(false);
+
+  const showClipboardNotice = useCallback((message: string) => {
+    setClipboardNotice(message);
+    if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = window.setTimeout(() => {
+      setClipboardNotice(null);
+      noticeTimerRef.current = null;
+    }, 2600);
+  }, []);
+
+  const copyFromTerminal = useCallback(
+    async (text: string) => {
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(text);
+        } else {
+          throw new Error('clipboard unavailable');
+        }
+        showClipboardNotice(taRef.current('terminal.clipboardCopied'));
+      } catch {
+        try {
+          const area = document.createElement('textarea');
+          area.value = text;
+          area.setAttribute('readonly', '');
+          area.style.position = 'fixed';
+          area.style.opacity = '0';
+          document.body.appendChild(area);
+          area.select();
+          const ok = document.execCommand('copy');
+          document.body.removeChild(area);
+          showClipboardNotice(taRef.current(ok ? 'terminal.clipboardCopied' : 'terminal.clipboardDenied'));
+        } catch {
+          showClipboardNotice(taRef.current('terminal.clipboardDenied'));
+        }
+      }
+    },
+    [showClipboardNotice],
+  );
 
   /** 按容器真实尺寸 fit，并仅在 cols/rows 变化（或 force）时向服务端发 resize 帧。 */
   const fitAndSync = useCallback((force = false) => {
@@ -152,15 +200,23 @@ export function TerminalViewer({ socket, writable, className, onFrame, onHandle 
     term.loadAddon(fit);
     // 挂载到无 padding / border 的内层容器：FitAddon 读取的是父元素整盒尺寸（且只扣除
     // 终端自身 padding），若直接挂在带 p-2 / border 的外层，算出的行数会比可见内容区多，
-    // 终端底部被 overflow-hidden 裁掉最后一行，滚轮在越界后还会穿透去滚动外层页面。
+    // 终端底部被 overflow-hidden 裁掉最后一行。
     term.open(mount);
     termRef.current = term;
     fitRef.current = fit;
 
-    // 终端滚到顶 / 底后拦截滚轮，不让它继续冒泡去滚动外层工作区；
-    // 终端自身可滚动时 xterm 已调用 preventDefault，这里只兜底未被消费的事件。
+    // 仅在终端内部确实还能朝当前方向滚动时消费滚轮；滚到顶/底后释放给外层页面。
     const onWheel = (event: WheelEvent) => {
       if (event.defaultPrevented) return;
+      const scroller = host.querySelector('.xterm-viewport') as HTMLElement | null;
+      if (!scroller || scroller.scrollHeight <= scroller.clientHeight + 1) {
+        // 没有滚动内容时不拦截，避免终端吞掉外层页面滚动。
+        return;
+      }
+      const atTop = scroller.scrollTop <= 0;
+      const atBottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 1;
+      const canConsume = event.deltaY < 0 ? !atTop : !atBottom;
+      if (!canConsume) return;
       event.preventDefault();
       event.stopPropagation();
     };
@@ -204,6 +260,12 @@ export function TerminalViewer({ socket, writable, className, onFrame, onHandle 
     };
     // writable/socket 变化时通过下方 effect 更新，不重建终端实例。
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
+    };
   }, []);
 
   // 写权限 / socket 变化时更新输入回调；连接打开后同步当前尺寸。
@@ -257,6 +319,8 @@ export function TerminalViewer({ socket, writable, className, onFrame, onHandle 
           // 每次（重）连接都从服务端的 open + 历史回放重新开始：先复位终端，
           // 避免旧 alternate-screen/滚动状态叠加回放字节导致黑屏或错位。
           term.reset();
+          oscParserRef.current.reset();
+          decoderRef.current = new TextDecoder();
           if (frame.cols && frame.rows) {
             const rect = hostRef.current?.getBoundingClientRect();
             if (!rect || rect.width < 40 || rect.height < 30) {
@@ -265,9 +329,14 @@ export function TerminalViewer({ socket, writable, className, onFrame, onHandle 
           }
           scheduleFit(true);
           break;
-        case 'data':
-          if (frame.data) term.write(decodeBase64(frame.data));
+        case 'data': {
+          if (!frame.data) break;
+          const decoded = decoderRef.current.decode(decodeBase64(frame.data), { stream: true });
+          const parsed = oscParserRef.current.feed(decoded);
+          if (parsed.visible) term.write(parsed.visible);
+          for (const text of parsed.copies) void copyFromTerminal(text);
           break;
+        }
         case 'close':
           term.writeln(`\r\n${taRef.current('terminal.closed', { exitCode: frame.exitCode ?? '-' })}`);
           break;
@@ -287,16 +356,62 @@ export function TerminalViewer({ socket, writable, className, onFrame, onHandle 
       }
     }
     return () => socket.removeEventListener('message', onMessage);
-  }, [socket, scheduleFit]);
+  }, [socket, scheduleFit, copyFromTerminal]);
+
+  const shortcuts: Array<{ key: string; labelKey: AgentsMessageKey; data: string }> = [
+    { key: 'esc', labelKey: 'terminal.scEsc', data: '\x1b' },
+    { key: 'ctrl-c', labelKey: 'terminal.scCtrlC', data: '\x03' },
+    { key: 'tab', labelKey: 'terminal.scTab', data: '\t' },
+    { key: 'up', labelKey: 'terminal.scUp', data: '\x1b[A' },
+    { key: 'down', labelKey: 'terminal.scDown', data: '\x1b[B' },
+    { key: 'yes', labelKey: 'terminal.scYes', data: 'y\r' },
+    { key: 'no', labelKey: 'terminal.scNo', data: 'n\r' },
+  ];
+
+  function sendShortcut(data: string) {
+    if (!writable) return;
+    handleRef.current?.sendInput(data);
+    termRef.current?.focus();
+  }
 
   return (
     <div
-      ref={hostRef}
-      className={`${className ?? 'h-72'} flex w-full overflow-hidden rounded-lg border border-[var(--console-border)] bg-[var(--mhop-terminal-bg)] p-2`}
+      className={`${className ?? 'h-72'} flex w-full flex-col overflow-hidden rounded-lg border border-[var(--console-border)] bg-[var(--mhop-terminal-bg)]`}
       aria-label={ta('terminal.aria')}
     >
-      {/* 外层负责边框 / 圆角 / 留白；内层是 xterm 的唯一父级，尺寸严格等于内容区，避免终端画布溢出被裁切。 */}
-      <div ref={mountRef} className="min-h-0 min-w-0 flex-1 overflow-hidden" />
+      <div ref={hostRef} className="flex min-h-0 min-w-0 flex-1 p-2">
+        {/* 内层是 xterm 的唯一父级，尺寸严格等于内容区，避免终端画布溢出被裁切。 */}
+        <div ref={mountRef} className="min-h-0 min-w-0 flex-1 overflow-hidden" />
+      </div>
+      <div className="flex flex-wrap items-center gap-1.5 border-t border-[var(--console-border)] bg-black/20 px-2 py-1.5">
+        <button
+          type="button"
+          onClick={() => setShortcutsOpen((value) => !value)}
+          className="rounded border border-slate-700 px-2 py-1 text-[11px] text-slate-300 hover:border-slate-500"
+          aria-expanded={shortcutsOpen}
+        >
+          {shortcutsOpen ? ta('terminal.hideShortcuts') : ta('terminal.showShortcuts')}
+        </button>
+        {shortcutsOpen
+          ? shortcuts.map((item) => (
+              <button
+                key={item.key}
+                type="button"
+                disabled={!writable}
+                onClick={() => sendShortcut(item.data)}
+                className="min-w-10 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-200 hover:border-cyan-500/60 disabled:opacity-40"
+                title={ta(item.labelKey)}
+              >
+                {ta(item.labelKey)}
+              </button>
+            ))
+          : null}
+        {clipboardNotice ? (
+          <span role="status" className="ml-auto text-[11px] text-cyan-300">
+            {clipboardNotice}
+          </span>
+        ) : null}
+      </div>
     </div>
   );
 }

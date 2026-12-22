@@ -277,6 +277,49 @@ export function crossSurfaceClick(
  * 换成另一份界面：那样用户就同时丢了面板。宿主不可用时返回 `false`，调用方退回
  * 普通链接导航（浏览器里就是这么用的）。
  */
+/** 校验远程 WebUI 入口地址（仅无凭据的 http/https）。 */
+export function isSafeRemoteWebUiUrl(raw: string): boolean {
+  try {
+    const url = new URL(raw.trim());
+    return (
+      (url.protocol === 'http:' || url.protocol === 'https:')
+      && Boolean(url.hostname)
+      && !url.username
+      && !url.password
+      && url.port !== '0'
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 在桌面壳里用系统默认浏览器打开远程智能体 WebUI（桌面端走原生命令，
+ * 浏览器端回退到新标签页）。
+ */
+export async function openWebUiExternal(raw: string): Promise<boolean> {
+  const trimmed = raw.trim();
+  if (!isSafeRemoteWebUiUrl(trimmed)) return false;
+  const invoke = (
+    window as unknown as {
+      __TAURI__?: { core?: { invoke?: (cmd: string, args?: unknown) => Promise<unknown> } };
+    }
+  ).__TAURI__?.core?.invoke;
+  if (invoke) {
+    try {
+      await invoke('mh_open_webui_in_browser', { url: trimmed });
+      return true;
+    } catch (err) {
+      logHostError('mh_open_webui_in_browser', err);
+      return false;
+    }
+  }
+  if (typeof window === 'undefined') return false;
+  const opened = window.open(trimmed, '_blank', 'noopener,noreferrer');
+  if (opened) opened.opener = null;
+  return opened != null;
+}
+
 export async function openShellWindow(
   kind: 'panel' | 'full',
   hash?: string,
@@ -293,8 +336,10 @@ export async function openShellWindow(
   const command = kind === 'panel' ? 'mh_open_quick_panel' : 'mh_open_full_console';
   try {
     const fragment = hash?.replace(/^#/, '');
-    if (kind === 'full' && fragment && WEB_ROUTES.has(fragment)) {
-      // 桌面壳带上锚点：新窗口直接落到目标页，已存在的窗口切换 hash。
+    const base = fragment?.split('&')[0];
+    if (kind === 'full' && base && WEB_ROUTES.has(base)) {
+      // 桌面壳带上锚点：新窗口直接落到目标页，已存在的窗口切换 hash；
+      // 深链参数（如 &peer=&session=）原样交给完整控制台。
       await invoke('mh_open_full_console_at', { hash: fragment });
       return true;
     }

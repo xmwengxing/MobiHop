@@ -1429,22 +1429,40 @@ pub fn open_full_console<R: Runtime>(app: &AppHandle<R>) {
     open_full_console_at(app, None);
 }
 
+/// 清洗完整控制台的 hash 片段：拒绝协议/路径字符，只保留页面锚点与深链参数；
+/// 连续的点最多保留两个，避免路径穿越形态残留在锚点里。
+pub(crate) fn sanitize_console_fragment(fragment: &str) -> String {
+    let mut out = String::new();
+    let mut dot_run = 0usize;
+    for c in fragment.trim_start_matches('#').chars() {
+        if c == '.' {
+            dot_run += 1;
+            if dot_run <= 2 {
+                out.push('.');
+            }
+            continue;
+        }
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '&' | '=' | '%') {
+            dot_run = 0;
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// 打开完整 WebUI 控制台并定位到指定锚点。
 ///
-/// `hash`：可选的页内锚点（如 `#relay` → 「中继部署」页）。
+/// `hash`：可选的页内锚点（如 `#relay` → 「中继部署」页），或
+/// `#remote-workspace&peer=...&session=...` 这样的深链。
 /// R8 缺口 3：GUI 的「去部署中继」要能直接落到完整控制台的指定页，
 /// 否则只能开一个停在概览的窗口，用户还要自己找菜单。
 pub fn open_full_console_at<R: Runtime>(app: &AppHandle<R>, hash: Option<&str>) {
     let state = app.state::<Arc<DesktopState>>();
     let mut url = format!("{}/", state.api_base.trim_end_matches('/'));
     if let Some(fragment) = hash.map(str::trim).filter(|v| !v.is_empty()) {
-        // 只接受形如 `#xxx` 的锚点，拒绝任何可能带协议 / 路径的内容，
+        // 只接受锚点字符，拒绝任何可能带协议 / 路径的内容，
         // 免得把外部 URL 塞进窗口地址。
-        let safe = fragment
-            .trim_start_matches('#')
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .collect::<String>();
+        let safe = sanitize_console_fragment(fragment);
         if !safe.is_empty() {
             url.push('#');
             url.push_str(&safe);
@@ -2537,6 +2555,22 @@ async fn http_request_with(
 #[cfg(test)]
 mod plugin_window_tests {
     use super::*;
+
+    #[test]
+    fn console_fragment_keeps_deep_link_query_but_strips_paths() {
+        assert_eq!(
+            sanitize_console_fragment("#remote-workspace&peer=ubuntu-lab&session=default%3Ases-7"),
+            "remote-workspace&peer=ubuntu-lab&session=default%3Ases-7"
+        );
+        assert_eq!(
+            sanitize_console_fragment("security-approvals"),
+            "security-approvals"
+        );
+        assert_eq!(
+            sanitize_console_fragment("#x/../../evil?http://bad"),
+            "x..evilhttpbad"
+        );
+    }
 
     #[test]
     fn plugin_window_label_sanitizes_plugin_id() {

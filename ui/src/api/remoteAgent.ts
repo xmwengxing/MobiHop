@@ -618,7 +618,10 @@ export interface RemoteSessionSummary {
   interaction: string;
   state: string;
   attachable: boolean;
-  updatedAtMs: number;
+  /** 会话创建时间（与后端 createdAtMs 契约一致）。 */
+  createdAtMs: number;
+  /** 兼容旧模拟数据的更新时间（可选）。 */
+  updatedAtMs?: number;
 }
 
 export interface RemotePeerView {

@@ -444,36 +444,84 @@ pub async fn mh_close_rd_window(app: AppHandle, session_id: String) -> Result<bo
 /// 在系统默认浏览器里打开远程桌面查看器地址（插件 UI「浏览器打开」在桌面壳内的路径）。
 /// 只接受 [`validate_viewer_url`] 的回环根地址——地址由控制方 companion 生成，
 /// 不接受任意 URL，避免把宿主变成任意外链打开器。
-#[tauri::command]
-pub fn mh_open_viewer_in_browser(url: String) -> Result<(), String> {
-    let url = validate_viewer_url(&url)?;
+/// 打开系统默认浏览器。
+fn open_in_system_browser(url: &str) -> Result<(), String> {
     #[cfg(windows)]
     let spawned = std::process::Command::new("explorer.exe")
-        .arg(&url)
+        .arg(url)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn();
     #[cfg(target_os = "linux")]
     let spawned = std::process::Command::new("xdg-open")
-        .arg(&url)
+        .arg(url)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn();
     #[cfg(target_os = "macos")]
     let spawned = std::process::Command::new("open")
-        .arg(&url)
+        .arg(url)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn();
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-    return Err("当前平台不支持在浏览器中打开查看器".into());
+    return Err("当前平台不支持在浏览器中打开".into());
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     spawned.map_err(|e| format!("打开浏览器失败: {e}"))?;
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     Ok(())
+}
+
+/// 在系统默认浏览器里打开远程智能体 WebUI 入口（仅允许无凭据的 http/https）。
+#[tauri::command]
+pub fn mh_open_webui_in_browser(url: String) -> Result<(), String> {
+    let url = validate_remote_webui_url(&url)?;
+    open_in_system_browser(&url)
+}
+
+/// 校验远程 WebUI 入口地址：仅 `http`/`https`、有主机名、无 userinfo、无控制字符。
+pub fn validate_remote_webui_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw;
+    if trimmed.is_empty() || trimmed.len() > 4096 {
+        return Err("远程 WebUI 地址长度非法".into());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) || trimmed.contains('\\') {
+        return Err("远程 WebUI 地址包含非法字符".into());
+    }
+    let after_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .ok_or_else(|| "远程 WebUI 地址无法解析".to_string())?;
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    if authority.is_empty() {
+        return Err("远程 WebUI 缺少主机名".into());
+    }
+    let parsed = tauri::Url::parse(trimmed).map_err(|_| "远程 WebUI 地址无法解析".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("远程 WebUI 仅支持 http/https".into());
+    }
+    if parsed.host_str().filter(|h| !h.is_empty()).is_none() {
+        return Err("远程 WebUI 缺少主机名".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("远程 WebUI 地址不允许携带 userinfo".into());
+    }
+    if parsed.port() == Some(0) {
+        return Err("远程 WebUI 端口非法".into());
+    }
+    Ok(parsed.to_string())
+}
+
+#[tauri::command]
+pub fn mh_open_viewer_in_browser(url: String) -> Result<(), String> {
+    let url = validate_viewer_url(&url)?;
+    open_in_system_browser(&url)
 }
 
 #[cfg(test)]
@@ -611,5 +659,28 @@ mod tests {
             parse_app_target(&format!("http://127.0.0.1:47821/?token={token}"), None).unwrap();
         assert_eq!(target.label, "app-47821-panel");
         assert_eq!(target.title, "MobiHop 文件传输");
+    }
+
+    #[test]
+    fn remote_webui_url_accepts_only_http_without_credentials() {
+        assert_eq!(
+            validate_remote_webui_url("http://rh-abc.localhost:41873/grant/xyz").unwrap(),
+            "http://rh-abc.localhost:41873/grant/xyz"
+        );
+        assert_eq!(
+            validate_remote_webui_url("https://console.example.test/remote?peer=p1").unwrap(),
+            "https://console.example.test/remote?peer=p1"
+        );
+        for bad in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "http://user:pass@127.0.0.1:41873/",
+            "http://127.0.0.1:0/",
+            "http:///no-host",
+            " http://127.0.0.1:41873/\n",
+            "",
+        ] {
+            assert!(validate_remote_webui_url(bad).is_err(), "{bad}");
+        }
     }
 }

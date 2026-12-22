@@ -229,7 +229,7 @@ function WebPage({ route, socket, onOpenToken }: { route: WebRoute; socket: UseW
     case 'security': return <SecurityView tab={tab} />;
     case 'service': return <ServiceView tab={tab} />;
     case 'agents': return <AgentMeshHubView socket={socket} tab={tab} />;
-    case 'remote': return <RemoteAgentView tab={tab} />;
+    case 'remote': return <RemoteAgentView tab={tab} socket={socket} />;
     case 'plugins': return <PluginCenterView />;
     case 'compat': return <CompatMatrixView />;
     case 'settings': return <SettingsView onOpenToken={onOpenToken} tab={tab} />;

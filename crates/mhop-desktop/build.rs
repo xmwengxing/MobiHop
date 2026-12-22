@@ -16,6 +16,7 @@ fn main() {
             "mh_open_rd_window",
             "mh_close_rd_window",
             "mh_open_viewer_in_browser",
+            "mh_open_webui_in_browser",
             "mh_open_url_window",
             "mh_set_locale",
         ]));

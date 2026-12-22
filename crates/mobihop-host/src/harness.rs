@@ -211,12 +211,22 @@ pub struct HarnessUpdateInput {
     #[serde(default)]
     pub web_argv: Option<Vec<String>>,
     /// 传入 `Some(Some(spec))` 更新，传入 `Some(None)` 清空；`None` 保持不变。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub external_web: Option<Option<ExternalWebSpec>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub default_workspace: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub note: Option<Option<String>>,
+}
+
+/// 区分「字段缺省」与「显式传 null」：缺省保持原值，null 表示清空。
+fn deserialize_double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    let value = Option::<T>::deserialize(deserializer)?;
+    Ok(Some(value))
 }
 
 fn default_true() -> bool {
@@ -2168,5 +2178,16 @@ mod tests {
             expand_windows_env_vars(r"%MHOP_UNKNOWN_VAR%\bin"),
             r"%MHOP_UNKNOWN_VAR%\bin"
         );
+    }
+
+    #[test]
+    fn update_input_distinguishes_absent_and_explicit_null_fields() {
+        let clear: HarnessUpdateInput =
+            serde_json::from_str(r#"{"defaultWorkspace":null,"note":null}"#).unwrap();
+        assert_eq!(clear.default_workspace, Some(None));
+        assert_eq!(clear.note, Some(None));
+        let absent: HarnessUpdateInput = serde_json::from_str("{}").unwrap();
+        assert_eq!(absent.default_workspace, None);
+        assert_eq!(absent.note, None);
     }
 }

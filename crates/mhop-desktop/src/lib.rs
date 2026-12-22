@@ -191,6 +191,7 @@ pub fn run(opts: DesktopOptions) -> anyhow::Result<()> {
             rd_window::mh_open_rd_window,
             rd_window::mh_close_rd_window,
             rd_window::mh_open_viewer_in_browser,
+            rd_window::mh_open_webui_in_browser,
             rd_window::mh_open_url_window,
         ])
         .setup(move |app| {

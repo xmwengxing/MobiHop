@@ -33,8 +33,7 @@ const webPages = {
   ] },
   remote: { label: '远程智能体', group: 'collaboration', description: '管理全网设备的智能体 TUI 终端、WebUI 会话与本机智能体发现。', tabs: [
     ['workspace', '会话工作台', '远程终端 TUI WebUI OpenCode DeepSeek Claude Codex Gemini Qwen Pi Cursor Shell 会话'],
-    ['harnesses', '本机智能体', '识别 扫描 登记 Harness 共享 MCP 自定义 CLI 外部 WebUI'],
-    ['approvals', '审批与记录', '审批 队列 审计 调用链'],
+    ['harnesses', '本机智能体与共享', '识别 扫描 登记 Harness 共享 MCP 自定义 CLI 外部 WebUI'],
   ] },
   plugins: { label: '插件', group: 'collaboration', description: '查看插件的运行状态、来源和授权。', tabs: [] },
   diagnostics: { label: '日志与排障', group: 'operations', description: '查看事件时间线、路径切换证据、运行日志与脱敏诊断包。', tabs: [
@@ -102,7 +101,7 @@ const webAliases: ReadonlyMap<string, WebFragment> = new Map([
   ['doctor', 'optimize-doctor'], ['diagnostics-doctor', 'optimize-doctor'],
   ['diagnostics-stun', 'optimize-stun'], ['routing-stun', 'optimize-stun'],
   ['logs', 'diagnostics-logs'], ['events', 'diagnostics-events'], ['agent', 'agents'],
-  ['remote-agent', 'remote'], ['sandbox', 'security-sandbox'], ['routing-cidr', 'routing-table'],
+  ['remote-agent', 'remote'], ['remote-approvals', 'security-approvals'], ['sandbox', 'security-sandbox'], ['routing-cidr', 'routing-table'],
   ['agent-devices', 'agents-tools'], ['agent-overview', 'agents-tools'],
   ['agent-federated-tools', 'agents-tools'], ['agent-tasks', 'agents-tasks'], ['agent-policy', 'agents-policy'],
   ['agent-mcp-config', 'agents-mcp'], ['agent-pulse-monitor', 'agents-tasks'],

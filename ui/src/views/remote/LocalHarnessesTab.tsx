@@ -23,7 +23,7 @@ import {
   TerminalSquare,
   Trash2,
 } from 'lucide-react';
-import { discoverMcpClients, injectMcpClient } from '../../api/client';
+import { discoverMcpClients, fetchTrust } from '../../api/client';
 import { isMockEnabled } from '../../api/config';
 import {
   createHarness,
@@ -37,7 +37,7 @@ import {
   type ShareScope,
   type WebAccessMode,
 } from '../../api/remoteAgent';
-import type { McpDetectedClient } from '../../api/types';
+import type { McpDetectedClient, TrustView } from '../../api/types';
 import { Modal, Section, StateBanner, useConfirm } from '../../components';
 import { useI18n, type MessageParams } from '../../i18n';
 import { tAgents, type AgentsMessageKey } from '../../i18n/agents';
@@ -97,6 +97,8 @@ export function LocalHarnessesTab({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [trust, setTrust] = useState<TrustView | null>(null);
+  const [shareUndo, setShareUndo] = useState<Array<{ id: string; previous: ShareScope; label: string }> | null>(null);
   const [showUninstalled, setShowUninstalled] = useState(false);
 
   // 添加自定义弹窗状态
@@ -164,6 +166,9 @@ export function LocalHarnessesTab({
   useEffect(() => {
     void loadDirectory(false);
     void loadMcp();
+    void fetchTrust()
+      .then((value) => setTrust(value))
+      .catch(() => setTrust(null));
   }, [loadDirectory, loadMcp]);
 
   const sortedHarnesses = useMemo(() => {
@@ -218,28 +223,48 @@ export function LocalHarnessesTab({
     [readyHarnesses],
   );
 
-  /** 一次把已就绪条目全部设为同网共享，解决其他设备「扫描不到任何智能体」。 */
+  async function undoShare() {
+    if (!shareUndo || shareUndo.length === 0) return;
+    const targets = shareUndo;
+    setBusyId(targets.length === 1 ? targets[0].id : 'batch');
+    setError(null);
+    setNotice(null);
+    try {
+      for (const item of targets) {
+        const updated = await updateHarness(item.id, { shareScope: item.previous });
+        setHarnesses((prev) => prev.map((row) => (row.id === updated.id ? updated : row)));
+      }
+      setShareUndo(null);
+      setNotice(ta('harness.shareUndoDone'));
+      onCatalogChanged?.();
+    } catch (err) {
+      setError(describeHostError(err, 'action'));
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  /** 一次把已就绪条目全部设为同网共享（即时生效，可整体撤销）。 */
   async function shareAllReady() {
     if (shareableUnshared.length === 0) return;
-    const ok = await confirm({
-      title: ta('harness.shareAllTitle', { count: shareableUnshared.length }),
-      message: ta('harness.shareAllMessage'),
-      confirmText: ta('harness.shareAllConfirm'),
-    });
-    if (!ok) return;
     setSharingAll(true);
     setError(null);
     setNotice(null);
+    const undoEntries: Array<{ id: string; previous: ShareScope; label: string }> = [];
     let done = 0;
     try {
       for (const harness of shareableUnshared) {
+        const previous = harness.shareScope;
         const updated = await updateHarness(harness.id, { shareScope: 'mesh_shared' });
+        undoEntries.push({ id: updated.id, previous, label: updated.label });
         done += 1;
         setHarnesses((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
       }
+      setShareUndo(undoEntries);
       setNotice(ta('harness.shareAllDone', { count: done }));
       onCatalogChanged?.();
     } catch (err) {
+      if (undoEntries.length > 0) setShareUndo(undoEntries);
       setNotice(done > 0 ? ta('harness.shareAllPartial', { count: done, error: describeHostError(err, 'action') }) : null);
       setError(describeHostError(err, 'action'));
       if (done > 0) onCatalogChanged?.();
@@ -250,20 +275,14 @@ export function LocalHarnessesTab({
 
   async function toggleShare(harness: HarnessView) {
     const next: ShareScope = harness.shareScope === 'mesh_shared' ? 'local_only' : 'mesh_shared';
-    if (next === 'mesh_shared') {
-      const ok = await confirm({
-        title: ta('harness.shareOneTitle', { label: harness.label }),
-        message: ta('harness.shareOneMessage'),
-        confirmText: ta('harness.shareOneConfirm'),
-      });
-      if (!ok) return;
-    }
+    const previous = harness.shareScope;
     setBusyId(harness.id);
     setError(null);
     setNotice(null);
     try {
       const updated = await updateHarness(harness.id, { shareScope: next });
       setHarnesses((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+      setShareUndo([{ id: updated.id, previous, label: updated.label }]);
       setNotice(
         next === 'mesh_shared'
           ? ta('harness.sharedNotice', { label: updated.label })
@@ -272,35 +291,6 @@ export function LocalHarnessesTab({
       onCatalogChanged?.();
     } catch (err) {
       setError(describeHostError(err, 'action'));
-    } finally {
-      setBusyId(null);
-    }
-  }
-
-  async function handleInjectMcp(harness: HarnessView, client: McpDetectedClient) {
-    const ok = await confirm({
-      title: ta('harness.mcpConfirmTitle', { label: client.label }),
-      message: ta('harness.mcpConfirmMessage', { path: client.path ?? client.label }),
-      confirmText: ta('harness.mcpConfirmText'),
-    });
-    if (!ok) return;
-    setBusyId(`mcp:${harness.id}`);
-    setError(null);
-    setNotice(null);
-    try {
-      const outcome = await injectMcpClient(client.id);
-      setNotice(
-        outcome.outcome === 'unchanged'
-          ? ta('harness.mcpUnchanged', { label: client.label })
-          : ta('harness.mcpDone', {
-              label: client.label,
-              path: outcome.path,
-              backup: outcome.backup ? ta('harness.mcpBackupSuffix', { backup: outcome.backup }) : '',
-            }),
-      );
-      await loadMcp();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyId(null);
     }
@@ -416,7 +406,7 @@ export function LocalHarnessesTab({
       && (harness.tuiArgv.length > 0 || !harness.requiresExplicitArgv);
     const canWeb = harness.capabilities.nativeWebUi && harness.enabled && harness.allowed;
     const detectedPorts = harness.scan?.detectedWebPorts ?? [];
-    const busy = busyId === harness.id || busyId === `mcp:${harness.id}`;
+    const busy = busyId === harness.id;
 
     return (
       <article
@@ -566,15 +556,9 @@ export function LocalHarnessesTab({
                 {ta('harness.mcpConfigured')}
               </span>
             ) : mcpClient.injectable && mcpClient.exists ? (
-              <button
-                type="button"
-                disabled={busy || isMockEnabled()}
-                onClick={() => void handleInjectMcp(harness, mcpClient)}
-                className="console-button"
-              >
-                <Link2 aria-hidden="true" className="h-3.5 w-3.5" />
-                {busyId === `mcp:${harness.id}` ? ta('harness.mcpWriting') : ta('harness.mcpInject')}
-              </button>
+              <a href="#agents-mcp" className="console-link" title={harness.mcpClientId ?? undefined}>
+                {ta('harness.mcpGoConnect')}
+              </a>
             ) : (
               <a href="#agents-mcp" className="console-link">
                 {ta('harness.mcpViewConfig')}
@@ -640,7 +624,17 @@ export function LocalHarnessesTab({
           </div>
         }
       >
-        <div className="mb-4 flex flex-wrap items-center gap-3 text-xs text-slate-400">
+        <div className="mb-4 flex flex-wrap items-center gap-2 rounded-lg border border-slate-800 bg-slate-900/50 px-3 py-2 text-xs text-slate-300">
+          <span className="inline-flex items-center gap-1.5">
+            <span
+              className={`h-2 w-2 rounded-full ${sharedCount > 0 ? 'bg-cyan-400' : 'bg-amber-400'}`}
+              aria-hidden="true"
+            />
+            {ta('harness.statusSummary', { ready: installedCount, shared: sharedCount })}
+          </span>
+          <span className="rounded border border-slate-700 bg-slate-950/60 px-1.5 py-0.5 text-[11px] text-slate-300">
+            {ta('harness.trustModeBadge', { mode: trust?.label ?? ta('harness.trustModeUnknown') })}
+          </span>
           <span>
             {ta('harness.statReady')}<strong className="text-slate-200">{installedCount}</strong>
           </span>
@@ -668,9 +662,19 @@ export function LocalHarnessesTab({
         {notice ? (
           <p
             role="status"
-            className="mb-4 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200"
+            className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200"
           >
-            {notice}
+            <span>{notice}</span>
+            {shareUndo && shareUndo.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => void undoShare()}
+                disabled={busyId !== null || sharingAll}
+                className="rounded border border-emerald-400/50 px-2 py-0.5 text-[11px] text-emerald-100 hover:bg-emerald-500/20 disabled:opacity-40"
+              >
+                {ta('harness.shareUndo')}
+              </button>
+            ) : null}
           </p>
         ) : null}
 

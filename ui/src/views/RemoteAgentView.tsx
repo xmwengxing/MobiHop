@@ -1,18 +1,10 @@
 /**
- * Phase R-4：远程智能体完整控制台（方案 A：3 页签收敛）。
+ * Phase 5：远程智能体完整控制台（2 页签收敛）。
  *
- * 页签结构（维持 13 个一级入口不变，见 `ui/src/navigation.ts`）：
- * 1. `workspace`（会话工作台，默认）：
- *    - 左栏：全网在线设备树（本机 + 组网同网设备），每台设备下分「运行中会话」与「可用智能体」；
- *    - 右栏：多标签大屏（原生 TUI 终端 via xterm.js + 远程/本机 WebUI 独立子域安全隧道 / 网内直连），
- *      支持侧栏折叠与全屏专注模式；
- *    - 交互原则：默认自动拿控制权（仅当他人占用时才显示轻量「接管控制权」条）、关标签不杀 TUI（默认 12h 保活）、
- *      隐藏工程黑话按钮、启动弹窗必填项 ≤ 1。
- * 2. `harnesses`（本机智能体）：
- *    - 扫描本机 8 款主流 Harness + Shell/ACP、配置零信任组网共享开关、登记自定义 CLI / 外部 WebUI、
- *      并一键联动 MCP 协同注入。
- * 3. `approvals`（审批与记录）：
- *    - 收纳 `<ApprovalQueueCard />` 与 `<HostCallAuditCard />`，保持主工作台清爽。
+ * 1. `workspace`（会话工作台，默认）：全网设备树 + 多标签 TUI/WebUI 舞台；
+ *    点击智能体默认直接复用默认工作目录启动，自定义目录收进轻量下拉弹窗。
+ * 2. `harnesses`（本机智能体与共享）：扫描、共享即时生效可撤销、MCP 只读状态。
+ * 3. 审批与审计统一收敛到「安全」模块；旧 `#remote-approvals` 书签自动跳转。
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -45,6 +37,7 @@ import {
   createRemoteSession,
   currentBrowserSessionSupport,
   describeHostError,
+  HostApiError,
   isActiveSessionState,
   isFinishedSession,
   issueSessionToken,
@@ -72,8 +65,6 @@ import {
   type WebProxyView,
 } from '../api/remoteAgent';
 import {
-  ApprovalQueueCard,
-  HostCallAuditCard,
   Modal,
   StateBanner,
   TerminalViewer,
@@ -81,6 +72,8 @@ import {
   useConfirm,
   type TerminalFrame,
 } from '../components';
+import { isSafeRemoteWebUiUrl, openWebUiExternal } from '../desktop/shell';
+import type { UseWebSocketResult } from '../hooks/useWebSocket';
 import { peerDisplayName } from '../api/peers';
 import { useCapabilities } from '../hooks/useCapabilities';
 import { useVisibilityRefresh } from '../hooks/useVisibilityRefresh';
@@ -93,6 +86,8 @@ const SESSION_POLL_MS = 5000;
 
 interface RemoteAgentViewProps {
   tab?: string;
+  /** 全局 WebSocket 事件，用于刷新设备/会话列表。 */
+  socket?: UseWebSocketResult;
 }
 
 interface TuiWorkspaceTab {
@@ -204,12 +199,14 @@ function TerminalTabPane({
   active,
   fullscreen,
   sessionState,
+  controller,
   onTerminate,
 }: {
   tab: TuiWorkspaceTab;
   active: boolean;
   fullscreen: boolean;
   sessionState: string;
+  controller: string | null;
   onTerminate: () => Promise<void>;
 }) {
   const { locale } = useI18n();
@@ -247,7 +244,7 @@ function TerminalTabPane({
               /* 忽略 observe 失败，继续尝试拉流 */
             }
             setReadOnlyNotice(
-              err instanceof Error && err.message.includes('409')
+              err instanceof HostApiError && err.status === 409
                 ? taRef.current('remote.readOnlyConflict')
                 : taRef.current('remote.readOnlyHint'),
             );
@@ -369,6 +366,17 @@ function TerminalTabPane({
               {tab.workspace}
             </span>
           ) : null}
+          <span
+            className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] ${
+              writable
+                ? 'border-cyan-500/40 bg-cyan-500/10 text-cyan-200'
+                : 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+            }`}
+          >
+            {writable
+              ? ta('remote.controlHolding')
+              : ta('remote.readOnlyObserve', { holder: controller || ta('remote.unknownHolder') })}
+          </span>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <button
@@ -436,17 +444,24 @@ function TerminalTabPane({
   );
 }
 
+function isMobileBrowser(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+}
+
 /** 单个 WebUI 工作区面板（支持独立子域安全隧道 `rh-*.localhost` 与 Mesh 虚拟 IP 直连双模式）。 */
 function WebTabPane({
   tab,
   active,
   fullscreen,
+  isAndroid,
   onReopen,
   onClose,
 }: {
   tab: WebWorkspaceTab;
   active: boolean;
   fullscreen: boolean;
+  isAndroid: boolean;
   onReopen: () => Promise<void>;
   onClose: () => void;
 }) {
@@ -454,7 +469,11 @@ function WebTabPane({
   const ta = (key: AgentsMessageKey, params?: MessageParams) => tAgents(key, params, locale);
   const [reopening, setReopening] = useState(false);
   const [embedDirect, setEmbedDirect] = useState(false);
+  const [openError, setOpenError] = useState<string | null>(null);
   const isDirect = tab.opened.accessMode === 'mesh_direct';
+  const urlSafe = isSafeRemoteWebUiUrl(tab.opened.url);
+  const isLocalhostTunnel = !isDirect && /\.localhost(?::|\/|$)/i.test(tab.opened.url);
+  const mobileTunnelBlocked = urlSafe && isLocalhostTunnel && (isAndroid || isMobileBrowser());
 
   async function handleReopen() {
     setReopening(true);
@@ -463,6 +482,32 @@ function WebTabPane({
     } finally {
       setReopening(false);
     }
+  }
+
+  async function handleOpenExternal() {
+    setOpenError(null);
+    const ok = await openWebUiExternal(tab.opened.url);
+    if (!ok) setOpenError(ta('remote.openExternalFailed'));
+  }
+
+  if (!urlSafe) {
+    return (
+      <div className={active ? 'flex min-h-0 flex-1 flex-col gap-3' : 'hidden'}>
+        <div className="flex flex-col items-start gap-3 rounded-xl border border-rose-500/40 bg-rose-500/10 p-6">
+          <div className="flex items-center gap-2 text-sm font-semibold text-rose-100">
+            <AlertCircle aria-hidden="true" className="h-5 w-5" />
+            {ta('remote.webBlockedTitle')}
+          </div>
+          <p className="text-xs leading-relaxed text-rose-200/90">{ta('remote.webBlockedBody')}</p>
+          <p className="break-all rounded-lg border border-rose-500/30 bg-slate-950/60 px-3 py-2 font-mono text-xs text-rose-200">
+            {tab.opened.url}
+          </p>
+          <button type="button" onClick={onClose} className="console-button console-danger">
+            {ta('remote.web.closeWindow')}
+          </button>
+        </div>
+      </div>
+    );
   }
 
   return (
@@ -481,15 +526,14 @@ function WebTabPane({
           </span>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <a
-            href={tab.opened.url}
-            target="_blank"
-            rel="noopener noreferrer"
+          <button
+            type="button"
+            onClick={() => void handleOpenExternal()}
             className="console-button console-primary"
           >
             <ExternalLink aria-hidden="true" className="h-3.5 w-3.5" />
             {ta('remote.web.openNewTab')}
-          </a>
+          </button>
           <button
             type="button"
             disabled={reopening}
@@ -505,7 +549,24 @@ function WebTabPane({
         </div>
       </div>
 
-      {isDirect && !embedDirect ? (
+      {openError ? (
+        <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+          {openError}
+        </div>
+      ) : null}
+
+      {mobileTunnelBlocked ? (
+        <div className="flex flex-col items-start gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 p-6">
+          <div className="flex items-center gap-2 text-sm font-semibold text-amber-100">
+            <AlertCircle aria-hidden="true" className="h-5 w-5" />
+            {ta('remote.web.mobileTunnelTitle')}
+          </div>
+          <p className="text-xs leading-relaxed text-amber-100/90">{ta('remote.web.mobileTunnelDesc')}</p>
+          <p className="break-all rounded-lg border border-amber-500/30 bg-slate-950/60 px-3 py-2 font-mono text-xs text-amber-100">
+            {tab.opened.url}
+          </p>
+        </div>
+      ) : isDirect && !embedDirect ? (
         <div className="flex flex-col items-start gap-3 rounded-xl border border-slate-800 bg-slate-950/60 p-6">
           <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
             <Globe2 aria-hidden="true" className="h-5 w-5 text-cyan-300" />
@@ -518,15 +579,14 @@ function WebTabPane({
             {tab.opened.url}
           </p>
           <div className="flex flex-wrap gap-2">
-            <a
-              href={tab.opened.url}
-              target="_blank"
-              rel="noopener noreferrer"
+            <button
+              type="button"
+              onClick={() => void handleOpenExternal()}
               className="console-button console-primary"
             >
               <ExternalLink aria-hidden="true" className="h-4 w-4" />
               {ta('remote.web.openWebNewTab')}
-            </a>
+            </button>
             <button
               type="button"
               onClick={() => setEmbedDirect(true)}
@@ -541,6 +601,9 @@ function WebTabPane({
           <iframe
             src={tab.opened.url}
             title={`${tab.deviceLabel} - ${tab.harnessLabel} WebUI`}
+            sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads allow-modals"
+            referrerPolicy="no-referrer"
+            allow="clipboard-read; clipboard-write; fullscreen"
             className={`${fullscreen ? 'min-h-0 flex-1' : 'h-[600px]'} w-full rounded-lg border border-[var(--console-border)] bg-[var(--mhop-embed-bg)]`}
           />
           {fullscreen ? null : (
@@ -554,7 +617,7 @@ function WebTabPane({
   );
 }
 
-export function RemoteAgentView({ tab = 'workspace' }: RemoteAgentViewProps) {
+export function RemoteAgentView({ tab = 'workspace', socket }: RemoteAgentViewProps) {
   const { locale } = useI18n();
   const ta = (key: AgentsMessageKey, params?: MessageParams) => tAgents(key, params, locale);
   const { data: capabilities } = useCapabilities();
@@ -568,7 +631,9 @@ export function RemoteAgentView({ tab = 'workspace' }: RemoteAgentViewProps) {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [listError, setListError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [directBusyKey, setDirectBusyKey] = useState<string | null>(null);
 
   // 工作台布局状态
   const [search, setSearch] = useState('');
@@ -584,39 +649,70 @@ export function RemoteAgentView({ tab = 'workspace' }: RemoteAgentViewProps) {
   const [launchBusy, setLaunchBusy] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
 
-  // 记录最新打开的 Web 标签，供 pagehide / 卸载时撤销隧道授权
-  const openTabsRef = useRef<WorkspaceTab[]>(openTabs);
-  openTabsRef.current = openTabs;
-
   // 记录已处理过的跨页直达 hash，避免轮询重复打开
   const handledHashRef = useRef<string>('');
+  const refreshInFlightRef = useRef(false);
 
   const refreshAll = useCallback(async (quiet = false) => {
+    if (refreshInFlightRef.current) return;
+    refreshInFlightRef.current = true;
     if (!quiet) setRefreshing(true);
     try {
-      const [sesList, harnessDir, proxyList, peers] = await Promise.all([
-        listHostSessions().catch(() => ({ sessions: [] as HostSession[], maxSessions: 16, workspaceRoots: [] as string[] })),
-        listHarnesses(false).catch(() => ({ harnesses: [] as HarnessView[], workspaceRoots: [] as string[], resolvedHome: null })),
-        listWebProxies().catch(() => [] as WebProxyView[]),
-        listRemotePeers().catch(() => [] as RemotePeerView[]),
+      const results = await Promise.allSettled([
+        isAndroid ? Promise.resolve(null) : listHostSessions(),
+        isAndroid
+          ? Promise.resolve(null)
+          : listHarnesses(false),
+        isAndroid ? Promise.resolve(null) : listWebProxies(),
+        listRemotePeers(),
       ]);
-      setSessions(sesList.sessions ?? []);
-      setLocalHarnesses(harnessDir.harnesses ?? []);
-      setWorkspaceRoots(harnessDir.workspaceRoots ?? sesList.workspaceRoots ?? []);
-      setProxies(proxyList);
-      setRemotePeers(peers);
-      setError(null);
-    } catch (err) {
-      setError(describeHostError(err, 'list'));
+      const problems: string[] = [];
+      const [sesResult, harnessResult, proxyResult, peerResult] = results;
+      if (sesResult.status === 'fulfilled') {
+        if (sesResult.value) {
+          setSessions(sesResult.value.sessions ?? []);
+          if (sesResult.value.workspaceRoots) setWorkspaceRoots(sesResult.value.workspaceRoots);
+        }
+      } else if (!isAndroid) {
+        problems.push(describeHostError(sesResult.reason, 'list'));
+      }
+      if (harnessResult.status === 'fulfilled') {
+        if (harnessResult.value) {
+          setLocalHarnesses(harnessResult.value.harnesses ?? []);
+          if (harnessResult.value.workspaceRoots) setWorkspaceRoots(harnessResult.value.workspaceRoots);
+        }
+      } else if (!isAndroid) {
+        problems.push(describeHostError(harnessResult.reason, 'list'));
+      }
+      if (proxyResult.status === 'fulfilled') {
+        if (proxyResult.value) setProxies(proxyResult.value);
+      } else if (!isAndroid) {
+        problems.push(describeHostError(proxyResult.reason, 'list'));
+      }
+      if (peerResult.status === 'fulfilled') {
+        setRemotePeers(peerResult.value);
+      } else {
+        problems.push(describeHostError(peerResult.reason, 'list'));
+      }
+      // 不再吞掉单条接口失败，也不在轮询时清空用户刚看到的操作错误。
+      setListError(problems.length > 0 ? Array.from(new Set(problems)).join('；') : null);
     } finally {
+      refreshInFlightRef.current = false;
       setLoading(false);
       setRefreshing(false);
     }
-  }, []);
+  }, [isAndroid]);
 
   useEffect(() => {
     void refreshAll(false);
   }, [refreshAll]);
+
+  // 审批与调用记录统一在安全模块，旧页签/旧书签自动跳转。
+  useEffect(() => {
+    if (tab === 'approvals' && typeof location !== 'undefined') {
+      location.hash = 'security-approvals';
+    }
+  }, [tab]);
 
   // 定时轮询 + 切回标签页立即刷新
   useEffect(() => {
@@ -631,24 +727,17 @@ export function RemoteAgentView({ tab = 'workspace' }: RemoteAgentViewProps) {
     if (tab === 'workspace' && !isMockEnabled()) void refreshAll(true);
   });
 
-  // 离页 / 卸载时统一撤销所有临时隧道授权
+  // 全局 WebSocket 事件到达（节点上下线 / 智能体调用 / 审批）时主动刷新，不依赖下一轮轮询。
+  const wsTick = `${socket?.peerStates.map((p) => `${p.nodeId}:${p.up}`).join(',') ?? ''}|${socket?.agentCalls[0]?.atMs ?? ''}|${socket?.approvals[0]?.atMs ?? ''}`;
+  const lastWsTickRef = useRef(wsTick);
   useEffect(() => {
-    const revokeAll = () => {
-      for (const item of openTabsRef.current) {
-        if (item.kind !== 'web') continue;
-        if (item.legacyProxyId && item.opened.grantId) {
-          void revokeBrowserSession(item.legacyProxyId, item.opened.grantId);
-        } else if (item.opened.grantId) {
-          void revokeRemoteWebSession(item.opened.grantId);
-        }
-      }
-    };
-    window.addEventListener('pagehide', revokeAll);
-    return () => {
-      window.removeEventListener('pagehide', revokeAll);
-      revokeAll();
-    };
-  }, []);
+    if (lastWsTickRef.current === wsTick) return;
+    lastWsTickRef.current = wsTick;
+    if (tab === 'workspace' && !isMockEnabled()) void refreshAll(true);
+  }, [wsTick, tab, refreshAll]);
+
+  // 注意：隧道授权由后端按 TTL 自动过期，切页或卸载不再统一撤销，
+  // 避免用户切去其他控制台页面再回来时 WebUI 标签被误杀（显式关标签才撤销）。
 
   const openOrFocusTuiTab = useCallback((entry: Omit<TuiWorkspaceTab, 'kind' | 'id'>) => {
     const id = `${entry.scope}:${entry.peer}:tui:${entry.sessionId}`;
@@ -797,27 +886,24 @@ export function RemoteAgentView({ tab = 'workspace' }: RemoteAgentViewProps) {
     setLaunchError(null);
   }
 
-  function openLocalHarnessLaunch(h: HarnessView, preferredMode?: 'tui' | 'web', port?: number) {
-    openLaunchDialog(
-      {
-        scope: 'local',
-        peer: 'local',
-        deviceLabel: ta('common.local'),
-        harnessId: h.id,
-        harnessLabel: h.label,
-        canTui: h.capabilities.tui && (h.tuiArgv.length > 0 || !h.requiresExplicitArgv),
-        canWeb: h.capabilities.nativeWebUi,
-        defaultWorkspace: h.defaultWorkspace ?? '',
-        detectedPort: port ?? h.scan?.detectedWebPorts?.[0],
-        tuiArgv: h.tuiArgv,
-        webAccessMode: h.externalWeb?.accessMode ?? null,
-      },
-      preferredMode,
-    );
+  function localHarnessTarget(h: HarnessView, port?: number): LaunchTarget {
+    return {
+      scope: 'local',
+      peer: 'local',
+      deviceLabel: ta('common.local'),
+      harnessId: h.id,
+      harnessLabel: h.label,
+      canTui: h.capabilities.tui && (h.tuiArgv.length > 0 || !h.requiresExplicitArgv),
+      canWeb: h.capabilities.nativeWebUi,
+      defaultWorkspace: h.defaultWorkspace ?? '',
+      detectedPort: port ?? h.scan?.detectedWebPorts?.[0],
+      tuiArgv: h.tuiArgv,
+      webAccessMode: h.externalWeb?.accessMode ?? null,
+    };
   }
 
-  function openRemoteHarnessLaunch(peer: RemotePeerView, h: RemoteHarnessSummary) {
-    openLaunchDialog({
+  function remoteHarnessTarget(peer: RemotePeerView, h: RemoteHarnessSummary): LaunchTarget {
+    return {
       scope: 'remote',
       peer: peer.nodeId,
       deviceLabel: peerDisplayName(peer),
@@ -828,101 +914,119 @@ export function RemoteAgentView({ tab = 'workspace' }: RemoteAgentViewProps) {
       defaultWorkspace: h.defaultWorkspace ?? '',
       detectedPort: h.detectedWebPorts?.[0] ?? h.webPort ?? undefined,
       webAccessMode: h.webAccessMode ?? null,
-    });
+    };
+  }
+
+  /** 真正执行启动：复用于直接点击（默认目录）和弹窗（自定义目录）。 */
+  async function runLaunch(target: LaunchTarget, mode: 'tui' | 'web', workspaceRaw: string) {
+    const workspace = workspaceRaw.trim() || undefined;
+    if (target.scope === 'local') {
+      if (mode === 'tui') {
+        const argv = target.tuiArgv && target.tuiArgv.length > 0 ? target.tuiArgv : [target.harnessId];
+        const created = await createHostSession({
+          provider: target.harnessId,
+          argv,
+          workspace,
+          cwd: workspace,
+          interaction: 'interactive',
+        });
+        openOrFocusTuiTab({
+          scope: 'local',
+          peer: 'local',
+          deviceLabel: target.deviceLabel,
+          sessionId: created.id,
+          harnessLabel: target.harnessLabel,
+          workspace: created.workspace,
+        });
+      } else {
+        const opened = await openLocalHarnessWeb(target.harnessId, {
+          workspace,
+          targetPort: target.detectedPort,
+        });
+        const tabId = `local:web:${opened.grantId ?? opened.url}`;
+        setOpenTabs((prev) => [
+          ...prev.filter((t) => t.id !== tabId),
+          {
+            kind: 'web',
+            id: tabId,
+            scope: 'local',
+            peer: 'local',
+            deviceLabel: target.deviceLabel,
+            harnessId: target.harnessId,
+            harnessLabel: target.harnessLabel,
+            opened,
+          },
+        ]);
+        setActiveTabId(tabId);
+      }
+    } else if (mode === 'tui') {
+      const created = await createRemoteSession(target.peer, {
+        harnessId: target.harnessId,
+        mode: 'tui',
+        workspace,
+      });
+      openOrFocusTuiTab({
+        scope: 'remote',
+        peer: target.peer,
+        deviceLabel: target.deviceLabel,
+        sessionId: created.session.id,
+        harnessLabel: target.harnessLabel,
+        workspace: created.session.workspace ?? workspace ?? null,
+      });
+    } else {
+      const opened = await openRemoteWebSession(target.peer, {
+        harnessId: target.harnessId,
+        workspace,
+        targetPort: target.detectedPort,
+      });
+      const tabId = `remote:${target.peer}:web:${opened.grantId ?? opened.url}`;
+      setOpenTabs((prev) => [
+        ...prev.filter((t) => t.id !== tabId),
+        {
+          kind: 'web',
+          id: tabId,
+          scope: 'remote',
+          peer: target.peer,
+          deviceLabel: target.deviceLabel,
+          harnessId: target.harnessId,
+          harnessLabel: target.harnessLabel,
+          opened,
+        },
+      ]);
+      setActiveTabId(tabId);
+    }
+    void refreshAll(true);
+  }
+
+  /** 单击智能体默认直接复用默认工作目录启动，不再强制弹窗。 */
+  async function directLaunch(target: LaunchTarget, mode: 'tui' | 'web') {
+    const key = `${target.scope}:${target.peer}:${target.harnessId}:${mode}`;
+    if (directBusyKey) return;
+    setDirectBusyKey(key);
+    setError(null);
+    setNotice(null);
+    try {
+      await runLaunch(target, mode, target.defaultWorkspace);
+      setNotice(
+        ta(mode === 'web' ? 'remote.directLaunchedWeb' : 'remote.directLaunchedTui', {
+          device: target.deviceLabel,
+          harness: target.harnessLabel,
+        }),
+      );
+    } catch (err) {
+      setError(describeHostError(err, mode === 'web' ? 'web' : 'create'));
+    } finally {
+      setDirectBusyKey(null);
+    }
   }
 
   async function handleConfirmLaunch() {
     if (!launchTarget) return;
     setLaunchBusy(true);
     setLaunchError(null);
-    const workspace = launchWorkspace.trim() || undefined;
     try {
-      if (launchTarget.scope === 'local') {
-        if (launchMode === 'tui') {
-          const argv =
-            launchTarget.tuiArgv && launchTarget.tuiArgv.length > 0
-              ? launchTarget.tuiArgv
-              : [launchTarget.harnessId];
-          const created = await createHostSession({
-            provider: launchTarget.harnessId,
-            argv,
-            workspace,
-            cwd: workspace,
-            interaction: 'interactive',
-          });
-          setLaunchTarget(null);
-          openOrFocusTuiTab({
-            scope: 'local',
-            peer: 'local',
-            deviceLabel: ta('common.local'),
-            sessionId: created.id,
-            harnessLabel: launchTarget.harnessLabel,
-            workspace: created.workspace,
-          });
-          void refreshAll(true);
-        } else {
-          const opened = await openLocalHarnessWeb(launchTarget.harnessId, {
-            workspace,
-            targetPort: launchTarget.detectedPort,
-          });
-          setLaunchTarget(null);
-          const tabId = `local:web:${opened.grantId ?? opened.url}`;
-          setOpenTabs((prev) => [
-            ...prev.filter((t) => t.id !== tabId),
-            {
-              kind: 'web',
-              id: tabId,
-              scope: 'local',
-              peer: 'local',
-              deviceLabel: ta('common.local'),
-              harnessId: launchTarget.harnessId,
-              harnessLabel: launchTarget.harnessLabel,
-              opened,
-            },
-          ]);
-          setActiveTabId(tabId);
-          void refreshAll(true);
-        }
-      } else if (launchMode === 'tui') {
-        const created = await createRemoteSession(launchTarget.peer, {
-          harnessId: launchTarget.harnessId,
-          mode: 'tui',
-          workspace,
-        });
-        setLaunchTarget(null);
-        openOrFocusTuiTab({
-          scope: 'remote',
-          peer: launchTarget.peer,
-          deviceLabel: launchTarget.deviceLabel,
-          sessionId: created.session.id,
-          harnessLabel: launchTarget.harnessLabel,
-          workspace: created.session.workspace ?? workspace ?? null,
-        });
-        void refreshAll(true);
-      } else {
-        const opened = await openRemoteWebSession(launchTarget.peer, {
-          harnessId: launchTarget.harnessId,
-          workspace,
-          targetPort: launchTarget.detectedPort,
-        });
-        setLaunchTarget(null);
-        const tabId = `remote:${launchTarget.peer}:web:${opened.grantId ?? opened.url}`;
-        setOpenTabs((prev) => [
-          ...prev.filter((t) => t.id !== tabId),
-          {
-            kind: 'web',
-            id: tabId,
-            scope: 'remote',
-            peer: launchTarget.peer,
-            deviceLabel: launchTarget.deviceLabel,
-            harnessId: launchTarget.harnessId,
-            harnessLabel: launchTarget.harnessLabel,
-            opened,
-          },
-        ]);
-        setActiveTabId(tabId);
-        void refreshAll(true);
-      }
+      await runLaunch(launchTarget, launchMode, launchWorkspace);
+      setLaunchTarget(null);
     } catch (err) {
       setLaunchError(describeHostError(err, launchMode === 'web' ? 'web' : 'create'));
     } finally {
@@ -1078,27 +1182,16 @@ export function RemoteAgentView({ tab = 'workspace' }: RemoteAgentViewProps) {
         <LocalHarnessesTab
           onOpenLocalTui={(harness) => {
             location.hash = 'remote-workspace';
-            openLocalHarnessLaunch(harness, 'tui');
+            void directLaunch(localHarnessTarget(harness), 'tui');
           }}
           onOpenLocalWeb={(harness, port) => {
             location.hash = 'remote-workspace';
-            openLocalHarnessLaunch(harness, 'web', port);
+            void directLaunch(localHarnessTarget(harness, port), 'web');
           }}
           onCatalogChanged={() => void refreshAll(true)}
         />
         {confirmDialog}
       </>
-    );
-  }
-
-  // 页签 3：审批与记录
-  if (tab === 'approvals') {
-    return (
-      <div className="space-y-5">
-        <ApprovalQueueCard />
-        <HostCallAuditCard />
-        {confirmDialog}
-      </div>
     );
   }
 
@@ -1111,8 +1204,13 @@ export function RemoteAgentView({ tab = 'workspace' }: RemoteAgentViewProps) {
           : 'space-y-4'
       }
     >
-      {error ? (
-        <StateBanner kind="error" message={ta('remote.workspaceError')} detail={error} onRetry={() => void refreshAll(false)} />
+      {listError || error ? (
+        <StateBanner
+          kind="error"
+          message={ta('remote.workspaceError')}
+          detail={listError || error || undefined}
+          onRetry={() => void refreshAll(false)}
+        />
       ) : null}
       {notice ? (
         <p
@@ -1248,31 +1346,59 @@ export function RemoteAgentView({ tab = 'workspace' }: RemoteAgentViewProps) {
                           {ta('remote.scanLocalBtn')}
                         </a>
                       ) : (
-                        filteredLocalHarnesses.map((h) => (
-                          <button
-                            key={h.id}
-                            type="button"
-                            disabled={isMockEnabled()}
-                            onClick={() => openLocalHarnessLaunch(h)}
-                            className="flex min-h-10 w-full items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-slate-950/50 px-2.5 py-2 text-left text-xs text-slate-200 transition-colors hover:border-cyan-500/40 disabled:opacity-50"
-                          >
-                            <span className="flex min-w-0 items-center gap-2">
-                              {h.capabilities.nativeWebUi && !h.capabilities.tui ? (
-                                <Globe2 aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-violet-300" />
-                              ) : (
-                                <TerminalSquare aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-cyan-300" />
-                              )}
-                              <span className="truncate">{h.label}</span>
-                            </span>
-                            <span className="shrink-0 text-[11px] text-slate-400">
-                              {h.capabilities.tui && h.capabilities.nativeWebUi
-                                ? 'TUI / Web'
-                                : h.capabilities.nativeWebUi
-                                  ? 'WebUI'
-                                  : 'TUI'}
-                            </span>
-                          </button>
-                        ))
+                        filteredLocalHarnesses.map((h) => {
+                          const target = localHarnessTarget(h);
+                          const mode: 'tui' | 'web' = target.canTui ? 'tui' : 'web';
+                          const key = `${target.scope}:${target.peer}:${target.harnessId}:${mode}`;
+                          return (
+                            <div key={h.id} className="flex items-stretch gap-1">
+                              <button
+                                type="button"
+                                disabled={isMockEnabled() || directBusyKey !== null}
+                                onClick={() => void directLaunch(target, mode)}
+                                className="flex min-h-10 flex-1 items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-slate-950/50 px-2.5 py-2 text-left text-xs text-slate-200 transition-colors hover:border-cyan-500/40 disabled:opacity-50"
+                              >
+                                <span className="flex min-w-0 items-center gap-2">
+                                  {mode === 'web' ? (
+                                    <Globe2 aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-violet-300" />
+                                  ) : (
+                                    <TerminalSquare aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-cyan-300" />
+                                  )}
+                                  <span className="truncate">{h.label}</span>
+                                </span>
+                                <span className="shrink-0 text-[11px] text-slate-400">
+                                  {directBusyKey === key
+                                    ? ta('remote.launching')
+                                    : mode === 'web'
+                                      ? 'WebUI'
+                                      : 'TUI'}
+                                </span>
+                              </button>
+                              {target.canTui && target.canWeb ? (
+                                <button
+                                  type="button"
+                                  disabled={isMockEnabled() || directBusyKey !== null}
+                                  onClick={() => void directLaunch(target, 'web')}
+                                  aria-label={`${ta('remote.modeWeb')} · ${h.label}`}
+                                  title={ta('remote.launchWeb')}
+                                  className="console-button px-2"
+                                >
+                                  <Globe2 aria-hidden="true" className="h-3.5 w-3.5 text-violet-300" />
+                                </button>
+                              ) : null}
+                              <button
+                                type="button"
+                                disabled={isMockEnabled() || directBusyKey !== null}
+                                onClick={() => openLaunchDialog(target, mode)}
+                                aria-label={`${ta('remote.customWorkspace')} · ${h.label}`}
+                                title={ta('remote.customWorkspace')}
+                                className="console-button px-2"
+                              >
+                                <FolderOpen aria-hidden="true" className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          );
+                        })
                       )}
                     </div>
 
@@ -1325,9 +1451,14 @@ export function RemoteAgentView({ tab = 'workspace' }: RemoteAgentViewProps) {
                           </div>
 
                           {peer.error ? (
-                            <p className="flex items-start gap-1.5 rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[11px] leading-relaxed text-amber-200">
+                            <p className="flex flex-wrap items-start gap-1.5 rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[11px] leading-relaxed text-amber-200">
                               <AlertCircle aria-hidden="true" className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                              <span>{friendlyPeerError(peer.error, ta)}</span>
+                              <span className="min-w-0 flex-1">{friendlyPeerError(peer.error, ta)}</span>
+                              {/白名单|allowed_callers|未授权|allowlist/i.test(peer.error) ? (
+                                <a href="#security-access" className="console-link shrink-0 text-[11px]">
+                                  {ta('remote.goAuthorize')}
+                                </a>
+                              ) : null}
                             </p>
                           ) : (
                             <>
@@ -1374,26 +1505,59 @@ export function RemoteAgentView({ tab = 'workspace' }: RemoteAgentViewProps) {
                               ) : (
                                 <div className="space-y-1">
                                   <p className="text-[11px] text-slate-400">{ta('remote.availableHarnesses')}</p>
-                                  {peer.harnesses.map((h) => (
-                                    <button
-                                      key={h.id}
-                                      type="button"
-                                      onClick={() => openRemoteHarnessLaunch(peer, h)}
-                                      className="flex min-h-10 w-full items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-slate-950/60 px-2.5 py-2 text-left text-xs text-slate-200 transition-colors hover:border-cyan-500/40"
-                                    >
-                                      <span className="flex min-w-0 items-center gap-2">
-                                        {h.webUi && !h.tui ? (
-                                          <Globe2 aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-violet-300" />
-                                        ) : (
-                                          <TerminalSquare aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-cyan-300" />
-                                        )}
-                                        <span className="truncate">{h.label}</span>
-                                      </span>
-                                      <span className="shrink-0 text-[11px] text-slate-400">
-                                        {h.tui && h.webUi ? 'TUI / Web' : h.webUi ? 'WebUI' : 'TUI'}
-                                      </span>
-                                    </button>
-                                  ))}
+                                  {peer.harnesses.map((h) => {
+                                    const target = remoteHarnessTarget(peer, h);
+                                    const mode: 'tui' | 'web' = target.canTui ? 'tui' : 'web';
+                                    const key = `${target.scope}:${target.peer}:${target.harnessId}:${mode}`;
+                                    return (
+                                      <div key={h.id} className="flex items-stretch gap-1">
+                                        <button
+                                          type="button"
+                                          disabled={directBusyKey !== null}
+                                          onClick={() => void directLaunch(target, mode)}
+                                          className="flex min-h-10 flex-1 items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-slate-950/60 px-2.5 py-2 text-left text-xs text-slate-200 transition-colors hover:border-cyan-500/40 disabled:opacity-50"
+                                        >
+                                          <span className="flex min-w-0 items-center gap-2">
+                                            {mode === 'web' ? (
+                                              <Globe2 aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-violet-300" />
+                                            ) : (
+                                              <TerminalSquare aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-cyan-300" />
+                                            )}
+                                            <span className="truncate">{h.label}</span>
+                                          </span>
+                                          <span className="shrink-0 text-[11px] text-slate-400">
+                                            {directBusyKey === key
+                                              ? ta('remote.launching')
+                                              : mode === 'web'
+                                                ? 'WebUI'
+                                                : 'TUI'}
+                                          </span>
+                                        </button>
+                                        {target.canTui && target.canWeb ? (
+                                          <button
+                                            type="button"
+                                            disabled={directBusyKey !== null}
+                                            onClick={() => void directLaunch(target, 'web')}
+                                            aria-label={`${ta('remote.modeWeb')} · ${h.label}`}
+                                            title={ta('remote.launchWeb')}
+                                            className="console-button px-2"
+                                          >
+                                            <Globe2 aria-hidden="true" className="h-3.5 w-3.5 text-violet-300" />
+                                          </button>
+                                        ) : null}
+                                        <button
+                                          type="button"
+                                          disabled={directBusyKey !== null}
+                                          onClick={() => openLaunchDialog(target, mode)}
+                                          aria-label={`${ta('remote.customWorkspace')} · ${h.label}`}
+                                          title={ta('remote.customWorkspace')}
+                                          className="console-button px-2"
+                                        >
+                                          <FolderOpen aria-hidden="true" className="h-3.5 w-3.5" />
+                                        </button>
+                                      </div>
+                                    );
+                                  })}
                                 </div>
                               )}
                             </>
@@ -1534,8 +1698,11 @@ export function RemoteAgentView({ tab = 'workspace' }: RemoteAgentViewProps) {
                 {readyLocalHarnesses[0] ? (
                   <button
                     type="button"
-                    disabled={isMockEnabled()}
-                    onClick={() => openLocalHarnessLaunch(readyLocalHarnesses[0])}
+                    disabled={isMockEnabled() || directBusyKey !== null}
+                    onClick={() => {
+                      const target = localHarnessTarget(readyLocalHarnesses[0]);
+                      void directLaunch(target, target.canTui ? 'tui' : 'web');
+                    }}
                     className="console-button"
                   >
                     <Plus aria-hidden="true" className="h-4 w-4" />
@@ -1553,6 +1720,11 @@ export function RemoteAgentView({ tab = 'workspace' }: RemoteAgentViewProps) {
                   active={item.id === activeTabId}
                   fullscreen={fullscreen}
                   sessionState={resolveSessionState(item)}
+                  controller={
+                    item.scope === 'local'
+                      ? sessions.find((s) => s.id === item.sessionId)?.lease.controller ?? null
+                      : null
+                  }
                   onTerminate={() => handleTerminateTab(item)}
                 />
               ) : (
@@ -1561,6 +1733,7 @@ export function RemoteAgentView({ tab = 'workspace' }: RemoteAgentViewProps) {
                   tab={item}
                   active={item.id === activeTabId}
                   fullscreen={fullscreen}
+                  isAndroid={isAndroid}
                   onReopen={() => handleReopenWebTab(item)}
                   onClose={() => closeTab(item.id)}
                 />

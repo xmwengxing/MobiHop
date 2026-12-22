@@ -24,9 +24,11 @@ import { isMockEnabled } from '../../api/config';
 import { peerDisplayName } from '../../api/peers';
 import {
   actRemoteSession,
+  buildRemoteWorkspaceHash,
   createHostSession,
   createRemoteSession,
   describeHostError,
+  HostApiError,
   isActiveSessionState,
   isFinishedSession,
   issueSessionToken,
@@ -37,7 +39,6 @@ import {
   openRemoteWebSession,
   remoteTerminalWsUrl,
   removeHostSession,
-  revokeRemoteWebSession,
   sessionAction,
   terminalWsUrl,
   webConsoleHolder,
@@ -46,7 +47,8 @@ import {
   type RemoteHarnessSummary,
   type RemotePeerView,
 } from '../../api/remoteAgent';
-import { Section, TerminalViewer, useConfirm, type TerminalFrame } from '../../components';
+import { Section, TerminalViewer, bufferEarlyFrames, useConfirm, type TerminalFrame } from '../../components';
+import { crossSurfaceClick, openWebUiExternal } from '../../desktop/shell';
 import { SurfaceLink } from '../../components/SurfaceLink';
 import { useBackendStatus } from '../../hooks/useBackendStatus';
 import { useVisibilityRefresh } from '../../hooks/useVisibilityRefresh';
@@ -85,6 +87,7 @@ interface OpenTarget {
   sessionId: string;
   harnessLabel: string;
   workspace: string | null;
+  controller?: string | null;
 }
 
 interface SessionRow {
@@ -96,7 +99,8 @@ interface SessionRow {
   harnessLabel: string;
   state: string;
   workspace: string | null;
-  updatedAtMs: number;
+  createdAtMs: number;
+  controller?: string | null;
   local?: HostSession;
 }
 
@@ -112,24 +116,29 @@ export function GuiRemotePage() {
   const [notice, setNotice] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [openTarget, setOpenTarget] = useState<OpenTarget | null>(null);
-  const grantsRef = useRef<string[]>([]);
+  const refreshInFlightRef = useRef(false);
   const mock = isMockEnabled();
 
   const refresh = useCallback(async (quiet = false) => {
+    if (refreshInFlightRef.current) return;
+    refreshInFlightRef.current = true;
     if (!quiet) setLoading(true);
     try {
-      const [sesList, harnessDir, peers] = await Promise.all([
-        listHostSessions().catch(() => ({ sessions: [] as HostSession[], maxSessions: 16 })),
-        listHarnesses(false).catch(() => ({ harnesses: [] as HarnessView[], workspaceRoots: [] as string[], resolvedHome: null })),
-        listRemotePeers().catch(() => [] as RemotePeerView[]),
+      const [sesResult, harnessResult, peerResult] = await Promise.allSettled([
+        listHostSessions(),
+        listHarnesses(false),
+        listRemotePeers(),
       ]);
-      setSessions(sesList.sessions ?? []);
-      setHarnesses(harnessDir.harnesses ?? []);
-      setRemotePeers(peers);
-      setError(null);
-    } catch (err) {
-      setError(describeHostError(err, 'list'));
+      const problems: string[] = [];
+      if (sesResult.status === 'fulfilled') setSessions(sesResult.value.sessions ?? []);
+      else problems.push(describeHostError(sesResult.reason, 'list'));
+      if (harnessResult.status === 'fulfilled') setHarnesses(harnessResult.value.harnesses ?? []);
+      else problems.push(describeHostError(harnessResult.reason, 'list'));
+      if (peerResult.status === 'fulfilled') setRemotePeers(peerResult.value);
+      else problems.push(describeHostError(peerResult.reason, 'list'));
+      setError(problems.length > 0 ? Array.from(new Set(problems)).join('；') : null);
     } finally {
+      refreshInFlightRef.current = false;
       setLoading(false);
     }
   }, []);
@@ -151,13 +160,7 @@ export function GuiRemotePage() {
     if (!mock && backend.online) void refresh(true);
   });
 
-  // WebUI 隧道授权在离页/卸载时撤销（与完整工作台同一纪律）。
-  useEffect(() => {
-    const grants = grantsRef.current;
-    return () => {
-      for (const grantId of grants) void revokeRemoteWebSession(grantId);
-    };
-  }, []);
+  // 隧道授权由后端按 TTL 自动过期，切页/卸载不再撤销，显式结束会话或关闭入口才释放。
 
   const rows = useMemo<SessionRow[]>(() => {
     const out: SessionRow[] = sessions.map((s) => ({
@@ -169,7 +172,8 @@ export function GuiRemotePage() {
       harnessLabel: s.provider,
       state: s.state,
       workspace: s.workspace,
-      updatedAtMs: s.updatedAtMs,
+      createdAtMs: s.createdAtMs ?? 0,
+      controller: s.lease?.controller ?? null,
       local: s,
     }));
     for (const peer of remotePeers) {
@@ -184,15 +188,24 @@ export function GuiRemotePage() {
           harnessLabel: s.provider,
           state: s.state,
           workspace: s.workspace ?? null,
-          updatedAtMs: s.updatedAtMs,
+          createdAtMs: s.createdAtMs ?? s.updatedAtMs ?? 0,
         });
       }
     }
-    return out.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+    return out.sort((a, b) => b.createdAtMs - a.createdAtMs);
   }, [sessions, remotePeers, locale]);
 
   const activeCount = rows.filter((r) => isActiveSessionState(r.state)).length;
-  const localLaunchable = harnesses.filter((h) => h.enabled !== false);
+  const localLaunchable = harnesses.filter(
+    (h) =>
+      h.enabled !== false
+      && h.allowed !== false
+      && (h.kind === 'external_web'
+        || h.kind === 'custom_cli'
+        || h.scan?.installed === true
+        || (h.scan?.detectedWebPorts?.length ?? 0) > 0
+        || h.id === 'shell'),
+  );
   const onlinePeers = remotePeers.filter((p) => p.online && (p.harnesses?.length ?? 0) > 0);
 
   async function act(row: SessionRow, action: 'terminate' | 'remove') {
@@ -243,7 +256,14 @@ export function GuiRemotePage() {
     try {
       if (mode === 'tui') {
         const argv = h.tuiArgv && h.tuiArgv.length > 0 ? h.tuiArgv : [h.id];
-        const created = await createHostSession({ provider: h.id, argv, interaction: 'interactive' });
+        const workspace = h.defaultWorkspace ?? undefined;
+        const created = await createHostSession({
+          provider: h.id,
+          argv,
+          workspace,
+          cwd: workspace,
+          interaction: 'interactive',
+        });
         setOpenTarget({
           scope: 'local',
           peer: 'local',
@@ -251,11 +271,15 @@ export function GuiRemotePage() {
           sessionId: created.id,
           harnessLabel: h.label,
           workspace: created.workspace,
+          controller: created.lease?.controller ?? null,
         });
       } else {
-        const opened = await openLocalHarnessWeb(h.id, {});
-        if (opened.grantId) grantsRef.current.push(opened.grantId);
-        window.open(opened.url, '_blank', 'noopener');
+        const opened = await openLocalHarnessWeb(h.id, {
+          workspace: h.defaultWorkspace ?? undefined,
+          targetPort: h.scan?.detectedWebPorts?.[0],
+        });
+        const ok = await openWebUiExternal(opened.url);
+        if (!ok) throw new Error(tPg('pg.guiRemote.openExternalFailed', undefined, locale));
         setNotice(tPg('pg.guiRemote.openedLocalWeb', { label: h.label }, locale));
       }
       void refresh(true);
@@ -272,20 +296,29 @@ export function GuiRemotePage() {
     setError(null);
     setNotice(null);
     try {
+      const workspace = h.defaultWorkspace ?? undefined;
       if (mode === 'tui') {
-        const created = await createRemoteSession(peer.nodeId, { harnessId: h.id, mode: 'tui' });
+        const created = await createRemoteSession(peer.nodeId, {
+          harnessId: h.id,
+          mode: 'tui',
+          workspace,
+        });
         setOpenTarget({
           scope: 'remote',
           peer: peer.nodeId,
           deviceLabel: peerDisplayName(peer),
           sessionId: created.session.id,
           harnessLabel: h.label,
-          workspace: created.session.workspace ?? null,
+          workspace: created.session.workspace ?? workspace ?? null,
         });
       } else {
-        const opened = await openRemoteWebSession(peer.nodeId, { harnessId: h.id });
-        if (opened.grantId) grantsRef.current.push(opened.grantId);
-        window.open(opened.url, '_blank', 'noopener');
+        const opened = await openRemoteWebSession(peer.nodeId, {
+          harnessId: h.id,
+          workspace,
+          targetPort: h.detectedWebPorts?.[0] ?? h.webPort ?? undefined,
+        });
+        const ok = await openWebUiExternal(opened.url);
+        if (!ok) throw new Error(tPg('pg.guiRemote.openExternalFailed', undefined, locale));
         setNotice(tPg('pg.guiRemote.openedRemoteWeb', { device: peerDisplayName(peer), label: h.label }, locale));
       }
       void refresh(true);
@@ -354,7 +387,17 @@ export function GuiRemotePage() {
                         type="button"
                         className={`${BTN} console-primary`}
                         disabled={!active || busy}
-                        onClick={() => setOpenTarget({ scope: row.scope, peer: row.peer, deviceLabel: row.deviceLabel, sessionId: row.sessionId, harnessLabel: row.harnessLabel, workspace: row.workspace })}
+                        onClick={() =>
+                          setOpenTarget({
+                            scope: row.scope,
+                            peer: row.peer,
+                            deviceLabel: row.deviceLabel,
+                            sessionId: row.sessionId,
+                            harnessLabel: row.harnessLabel,
+                            workspace: row.workspace,
+                            controller: row.controller ?? null,
+                          })
+                        }
                       >
                         <TerminalSquare aria-hidden="true" className="h-3.5 w-3.5" />{tPg('pg.guiRemote.open', undefined, locale)}
                       </button>
@@ -372,7 +415,7 @@ export function GuiRemotePage() {
                   </div>
                   <p className="mt-1 break-all text-[11px] text-slate-500">
                     {row.workspace ? <span className="font-mono" title={row.workspace}>{row.workspace} · </span> : null}
-                    {tPg('pg.guiRemote.updatedAt', { time: fmtTime(row.updatedAtMs, locale) }, locale)}
+                    {tPg('pg.guiRemote.createdAt', { time: fmtTime(row.createdAtMs, locale) }, locale)}
                   </p>
                 </li>
               );
@@ -393,8 +436,8 @@ export function GuiRemotePage() {
                 <h3 className="mb-1.5 text-xs font-semibold text-slate-300">{tPg('pg.guiRemote.local', undefined, locale)}</h3>
                 <ul className="space-y-1.5">
                   {localLaunchable.map((h) => {
-                    const canTui = h.capabilities?.tui === true || (h.tuiArgv?.length ?? 0) > 0;
-                    const canWeb = h.capabilities?.nativeWebUi === true || (h.webArgv?.length ?? 0) > 0 || !!h.externalWeb;
+                    const canTui = h.capabilities?.tui === true && (h.tuiArgv?.length ?? 0) > 0 || (h.capabilities?.tui === true && !h.requiresExplicitArgv);
+                    const canWeb = h.capabilities?.nativeWebUi === true;
                     return (
                       <li key={h.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/30 px-2.5 py-2">
                         <span className="min-w-0 text-sm text-slate-200">{h.label}</span>
@@ -444,6 +487,8 @@ function GuiTerminalPane({ target, onBack, onTerminate }: {
   onTerminate: () => void;
 }) {
   const { locale } = useI18n();
+  const localeRef = useRef(locale);
+  localeRef.current = locale;
   const holder = useMemo(() => webConsoleHolder(), []);
   const [socket, setSocket] = useState<WebSocket | null>(null);
   const [status, setStatus] = useState<'connecting' | 'open' | 'closed' | 'error'>('connecting');
@@ -473,9 +518,9 @@ function GuiTerminalPane({ target, onBack, onTerminate }: {
               /* 拉流继续 */
             }
             setReadOnlyNotice(
-              err instanceof Error && err.message.includes('409')
-                ? tPg('pg.guiRemote.readOnlyConflict', undefined, locale)
-                : tPg('pg.guiRemote.readOnlyTakeHint', undefined, locale),
+              err instanceof HostApiError && err.status === 409
+                ? tPg('pg.guiRemote.readOnlyConflict', undefined, localeRef.current)
+                : tPg('pg.guiRemote.readOnlyTakeHint', undefined, localeRef.current),
             );
           }
           if (disposed) return;
@@ -490,18 +535,20 @@ function GuiTerminalPane({ target, onBack, onTerminate }: {
           const url = await terminalWsUrl(target.sessionId, issued.token);
           if (disposed) return;
           ws = new WebSocket(url);
+          bufferEarlyFrames(ws);
         } else {
           setWritable(true);
           const url = await remoteTerminalWsUrl(target.peer, target.sessionId, false);
           if (disposed) return;
           ws = new WebSocket(url);
+          bufferEarlyFrames(ws);
         }
         ws.addEventListener('open', () => { if (!disposed) setStatus('open'); });
         ws.addEventListener('close', () => { if (!disposed) setStatus((prev) => (prev === 'error' ? 'error' : 'closed')); });
         ws.addEventListener('error', () => {
           if (!disposed) {
             setStatus('error');
-            setErrorMsg(tPg('pg.guiRemote.connLost', undefined, locale));
+            setErrorMsg(tPg('pg.guiRemote.connLost', undefined, localeRef.current));
           }
         });
         setSocket(ws);
@@ -518,16 +565,16 @@ function GuiTerminalPane({ target, onBack, onTerminate }: {
       if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) ws.close();
       setSocket(null);
     };
-  }, [target.scope, target.peer, target.sessionId, holder, reconnectSeq, locale]);
+  }, [target.scope, target.peer, target.sessionId, holder, reconnectSeq]);
 
   const handleFrame = useCallback((frame: TerminalFrame) => {
     if (frame.type === 'error' && frame.code === 'permission_denied') {
       setWritable(false);
-      setReadOnlyNotice(tPg('pg.guiRemote.readOnlyConflict', undefined, locale));
+      setReadOnlyNotice(tPg('pg.guiRemote.readOnlyConflict', undefined, localeRef.current));
     } else if (frame.type === 'close') {
       setStatus('closed');
     }
-  }, [locale]);
+  }, []);
 
   async function takeControl() {
     setBusy(true);
@@ -571,6 +618,11 @@ function GuiTerminalPane({ target, onBack, onTerminate }: {
           <span className={`inline-flex rounded border px-1.5 py-0.5 text-[11px] ${status === 'open' ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200' : 'border-slate-600 bg-slate-800/70 text-slate-300'}`}>
             {status === 'connecting' ? tPg('pg.guiRemote.statusConnecting', undefined, locale) : status === 'open' ? tPg('pg.guiRemote.statusOpen', undefined, locale) : tPg('pg.guiRemote.statusClosed', undefined, locale)}
           </span>
+          <span className={`inline-flex rounded border px-1.5 py-0.5 text-[11px] ${writable ? 'border-cyan-500/40 bg-cyan-500/10 text-cyan-200' : 'border-amber-500/40 bg-amber-500/10 text-amber-200'}`}>
+            {writable
+              ? tPg('pg.guiRemote.controlHolding', undefined, locale)
+              : tPg('pg.guiRemote.readOnlyObserve', { holder: target.controller || tPg('pg.guiRemote.unknownHolder', undefined, locale) }, locale)}
+          </span>
         </div>
       </div>
       <div className="flex flex-wrap gap-1.5">
@@ -581,7 +633,16 @@ function GuiTerminalPane({ target, onBack, onTerminate }: {
         <button type="button" className={BTN_DANGER} disabled={busy} onClick={onTerminate}>
           <Square aria-hidden="true" className="h-3.5 w-3.5" />{tPg('pg.guiRemote.terminateConfirm', undefined, locale)}
         </button>
-        <SurfaceLink surface="webui" to="remote-workspace" className="console-link self-center">{tPg('pg.guiRemote.openInWebui', undefined, locale)}</SurfaceLink>
+        <a
+          href={`/#${buildRemoteWorkspaceHash(target.peer, target.sessionId).slice(1)}`}
+          onClick={(event) => {
+            const href = `/#${buildRemoteWorkspaceHash(target.peer, target.sessionId).slice(1)}`;
+            crossSurfaceClick(event, 'full', href);
+          }}
+          className="console-link self-center"
+        >
+          {tPg('pg.guiRemote.openInWebui', undefined, locale)}
+        </a>
       </div>
       {target.workspace ? <p className="break-all font-mono text-[11px] text-slate-500" title={target.workspace}>{target.workspace}</p> : null}
       {readOnlyNotice ? (

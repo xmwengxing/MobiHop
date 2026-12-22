@@ -32,6 +32,7 @@ fn remote_console_can_open_both_surfaces() {
         "allow-mh-open-rd-window",
         "allow-mh-close-rd-window",
         "allow-mh-open-viewer-in-browser",
+        "allow-mh-open-webui-in-browser",
         "allow-mh-open-url-window",
         "allow-mh-set-locale",
     ] {
@@ -90,6 +91,7 @@ fn generated_app_acl_allows_the_commands() {
             "allow-mh-open-viewer-in-browser",
             "mh_open_viewer_in_browser",
         ),
+        ("allow-mh-open-webui-in-browser", "mh_open_webui_in_browser"),
         ("allow-mh-open-url-window", "mh_open_url_window"),
         ("allow-mh-set-locale", "mh_set_locale"),
     ] {

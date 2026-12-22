@@ -31,6 +31,7 @@
     "allow-mh-open-rd-window",
     "allow-mh-close-rd-window",
     "allow-mh-open-viewer-in-browser",
+    "allow-mh-open-webui-in-browser",
     "allow-mh-open-url-window",
     "allow-mh-set-locale"
   ]

@@ -41,11 +41,11 @@ test('确认钩子必须在本组件 JSX 中挂载，而非只调用后等待不
   for (const name of ['NetworkPanel', 'TemporaryInviteCard', 'TemporaryAssistBanner', 'GuiAgentsPage', 'NodeSettingsView']) assert.ok(confirmed.has(name), name);
 });
 
-test('12 个完整控制台入口、31 个页内入口、6 个快速面板入口与旧书签', () => {
+test('12 个完整控制台入口、30 个页内入口、6 个快速面板入口与旧书签', () => {
   assert.equal(WEB_VIEWS.length, 12);
   assert.deepEqual([...new Set(WEB_VIEWS.map(({ group }) => group))], ['组网', '协同与扩展', '运维与安全', '系统']);
-  assert.equal(WEB_VIEWS.reduce((size, page) => size + webPageInfo(page.id).tabs.length, 0), 31);
-  assert.deepEqual(webPageInfo('remote').tabs.map(([id]) => id), ['workspace', 'harnesses', 'approvals']);
+  assert.equal(WEB_VIEWS.reduce((size, page) => size + webPageInfo(page.id).tabs.length, 0), 30);
+  assert.deepEqual(webPageInfo('remote').tabs.map(([id]) => id), ['workspace', 'harnesses']);
   assert.equal(GUI_VIEWS.length, 6);
   assert.deepEqual(GUI_VIEWS.map(({ label }) => label), ['概览', '网络管理', '插件列表', '远程会话', '智能体协同', '日志与事件']);
   // 「网络体检」不再占一级导航，但保留为深链页（概览「查看体检」仍直达）。
@@ -72,6 +72,7 @@ test('12 个完整控制台入口、31 个页内入口、6 个快速面板入口
     'relay-instances': 'plugins', 'relay-deploy': 'plugins', 'relay-edge-ips': 'plugins',
     'network-arrivals': 'network-profiles', 'network-advanced': 'network-profiles', 'network-join': 'network-invites',
     wake: 'settings-wol', wol: 'settings-wol', 'wol-settings': 'settings-wol',
+    'remote-approvals': 'security-approvals',
   };
   for (const [legacy, current] of Object.entries(bookmarks)) assert.equal(parseWebRoute(`#${legacy}`).fragment, current);
   assert.equal(parseGuiRoute('#events').fragment, 'logs');
@@ -160,7 +161,7 @@ test('跨端跳转聚合到 SurfaceLink，桌面传递仅有的白名单片段',
   }
   assert.match(read('src/components/SurfaceLink.tsx'), /onClick=\{\(event\) => crossSurfaceClick/);
   const shell = read('src/desktop/shell.ts');
-  assert.match(shell, /WEB_ROUTES\.has\(fragment\)/);
+  assert.match(shell, /base && WEB_ROUTES\.has\(base\)/);
   assert.match(shell, /invoke\('mh_open_full_console_at', \{ hash: fragment \}\)/);
 });
 
@@ -269,10 +270,14 @@ test('真实事件流断线不自动切换 Mock；远程智能体 按归属匹�
   assert.match(remote, /proxyForSession\(/);
 });
 
-test('远程智能体 页同时提供审批入口与只读调用链，不新增写入口', () => {
+test('远程智能体 页不再承载审批入口，旧书签定向到安全页；调用链仍只读', () => {
   const view = read('src/views/RemoteAgentView.tsx');
-  assert.match(view, /<ApprovalQueueCard \/>/);
-  assert.match(view, /<HostCallAuditCard \/>/);
+  assert.doesNotMatch(view, /<ApprovalQueueCard \/>/);
+  assert.doesNotMatch(view, /<HostCallAuditCard \/>/);
+  assert.match(view, /security-approvals/);
+  const security = read('src/views/webui/SecurityView.tsx');
+  assert.match(security, /<ApprovalQueueCard \/>/);
+  assert.match(security, /<HostCallAuditCard \/>/);
   const card = read('src/components/HostCallAuditCard.tsx');
   assert.match(card, /fetchAuditLog/);
   assert.match(card, /entry\.callId/);
@@ -367,7 +372,9 @@ test('Phase R-4 远程智能体三页签重构：全网工作台、本机智能�
   assert.match(harnesses, /updateHarness\(/);
   assert.match(harnesses, /deleteHarness\(/);
   assert.match(harnesses, /mesh_shared/);
-  assert.match(harnesses, /injectMcpClient\(/);
+  assert.doesNotMatch(harnesses, /injectMcpClient\(/, '本机智能体页不再提供一键写入 MCP 配置');
+  assert.match(harnesses, /agents-mcp/);
+  assert.match(harnesses, /undoShare/);
 
   // API 层保留控制面契约动作（含 close-stdin / stdinMode 等后端兼容类型）。
   assert.match(api, /'close-stdin'/);
@@ -1006,4 +1013,68 @@ test('Phase 4 安全前端：信任/本机 ACL、审批租约与全局通知、�
   assert.match(audit, /#agents-tasks&callId=/);
   assert.match(read('src/components/AgentOpsCards.tsx'), /readCallIdFromHash\(\)/);
   assert.match(read('../crates/mhop-rpc/src/server.rs'), /"principal": entry\.principal/, '审计接口需要返回调用主体供按智能体筛选');
+});
+
+test('Phase 5 远程智能体与快速面板前端重构：2 页签、直启/安全外链、终端能力与深链', () => {
+  const remote = read('src/views/RemoteAgentView.tsx');
+  const harnesses = read('src/views/remote/LocalHarnessesTab.tsx');
+  const guiRemote = read('src/views/gui/GuiRemotePage.tsx');
+  const terminal = read('src/components/TerminalViewer.tsx');
+  const shell = read('src/desktop/shell.ts');
+  const api = read('src/api/remoteAgent.ts');
+
+  // 远程智能体页签收敛、默认目录直启与启动弹窗简洁化。
+  assert.match(remote, /directLaunch\(/);
+  assert.match(remote, /customWorkspace/);
+  assert.doesNotMatch(remote, /window\.open\(/);
+  assert.match(remote, /openWebUiExternal\(/);
+  assert.match(remote, /sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads allow-modals"/);
+  assert.match(remote, /referrerPolicy="no-referrer"/);
+  assert.match(remote, /allow="clipboard-read; clipboard-write; fullscreen"/);
+  assert.match(remote, /refreshInFlightRef/);
+  assert.match(remote, /Promise\.allSettled\(/);
+  assert.match(remote, /err instanceof HostApiError && err\.status === 409/);
+  assert.match(remote, /socket\?: UseWebSocketResult/);
+  assert.match(remote, /mobileTunnelBlocked/);
+  assert.match(remote, /#security-access/);
+  assert.doesNotMatch(remote, /revokeAllWebGrants|revokeAllWebSessions|openTabsRef/);
+
+  // 本机智能体页：状态栏、即时共享+撤销、MCP 只读跳转。
+  assert.match(harnesses, /fetchTrust\(/);
+  assert.match(harnesses, /statusSummary/);
+  assert.match(harnesses, /trustModeBadge/);
+  assert.match(harnesses, /shareUndo/);
+  assert.match(harnesses, /#agents-mcp/);
+  assert.doesNotMatch(harnesses, /injectMcpClient\(/);
+
+  // 终端：OSC52、窗口边界滚轮释放、快捷按键条与 bufferEarlyFrames。
+  assert.match(read('src/api/osc52.ts'), /class Osc52Parser/);
+  assert.match(terminal, /Osc52Parser/);
+  assert.match(terminal, /bufferEarlyFrames/);
+  assert.match(terminal, /scEsc/);
+  assert.match(terminal, /Shortcuts|shortcutsOpen/);
+
+  // 桌面壳外链安全校验与深链片段保留。
+  assert.match(shell, /isSafeRemoteWebUiUrl/);
+  assert.match(shell, /mh_open_webui_in_browser/);
+  assert.match(read('src/navigation.ts'), /\['remote-approvals', 'security-approvals'\]/);
+
+  // 快速面板：创建时间、bufferEarlyFrames、防卸载误杀、冲突判定、控制态、深链、外链。
+  assert.match(api, /createdAtMs: number/);
+  assert.match(guiRemote, /createdAtMs/);
+  assert.match(guiRemote, /bufferEarlyFrames\(ws\)/);
+  assert.match(guiRemote, /refreshInFlightRef/);
+  assert.match(guiRemote, /openWebUiExternal\(/);
+  assert.doesNotMatch(guiRemote, /window\.open\(/);
+  assert.match(guiRemote, /err instanceof HostApiError && err\.status === 409/);
+  assert.match(guiRemote, /buildRemoteWorkspaceHash\(target\.peer, target\.sessionId\)/);
+  assert.doesNotMatch(guiRemote, /grantsRef|revokeRemoteWebSession/);
+  assert.match(guiRemote, /defaultWorkspace/);
+  assert.match(guiRemote, /detectedWebPorts/);
+  const remoteTauri = read('../crates/mhop-desktop/src/rd_window.rs');
+  assert.match(remoteTauri, /validate_remote_webui_url/);
+  assert.match(remoteTauri, /mh_open_webui_in_browser/);
+  const host = read('../crates/mobihop-host/src/harness.rs');
+  assert.match(host, /deserialize_double_option/);
+  assert.match(read('../crates/mhop-desktop/src/tray.rs'), /sanitize_console_fragment/);
 });
