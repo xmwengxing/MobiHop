@@ -509,18 +509,34 @@ fn build_viewer_caps(window_mode: WindowLaunchMode) -> crate::session::Negotiati
         caps = caps.with_peak_brightness(nits);
     }
     #[cfg(windows)]
-    if window_mode == WindowLaunchMode::Native
-        && crate::win::mf_dec::probe_hevc_hardware_decode_verified()
-    {
-        let caps = caps.with_verified_hevc(3840, 2160, 120);
-        // Phase 1：只有原生查看器且本机显示器确实处于 HDR 模式、且 HEVC 解码器
-        // 实测能以 P010 输出打开时才声明 HDR 输出；否则 Host 输出 Host GPU 色调映射后的 SDR NV12。
-        if crate::win::dxgi::primary_display_hdr_supported()
-            && crate::win::mf_dec::probe_hevc_p010_decode_verified()
-        {
+    if window_mode == WindowLaunchMode::Native {
+        let mut hdr_ok = false;
+        if crate::win::mf_dec::probe_av1_decode_verified(false) {
+            caps = caps.with_verified_av1(3840, 2160, 120);
+            if crate::win::dxgi::primary_display_hdr_supported()
+                && crate::win::mf_dec::probe_av1_decode_verified(true)
+            {
+                hdr_ok = true;
+            }
+        }
+        if crate::win::mf_dec::probe_hevc_hardware_decode_verified() {
+            caps = caps.with_verified_hevc(3840, 2160, 120);
+            if crate::win::dxgi::primary_display_hdr_supported()
+                && crate::win::mf_dec::probe_hevc_p010_decode_verified()
+            {
+                hdr_ok = true;
+            }
+        }
+        if hdr_ok {
             return caps.with_hdr_output();
         }
-        return caps;
+        if caps
+            .codecs
+            .iter()
+            .any(|c| c.codec == "av1" || c.codec == "hevc")
+        {
+            return caps;
+        }
     }
     #[cfg(not(windows))]
     let _ = window_mode;

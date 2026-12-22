@@ -18,15 +18,16 @@ use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVDecVideoAcceleration_H264, CODECAPI_AVLowLatencyMode, IMFActivate, IMFDXGIBuffer,
     IMFDXGIDeviceManager, IMFMediaType, IMFSample, IMFTransform, MFCreateDXGIDeviceManager,
     MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFTEnumEx,
-    MFT_FRIENDLY_NAME_Attribute, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
-    MFVideoFormat_P010, MFVideoInterlace_Progressive, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG,
-    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
-    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_E_NOTACCEPTING,
-    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_FRAME_SIZE,
-    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MPEG2_PROFILE,
-    MF_MT_SUBTYPE, MF_SA_D3D11_AWARE,
+    MFT_FRIENDLY_NAME_Attribute, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC,
+    MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoInterlace_Progressive,
+    MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+    MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+    MFT_REGISTER_TYPE_INFO, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
+    MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+    MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE,
+    MF_SA_D3D11_AWARE,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL};
@@ -104,8 +105,10 @@ impl MfH264Decoder {
         width: u32,
         height: u32,
     ) -> Result<Self, String> {
-        if pixel_format == crate::video::PixelFormat::P010 && codec != VideoCodec::Hevc {
-            return Err("p010 decoder output requires hevc".into());
+        if pixel_format == crate::video::PixelFormat::P010
+            && !matches!(codec, VideoCodec::Hevc | VideoCodec::Av1)
+        {
+            return Err("p010 decoder output requires hevc or av1".into());
         }
         let runtime = MfRuntime::init().map_err(|e| format!("mf_init: {e}"))?;
 
@@ -235,6 +238,7 @@ impl MfH264Decoder {
         let in_subtype = match codec {
             VideoCodec::H264 => &MFVideoFormat_H264,
             VideoCodec::Hevc => &MFVideoFormat_HEVC,
+            VideoCodec::Av1 => &MFVideoFormat_AV1,
         };
         let in_type = make_video_type(in_subtype, init_w, init_h)?;
         if codec == VideoCodec::Hevc {
@@ -463,6 +467,46 @@ pub fn probe_hevc_p010_decode_verified() -> bool {
 /// Phase 5：实测本机 D3D11 + Media Foundation HEVC DXVA 硬解是否可用（含样帧实测，结果进程内缓存）。
 ///
 /// 默认需显式设置 `MRD_ENABLE_HEVC=1` 启用，避免在缺 HEVC 扩展或驱动异常的机器上阻塞/崩溃握手。
+/// Phase 2：探测本机 Media Foundation AV1 解码器（NV12/P010）是否能以 D3D11 硬件路径打开。
+pub fn probe_av1_decode_verified(p010: bool) -> bool {
+    if std::env::var("MRD_DISABLE_AV1").as_deref() == Ok("1") {
+        return false;
+    }
+    static NV12: OnceLock<bool> = OnceLock::new();
+    static P010: OnceLock<bool> = OnceLock::new();
+    let cell = if p010 { &P010 } else { &NV12 };
+    *cell.get_or_init(|| {
+        let mut device = None;
+        let ok = unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+            .is_ok()
+        };
+        if !ok {
+            return false;
+        }
+        let Some(device) = device else {
+            return false;
+        };
+        let format = if p010 {
+            PixelFormat::P010
+        } else {
+            PixelFormat::Nv12
+        };
+        MfH264Decoder::open_with_codec_and_format(&device, VideoCodec::Av1, format, 640, 360)
+            .is_ok()
+    })
+}
+
 pub fn probe_hevc_hardware_decode_verified() -> bool {
     if std::env::var("MRD_DISABLE_HEVC").as_deref() == Ok("1") {
         return false;
@@ -557,6 +601,7 @@ fn enumerate_decoders(
         guidSubtype: match codec {
             VideoCodec::H264 => MFVideoFormat_H264,
             VideoCodec::Hevc => MFVideoFormat_HEVC,
+            VideoCodec::Av1 => MFVideoFormat_AV1,
         },
     };
     let output = MFT_REGISTER_TYPE_INFO {

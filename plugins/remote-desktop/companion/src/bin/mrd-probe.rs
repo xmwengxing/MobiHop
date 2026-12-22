@@ -698,6 +698,7 @@ mod macos_main {
 }
 
 /// 检查 Annex-B HEVC 码流中是否含有前缀/后缀 SEI NAL。
+#[cfg(windows)]
 fn has_hevc_sei(data: &[u8]) -> bool {
     let mut i = 0;
     while i + 5 <= data.len() {
@@ -999,6 +1000,11 @@ mod windows_main {
             DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
         };
         let frames: u32 = args.num("--frames", 5)?;
+        let codec = match args.value("--codec").unwrap_or("hevc") {
+            "h264" => mrd_companion::video::VideoCodec::H264,
+            "av1" => mrd_companion::video::VideoCodec::Av1,
+            _ => mrd_companion::video::VideoCodec::Hevc,
+        };
         let (w, h) = (640u32, 360u32);
         let _rt = mf::MfRuntime::init().map_err(|e| e.to_string())?;
         let (_info, mut backends) = host::windows_backends_with_window(0, None)?;
@@ -1090,7 +1096,7 @@ mod windows_main {
             } else {
                 PixelFormat::Nv12
             },
-            codec: mrd_companion::video::VideoCodec::Hevc,
+            codec,
             hdr_transfer: if hdr {
                 HdrTransfer::Pq
             } else {

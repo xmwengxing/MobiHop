@@ -1337,7 +1337,7 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
     const changed = next !== appliedPixelFormat;
     appliedPixelFormat = next;
     const el = document.getElementById("hud-pixfmt");
-    const codecLabel = activeCodec === "hevc" ? "HEVC" : "H.264";
+    const codecLabel = activeCodec === "hevc" ? "HEVC" : activeCodec === "av1" ? "AV1" : "H.264";
     if (el) {
       el.textContent =
         appliedPixelFormat === "p010"
@@ -2165,6 +2165,20 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
     return list;
   }
 
+  function pickAv1Candidates() {
+    // AV1 Main 8/10 位 WebCodecs 候选（低开销 OBU 裸帧输入无需 description）。
+    const profiles =
+      appliedPixelFormat === "p010"
+        ? ["av01.0.09M.10", "av01.0.08M.10"]
+        : ["av01.0.09M.08", "av01.0.08M.08"];
+    const list = [];
+    for (const c of profiles) {
+      list.push({ codec: c, hardwareAcceleration: "prefer-hardware" });
+      list.push({ codec: c, hardwareAcceleration: "no-preference" });
+    }
+    return list;
+  }
+
   let decoderGeneration = 0;
   async function initDecoder(width, height, fps) {
     // 像素格式与编码格式也是重建解码器的理由：4:2:0 ↔ 4:4:4 或 H.264 ↔ HEVC 必须重新协商。
@@ -2177,7 +2191,11 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
     closePendingFrames();
     const generation = ++decoderGeneration;
     const candidates =
-      activeCodec === "hevc" ? pickHevcCandidates() : pickH264Candidates(width, height, fps);
+      activeCodec === "av1"
+        ? pickAv1Candidates()
+        : activeCodec === "hevc"
+          ? pickHevcCandidates()
+          : pickH264Candidates(width, height, fps);
     let config = null;
     for (const cand of candidates) {
       const test = { codec: cand.codec, optimizeForLatency: true, hardwareAcceleration: cand.hardwareAcceleration };
@@ -2193,7 +2211,7 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
       decoderKey = "";
       setStatus("解码配置不支持", "err");
       showOverlay("本机浏览器不支持 " + (width || 1280) + "×" + (height || 720) + "@" + (fps || 30) +
-        " 的 H.264 解码配置（已尝试 " + candidates.map((c) => c.codec).join(" / ") +
+        " 的 " + (activeCodec === "av1" ? "AV1" : activeCodec === "hevc" ? "HEVC" : "H.264") + " 解码配置（已尝试 " + candidates.map((c) => c.codec).join(" / ") +
         "），请降低画质预设或换用最新版 Edge / Chrome。");
       return;
     }

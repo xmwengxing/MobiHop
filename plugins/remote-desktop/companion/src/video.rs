@@ -418,6 +418,8 @@ pub enum VideoCodec {
     H264,
     /// H.265 / HEVC（Phase 5：仅在双端硬编硬解 + 样帧实测通过后启用）。
     Hevc,
+    /// AV1（Phase 2：低开销 OBU 码流，10 位 Main 仅双端实测通过后启用）。
+    Av1,
 }
 
 impl VideoCodec {
@@ -425,6 +427,7 @@ impl VideoCodec {
         match self {
             Self::H264 => "h264",
             Self::Hevc => "hevc",
+            Self::Av1 => "av1",
         }
     }
 
@@ -432,6 +435,7 @@ impl VideoCodec {
         match self {
             Self::H264 => "H.264",
             Self::Hevc => "HEVC",
+            Self::Av1 => "AV1",
         }
     }
 
@@ -439,6 +443,7 @@ impl VideoCodec {
         match self {
             Self::H264 => 0,
             Self::Hevc => 1,
+            Self::Av1 => 2,
         }
     }
 
@@ -446,6 +451,7 @@ impl VideoCodec {
         match s.trim().to_ascii_lowercase().as_str() {
             "h264" | "avc" | "avc1" => Some(Self::H264),
             "hevc" | "h265" | "hvc1" | "hev1" => Some(Self::Hevc),
+            "av1" | "av01" => Some(Self::Av1),
             _ => None,
         }
     }
@@ -475,8 +481,12 @@ pub struct EncoderConfig {
 impl EncoderConfig {
     /// 校验并规整：H.264 要求偶数宽高。
     pub fn validate(&self) -> Result<(), EncodeError> {
-        if self.pixel_format == PixelFormat::P010 && self.codec != VideoCodec::Hevc {
-            return Err(EncodeError::InvalidConfig("p010/hdr requires hevc".into()));
+        if self.pixel_format == PixelFormat::P010
+            && !matches!(self.codec, VideoCodec::Hevc | VideoCodec::Av1)
+        {
+            return Err(EncodeError::InvalidConfig(
+                "p010/hdr requires hevc or av1".into(),
+            ));
         }
         if self.width < 64 || self.height < 64 || self.width > 7680 || self.height > 4320 {
             return Err(EncodeError::InvalidConfig(format!(
@@ -585,7 +595,7 @@ impl fmt::Display for EncodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             EncodeError::InvalidConfig(m) => write!(f, "invalid encoder config: {m}"),
-            EncodeError::NoEncoder(m) => write!(f, "no H.264 encoder available: {m}"),
+            EncodeError::NoEncoder(m) => write!(f, "no video encoder available: {m}"),
             EncodeError::Os(m) => write!(f, "encoder os error: {m}"),
             EncodeError::BadStream(m) => write!(f, "encoder produced a bad stream: {m}"),
         }

@@ -1492,6 +1492,10 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                     host_caps =
                         host_caps.with_verified_hevc(def.max_width, def.max_height, def.fps);
                 }
+                #[cfg(windows)]
+                if crate::win::native_enc::av1_hardware_supported() {
+                    host_caps = host_caps.with_verified_av1(def.max_width, def.max_height, def.fps);
+                }
                 // Phase 4：当前显示器为 HDR 时在能力里声明 p010（双端都声明才透传）。
                 let display_is_hdr = active_hdr_shared
                     .as_ref()
@@ -1501,7 +1505,9 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                     // 只有硬件 HEVC 编码器实测支持 P010/Main10 才声明 HDR 输出，
                     // 否则协商直接落到 NV12 SDR，避免握完手才发现只能输出 8 位。
                     #[cfg(windows)]
-                    if crate::win::mf::probe_hevc_hardware_encode_p010_verified() {
+                    if crate::win::mf::probe_hevc_hardware_encode_p010_verified()
+                        || crate::win::native_enc::av1_hardware_supported()
+                    {
                         host_caps = host_caps.with_hdr_output();
                     }
                 }

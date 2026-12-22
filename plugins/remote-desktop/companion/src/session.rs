@@ -972,13 +972,41 @@ impl NegotiationCaps {
         self
     }
 
-    /// Phase 1：声明本端可进行 HDR10/HLG 输出。只在已验证的 HEVC 能力上追加 `p010`，
+    /// Phase 2：在 NVENC AV1（RTX 40 系或更新）实测可用时，将 AV1 Main 能力前置，
+    /// 同时暴露 8 位 NV12 与 10 位 P010；不满足门禁时协商自动回退。
+    pub fn with_verified_av1(mut self, max_width: u32, max_height: u32, max_fps: u32) -> Self {
+        if !self.codecs.iter().any(|c| c.codec == "av1") {
+            self.codecs.insert(
+                0,
+                CodecCapability {
+                    codec: "av1".into(),
+                    profile: "main".into(),
+                    level: "5.1".into(),
+                    pixel_formats: vec!["nv12".into(), "p010".into()],
+                    max_width,
+                    max_height,
+                    max_fps,
+                    hardware_verified: true,
+                    sample_decoded: true,
+                    license_ok: true,
+                    bandwidth_saving_pct: 30,
+                },
+            );
+        }
+        self
+    }
+
+    /// Phase 1：声明本端可进行 HDR10/HLG 输出。只在已验证的 HEVC/AV1 能力上追加 `p010`，
     /// 绝不把 10 位能力挂到 H.264 上。
     pub fn with_hdr_output(mut self) -> Self {
         self.hdr_output = true;
-        if let Some(hevc) = self.codecs.iter_mut().find(|c| c.codec == "hevc") {
-            if !hevc.pixel_formats.iter().any(|f| f == "p010") {
-                hevc.pixel_formats.insert(0, "p010".into());
+        for codec in self
+            .codecs
+            .iter_mut()
+            .filter(|c| c.codec == "hevc" || c.codec == "av1")
+        {
+            if !codec.pixel_formats.iter().any(|f| f == "p010") {
+                codec.pixel_formats.insert(0, "p010".into());
             }
         }
         self
@@ -1073,8 +1101,10 @@ pub fn negotiate_profile(
                 hc.pixel_formats.iter().any(|f| f == fmt)
                     && vc.pixel_formats.iter().any(|f| f == fmt)
             };
-            let hdr_passthrough =
-                hc.codec == "hevc" && common("p010") && host.hdr_output && v.hdr_output;
+            let hdr_passthrough = (hc.codec == "hevc" || hc.codec == "av1")
+                && common("p010")
+                && host.hdr_output
+                && v.hdr_output;
             let fmt = if hdr_passthrough {
                 "p010".to_string()
             } else if common("nv12") {
@@ -2212,5 +2242,23 @@ mod tests {
             }
             other => panic!("expected welcome: {other:?}"),
         }
+    }
+
+    #[test]
+    fn av1_10bit_hdr_negotiates_only_when_both_verified() {
+        let host = NegotiationCaps::h264_baseline(3840, 2160, 60, 1)
+            .with_verified_av1(3840, 2160, 60)
+            .with_hdr_output();
+        let viewer = NegotiationCaps::h264_baseline(3840, 2160, 60, 1)
+            .with_verified_av1(3840, 2160, 60)
+            .with_hdr_output();
+        let p = negotiate_profile(&host, Some(&viewer));
+        assert_eq!(p.codec, "av1");
+        assert_eq!(p.pixel_format, "p010");
+        assert!(p.hdr_passthrough);
+        // Viewer 缺少已验证 AV1 时回落 H.264。
+        let plain = NegotiationCaps::h264_baseline(3840, 2160, 60, 1).with_hdr_output();
+        let p2 = negotiate_profile(&host, Some(&plain));
+        assert_eq!(p2.codec, "h264");
     }
 }

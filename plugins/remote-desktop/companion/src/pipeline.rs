@@ -322,12 +322,13 @@ impl DynamicStreamControls {
     pub fn from_config(cfg: &PipelineConfig) -> Self {
         // 初始回报与协商请求保持一致：P010+HEVC 视作 HDR10，真实编码器打开后
         // encode_loop 会再次回报实际生效值（含失败回落原因）。
-        let initial_transfer =
-            if cfg.pixel_format == PixelFormat::P010 && cfg.codec == VideoCodec::Hevc {
-                HdrTransfer::Pq
-            } else {
-                HdrTransfer::Sdr
-            };
+        let initial_transfer = if cfg.pixel_format == PixelFormat::P010
+            && matches!(cfg.codec, VideoCodec::Hevc | VideoCodec::Av1)
+        {
+            HdrTransfer::Pq
+        } else {
+            HdrTransfer::Sdr
+        };
         Self {
             target_bitrate: Arc::new(AtomicU32::new(cfg.bitrate_bps)),
             target_fps: Arc::new(AtomicU32::new(cfg.fps.max(1))),
@@ -391,6 +392,7 @@ impl DynamicStreamControls {
         let seq = self.applied_seq.load(Ordering::Acquire);
         let codec = match self.applied_codec.load(Ordering::Acquire) {
             1 => VideoCodec::Hevc,
+            2 => VideoCodec::Av1,
             _ => VideoCodec::H264,
         };
         let fmt = PixelFormat::from_code(self.applied_pixel_format.load(Ordering::Acquire));
@@ -432,7 +434,9 @@ pub fn run_adaptive(
         applied_codec: AtomicU32::new(cfg.codec.code()),
         applied_pixel_format: AtomicU32::new(cfg.pixel_format.code()),
         applied_transfer: AtomicU32::new(
-            if cfg.pixel_format == PixelFormat::P010 && cfg.codec == VideoCodec::Hevc {
+            if cfg.pixel_format == PixelFormat::P010
+                && matches!(cfg.codec, VideoCodec::Hevc | VideoCodec::Av1)
+            {
                 HdrTransfer::Pq.code()
             } else {
                 HdrTransfer::Sdr.code()
@@ -848,7 +852,7 @@ fn capture_loop(
                 if format == PixelFormat::P010
                     && (!controls.allow_hdr_passthrough.load(Ordering::Acquire)
                         || !source_is_hdr
-                        || cfg.codec != VideoCodec::Hevc)
+                        || !matches!(cfg.codec, VideoCodec::Hevc | VideoCodec::Av1))
                 {
                     format = PixelFormat::Nv12;
                     controls

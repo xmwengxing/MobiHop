@@ -26,8 +26,30 @@ pub fn amf_runtime_available() -> bool {
 /// 原生编码器是否对当前配置可用（4:4:4 不支持，交由 MF 处理）。
 pub fn supports_config(config: &EncoderConfig) -> bool {
     config.pixel_format != PixelFormat::Yuv444
-        && matches!(config.codec, VideoCodec::H264 | VideoCodec::Hevc)
+        && matches!(
+            config.codec,
+            VideoCodec::H264 | VideoCodec::Hevc | VideoCodec::Av1
+        )
         && config.hdr_transfer != crate::video::HdrTransfer::Hlg
+}
+
+/// NVENC AV1 硬件可用性探测（需要 RTX 40 系或更新显卡；旧卡返回 UnsupportedConfig）。
+pub fn av1_hardware_supported() -> bool {
+    let cfg = EncoderConfig {
+        width: 640,
+        height: 360,
+        fps: 30,
+        bitrate_bps: 2_000_000,
+        gop: 30,
+        preference: crate::video::EncoderPreference::Hardware,
+        pixel_format: PixelFormat::P010,
+        codec: VideoCodec::Av1,
+        hdr_transfer: crate::video::HdrTransfer::Pq,
+        sdr_white_nits: 80.0,
+        max_display_nits: 1000.0,
+    };
+    nv_config(&cfg, NvPixelFormat::P010).validate().is_ok()
+        && NvEncoder::new(&nv_config(&cfg, NvPixelFormat::P010)).is_ok()
 }
 
 /// GPU 直输状态：第一次拿到采集纹理时，在采集纹理所属的 D3D11 设备上建立
@@ -47,9 +69,18 @@ unsafe impl Send for GpuNvencState {}
 fn nv_config(config: &EncoderConfig, pixel_format: NvPixelFormat) -> NvConfig {
     let mut c = match config.codec {
         VideoCodec::Hevc => NvConfig::hevc(config.width, config.height),
-        _ => NvConfig::h264(config.width, config.height),
+        VideoCodec::Av1 => NvConfig::av1(config.width, config.height),
+        VideoCodec::H264 => NvConfig::h264(config.width, config.height),
     };
     c.pixel_format = pixel_format;
+    if config.codec == VideoCodec::Av1
+        && pixel_format == NvPixelFormat::P010
+        && config.hdr_transfer == crate::video::HdrTransfer::Pq
+    {
+        // BT.2020 / PQ / BT.2020 matrix，limited range；AV1 无 HEVC 风格 prefix SEI，
+        // 静态 HDR10 通过 sequence header 颜色描述告知解码端。
+        c.av1.color = Some(rusty_nvenc::Av1Color::new(9, 16, 9, false));
+    }
     c.frame_rate = (config.fps.max(1), 1);
     c.preset = Preset::P4;
     c.tuning = Tuning::UltraLowLatency;
@@ -422,7 +453,8 @@ impl Encoder for NvencEncoder {
     }
 
     fn push_sei(&mut self, sei_nal: Vec<u8>) {
-        if sei_nal.len() <= 4096 {
+        // AV1 使用 OBU 元数据而非 HEVC prefix SEI，暂不注入动态 HDR SEI。
+        if self.codec != VideoCodec::Av1 && sei_nal.len() <= 4096 {
             self.pending_sei.push(sei_nal);
             if self.pending_sei.len() > 4 {
                 self.pending_sei.remove(0);
@@ -458,7 +490,7 @@ impl AmfEncoder {
         use amffi::core::platform::{AMFRate, AMFSize};
         use amffi::core::surface::AMFSurfaceFormat;
         config.validate()?;
-        if !supports_config(config) {
+        if !supports_config(config) || config.codec == VideoCodec::Av1 {
             return Err(EncodeError::InvalidConfig("AMF unsupported config".into()));
         }
         let err = |step: &str, e: amffi::core::result::AMFError| {
@@ -728,6 +760,9 @@ pub fn open_native(config: &EncoderConfig) -> Result<Box<dyn Encoder>, EncodeErr
     match NvencEncoder::open(config) {
         Ok(enc) => Ok(Box::new(enc)),
         Err(nv_err) => {
+            if config.codec == VideoCodec::Av1 {
+                return Err(nv_err);
+            }
             if amf_runtime_available() {
                 match AmfEncoder::open(config) {
                     Ok(enc) => Ok(Box::new(enc)),

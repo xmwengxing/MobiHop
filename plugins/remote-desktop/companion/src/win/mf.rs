@@ -86,6 +86,9 @@ pub fn enumerate_encoders_for(codec: VideoCodec) -> Result<Vec<Candidate>, Encod
                 )?);
             }
         }
+        VideoCodec::Av1 => {
+            // Windows Media Foundation 没有标准 AV1 编码 MFT；AV1 编码由原生 NVENC 承担。
+        }
         VideoCodec::Hevc => {
             // HEVC 同时按 NV12 与 P010 枚举，去重后保证只列出支持硬件编码的 MFT；
             // 同一 MFT 通常同时声明两种输入，后续由 `negotiate` 按请求格式精确协商。
@@ -127,6 +130,7 @@ fn enumerate_kind_for(
         guidSubtype: match codec {
             VideoCodec::H264 => MFVideoFormat_H264,
             VideoCodec::Hevc => MFVideoFormat_HEVC,
+            VideoCodec::Av1 => MFVideoFormat_AV1,
         },
     };
     let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
@@ -551,6 +555,11 @@ impl MfEncoder {
             let out_subtype = match cfg.codec {
                 VideoCodec::H264 => MFVideoFormat_H264,
                 VideoCodec::Hevc => MFVideoFormat_HEVC,
+                VideoCodec::Av1 => {
+                    return Err(EncodeError::InvalidConfig(
+                        "MF encoder does not support av1".into(),
+                    ))
+                }
             };
             let (out_profiles, in_subtype, format): (&[Option<u32>], GUID, PixelFormat) =
                 match cfg.codec {
@@ -575,6 +584,11 @@ impl MfEncoder {
                             return Err(EncodeError::InvalidConfig("p010/hdr requires hevc".into()))
                         }
                     },
+                    VideoCodec::Av1 => {
+                        return Err(EncodeError::InvalidConfig(
+                            "MF encoder does not support av1".into(),
+                        ))
+                    }
                     VideoCodec::Hevc => match cfg.pixel_format {
                         PixelFormat::P010 => (
                             &[Some(eAVEncH265VProfile_Main_420_10.0 as u32), None],
@@ -997,6 +1011,9 @@ impl MfEncoder {
                         data = crate::hdr_meta::insert_hevc_prefix_sei(&data, &sei);
                     }
                     kf
+                }
+                VideoCodec::Av1 => {
+                    return Err(EncodeError::BadStream("MF encoder does not support av1"))
                 }
             };
             Ok(EncodedFrame {

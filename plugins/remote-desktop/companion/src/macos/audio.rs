@@ -247,7 +247,7 @@ fn run_mic_playback(
         state.queue = queue;
         // 分配 4 个播放 buffer，并预填 4800 字节静音后入队：
         // 传 0 字节 buffer 会被 AudioQueue 拒绝/永不回调，导致整条播放流静默死流。
-        for i in 0..4 {
+        for slot in &mut state.buffers {
             let mut buf: AudioQueueBufferRef = ptr::null_mut();
             let brc = AudioQueueAllocateBuffer(queue, 4800, &mut buf);
             if brc != 0 || buf.is_null() {
@@ -258,7 +258,7 @@ fn run_mic_playback(
                 ptr::write_bytes(data, 0, 4800);
                 (*buf).audio_data_byte_size = 4800;
             }
-            state.buffers[i] = buf;
+            *slot = buf;
             let _ = AudioQueueEnqueueBuffer(queue, buf, 0, ptr::null());
         }
         if state.buffers.iter().all(|b| b.is_null()) {

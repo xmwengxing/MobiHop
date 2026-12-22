@@ -108,7 +108,59 @@ pub fn inspect_for_codec(codec: crate::video::VideoCodec, data: &[u8]) -> Stream
                 slices: h.slices,
             }
         }
+        crate::video::VideoCodec::Av1 => inspect_av1(data),
     }
+}
+
+/// 检查 AV1 低开销 OBU 临时单元：关键帧以随帧重复的 sequence header 判断。
+pub fn inspect_av1(data: &[u8]) -> StreamInfo {
+    let mut info = StreamInfo::default();
+    let mut i = 0usize;
+    while i < data.len() {
+        let b = data[i];
+        if b & 0x80 != 0 {
+            break;
+        }
+        let obu_type = (b >> 3) & 0x0f;
+        let has_ext = b & 0x04 != 0;
+        let has_size = b & 0x02 != 0;
+        i += 1 + usize::from(has_ext);
+        let mut size = None;
+        if has_size {
+            let mut value = 0usize;
+            let mut shift = 0;
+            let mut ok = false;
+            while i < data.len() && shift <= 28 {
+                let byte = data[i];
+                i += 1;
+                value |= ((byte & 0x7f) as usize) << shift;
+                if byte & 0x80 == 0 {
+                    ok = true;
+                    break;
+                }
+                shift += 7;
+            }
+            if !ok || value > data.len() - i {
+                break;
+            }
+            size = Some(value);
+        }
+        let payload_end = match size {
+            Some(n) => i + n,
+            None => data.len(),
+        };
+        match obu_type {
+            1 => {
+                info.has_sps = true;
+                info.has_pps = true;
+            }
+            3 | 6 => info.slices += 1,
+            _ => {}
+        }
+        i = payload_end;
+    }
+    info.has_idr = info.has_sps && info.slices > 0;
+    info
 }
 
 pub fn inspect(data: &[u8]) -> StreamInfo {
@@ -457,5 +509,19 @@ mod tests {
         let p_frame = [0, 0, 1, (1 << 1), 0x01, 0xee]; // TRAIL_R (1)
         let p_info = inspect_hevc(&p_frame);
         assert!(!p_info.has_idr && p_info.slices == 1);
+    }
+
+    #[test]
+    fn av1_inspect_detects_sequence_header_and_frame_obus() {
+        // OBU header: type<<3 | has_size(0x02)；keyframe 临时单元含 seq(1)+frame(6)。
+        let key = [0x0a, 0x02, 0xaa, 0xbb, 0x32, 0x01, 0xcc];
+        let info = inspect_for_codec(crate::video::VideoCodec::Av1, &key);
+        assert!(info.has_sps && info.has_pps && info.has_idr);
+        assert_eq!(info.slices, 1);
+        // P 帧只有 frame OBU，不带 sequence header。
+        let p = [0x32, 0x01, 0xdd];
+        let p_info = inspect_for_codec(crate::video::VideoCodec::Av1, &p);
+        assert!(!p_info.has_idr);
+        assert_eq!(p_info.slices, 1);
     }
 }
