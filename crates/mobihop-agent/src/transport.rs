@@ -36,15 +36,17 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const WEB_OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// 每个 request_id 最多暂存的帧数（流式分块上限）。
-const MAX_PARKED_PER_ID: usize = 256;
+const MAX_PARKED_PER_ID: usize = 4096;
 /// 全局暂存帧上限（防无界缓冲，ISS-P2-08 口径）。
-const MAX_PARKED_TOTAL: usize = 4096;
+const MAX_PARKED_TOTAL: usize = 16384;
 /// 流式 API 将结果作为一个 Vec 返回，单次调用的组装缓冲也必须有界。
 const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
 /// 单个回包最多拆成的片段数（须 ≤ 每 id 暂存上限，避免接收端丢头）。
 pub const MAX_REPLY_FRAGMENTS: usize = MAX_PARKED_PER_ID;
 /// 回包片段在 `StreamChunk.data` 里的标记字段。
 const FRAG_KEY: &str = "mhFrag";
+/// 请求片段在 `StreamChunk.data` 里的标记字段（与回包片段区分）。
+pub const REQ_FRAG_KEY: &str = "mhReqFrag";
 
 /// 把一帧回包编码成若干条不超过数据面单帧上限的载荷（A-2）。
 ///
@@ -104,6 +106,80 @@ pub fn encode_reply_payloads(frame: &AgentRpcFrame) -> Vec<Vec<u8>> {
 
 fn error_codes_internal() -> i64 {
     crate::mcp::error_codes::INTERNAL_ERROR
+}
+
+/// 把一帧请求编码成若干条不超过数据面单帧上限的载荷（0x07 大参数支持）。
+///
+/// 小请求原样一条；大请求拆成 `StreamChunk { data: {"mhReqFrag": base64} }`。
+/// 接收端在进入处理队列前按 `(peer, request_id)` 重组，旧版接收端会忽略这些请求片段。
+pub fn encode_request_payloads(frame: &AgentRpcFrame) -> Result<Vec<Vec<u8>>, String> {
+    use base64::Engine;
+    let max = mobihop_dataplane::session::MAX_PLAINTEXT;
+    let full = serde_json::to_vec(frame).map_err(|e| format!("编码请求失败: {e}"))?;
+    if full.len() <= max {
+        return Ok(vec![full]);
+    }
+    if !matches!(frame, AgentRpcFrame::Request(_)) {
+        return Err("只有 Request 帧支持分片发送".into());
+    }
+    if full.len() > MAX_STREAM_BYTES {
+        return Err(format!(
+            "智能体请求过大（{} 字节，上限 {MAX_STREAM_BYTES}）",
+            full.len()
+        ));
+    }
+    let id = frame.request_id().clone();
+    let probe = AgentRpcFrame::chunk(
+        id.clone(),
+        u64::MAX,
+        false,
+        serde_json::json!({ REQ_FRAG_KEY: "" }),
+    );
+    let overhead = serde_json::to_vec(&probe).map(|v| v.len()).unwrap_or(max);
+    let raw_per_chunk = max.saturating_sub(overhead) / 4 * 3;
+    if raw_per_chunk == 0 {
+        return Err("数据面单帧上限不足以承载请求分片".into());
+    }
+    let parts: Vec<&[u8]> = full.chunks(raw_per_chunk).collect();
+    if parts.len() > MAX_REPLY_FRAGMENTS {
+        return Err("智能体请求分片数超过上限".into());
+    }
+    let last = parts.len() - 1;
+    parts
+        .iter()
+        .enumerate()
+        .map(|(seq, part)| {
+            let data = serde_json::json!({
+                REQ_FRAG_KEY: base64::engine::general_purpose::STANDARD.encode(part)
+            });
+            serde_json::to_vec(&AgentRpcFrame::chunk(
+                id.clone(),
+                seq as u64,
+                seq == last,
+                data,
+            ))
+            .map_err(|e| format!("编码请求分片失败: {e}"))
+        })
+        .collect::<Result<Vec<_>, _>>()
+}
+
+/// 判断并提取一条 `StreamChunk` 是否为请求片段，返回 `(request_id, seq, done, base64)`。
+pub fn request_fragment_of(payload: &[u8]) -> Option<(String, u64, bool, String)> {
+    let value: Value = serde_json::from_slice(payload).ok()?;
+    let chunk = value.get("StreamChunk")?.get("data")?.as_object()?;
+    let text = chunk.get(REQ_FRAG_KEY)?.as_str()?.to_string();
+    let id = value.get("StreamChunk")?.get("id")?;
+    let id = id
+        .as_str()
+        .map(str::to_string)
+        .or_else(|| id.as_u64().map(|n| n.to_string()))?;
+    let seq = value.get("StreamChunk")?.get("seq")?.as_u64()?;
+    let done = value
+        .get("StreamChunk")?
+        .get("done")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some((id, seq, done, text))
 }
 
 /// 若分块全部是回包片段，拼回原帧；否则返回 `None`（普通流式分块）。
@@ -552,6 +628,15 @@ pub struct WolCallError {
 }
 
 impl DataPlaneTransport {
+    /// 发送一帧请求；超过数据面单帧上限时自动按 0x07 请求分片编码（支持大参数）。
+    fn send_frame(&self, dst: NodeId, frame: &AgentRpcFrame) -> Result<(), String> {
+        let payloads = encode_request_payloads(frame)?;
+        for payload in payloads {
+            self.sessions.agent_send_raw(dst, Bytes::from(payload))?;
+        }
+        Ok(())
+    }
+
     /// 远程开机（WoL）0x07 方法调用（`wol/register` / `wol/register-controller` /
     /// `wol/wake` / `wol/status` / `wol/unregister`）。
     ///
@@ -568,12 +653,10 @@ impl DataPlaneTransport {
         })?;
         let request_id = format!("mh-wol-{}", next_request_id());
         let frame = AgentRpcFrame::request(request_id.clone(), method, Some(params));
-        self.sessions
-            .agent_send(dst, &frame)
-            .map_err(|e| WolCallError {
-                code: crate::mcp::error_codes::TARGET_UNREACHABLE,
-                message: format!("发送远程开机请求失败: {e}"),
-            })?;
+        self.send_frame(dst, &frame).map_err(|e| WolCallError {
+            code: crate::mcp::error_codes::TARGET_UNREACHABLE,
+            message: format!("发送远程开机请求失败: {e}"),
+        })?;
         let resp = self
             .await_response(dst, &request_id, self.timeout)
             .await
@@ -603,8 +686,7 @@ impl DataPlaneTransport {
         let dst = parse_node_id(target_node_id)?;
         let request_id = format!("mh-sessions-{}", next_request_id());
         let frame = AgentRpcFrame::request(request_id.clone(), "sessions/list", None);
-        self.sessions
-            .agent_send(dst, &frame)
+        self.send_frame(dst, &frame)
             .map_err(|e| format!("编码会话目录帧失败: {e}"))?;
         let resp = self.await_response(dst, &request_id, self.timeout).await?;
         match resp {
@@ -629,8 +711,7 @@ impl DataPlaneTransport {
         let dst = parse_node_id(target_node_id)?;
         let request_id = format!("mh-harnesses-{}", next_request_id());
         let frame = AgentRpcFrame::request(request_id.clone(), "harnesses/list", None);
-        self.sessions
-            .agent_send(dst, &frame)
+        self.send_frame(dst, &frame)
             .map_err(|e| format!("编码 Harness 目录请求帧失败: {e}"))?;
         let resp = self.await_response(dst, &request_id, self.timeout).await?;
         match resp {
@@ -659,8 +740,7 @@ impl DataPlaneTransport {
             }
         }
         let frame = AgentRpcFrame::request(request_id.clone(), "sessions/create", Some(body));
-        self.sessions
-            .agent_send(dst, &frame)
+        self.send_frame(dst, &frame)
             .map_err(|e| format!("编码会话创建帧失败: {e}"))?;
         let resp = self.await_response(dst, &request_id, self.timeout).await?;
         match resp {
@@ -689,8 +769,7 @@ impl DataPlaneTransport {
             }
         }
         let frame = AgentRpcFrame::request(request_id.clone(), "sessions/action", Some(body));
-        self.sessions
-            .agent_send(dst, &frame)
+        self.send_frame(dst, &frame)
             .map_err(|e| format!("编码会话动作帧失败: {e}"))?;
         let resp = self.await_response(dst, &request_id, self.timeout).await?;
         match resp {
@@ -719,8 +798,7 @@ impl DataPlaneTransport {
             }
         }
         let frame = AgentRpcFrame::request(request_id.clone(), "web/open", Some(body));
-        self.sessions
-            .agent_send(dst, &frame)
+        self.send_frame(dst, &frame)
             .map_err(|e| format!("编码 WebUI 打开帧失败: {e}"))?;
         let resp = self
             .await_response(dst, &request_id, self.timeout.max(WEB_OPEN_TIMEOUT))
@@ -752,8 +830,7 @@ impl DataPlaneTransport {
             params["agent"] = Value::String(agent.to_string());
         }
         let frame = AgentRpcFrame::request(request_id.clone(), "tokens/request", Some(params));
-        self.sessions
-            .agent_send(dst, &frame)
+        self.send_frame(dst, &frame)
             .map_err(|e| format!("编码令牌请求帧失败: {e}"))?;
         let resp = self.await_response(dst, &request_id, self.timeout).await?;
         match resp {
@@ -778,8 +855,7 @@ impl DataPlaneTransport {
             "audit/call",
             Some(serde_json::json!({ "callId": call_id })),
         );
-        self.sessions
-            .agent_send(dst, &frame)
+        self.send_frame(dst, &frame)
             .map_err(|e| format!("编码审计请求帧失败: {e}"))?;
         let resp = self.await_response(dst, &request_id, self.timeout).await?;
         match resp {
@@ -804,8 +880,7 @@ impl DataPlaneTransport {
         let dst = parse_node_id(target_node_id)?;
         let request_id = format!("mh-schemas-{}", next_request_id());
         let frame = AgentRpcFrame::request(request_id.clone(), "tools/schemas", None);
-        self.sessions
-            .agent_send(dst, &frame)
+        self.send_frame(dst, &frame)
             .map_err(|e| format!("编码 schema 请求帧失败: {e}"))?;
         let resp = self.await_response(dst, &request_id, self.timeout).await?;
         match resp {
@@ -835,8 +910,7 @@ impl DataPlaneTransport {
         let request_id = format!("mh-cancel-{}", next_request_id());
         let params = serde_json::json!({ "requestId": target_request_id });
         let frame = AgentRpcFrame::request(request_id.clone(), "tools/cancel", Some(params));
-        self.sessions
-            .agent_send(dst, &frame)
+        self.send_frame(dst, &frame)
             .map_err(|e| format!("编码取消帧失败: {e}"))?;
         let resp = self.await_response(dst, &request_id, self.timeout).await?;
         match resp {
@@ -904,8 +978,7 @@ impl DataPlaneTransport {
         }
         let timeout = ctx.timeout.unwrap_or(self.timeout);
         let frame = AgentRpcFrame::request(request_id.clone(), "tools/call", Some(params.clone()));
-        self.sessions
-            .agent_send(dst, &frame)
+        self.send_frame(dst, &frame)
             .map_err(|e| format!("编码智能体帧失败: {e}"))?;
         let resp = match self.await_response(dst, &request_id, timeout).await {
             Ok(frame) => {
@@ -935,8 +1008,7 @@ impl DataPlaneTransport {
                 retry_params[crate::remote::RETRY_FLAG] = Value::Bool(true);
                 let retry_frame =
                     AgentRpcFrame::request(request_id.clone(), "tools/call", Some(retry_params));
-                self.sessions
-                    .agent_send(dst, &retry_frame)
+                self.send_frame(dst, &retry_frame)
                     .map_err(|err| format!("编码智能体帧失败: {err}"))?;
                 match self.await_response(dst, &request_id, timeout).await {
                     Ok(frame) => {
@@ -990,8 +1062,7 @@ impl DataPlaneTransport {
             "stream": true,
         });
         let frame = AgentRpcFrame::request(request_id.clone(), "tools/call", Some(params.clone()));
-        self.sessions
-            .agent_send(dst, &frame)
+        self.send_frame(dst, &frame)
             .map_err(|e| format!("编码智能体帧失败: {e}"))?;
         match self
             .router
@@ -1019,8 +1090,7 @@ impl DataPlaneTransport {
                 retry_params[crate::remote::RETRY_FLAG] = Value::Bool(true);
                 let retry_frame =
                     AgentRpcFrame::request(request_id.clone(), "tools/call", Some(retry_params));
-                self.sessions
-                    .agent_send(dst, &retry_frame)
+                self.send_frame(dst, &retry_frame)
                     .map_err(|err| format!("编码智能体帧失败: {err}"))?;
                 match self
                     .router
@@ -1412,8 +1482,38 @@ mod tests {
     }
 
     #[test]
+    fn large_request_is_fragmented_and_reassembled() {
+        use base64::Engine;
+        let frame = AgentRpcFrame::request(
+            "mh-req-big".to_string(),
+            "tools/call",
+            Some(serde_json::json!({
+                "name": "fs_write",
+                "arguments": { "content": "x".repeat(200 * 1024) }
+            })),
+        );
+        let payloads = encode_request_payloads(&frame).expect("大请求应可分片编码");
+        assert!(payloads.len() > 1);
+        let mut raw = Vec::new();
+        for (index, payload) in payloads.iter().enumerate() {
+            assert!(payload.len() <= mobihop_dataplane::session::MAX_PLAINTEXT);
+            let (id, seq, done, text) = request_fragment_of(payload).expect("应识别为请求片段");
+            assert_eq!(id, "mh-req-big");
+            assert_eq!(seq, index as u64);
+            assert_eq!(done, index + 1 == payloads.len());
+            raw.extend(
+                base64::engine::general_purpose::STANDARD
+                    .decode(text)
+                    .unwrap(),
+            );
+        }
+        let decoded: AgentRpcFrame = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(decoded, frame);
+    }
+
+    #[test]
     fn reply_beyond_fragment_limit_becomes_error_frame() {
-        let frame = big_response("mh-huge", 400 * 1024);
+        let frame = big_response("mh-huge", 5 * 1024 * 1024);
         let payloads = encode_reply_payloads(&frame);
         assert_eq!(payloads.len(), 1);
         match parse_frame(&Bytes::from(payloads[0].clone())) {

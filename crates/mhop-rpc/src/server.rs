@@ -4317,13 +4317,23 @@ async fn mcp_config(
     authorize(&state, &headers, None)?;
     let client = q.client.as_deref().unwrap_or("claude-code");
     let (args, note) = mcp_bridge_args(&state);
-    let (config, format) = crate::mcp_clients::render_snippet(client, "mobihop", &args)
+    let command = mcp_bridge_command();
+    let (config, format) = crate::mcp_clients::render_snippet(client, &command, &args)
         .map_err(ApiError::BadRequest)?;
     Ok(Json(McpConfig {
         config,
         format: format.into(),
         note,
     }))
+}
+
+/// MCP 客户端启动的桥接命令：优先当前可执行文件绝对路径，避免 PATH 找不到 `mobihop`。
+fn mcp_bridge_command() -> String {
+    std::env::current_exe()
+        .ok()
+        .map(|p| p.display().to_string())
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| "mobihop".to_string())
 }
 
 /// 生成 `mobihop mcp-bridge [--config <path>]` 参数列表与可选提示。
@@ -4398,7 +4408,7 @@ async fn agent_mcp_client_inject(
     };
     let (args, _note) = mcp_bridge_args(&state);
     let entry = serde_json::json!({
-        "command": "mobihop",
+        "command": mcp_bridge_command(),
         "args": args,
     });
     let outcome =

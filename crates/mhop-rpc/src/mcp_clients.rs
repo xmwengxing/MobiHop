@@ -350,10 +350,17 @@ pub fn inject(home: &Path, client_id: &str, entry: &Value) -> Result<InjectOutco
     }
     let path = target_path(home, &target).ok_or_else(|| "客户端路径为空".to_string())?;
     if !path.is_file() {
-        return Err(format!(
-            "配置文件不存在：{}（请先在客户端里启用 MCP，或手动创建该文件）",
-            path.display()
-        ));
+        // 首次注入：客户端尚未生成用户级 profile 时创建最小合法配置文件（仅新建，不覆盖）。
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("创建配置目录失败：{}：{e}", parent.display()))?;
+        }
+        let initial = match target.config_format {
+            ClientConfigFormat::TomlMcpServers => "",
+            ClientConfigFormat::JsonMcpServers | ClientConfigFormat::JsonOpencodeMcp => "{}\n",
+        };
+        std::fs::write(&path, initial)
+            .map_err(|e| format!("创建配置文件失败：{}：{e}", path.display()))?;
     }
     match target.config_format {
         ClientConfigFormat::JsonMcpServers => inject_json_key(&path, "mcpServers", entry),
@@ -683,11 +690,16 @@ mod tests {
     }
 
     #[test]
-    fn inject_refuses_missing_file_and_broken_json() {
+    fn inject_refuses_broken_json_and_creates_missing_profile() {
         let dir = tempfile::tempdir().unwrap();
-        // 文件不存在 ⇒ 拒绝（不替用户创建配置文件）。
-        let err = inject(dir.path(), "claude-code", &entry()).unwrap_err();
-        assert!(err.contains("不存在"), "{err}");
+        // 首次注入：profile 不存在时创建最小合法文件并写入 mobihop 条目。
+        let outcome = inject(dir.path(), "claude-code", &entry()).unwrap();
+        assert_eq!(outcome.outcome, "created");
+        let created: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join(".claude.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(created["mcpServers"]["mobihop"]["command"], "mobihop");
         // 非法 JSON ⇒ 拒绝覆盖。
         let path = dir.path().join(".claude.json");
         std::fs::write(&path, "{ not json").unwrap();

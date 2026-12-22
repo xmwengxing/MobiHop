@@ -377,7 +377,11 @@ impl SessionManager {
             sessions,
         };
         let json = serde_json::to_vec_pretty(&file)?;
-        let tmp = self.state_path.with_extension("json.tmp");
+        static PERSIST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = PERSIST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = self
+            .state_path
+            .with_extension(format!("json.tmp-{}-{seq}", std::process::id()));
         std::fs::write(&tmp, json)?;
         std::fs::rename(&tmp, &self.state_path)?;
         Ok(())

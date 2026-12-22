@@ -601,6 +601,8 @@ pub struct NodeAgentControl {
     pending_args: Mutex<HashMap<String, Value>>,
     /// 弱自引用：create_task(&self) 需要 spawn 后台执行。
     self_ref: std::sync::OnceLock<std::sync::Weak<Self>>,
+    /// Phase 3：与 MCP 桥接共用的统一出站保护器。
+    outbound: Arc<mobihop_agent::outbound_guard::OutboundGuard>,
 }
 
 impl NodeAgentControl {
@@ -611,6 +613,25 @@ impl NodeAgentControl {
         self_node_id: impl Into<String>,
         caller: Arc<dyn RemoteCall>,
         audit: Arc<mobihop_agent::audit::AuditLog>,
+    ) -> Arc<Self> {
+        Self::new_with_outbound_guard(
+            config,
+            self_alias,
+            self_node_id,
+            caller,
+            audit,
+            mobihop_agent::outbound_guard::OutboundGuard::new(),
+        )
+    }
+
+    /// Phase 3：注入与 MCP 桥接共享的统一出站保护器。
+    pub fn new_with_outbound_guard(
+        config: &Config,
+        self_alias: impl Into<String>,
+        self_node_id: impl Into<String>,
+        caller: Arc<dyn RemoteCall>,
+        audit: Arc<mobihop_agent::audit::AuditLog>,
+        outbound: Arc<mobihop_agent::outbound_guard::OutboundGuard>,
     ) -> Arc<Self> {
         let data_dir = config.data_dir.clone();
         if let Err(e) = migrate_legacy_schedule_policy(&data_dir) {
@@ -644,6 +665,7 @@ impl NodeAgentControl {
                 let _ = cell.set(weak.clone());
                 cell
             },
+            outbound,
         })
     }
 
@@ -702,11 +724,10 @@ impl NodeAgentControl {
         })
     }
 
-    fn requires_approval(policy: &AgentPolicy, permission: &str) -> bool {
-        policy
-            .require_approval_for
-            .iter()
-            .any(|level| level == permission)
+    /// Phase 3：移除调用方独立审批队列 —— 审批/租约统一由被调方裁决与挂起，
+    /// 调用方只排队执行，不再停在 `AwaitingApproval` 等第二套审批。
+    fn requires_approval(_policy: &AgentPolicy, _permission: &str) -> bool {
+        false
     }
 
     fn tools_allowed(policy: &AgentPolicy, tool: &str) -> Result<(), String> {
@@ -953,20 +974,34 @@ impl NodeAgentControl {
                 }
             }
             let timeout = Duration::from_millis(task.timeout_ms);
-            let outcome = tokio::time::timeout(
-                timeout,
+            let outcome = tokio::time::timeout(timeout, async {
+                // Phase 3：与 MCP 桥接共享同一出站保护（并发 / 速率 / 熔断）。
+                let _outbound_permit = match self.outbound.acquire(&target).await {
+                    Ok(permit) => permit,
+                    Err(error) => return CallOutcome::Failed(error),
+                };
                 // B-4：告诉被调方「这是调度器发起的调用」；B-10：把策略超时
                 // 透传给传输层（否则长超时会被传输层固定的 30s 截断）；
                 // D-3：远端 request_id 由任务 id 派生，取消 / 熔断时据此点名。
-                self.caller.call_with_context(
-                    &target,
-                    &tool,
-                    &args,
-                    Some(SCHEDULER_AGENT_ID),
-                    Some(timeout),
-                    Some(&remote_request_id(task_id)),
-                ),
-            )
+                let outcome = self
+                    .caller
+                    .call_with_context(
+                        &target,
+                        &tool,
+                        &args,
+                        Some(SCHEDULER_AGENT_ID),
+                        Some(timeout),
+                        Some(&remote_request_id(task_id)),
+                    )
+                    .await;
+                match &outcome {
+                    CallOutcome::Ok(_) | CallOutcome::Denied(_) => {
+                        self.outbound.record_success(&target)
+                    }
+                    _ => self.outbound.record_failure(&target),
+                }
+                outcome
+            })
             .await;
             match outcome {
                 Err(_) => {
@@ -1035,6 +1070,29 @@ impl AgentControl for NodeAgentControl {
     async fn inventory(&self) -> Result<AgentInventory, AgentControlError> {
         let policy = self.policy_snapshot();
         let devices = self.caller.devices().await;
+        // Phase 3：跨机会话发现并发执行且各自 800ms 超时，避免一台离线设备
+        // 串行拖住整个设备列表。
+        let mut discovery = tokio::task::JoinSet::new();
+        for device in devices.iter().filter(|d| d.online) {
+            let caller = self.caller.clone();
+            let node_id = device.node_id.clone();
+            discovery.spawn(async move {
+                let sessions = tokio::time::timeout(
+                    Duration::from_millis(800),
+                    caller.remote_sessions(&node_id),
+                )
+                .await
+                .unwrap_or_default();
+                (node_id, sessions)
+            });
+        }
+        let mut discovered: HashMap<String, Vec<mobihop_agent::remote::RemoteSessionSummary>> =
+            HashMap::new();
+        while let Some(joined) = discovery.join_next().await {
+            if let Ok((node_id, sessions)) = joined {
+                discovered.insert(node_id, sessions);
+            }
+        }
         let (running_map, queued_map) = {
             let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             let mut running = HashMap::new();
@@ -1065,24 +1123,20 @@ impl AgentControl for NodeAgentControl {
         let mut out = Vec::new();
         for device in devices {
             // E-1：在线设备顺带问一次会话目录（只读元数据；失败按空处理）。
-            let remote_sessions = if device.online {
-                self.caller
-                    .remote_sessions(&device.node_id)
-                    .await
-                    .into_iter()
-                    .map(|summary| mhop_rpc::agent::RemoteSessionInfo {
-                        id: summary.id,
-                        provider: summary.provider,
-                        state: summary.state,
-                        interaction: summary.interaction,
-                        workspace: summary.workspace,
-                        created_at_ms: summary.created_at_ms,
-                        attachable: summary.attachable,
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            let remote_sessions = discovered
+                .remove(&device.node_id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|summary| mhop_rpc::agent::RemoteSessionInfo {
+                    id: summary.id,
+                    provider: summary.provider,
+                    state: summary.state,
+                    interaction: summary.interaction,
+                    workspace: summary.workspace,
+                    created_at_ms: summary.created_at_ms,
+                    attachable: summary.attachable,
+                })
+                .collect();
             let tools: Vec<AgentToolInfo> = device
                 .tools
                 .iter()
@@ -1871,7 +1925,7 @@ data_dir = "."
     }
 
     #[tokio::test]
-    async fn write_tool_waits_for_approval_and_can_be_cancelled() {
+    async fn write_tool_runs_without_caller_approval_queue() {
         let dir = tempfile::tempdir().unwrap();
         let control = scheduler(dir.path(), device(true, &[("fs_write", "write")]), &[]);
         let task = control
@@ -1884,15 +1938,19 @@ data_dir = "."
             })
             .await
             .unwrap();
-        assert_eq!(task.state, AgentTaskState::AwaitingApproval);
-        assert!(task.requires_approval);
-
-        let cancelled = control
-            .task_action(&task.id, AgentTaskAction::Cancel, None)
-            .await
-            .unwrap();
-        assert_eq!(cancelled.state, AgentTaskState::Cancelled);
-        assert!(cancelled.error.unwrap().contains("取消"));
+        // Phase 3：调用方不再维护第二套审批队列；写工具直接执行，由被调方统一裁决。
+        assert!(!task.requires_approval);
+        assert!(matches!(
+            task.state,
+            AgentTaskState::Queued | AgentTaskState::Running | AgentTaskState::Done
+        ));
+        wait_state(
+            &control,
+            &task.id,
+            AgentTaskState::Done,
+            Duration::from_secs(5),
+        )
+        .await;
 
         // 已终态不允许重复取消（明确冲突，不静默成功）。
         let err = control
@@ -1903,7 +1961,7 @@ data_dir = "."
     }
 
     #[tokio::test]
-    async fn approve_runs_write_tool() {
+    async fn write_tool_completes_directly() {
         let dir = tempfile::tempdir().unwrap();
         let control = scheduler(dir.path(), device(true, &[("fs_write", "write")]), &[]);
         let task = control
@@ -1914,11 +1972,6 @@ data_dir = "."
                 timeout_ms: None,
                 confirm: true,
             })
-            .await
-            .unwrap();
-        assert_eq!(task.state, AgentTaskState::AwaitingApproval);
-        control
-            .task_action(&task.id, AgentTaskAction::Approve, None)
             .await
             .unwrap();
         let done = wait_state(
@@ -2153,7 +2206,10 @@ data_dir = "."
         let dev = &inventory.devices[0];
         assert_eq!(dev.tools.len(), 2);
         let exec = dev.tools.iter().find(|t| t.name == "shell_exec").unwrap();
-        assert!(exec.requires_approval, "execute 默认需要审批");
+        assert!(
+            !exec.requires_approval,
+            "Phase 3：调用方不再标记独立审批队列，由被调方统一裁决"
+        );
         let read = dev.tools.iter().find(|t| t.name == "fs_read").unwrap();
         assert!(!read.requires_approval);
         assert_eq!(inventory.tool_count, 2);

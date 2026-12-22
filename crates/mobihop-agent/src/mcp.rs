@@ -448,6 +448,8 @@ pub struct McpBridge {
     remote_schemas: Mutex<HashMap<String, HashMap<String, serde_json::Value>>>,
     /// G-3：各节点上次取回 schema 的时间（避免每次 `tools/list` 都打一轮）。
     remote_schema_fetched_at: Mutex<HashMap<String, u64>>,
+    /// Phase 3：统一出站保护（与调度任务共用，限制并发/速率/熔断；可运行期注入）。
+    outbound: Mutex<Arc<crate::outbound_guard::OutboundGuard>>,
 }
 
 /// G-5：已连接 MCP 客户端观测表的上限（HTTP 每次新建会话都会新增条目，必须有界）。
@@ -519,7 +521,27 @@ impl McpBridge {
             clients: Mutex::new(HashMap::new()),
             remote_schemas: Mutex::new(HashMap::new()),
             remote_schema_fetched_at: Mutex::new(HashMap::new()),
+            outbound: Mutex::new(crate::outbound_guard::OutboundGuard::new()),
         }
+    }
+
+    /// Phase 3：注入与调度器共用的统一出站保护器（可运行期调用）。
+    pub fn set_outbound_guard(&self, guard: Arc<crate::outbound_guard::OutboundGuard>) {
+        *self.outbound.lock().unwrap_or_else(|e| e.into_inner()) = guard;
+    }
+
+    /// Phase 3：构造期注入统一出站保护器。
+    pub fn with_outbound_guard(mut self, guard: Arc<crate::outbound_guard::OutboundGuard>) -> Self {
+        self.outbound = Mutex::new(guard);
+        self
+    }
+
+    /// 当前出站保护器句柄。
+    pub fn outbound_guard(&self) -> Arc<crate::outbound_guard::OutboundGuard> {
+        self.outbound
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// G-5：记录一次客户端活动（**只用于观测**，不参与鉴权与路由）。
@@ -1232,21 +1254,32 @@ impl McpBridge {
             local_id: local_id.clone(),
             remote_request_id: remote_request_id.clone(),
         };
-        let outcome = self
-            .transport
-            .call_remote_with_agent(
-                &node_id,
-                &self.self_node_id,
-                tool,
-                &args,
-                CallContext {
-                    agent_id: agent_id.as_deref(),
-                    timeout: None,
-                    request_id: Some(remote_request_id.as_str()),
-                    agent_cert: agent_cert.as_ref(),
-                },
-            )
-            .await;
+        let outbound = self.outbound_guard();
+        let outcome = match outbound.acquire(&node_id).await {
+            Err(error) => Err(error),
+            Ok(_outbound_permit) => {
+                let outcome = self
+                    .transport
+                    .call_remote_with_agent(
+                        &node_id,
+                        &self.self_node_id,
+                        tool,
+                        &args,
+                        CallContext {
+                            agent_id: agent_id.as_deref(),
+                            timeout: None,
+                            request_id: Some(remote_request_id.as_str()),
+                            agent_cert: agent_cert.as_ref(),
+                        },
+                    )
+                    .await;
+                match &outcome {
+                    Ok(resp) if resp.error.is_none() => outbound.record_success(&node_id),
+                    _ => outbound.record_failure(&node_id),
+                }
+                outcome
+            }
+        };
         match outcome {
             Ok(mut resp) => {
                 // 远端已审计；本地也记一条「转发」用于端到端可追溯。

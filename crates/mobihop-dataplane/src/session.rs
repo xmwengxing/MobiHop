@@ -518,10 +518,20 @@ pub fn agent_frame_is_response(payload: &[u8]) -> bool {
     let Some(obj) = v.as_object() else {
         return false;
     };
-    matches!(
-        obj.keys().next().map(String::as_str),
-        Some("Response") | Some("StreamChunk") | Some("Error")
-    )
+    let key = obj.keys().next().map(String::as_str);
+    // 0x07 请求分片伪装成 StreamChunk，但属于请求方向，必须投递到入站请求通道。
+    if key == Some("StreamChunk") {
+        if let Some(data) = v
+            .get("StreamChunk")
+            .and_then(|c| c.get("data"))
+            .and_then(|d| d.as_object())
+        {
+            if data.contains_key("mhReqFrag") {
+                return false;
+            }
+        }
+    }
+    matches!(key, Some("Response") | Some("StreamChunk") | Some("Error"))
 }
 
 /// Phase G2：入站准入钩子（解密、ACL 之后，**写 TUN 之前**）。
@@ -1172,8 +1182,12 @@ impl SessionManager {
     /// 序列化失败（如含非有限浮点）时返回 `Err`。
     pub fn agent_send(&self, dst: NodeId, frame: &AgentRpcFrame) -> Result<(), String> {
         let payload = serde_json::to_vec(frame).map_err(|e| e.to_string())?;
+        self.agent_send_raw(dst, Bytes::from(payload))
+    }
+
+    /// 发送一条已编码的 0x07 载荷（供请求分片等上层复用）。
+    pub fn agent_send_raw(&self, dst: NodeId, payload: Bytes) -> Result<(), String> {
         if payload.len() > MAX_PLAINTEXT {
-            // H0-5：超限不得静默丢；返回明确错误，交由调用方走 AgentRpcChunk 分片路径。
             tracing::warn!(
                 dst = %dst,
                 payload_len = payload.len(),
@@ -1182,7 +1196,7 @@ impl SessionManager {
             );
             return Err("agent_payload_too_large".to_string());
         }
-        self.agent_outbound(dst, Bytes::from(payload));
+        self.agent_outbound(dst, payload);
         Ok(())
     }
 

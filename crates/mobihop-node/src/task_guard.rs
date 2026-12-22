@@ -107,12 +107,16 @@ pub struct TaskHandle {
     #[allow(dead_code)]
     supervisor: tokio::task::JoinHandle<()>,
     current: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
     health: TaskHealth,
     name: String,
 }
 
 impl TaskHandle {
+    /// 外部主动停止：标记为有意停止并中止当前运行，监督器**不再重启**。
     pub fn abort(&self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(handle) = self
             .current
             .lock()
@@ -166,26 +170,40 @@ impl TaskGuard {
         let max = self.max_restarts;
         let current: Arc<Mutex<Option<tokio::task::AbortHandle>>> = Arc::new(Mutex::new(None));
         let current_for_task = current.clone();
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped_for_task = stopped.clone();
 
         let supervisor = tokio::spawn(async move {
             let mut attempts = 0u32;
             loop {
+                if stopped_for_task.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
                 attempts += 1;
                 health.record_run();
                 let fut = factory();
                 let mut inner = tokio::spawn(fut);
                 *current_for_task.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(inner.abort_handle());
-                // 本次运行的恢复与退出由同一个监督任务串行记账。过期的定时器不能洗掉后续错误。
+                // 2 秒稳定期：稳定后清降级并把重启计数归零，避免长期运行后一次抖动
+                // 就耗尽历史累计的重启上限。
+                let mut stable = false;
                 tokio::select! {
                     _ = &mut inner => {},
                     _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                        stable = true;
                         health.clear_degraded(&name);
                         let _ = inner.await;
                     }
                 }
                 *current_for_task.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                if stopped_for_task.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
                 health.record_exit();
+                if stable {
+                    attempts = 0;
+                }
 
                 health.set_degraded(&name, format!("exited (attempt {})", attempts));
                 health.record_restart();
@@ -203,6 +221,7 @@ impl TaskGuard {
         TaskHandle {
             supervisor,
             current,
+            stopped,
             health: self.health.clone(),
             name: self.name.clone(),
         }
@@ -212,6 +231,7 @@ impl TaskGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     #[tokio::test]
     async fn task_guard_sets_degraded_after_limit() {
@@ -229,7 +249,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn task_handle_abort_triggers_degraded() {
+    async fn task_handle_abort_is_intentional_and_does_not_restart() {
         let health = TaskHealth::new();
         let guard = TaskGuard::new("abort-task", health.clone());
         let handle = guard.spawn(|| async {
@@ -237,9 +257,14 @@ mod tests {
         });
         tokio::time::sleep(Duration::from_millis(100)).await;
         handle.abort();
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        // 重启恢复会在 2s 宽限期后清除本任务的 degraded；这里只断言发生了 restart。
-        assert!(health.restarts() >= 1);
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        // Phase 3：外部主动 abort 必须彻底停止，不得被监督器当成异常退出重启。
+        assert_eq!(health.restarts(), 0);
+        assert!(
+            !health.is_degraded(),
+            "主动停止不应置降级: {:?}",
+            health.reason()
+        );
     }
 
     /// ISS-P1-09 回归：任务 A 超过重启上限永久死亡置降级后，任务 B 偶发重启
@@ -247,31 +272,31 @@ mod tests {
     #[tokio::test]
     async fn recovery_of_one_task_does_not_whitewash_another() {
         let health = TaskHealth::new();
-        // A：立即退出 ⇒ 5 次后超限，degraded 记在 "task-a" 名下。
+        // A：立即退出 ⇒ 1 次后超限，degraded 记在 "task-a" 名下。
         let mut guard_a = TaskGuard::new("task-a", health.clone());
         guard_a.max_restarts = 1;
         let _handle_a = guard_a.spawn(|| async {});
-        // B：先立刻退出一次（触发降级 + 计划重启），随后长跑 ⇒ 2s 宽限期后恢复。
+        // B：第一次立即退出（触发降级 + 计划重启），第二次长跑 ⇒ 2s 稳定期后恢复。
         let guard_b = TaskGuard::new("task-b", health.clone());
-        let (ready, mut runs) = tokio::sync::mpsc::channel(2);
+        let runs = Arc::new(AtomicUsize::new(1));
+        let runs_for_task = runs.clone();
         let handle_b = guard_b.spawn(move || {
-            let ready = ready.clone();
+            let runs = runs_for_task.clone();
             async move {
-                ready.send(()).await.unwrap();
+                if runs.fetch_add(1, Ordering::SeqCst) == 1 {
+                    return;
+                }
                 std::future::pending::<()>().await;
             }
         });
         tokio::time::timeout(Duration::from_secs(8), async {
-            runs.recv().await.unwrap();
-            handle_b.abort();
-            runs.recv().await.unwrap();
-            assert!(health.reason().unwrap().contains("task-b:"));
             while health.reason().as_deref() != Some("task-a: exceeded restart limit (1)") {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
         .expect("B 恢复后必须只剩 A 的降级记录");
+        handle_b.abort();
     }
 
     #[test]

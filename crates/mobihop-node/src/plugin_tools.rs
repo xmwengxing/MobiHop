@@ -32,6 +32,8 @@ pub struct PluginToolBridge {
     base: Option<AgentCapabilityDescriptor>,
     /// plugin → 已注册工具（卸载时据此回收）。
     registered: Mutex<HashMap<String, Vec<DeclaredTool>>>,
+    /// Phase 3：入站远端端点（未注入时插件工具仅本机 MCP 可用）。
+    remote_endpoint: Option<Arc<mobihop_agent::remote::RemoteAgentEndpoint>>,
 }
 
 impl PluginToolBridge {
@@ -49,7 +51,17 @@ impl PluginToolBridge {
             alias: alias.into(),
             base,
             registered: Mutex::new(HashMap::new()),
+            remote_endpoint: None,
         }
+    }
+
+    /// Phase 3：注入远端端点，使插件工具同时支持跨机 `tools/call`。
+    pub fn with_remote_endpoint(
+        mut self,
+        endpoint: Option<Arc<mobihop_agent::remote::RemoteAgentEndpoint>>,
+    ) -> Self {
+        self.remote_endpoint = endpoint;
+        self
     }
 
     /// 重新发布能力宣告（内置 / 显式 + 全部插件工具）。
@@ -87,18 +99,29 @@ impl PluginToolBridge {
 impl PluginToolRegistrar for PluginToolBridge {
     fn register(&self, plugin_id: &str, tools: &[DeclaredTool]) {
         for tool in tools {
-            let handler = PluginToolHandler {
+            let handler: Arc<dyn LocalToolHandler> = Arc::new(PluginToolHandler {
                 host: self.host.clone(),
                 plugin_id: plugin_id.to_string(),
                 name: tool.name.clone(),
-            };
+            });
             let ok = self.bridge.register_tool_handler(
                 &tool.name,
                 tool.description.clone(),
                 tool.permission,
                 tool.input_schema.clone(),
-                Arc::new(handler),
+                handler.clone(),
             );
+            if ok {
+                if let Some(endpoint) = &self.remote_endpoint {
+                    if !endpoint.register_dynamic_tool(&tool.name, tool.permission, handler) {
+                        tracing::warn!(
+                            plugin = %plugin_id,
+                            tool = %tool.name,
+                            "插件工具已存在于远端内置注册表，跨机调用仍走内置实现"
+                        );
+                    }
+                }
+            }
             if !ok {
                 tracing::warn!(
                     plugin = %plugin_id,
@@ -123,6 +146,9 @@ impl PluginToolRegistrar for PluginToolBridge {
         if let Some(tools) = tools {
             for tool in tools {
                 self.bridge.unregister_tool(&tool.name);
+                if let Some(endpoint) = &self.remote_endpoint {
+                    endpoint.unregister_dynamic_tool(&tool.name);
+                }
             }
         }
         self.republish();

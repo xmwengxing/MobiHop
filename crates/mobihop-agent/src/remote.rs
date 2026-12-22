@@ -13,7 +13,7 @@
 //! - 每次调用都写**结构化审计**（调用方 NodeId / 工具名 / 参数摘要 / 结果）；
 //! - 流式结果按 `stream/chunk` 分块回传。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -31,7 +31,7 @@ use crate::mcp::{error_codes, RpcError, RpcId, RpcResponse};
 use crate::registry::ToolPermission;
 use crate::registry::ToolRegistry;
 use crate::sandbox::SandboxPolicy;
-use crate::tools::{CancelFlag, ToolArgs, ToolExecutor};
+use crate::tools::{CancelFlag, ToolArgs, ToolExecutor, ToolResult};
 use crate::transport::AgentInbox;
 use crate::trust::{TrustClass, TrustGate, TrustState};
 
@@ -283,6 +283,15 @@ pub struct RemoteAgentEndpoint {
     require_cert: bool,
     /// 远程开机（WoL）辅助设备服务（未注入时 `wol/*` 返回 `METHOD_NOT_FOUND`）。
     wake_host: Option<Arc<dyn WakeHost>>,
+    /// Phase 3：插件贡献的动态工具（跨机调用时走插件宿主执行）。
+    dynamic_tools: Mutex<HashMap<String, DynamicTool>>,
+}
+
+/// 远端可调用的动态工具条目。
+#[derive(Clone)]
+struct DynamicTool {
+    permission: ToolPermission,
+    handler: Arc<dyn crate::mcp::LocalToolHandler>,
 }
 
 /// 幂等缓存条目：记住某次 `tools/call` 的结果。
@@ -428,7 +437,41 @@ impl RemoteAgentEndpoint {
             peer_keys: None,
             require_cert: false,
             wake_host: None,
+            dynamic_tools: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Phase 3：注册插件动态工具，使远端 `tools/call` 能执行插件工具。
+    /// 已存在于内置注册表的同名工具拒绝覆盖。
+    pub fn register_dynamic_tool(
+        &self,
+        name: &str,
+        permission: ToolPermission,
+        handler: Arc<dyn crate::mcp::LocalToolHandler>,
+    ) -> bool {
+        if self.registry.tools().iter().any(|t| t.name == name) {
+            return false;
+        }
+        self.dynamic_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                name.to_string(),
+                DynamicTool {
+                    permission,
+                    handler,
+                },
+            );
+        true
+    }
+
+    /// Phase 3：注销插件动态工具。
+    pub fn unregister_dynamic_tool(&self, name: &str) -> bool {
+        self.dynamic_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(name)
+            .is_some()
     }
 
     /// 挂上远程开机（WoL）辅助设备服务（独立授权域，不受 `allowed_callers` 限制）。
@@ -1478,8 +1521,14 @@ impl RemoteAgentEndpoint {
             .cloned()
             .unwrap_or(Value::Object(Default::default()));
 
-        // 只允许**暴露的**工具。
-        if !self.registry.tools().iter().any(|t| t.name == name) {
+        // 只允许**暴露的**工具（内置注册表或插件动态注册）。
+        let dynamic_tool = self
+            .dynamic_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&name)
+            .cloned();
+        if dynamic_tool.is_none() && !self.registry.tools().iter().any(|t| t.name == name) {
             self.audit.record(AuditEntry {
                 at_ms: crate::mcp::now_millis(),
                 caller_node_id: caller.to_string(),
@@ -1581,13 +1630,16 @@ impl RemoteAgentEndpoint {
         };
 
         // Phase 2：单轨分级裁决（信任模式 + 策略 + 审批/租约统一入口）。
-        let permission = self
-            .registry
-            .tools()
-            .iter()
-            .find(|t| t.name == name)
-            .map(|t| t.permission)
-            .unwrap_or(ToolPermission::Read);
+        let permission = match &dynamic_tool {
+            Some(tool) => tool.permission,
+            None => self
+                .registry
+                .tools()
+                .iter()
+                .find(|t| t.name == name)
+                .map(|t| t.permission)
+                .unwrap_or(ToolPermission::Read),
+        };
         let self_alias = self
             .authz
             .as_ref()
@@ -1618,12 +1670,19 @@ impl RemoteAgentEndpoint {
             return Err((code, message));
         }
 
-        // 沙箱执行。
-        let tool_args: ToolArgs = serde_json::from_value(args.clone()).unwrap_or_default();
-        let result = self
-            .executor
-            .current()
-            .call_with_cancel(&name, &tool_args, cancel);
+        // 执行：插件动态工具走插件宿主，内置工具走沙箱执行器。
+        let result = match &dynamic_tool {
+            Some(tool) => match tokio::runtime::Handle::try_current() {
+                Ok(handle) => handle.block_on(tool.handler.call(&args)),
+                Err(_) => ToolResult::err("插件工具远程执行需要 Tokio 运行时"),
+            },
+            None => {
+                let tool_args: ToolArgs = serde_json::from_value(args.clone()).unwrap_or_default();
+                self.executor
+                    .current()
+                    .call_with_cancel(&name, &tool_args, cancel)
+            }
+        };
 
         // 审计（E-8：证书验过的调用记 Agent 主体，未验的如实记设备主体）。
         let principal = if authenticated {
@@ -1733,7 +1792,7 @@ fn spawn_handle(
     endpoint: Arc<RemoteAgentEndpoint>,
     inbound: InboundAgentRpc,
     reply: Arc<dyn Fn(AgentRpcFrame) + Send + Sync + 'static>,
-    permit: tokio::sync::OwnedSemaphorePermit,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) {
     let wait_ms = requested_wait_ms(&inbound);
     tokio::spawn(async move {
@@ -1785,17 +1844,37 @@ pub async fn serve(
 ) {
     let mut rx = rx.into();
     let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TOOL_CALLS));
+    let ctrl_sem = Arc::new(tokio::sync::Semaphore::new(64));
+    let mut reassembler = RequestReassembler::default();
     while let Some(inbound) = rx.recv().await {
-        let Ok(permit) = sem.clone().acquire_owned().await else {
-            break; // 信号量只会因关池而失败，这里等价于退出。
+        let inbound = match reassembler.accept(inbound) {
+            Ok(Some(inbound)) => inbound,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(%error, "丢弃无法重组的智能体请求分片");
+                continue;
+            }
         };
+        // 大请求 / 重请求在后台排队等许可，接收循环绝不阻塞 —— 否则取消等控制帧会被饿死。
         let peer = inbound.peer;
         let sessions = sessions.clone();
         let endpoint = endpoint.clone();
         let reply: Arc<dyn Fn(AgentRpcFrame) + Send + Sync> = Arc::new(move |frame| {
             send_reply(&sessions, peer, &frame);
         });
-        spawn_handle(endpoint, inbound, reply, permit);
+        let control = request_method(&inbound.payload)
+            .as_deref()
+            .is_some_and(is_control_method);
+        let limiter = if control {
+            ctrl_sem.clone()
+        } else {
+            sem.clone()
+        };
+        tokio::spawn(async move {
+            if let Ok(permit) = limiter.acquire_owned().await {
+                spawn_handle(endpoint, inbound, reply, Some(permit));
+            }
+        });
     }
 }
 
@@ -1845,7 +1924,17 @@ pub async fn serve_split_with(
     reply_fn: Arc<dyn Fn(NodeId, AgentRpcFrame) + Send + Sync + 'static>,
 ) {
     let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TOOL_CALLS));
+    let ctrl_sem = Arc::new(tokio::sync::Semaphore::new(64));
+    let mut reassembler = RequestReassembler::default();
     while let Some(inbound) = rx.recv().await {
+        let inbound = match reassembler.accept(inbound) {
+            Ok(Some(inbound)) => inbound,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(%error, "丢弃无法重组的智能体请求分片");
+                continue;
+            }
+        };
         // 按帧类型分流：响应类 → 交给调用方等待端；请求类 → 本地并行执行。
         if is_response_frame(&inbound.payload) {
             if responses.send(inbound).is_err() {
@@ -1853,20 +1942,33 @@ pub async fn serve_split_with(
             }
             continue;
         }
-        let Ok(permit) = sem.clone().acquire_owned().await else {
-            break;
-        };
         let peer = inbound.peer;
         let endpoint = endpoint.clone();
         let reply_fn = reply_fn.clone();
         let reply: Arc<dyn Fn(AgentRpcFrame) + Send + Sync> =
             Arc::new(move |frame| reply_fn(peer, frame));
-        spawn_handle(endpoint, inbound, reply, permit);
+        let control = request_method(&inbound.payload)
+            .as_deref()
+            .is_some_and(is_control_method);
+        let limiter = if control {
+            ctrl_sem.clone()
+        } else {
+            sem.clone()
+        };
+        tokio::spawn(async move {
+            if let Ok(permit) = limiter.acquire_owned().await {
+                spawn_handle(endpoint, inbound, reply, Some(permit));
+            }
+        });
     }
 }
 
 /// 载荷是否为「响应类」帧（Response / StreamChunk / Error）。
+/// 0x07 请求分片伪装成 StreamChunk，但属于请求方向，不能被当成响应。
 pub fn is_response_frame(payload: &[u8]) -> bool {
+    if crate::transport::request_fragment_of(payload).is_some() {
+        return false;
+    }
     let Ok(frame) = serde_json::from_slice::<AgentRpcFrame>(payload) else {
         return false;
     };
@@ -1874,6 +1976,115 @@ pub fn is_response_frame(payload: &[u8]) -> bool {
         frame,
         AgentRpcFrame::Response(_) | AgentRpcFrame::StreamChunk(_) | AgentRpcFrame::Error(_)
     )
+}
+
+fn request_method(payload: &[u8]) -> Option<String> {
+    let value: Value = serde_json::from_slice(payload).ok()?;
+    value
+        .get("Request")?
+        .get("method")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// 轻量控制帧走独立并发池，避免全部工具槽位被占满时 `tools/cancel` 无法执行。
+fn is_control_method(method: &str) -> bool {
+    matches!(
+        method,
+        "tools/cancel"
+            | "tools/list"
+            | "tools/schemas"
+            | "sessions/list"
+            | "sessions/action"
+            | "harnesses/list"
+            | "audit/call"
+    ) || method.starts_with("wol/")
+}
+
+/// 大请求分片重组器（有界：单请求最多 `MAX_REPLY_FRAGMENTS` 片、总计 8 MiB）。
+#[derive(Default)]
+struct RequestReassembler {
+    entries: HashMap<(NodeId, String), ReassemblyEntry>,
+}
+
+struct ReassemblyEntry {
+    updated: Instant,
+    chunks: BTreeMap<u64, String>,
+    last_seq: Option<u64>,
+}
+
+impl RequestReassembler {
+    const TTL: Duration = Duration::from_secs(30);
+    const MAX_BYTES: usize = 8 * 1024 * 1024;
+
+    fn accept(&mut self, inbound: InboundAgentRpc) -> Result<Option<InboundAgentRpc>, String> {
+        use base64::Engine;
+        let Some((request_id, seq, done, text)) =
+            crate::transport::request_fragment_of(&inbound.payload)
+        else {
+            return Ok(Some(inbound));
+        };
+        let now = Instant::now();
+        self.entries
+            .retain(|_, entry| now.duration_since(entry.updated) < Self::TTL);
+        let key = (inbound.peer, request_id);
+        let entry = self
+            .entries
+            .entry(key.clone())
+            .or_insert_with(|| ReassemblyEntry {
+                updated: now,
+                chunks: BTreeMap::new(),
+                last_seq: None,
+            });
+        if entry.chunks.len() >= crate::transport::MAX_REPLY_FRAGMENTS
+            && !entry.chunks.contains_key(&seq)
+        {
+            self.entries.remove(&key);
+            return Err("智能体请求分片数量超过上限".into());
+        }
+        entry.chunks.insert(seq, text);
+        if done {
+            entry.last_seq = Some(seq);
+        }
+        // 网络可能乱序：done 片先到也要等收齐 0..last_seq 才能重组。
+        let complete = entry
+            .last_seq
+            .is_some_and(|last| entry.chunks.len() == last as usize + 1);
+        if !complete {
+            return Ok(None);
+        }
+        let chunks = self
+            .entries
+            .remove(&key)
+            .ok_or_else(|| "请求分片集合丢失".to_string())?
+            .chunks;
+        let mut bytes = Vec::new();
+        for index in 0..chunks.len() {
+            let part = chunks
+                .get(&(index as u64))
+                .ok_or_else(|| format!("请求分片缺失: seq={index}"))?;
+            if bytes.len() + part.len() / 4 * 3 > Self::MAX_BYTES {
+                return Err("重组后的智能体请求超过 8 MiB 上限".into());
+            }
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(part)
+                .map_err(|_| "智能体请求片段 base64 解码失败".to_string())?;
+            bytes.extend_from_slice(&decoded);
+            if bytes.len() > Self::MAX_BYTES {
+                return Err("重组后的智能体请求超过 8 MiB 上限".into());
+            }
+        }
+        if !matches!(
+            serde_json::from_slice::<AgentRpcFrame>(&bytes),
+            Ok(AgentRpcFrame::Request(_))
+        ) {
+            return Err("重组后的载荷不是合法 Request 帧".into());
+        }
+        Ok(Some(InboundAgentRpc {
+            payload: bytes::Bytes::from(bytes),
+            ..inbound
+        }))
+    }
 }
 
 /// 把 `AgentRpcFrame` 转为 `RpcResponse`（协议层 → agent 层的互转）。
@@ -3198,5 +3409,38 @@ mod tests {
             }
             other => panic!("sessions/action 应成功，实际 {other:?}"),
         }
+    }
+
+    #[test]
+    fn fragmented_requests_are_reassembled_even_when_out_of_order() {
+        let peer = NodeId([7; 8]);
+        let frame = AgentRpcFrame::request(
+            "mh-big-req".to_string(),
+            "tools/call",
+            Some(serde_json::json!({
+                "name": "fs_write",
+                "arguments": { "content": "z".repeat(80 * 1024) }
+            })),
+        );
+        let mut payloads =
+            crate::transport::encode_request_payloads(&frame).expect("大请求应可分片");
+        assert!(payloads.len() > 1);
+        // 故意把 done 片（原最后一片）最先送入重组器。
+        payloads.reverse();
+        let mut reassembler = RequestReassembler::default();
+        let mut done_inbound = None;
+        for payload in payloads {
+            let inbound = InboundAgentRpc {
+                peer,
+                self_id: peer,
+                payload: bytes::Bytes::from(payload),
+            };
+            if let Some(out) = reassembler.accept(inbound).unwrap() {
+                done_inbound = Some(out);
+            }
+        }
+        let out = done_inbound.expect("收齐后必须产出一帧完整请求");
+        let decoded: AgentRpcFrame = serde_json::from_slice(&out.payload).unwrap();
+        assert_eq!(decoded, frame);
     }
 }

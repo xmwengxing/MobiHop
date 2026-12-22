@@ -3292,6 +3292,9 @@ pub(crate) async fn run_impl_scoped(
     // 授权策略与插件宿主已在 node_id 就绪后加载（C-2，共用同一个队列）。
     #[cfg(feature = "agent")]
     let mesh_gateway_port = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0));
+    // Phase 3：把入站远端端点句柄传给插件工具注册器（让远端也能调用插件工具）。
+    #[cfg(all(feature = "agent", feature = "plugin-wasm"))]
+    let remote_endpoint_for_plugins: Arc<mobihop_agent::remote::RemoteAgentEndpoint>;
     #[cfg(feature = "agent")]
     let (inbound_sandbox, inbound_callers): (
         Option<crate::config_store::SandboxHandle>,
@@ -3385,6 +3388,10 @@ pub(crate) async fn run_impl_scoped(
             }
         };
         let endpoint = Arc::new(endpoint);
+        #[cfg(feature = "plugin-wasm")]
+        {
+            remote_endpoint_for_plugins = endpoint.clone();
+        }
         let inbound_sandbox = endpoint.sandbox();
         // B-6：调用方白名单句柄（与沙箱同一份，控制台保存后热生效）。
         let inbound_callers = endpoint.callers();
@@ -4395,13 +4402,16 @@ pub(crate) async fn run_impl_scoped(
                             );
                         // B-1：与授权策略 / 能力宣告 / 设备列表**同一个**有效别名。
                         let alias = self_alias.clone();
-                        let control = crate::agent_schedule::NodeAgentControl::new(
-                            &config,
-                            alias.clone(),
-                            node_id.to_string(),
-                            caller,
-                            agent_audit.clone(),
-                        );
+                        let outbound_guard = mobihop_agent::outbound_guard::OutboundGuard::new();
+                        let control =
+                            crate::agent_schedule::NodeAgentControl::new_with_outbound_guard(
+                                &config,
+                                alias.clone(),
+                                node_id.to_string(),
+                                caller,
+                                agent_audit.clone(),
+                                outbound_guard.clone(),
+                            );
                         api_state.attach_agent_control(control);
                         // A-4：`up` 模式内建 MCP 桥接器，`/api/v1/agent/mcp` 不再 503；
                         // `mobihop mcp-bridge --config` 探测到本机控制面在线时附着到这里。
@@ -4415,6 +4425,8 @@ pub(crate) async fn run_impl_scoped(
                                 agent_audit.clone(),
                                 agent_sandbox.clone(),
                             );
+                            // Phase 3：MCP 与调度任务共用同一出站保护器。
+                            bridge.set_outbound_guard(outbound_guard);
                             // E-8：桥接器按客户端自报的 Agent 名签发短期证书。
                             bridge.set_agent_cert_provider(agent_cert_issuer(
                                 mobihop_crypto::identity::IdentityKey::from_bytes(
@@ -4467,7 +4479,10 @@ pub(crate) async fn run_impl_scoped(
                                             host,
                                             alias.clone(),
                                             config.agent_capabilities.clone(),
-                                        ),
+                                        )
+                                        .with_remote_endpoint(Some(
+                                            remote_endpoint_for_plugins.clone(),
+                                        )),
                                     );
                                     sink.set_tool_registrar(registrar);
                                     tracing::info!("插件工具注册入口已就绪（E-4）");

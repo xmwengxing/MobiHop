@@ -22,6 +22,7 @@ pub mod identity;
 pub mod mcp;
 pub mod mcp_http;
 pub mod mcp_stdio;
+pub mod outbound_guard;
 pub mod registry;
 pub mod remote;
 pub mod sandbox;

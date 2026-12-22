@@ -13,6 +13,8 @@
 //! 不引入第二条通道；stderr 只进日志，不参与协议解析。
 
 use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,8 +28,10 @@ use crate::session::{SessionManager, SessionOutput};
 /// ACP 协议版本（整数，不是日期字符串）。
 pub const ACP_PROTOCOL_VERSION: u64 = 1;
 
-/// 单次 ACP 请求的默认等待上限。
+/// 握手 / 普通请求的默认等待上限。
 pub const ACP_DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+/// `session/prompt` 的默认等待上限（模型思考可能远超 30 秒，不能一刀切）。
+pub const ACP_PROMPT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// 一次 `session/prompt` 的结果。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,6 +52,13 @@ pub struct AcpHandshake {
     pub agent_capabilities: String,
 }
 
+/// Agent 发起的 `session/request_permission` 审批桥。
+///
+/// 返回 `true` 表示允许（自动选择第一个 `allow_*` optionId），`false` 返回 cancelled。
+/// 宿主可在此接入统一审批运行时，默认不注入 ⇒ **一律拒绝**。
+pub type AcpPermissionHandler =
+    Arc<dyn Fn(Value) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync + 'static>;
+
 /// 绑定到某个 Host 会话的 ACP 客户端。
 pub struct AcpClient {
     sessions: Arc<SessionManager>,
@@ -58,6 +69,7 @@ pub struct AcpClient {
     /// 已解析但尚未消费的帧。
     queue: VecDeque<Value>,
     next_id: AtomicI64,
+    permission_handler: Option<AcpPermissionHandler>,
 }
 
 impl AcpClient {
@@ -72,7 +84,14 @@ impl AcpClient {
             buffer: String::new(),
             queue: VecDeque::new(),
             next_id: AtomicI64::new(1),
+            permission_handler: None,
         })
+    }
+
+    /// 注入权限审批处理器（未注入时保持默认拒绝）。
+    pub fn with_permission_handler(mut self, handler: AcpPermissionHandler) -> Self {
+        self.permission_handler = Some(handler);
+        self
     }
 
     /// 宿主会话 id。
@@ -162,26 +181,58 @@ impl AcpClient {
         params: Value,
         timeout: Duration,
         transcript: &mut Vec<String>,
+        on_update: &mut (dyn FnMut(&str) + Send),
     ) -> HostResult<Value> {
         let id = self.next_id();
         self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
             .await?;
+        let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let frame = self.next_frame(timeout).await?;
-            // Agent → 客户端的请求：目前只有权限请求，一律拒绝。
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(HostError::Conflict("等待 ACP 帧超时".into()));
+            }
+            let frame = self.next_frame(remaining).await?;
+            // Agent → 客户端请求：权限请求交给审批桥，默认拒绝。
             if frame.get("method").is_some() && frame.get("id").is_some() {
                 if frame["method"] == "session/request_permission" {
                     let request_id = frame["id"].clone();
+                    let allowed = match self.permission_handler.clone() {
+                        Some(handler) => handler(frame.clone()).await,
+                        None => false,
+                    };
+                    let result = if allowed {
+                        let option_id = frame
+                            .get("params")
+                            .and_then(|p| p.get("options"))
+                            .and_then(Value::as_array)
+                            .and_then(|options| {
+                                options.iter().find_map(|option| {
+                                    let kind = option.get("kind").and_then(Value::as_str)?;
+                                    (kind.starts_with("allow") || kind == "selected")
+                                        .then(|| option.get("optionId").cloned())
+                                        .flatten()
+                                })
+                            });
+                        match option_id {
+                            Some(option_id) => json!({
+                                "outcome": { "outcome": "selected", "optionId": option_id }
+                            }),
+                            None => json!({ "outcome": { "outcome": "cancelled" } }),
+                        }
+                    } else {
+                        json!({ "outcome": { "outcome": "cancelled" } })
+                    };
                     self.send(&json!({
                         "jsonrpc": "2.0",
                         "id": request_id,
-                        "result": { "outcome": { "outcome": "cancelled" } }
+                        "result": result
                     }))
                     .await?;
                 }
                 continue;
             }
-            // 通知：把 session/update 的文本片段收进 transcript。
+            // 通知：把 session/update 的文本片段收进 transcript 并实时回调。
             if frame.get("method").is_some() {
                 if frame["method"] == "session/update" {
                     if let Some(text) = frame
@@ -192,6 +243,7 @@ impl AcpClient {
                         .and_then(Value::as_str)
                     {
                         transcript.push(text.to_string());
+                        on_update(text);
                     }
                 }
                 continue;
@@ -227,6 +279,7 @@ impl AcpClient {
                 }),
                 ACP_DEFAULT_TIMEOUT,
                 &mut transcript,
+                &mut |_| {},
             )
             .await?;
         let session = self
@@ -235,6 +288,7 @@ impl AcpClient {
                 json!({ "cwd": cwd, "mcpServers": [] }),
                 ACP_DEFAULT_TIMEOUT,
                 &mut transcript,
+                &mut |_| {},
             )
             .await?;
         let acp_session_id = session
@@ -248,11 +302,26 @@ impl AcpClient {
         })
     }
 
-    /// 发一次 prompt 并等 Agent 结束这一轮。
+    /// 发一次 prompt 并等 Agent 结束这一轮（默认 30 分钟上限，不误杀思考中的模型）。
     pub async fn prompt(
         &mut self,
         acp_session_id: &str,
         text: &str,
+    ) -> HostResult<AcpPromptOutcome> {
+        self.prompt_with(acp_session_id, text, None, &mut |_| {})
+            .await
+    }
+
+    /// 带流式回调与可选超时的 prompt。
+    ///
+    /// `timeout = None` 使用 [`ACP_PROMPT_TIMEOUT`]；每收到一条 `session/update` 文本
+    /// 立即回调 `on_update`，同时仍完整记录在 `transcript` 中。
+    pub async fn prompt_with(
+        &mut self,
+        acp_session_id: &str,
+        text: &str,
+        timeout: Option<Duration>,
+        on_update: &mut (dyn FnMut(&str) + Send),
     ) -> HostResult<AcpPromptOutcome> {
         let mut transcript = Vec::new();
         let result = self
@@ -262,8 +331,9 @@ impl AcpClient {
                     "sessionId": acp_session_id,
                     "prompt": [{ "type": "text", "text": text }]
                 }),
-                ACP_DEFAULT_TIMEOUT,
+                timeout.unwrap_or(ACP_PROMPT_TIMEOUT),
                 &mut transcript,
+                on_update,
             )
             .await?;
         Ok(AcpPromptOutcome {
@@ -277,17 +347,15 @@ impl AcpClient {
         })
     }
 
-    /// 取消当前轮次。
+    /// 取消当前轮次：`session/cancel` 是 JSON-RPC **通知**（无 id），
+    /// 不得等待响应，否则会把取消路径本身卡死。
     pub async fn cancel(&mut self, acp_session_id: &str) -> HostResult<()> {
-        let mut transcript = Vec::new();
-        self.request(
-            "session/cancel",
-            json!({ "sessionId": acp_session_id }),
-            ACP_DEFAULT_TIMEOUT,
-            &mut transcript,
-        )
-        .await?;
-        Ok(())
+        self.send(&json!({
+            "jsonrpc": "2.0",
+            "method": "session/cancel",
+            "params": { "sessionId": acp_session_id }
+        }))
+        .await
     }
 }
 

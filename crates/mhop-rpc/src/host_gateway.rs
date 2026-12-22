@@ -24,6 +24,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -645,19 +646,27 @@ fn verify_webproxy_token(
 }
 
 async fn read_head(stream: &mut tokio::net::TcpStream) -> Result<Vec<u8>, ApiError> {
+    const MAX_HEAD: usize = 64 * 1024;
     let mut head = Vec::with_capacity(2048);
-    let mut byte = [0u8; 1];
-    while head.len() < 64 * 1024 {
-        let n = stream
-            .read(&mut byte)
+    let mut buf = [0u8; 4096];
+    loop {
+        if head.windows(4).any(|w| w == b"\r\n\r\n") {
+            return Ok(head);
+        }
+        if head.len() >= MAX_HEAD {
+            return Err(ApiError::Unavailable("上游响应头超过 64 KiB 上限".into()));
+        }
+        let n = tokio::time::timeout(Duration::from_secs(30), stream.read(&mut buf))
             .await
+            .map_err(|_| ApiError::Unavailable("读取上游响应头超时".into()))?
             .map_err(|e| ApiError::Unavailable(format!("读取上游响应失败: {e}")))?;
         if n == 0 {
             break;
         }
-        head.push(byte[0]);
-        if head.ends_with(b"\r\n\r\n") {
-            break;
+        let keep = (MAX_HEAD - head.len()).min(n);
+        head.extend_from_slice(&buf[..keep]);
+        if keep < n {
+            return Err(ApiError::Unavailable("上游响应头超过 64 KiB 上限".into()));
         }
     }
     Ok(head)
@@ -668,8 +677,13 @@ type ParsedHead = (StatusCode, Vec<(String, String)>, Vec<u8>);
 
 /// 解析响应头；同时返回**头部结束标记之后已经读到的字节**（chunked 解码器续用）。
 fn parse_response_head(head: &[u8]) -> Result<ParsedHead, ApiError> {
-    let text = std::str::from_utf8(head)
+    let split = head
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| ApiError::Unavailable("上游响应头不完整".into()))?;
+    let text = std::str::from_utf8(&head[..split])
         .map_err(|_| ApiError::Unavailable("上游响应头非 UTF-8".into()))?;
+    let tail = head[split + 4..].to_vec();
     let mut lines = text.split("\r\n");
     let status_line = lines
         .next()
@@ -690,7 +704,7 @@ fn parse_response_head(head: &[u8]) -> Result<ParsedHead, ApiError> {
             headers.push((name.trim().to_string(), value.trim().to_string()));
         }
     }
-    Ok((status, headers, Vec::new()))
+    Ok((status, headers, tail))
 }
 
 /// HTTP/1.1 chunked 解码器（ISS-P1-01②）：把 `长度\r\n数据\r\n … 0\r\n[trailer]\r\n`

@@ -123,12 +123,14 @@ impl AgentHealthBackend for NodeAgentHealth {
                 )
             }
         };
-        checks.push(if read_only && allow_count == 0 {
+        // 非只读模式且允许列表为空 ⇒ 除高危拦截外没有任何命令能通过；
+        // 只读模式本身自带只读命令族，不因 allow_list 为空而整体拒绝。
+        checks.push(if !read_only && allow_count == 0 {
             AgentHealthCheck::warn(
                 "sandbox.commands",
                 "命令策略",
-                "命令策略是只读且允许列表为空：shell_exec 基本都会被拒",
-                "在「安全 → 沙箱」里加允许的命令，或关闭只读",
+                "命令策略不是只读且允许列表为空：shell_exec 会被全部拒绝",
+                "在「安全 → 沙箱」里加允许的命令，或开启只读模式",
             )
         } else {
             AgentHealthCheck::ok(

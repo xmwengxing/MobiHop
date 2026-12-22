@@ -567,9 +567,14 @@ async fn handle_bridge_request(
 
     // 2) 普通 HTTP / SSE 分支：转发至远端 Mesh Session 网关，带撤销/到期流守卫。
     let _ = parts;
-    let body_bytes = match axum::body::to_bytes(body, 2 * 1024 * 1024).await {
+    let body_bytes = match axum::body::to_bytes(body, 1024 * 1024).await {
         Ok(b) => b,
-        Err(e) => return deny(StatusCode::BAD_REQUEST, &format!("读取请求体失败: {e}")),
+        Err(e) => {
+            return deny(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                &format!("读取请求体失败（上限 1 MiB）: {e}"),
+            )
+        }
     };
 
     let gw_host = grant.gateway_addr.to_string();
@@ -616,10 +621,16 @@ async fn handle_bridge_request(
             }
         }
     };
-    if stream.write_all(raw_req.as_bytes()).await.is_err()
-        || stream.write_all(&body_bytes).await.is_err()
-    {
-        return deny(StatusCode::BAD_GATEWAY, "向远程 Mesh 网关发送请求失败");
+    let write_result = tokio::time::timeout(Duration::from_secs(30), async {
+        stream.write_all(raw_req.as_bytes()).await?;
+        stream.write_all(&body_bytes).await
+    })
+    .await;
+    if !matches!(write_result, Ok(Ok(()))) {
+        return deny(
+            StatusCode::GATEWAY_TIMEOUT,
+            "向远程 Mesh 网关发送请求超时或失败",
+        );
     }
 
     let head = tokio::select! {
@@ -937,19 +948,29 @@ fn is_upgrade_request(headers: &HeaderMap) -> bool {
 }
 
 async fn read_head(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
+    const MAX_HEAD: usize = 64 * 1024;
     let mut head = Vec::with_capacity(2048);
-    let mut byte = [0u8; 1];
-    while head.len() < 64 * 1024 {
+    let mut buf = [0u8; 4096];
+    loop {
+        if let Some(pos) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+            let mut out = head[..pos + 4].to_vec();
+            out.extend_from_slice(&head[pos + 4..]);
+            return Ok(out);
+        }
+        if head.len() >= MAX_HEAD {
+            return Err("远程上游响应头超过 64 KiB 上限".into());
+        }
         let n = stream
-            .read(&mut byte)
+            .read(&mut buf)
             .await
             .map_err(|e| format!("读取远程上游响应头失败: {e}"))?;
         if n == 0 {
             break;
         }
-        head.push(byte[0]);
-        if head.ends_with(b"\r\n\r\n") {
-            break;
+        let keep = (MAX_HEAD - head.len()).min(n);
+        head.extend_from_slice(&buf[..keep]);
+        if keep < n {
+            return Err("远程上游响应头超过 64 KiB 上限".into());
         }
     }
     Ok(head)
@@ -988,6 +1009,10 @@ struct ChunkedDecoder {
 }
 
 impl ChunkedDecoder {
+    const MAX_LINE_BYTES: usize = 8 * 1024;
+    const MAX_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+    const READ_TIMEOUT: Duration = Duration::from_secs(60);
+
     fn new(stream: TcpStream, initial: Vec<u8>) -> Self {
         Self {
             stream,
@@ -997,9 +1022,24 @@ impl ChunkedDecoder {
     }
 
     async fn ensure(&mut self, min: usize) -> std::io::Result<bool> {
+        if min > Self::MAX_CHUNK_BYTES + 64 * 1024 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "chunked response chunk exceeds 8 MiB limit",
+            ));
+        }
         let mut tmp = [0u8; 4096];
         while self.buf.len() < min {
-            let n = self.stream.read(&mut tmp).await?;
+            let n = match tokio::time::timeout(Self::READ_TIMEOUT, self.stream.read(&mut tmp)).await
+            {
+                Ok(result) => result?,
+                Err(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "chunked response read timeout",
+                    ))
+                }
+            };
             if n == 0 {
                 return Ok(false);
             }
@@ -1011,9 +1051,21 @@ impl ChunkedDecoder {
     async fn read_line(&mut self) -> std::io::Result<Option<String>> {
         loop {
             if let Some(pos) = self.buf.windows(2).position(|w| w == b"\r\n") {
+                if pos > Self::MAX_LINE_BYTES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "chunk size line exceeds 8 KiB limit",
+                    ));
+                }
                 let line = String::from_utf8_lossy(&self.buf[..pos]).to_string();
                 self.buf.drain(..pos + 2);
                 return Ok(Some(line));
+            }
+            if self.buf.len() > Self::MAX_LINE_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "chunk size line exceeds 8 KiB limit",
+                ));
             }
             let prev = self.buf.len();
             if !self.ensure(prev + 1).await? {
@@ -1031,9 +1083,21 @@ impl ChunkedDecoder {
             return Ok(None);
         };
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        if size_hex.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "empty chunk size",
+            ));
+        }
         let size = usize::from_str_radix(size_hex, 16).map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid chunk size")
         })?;
+        if size > Self::MAX_CHUNK_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "chunk exceeds 8 MiB limit",
+            ));
+        }
         if size == 0 {
             self.done = true;
             return Ok(None);
@@ -1041,6 +1105,12 @@ impl ChunkedDecoder {
         if !self.ensure(size + 2).await? {
             self.done = true;
             return Ok(None);
+        }
+        if &self.buf[size..size + 2] != b"\r\n" {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "chunk missing CRLF terminator",
+            ));
         }
         let data = Bytes::copy_from_slice(&self.buf[..size]);
         self.buf.drain(..size + 2);
@@ -1064,6 +1134,47 @@ mod tests {
         assert!(clean.contains("HttpOnly"), "{clean}");
         assert!(clean.contains("SameSite=Lax"), "{clean}");
         assert!(clean.contains("Path=/"), "{clean}");
+    }
+
+    #[tokio::test]
+    async fn chunked_decoder_rejects_oversized_chunk_size() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, b"1000000\r\n").await;
+        });
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut decoder = ChunkedDecoder::new(stream, Vec::new());
+        let error = decoder.next_bytes().await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn chunked_decoder_streams_multiple_chunks() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = tokio::io::AsyncWriteExt::write_all(
+                &mut stream,
+                b"4\r\ntest\r\n3\r\nabc\r\n0\r\n\r\n",
+            )
+            .await;
+        });
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut decoder = ChunkedDecoder::new(stream, Vec::new());
+        assert_eq!(
+            decoder.next_bytes().await.unwrap().as_deref(),
+            Some(&b"test"[..])
+        );
+        assert_eq!(
+            decoder.next_bytes().await.unwrap().as_deref(),
+            Some(&b"abc"[..])
+        );
+        assert!(decoder.next_bytes().await.unwrap().is_none());
+        server.await.unwrap();
     }
 
     #[test]
