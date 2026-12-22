@@ -509,6 +509,15 @@ pub trait RemoteHostBackend: Send + Sync {
     ) -> Result<(String, u64), String> {
         Err("当前节点后端未实现远程 WebUI 令牌续签".into())
     }
+    /// 关闭远程 WebUI 隧道时同步回收目标节点上的回环反代。
+    async fn close_remote_web(
+        &self,
+        _peer: &str,
+        _session_id: &str,
+        _proxy_id: &str,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// `/api/v1/host/remote/*` 路由（挂载到控制 API）。
@@ -734,11 +743,38 @@ async fn revoke_remote_web_session(
     AxumPath(grant_id): AxumPath<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     authorize(&state, &headers, None)?;
-    let revoked = state.remote_web_bridge().revoke_grant(&grant_id);
-    if !revoked {
+    let Some(revoked_info) = state.remote_web_bridge().revoke_grant_info(&grant_id) else {
         return Err(ApiError::NotFound(format!(
             "远程 WebUI 授权不存在或已失效: {grant_id}"
         )));
+    };
+    // 关闭窗口后若同一对端反代已无任何有效授权，同步通知对端停止回环反代（本机 + 对端回收）。
+    if !state
+        .remote_web_bridge()
+        .has_grant_for_proxy(&revoked_info.peer, &revoked_info.proxy_id)
+    {
+        match state.remote_host_backend() {
+            Ok(backend) => {
+                if let Err(err) = backend
+                    .close_remote_web(
+                        &revoked_info.peer,
+                        &revoked_info.session_id,
+                        &revoked_info.proxy_id,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        peer = %revoked_info.peer,
+                        proxy = %revoked_info.proxy_id,
+                        error = %err,
+                        "撤销远程 WebUI 授权后回收对端反代失败（授权已在本机撤销）"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "撤销远程 WebUI 授权后无法取得 Host 后端回收对端反代");
+            }
+        }
     }
     state.record_event(
         EventKind::Agent,

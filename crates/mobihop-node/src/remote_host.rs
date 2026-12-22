@@ -284,6 +284,8 @@ impl RemoteHarnessHost for NodeHarnessHost {
                     .terminate(id)
                     .map_err(|e| e.to_string())?;
                 self.runtime.forget_session(id);
+                // 托管 WebUI 会话终止后同步回收其绑定反代，避免孤儿监听与端口泄漏。
+                self.stop_owned_proxies(id);
                 view
             }
             other => return Err(format!("不支持的远程会话动作 `{other}`")),
@@ -350,6 +352,17 @@ impl RemoteHarnessHost for NodeHarnessHost {
                 });
             }
             // P0-3（SSRF）：Tunnel 反代目标必须是回环地址，且端口落在 harness 默认端口白名单内。
+            // 自定义 ExternalWeb 没有内置 web_profile，其白名单即本机管理员在 harness 里配置的
+            // 唯一回环 URL 端口（仍严格校验 loopback + 端口匹配，不能借此代理任意端口）。
+            let allowed_ports = if allowed_ports.is_empty() {
+                parse_url_port(&ext.url)
+                    .map(|port| vec![port])
+                    .ok_or_else(|| {
+                        format!("外部 WebUI `{}` 配置的 URL 缺少有效端口", harness.label)
+                    })?
+            } else {
+                allowed_ports
+            };
             validate_loopback_web_target(&ext.url, &allowed_ports, "外部 WebUI")?;
             let gw_port = self.active_gateway_port().ok_or_else(|| {
                 "本节点 Mesh Session 网关未启动，无法建立 WebUI 安全隧道".to_string()
@@ -528,10 +541,56 @@ impl RemoteHarnessHost for NodeHarnessHost {
             session_token_expires_in_ms: None,
         })
     }
+
+    fn close_web(
+        &self,
+        _caller_node_id: &str,
+        params: &mobihop_agent::remote::RemoteWebCloseParams,
+    ) -> Result<(), String> {
+        let proxies = self.runtime.webproxies();
+        let proxy = proxies
+            .list()
+            .into_iter()
+            .find(|p| p.id == params.proxy_id)
+            .ok_or_else(|| format!("反代服务不存在: {}", params.proxy_id))?;
+        // 只允许回收属于该 owner 会话的反代，避免跨会话/跨设备误关他人的隧道。
+        if proxy.owner_session_id.as_deref() != Some(params.session_id.as_str()) {
+            return Err(format!(
+                "反代 {} 不属于会话 {}",
+                params.proxy_id, params.session_id
+            ));
+        }
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(proxies.stop(&params.proxy_id))
+        })
+        .map(|_| ())
+        .map_err(|e| format!("回收远程 WebUI 反代失败: {e}"))
+    }
 }
 
 #[cfg(feature = "agent")]
 impl NodeHarnessHost {
+    /// 回收某会话名下的全部回环反代（托管 WebUI 终止会话时同步清理）。
+    fn stop_owned_proxies(&self, owner_session_id: &str) {
+        let proxies = self.runtime.webproxies();
+        let ids: Vec<String> = proxies
+            .list()
+            .into_iter()
+            .filter(|p| p.owner_session_id.as_deref() == Some(owner_session_id))
+            .map(|p| p.id)
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                for id in ids {
+                    let _ = proxies.stop(&id).await;
+                }
+            })
+        });
+    }
+
     /// P0-12：查找可复用的托管 WebUI 会话：同 `(provider, workspace)`、仍活跃，
     /// 且已登记的关联反代目标端口可达。
     fn reusable_web_session(
@@ -859,8 +918,12 @@ struct ResolvedPeer {
 #[async_trait]
 impl RemoteHostBackend for NodeRemoteHostBackend {
     async fn list_peers(&self) -> Vec<RemotePeerView> {
+        const DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
         let descriptors = self.view.descriptors().await;
-        let mut peers = Vec::new();
+        // 先并发向所有在线对端查询 Harness / 会话目录，并给每个查询独立的短超时：
+        // 只要网内存在不提供 Host 运行时（例如移动端控制器）或暂时无响应的节点，
+        // 串行等待也会把整张设备列表拖到默认 30s 超时。
+        let mut handles = Vec::new();
         for desc in descriptors {
             let node_id = desc.node_id.to_string();
             if node_id == self.self_id {
@@ -885,45 +948,69 @@ impl RemoteHostBackend for NodeRemoteHostBackend {
             } else {
                 "peer-relay".to_string()
             };
-
-            let (mesh_gateway_port, harnesses, sessions, error) = if online {
-                let (harnesses_res, sessions_res) = tokio::join!(
-                    self.transport
-                        .list_remote_harnesses_async(&node_id, &self.self_id),
-                    self.transport
-                        .list_remote_sessions_async(&node_id, &self.self_id),
-                );
-                let (port, list, err) = match harnesses_res {
-                    Ok(dir) => (dir.mesh_gateway_port, dir.harnesses, None),
-                    Err(err) => (None, Vec::new(), Some(err)),
+            let transport = self.transport.clone();
+            let self_id = self.self_id.clone();
+            handles.push(tokio::spawn(async move {
+                let (mesh_gateway_port, harnesses, sessions, error) = if online {
+                    let (harnesses_res, sessions_res) = tokio::join!(
+                        tokio::time::timeout(
+                            DISCOVERY_TIMEOUT,
+                            transport.list_remote_harnesses_async(&node_id, &self_id),
+                        ),
+                        tokio::time::timeout(
+                            DISCOVERY_TIMEOUT,
+                            transport.list_remote_sessions_async(&node_id, &self_id),
+                        ),
+                    );
+                    let (port, list, err) = match harnesses_res {
+                        Ok(Ok(dir)) => (dir.mesh_gateway_port, dir.harnesses, None),
+                        Ok(Err(err)) => (None, Vec::new(), Some(err)),
+                        Err(_) => (
+                            None,
+                            Vec::new(),
+                            Some("对端未响应（可能不支持远程智能体）".to_string()),
+                        ),
+                    };
+                    let sessions = match sessions_res {
+                        Ok(Ok(items)) => items,
+                        Ok(Err(_)) | Err(_) => Vec::new(),
+                    };
+                    (port, list, sessions, err)
+                } else {
+                    (None, Vec::new(), Vec::new(), Some("设备当前离线".into()))
                 };
-                (port, list, sessions_res.unwrap_or_default(), err)
-            } else {
-                (None, Vec::new(), Vec::new(), Some("设备当前离线".into()))
-            };
-
-            peers.push(RemotePeerView {
-                node_id,
-                alias,
-                virtual_ipv4,
-                online,
-                path_tier: Some(path_tier),
-                rtt_ms,
-                mesh_gateway_port,
-                harnesses,
-                sessions,
-                error,
-            });
+                RemotePeerView {
+                    node_id,
+                    alias,
+                    virtual_ipv4,
+                    online,
+                    path_tier: Some(path_tier),
+                    rtt_ms,
+                    mesh_gateway_port,
+                    harnesses,
+                    sessions,
+                    error,
+                }
+            }));
+        }
+        let mut peers = Vec::with_capacity(handles.len());
+        for handle in handles {
+            if let Ok(peer) = handle.await {
+                peers.push(peer);
+            }
         }
         peers
     }
 
     async fn peer_harnesses(&self, peer: &str) -> Result<RemotePeerHarnesses, String> {
         let resolved = self.resolve_peer(peer).await?;
-        let directory = self
-            .transport
-            .list_remote_harnesses_async(&resolved.node_id, &self.self_id)
-            .await?;
+        let directory = tokio::time::timeout(
+            std::time::Duration::from_millis(2500),
+            self.transport
+                .list_remote_harnesses_async(&resolved.node_id, &self.self_id),
+        )
+        .await
+        .map_err(|_| "对端未响应（可能不支持远程智能体）".to_string())??;
         Ok(RemotePeerHarnesses {
             node_id: resolved.node_id,
             alias: resolved.alias,
@@ -1127,6 +1214,18 @@ impl RemoteHostBackend for NodeRemoteHostBackend {
             launch_path: opened.launch_path,
             cookie_isolated: opened.cookie_isolated,
         })
+    }
+
+    async fn close_remote_web(
+        &self,
+        peer: &str,
+        session_id: &str,
+        proxy_id: &str,
+    ) -> Result<(), String> {
+        let resolved = self.resolve_peer(peer).await?;
+        self.transport
+            .close_remote_web_async(&resolved.node_id, proxy_id, session_id)
+            .await
     }
 
     async fn renew_remote_web_token(

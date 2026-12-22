@@ -13,7 +13,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, post, put};
@@ -1418,7 +1418,10 @@ pub fn build_router(state: Arc<ApiState>) -> Router {
     let router = router
         .route("/api/v1/agent/sandbox", get(get_sandbox).put(put_sandbox))
         .route("/api/v1/agent/tools", get(agent_tools))
-        .route("/api/v1/agent/mcp", post(agent_mcp))
+        .route(
+            "/api/v1/agent/mcp",
+            post(agent_mcp).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
         .route("/api/v1/agent/mcp-config", get(mcp_config))
         .route("/api/v1/agent/audit", get(agent_audit))
         .route("/api/v1/agent/audit/verify", get(agent_audit_verify))

@@ -394,6 +394,7 @@ impl FrameRouter {
 ///
 /// - `sessions`：节点的数据面会话管理器（提供 `agent_send` 出站接缝）；
 /// - `rx`：节点交付的**已解密**智能体 RPC 帧（由节点层投递）。
+#[derive(Clone)]
 pub struct DataPlaneTransport {
     sessions: SessionManager,
     router: FrameRouter,
@@ -808,6 +809,27 @@ impl DataPlaneTransport {
                 .map_err(|e| format!("WebUI 打开响应解析失败: {e}")),
             AgentRpcFrame::Error(e) => Err(e.message),
             _ => Err("WebUI 打开响应帧类型不一致".into()),
+        }
+    }
+
+    /// 回收目标节点上远程 WebUI 的回环反代（`web/close`）。
+    pub async fn close_remote_web_async(
+        &self,
+        target_node_id: &str,
+        proxy_id: &str,
+        session_id: &str,
+    ) -> Result<(), String> {
+        let dst = parse_node_id(target_node_id)?;
+        let request_id = format!("mh-close-web-{}", next_request_id());
+        let params = serde_json::json!({ "proxyId": proxy_id, "sessionId": session_id });
+        let frame = AgentRpcFrame::request(request_id.clone(), "web/close", Some(params));
+        self.send_frame(dst, &frame)
+            .map_err(|e| format!("编码 WebUI 关闭帧失败: {e}"))?;
+        let resp = self.await_response(dst, &request_id, self.timeout).await?;
+        match resp {
+            AgentRpcFrame::Response(_) => Ok(()),
+            AgentRpcFrame::Error(e) => Err(e.message),
+            _ => Err("WebUI 关闭响应帧类型不一致".into()),
         }
     }
 

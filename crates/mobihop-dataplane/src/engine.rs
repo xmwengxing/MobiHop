@@ -621,14 +621,17 @@ fn flow_request(
     })
 }
 
-/// 是否本地交付的控制帧（`0x06 RelayMgmt` / `0x05 HolePunch`）。
-/// 只读头部，绝不解密；这两类帧由节点侧状态机处理，不进会话解密流水线。
+/// 是否本地交付的控制帧（`0x06 RelayMgmt` / `0x05 HolePunch` / 设备凭据 / 吊销列表）。
+/// 只读头部，绝不解密；这些帧由节点侧状态机处理，不进会话解密流水线。
 fn is_control_frame(frame: &[u8]) -> bool {
     decode_frame(frame)
         .map(|(header, _)| {
             matches!(
                 header.msg_type,
-                MessageType::RelayMgmt | MessageType::HolePunch
+                MessageType::RelayMgmt
+                    | MessageType::HolePunch
+                    | MessageType::DeviceCredential
+                    | MessageType::Revocation
             )
         })
         .unwrap_or(false)

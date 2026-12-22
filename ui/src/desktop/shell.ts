@@ -314,10 +314,21 @@ export async function openWebUiExternal(raw: string): Promise<boolean> {
       return false;
     }
   }
-  if (typeof window === 'undefined') return false;
-  const opened = window.open(trimmed, '_blank', 'noopener,noreferrer');
-  if (opened) opened.opener = null;
-  return opened != null;
+  if (typeof document === 'undefined') return false;
+  // `window.open(..., 'noopener')` 按规范会返回 null，即使新标签页已正常打开；
+  // 用带 rel=noopener 的临时链接触发真实用户打开，既隔离 opener 又能可靠返回成功。
+  const link = document.createElement('a');
+  link.href = trimmed;
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  try {
+    link.click();
+  } finally {
+    link.remove();
+  }
+  return true;
 }
 
 export async function openShellWindow(

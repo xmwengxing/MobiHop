@@ -748,14 +748,28 @@ export function RemoteAgentView({ tab = 'workspace', socket }: RemoteAgentViewPr
     setActiveTabId(id);
   }, []);
 
-  // 处理来自「智能体协同」的跨页直达（#remote-workspace&peer=...&session=...）
+  // 处理来自「智能体协同」「快速面板」的跨页直达（#remote-workspace&peer=...&session=...）
   useEffect(() => {
-    if (tab !== 'workspace' || typeof location === 'undefined') return;
+    if (tab !== 'workspace' || loading || typeof location === 'undefined') return;
     const rawHash = location.hash;
     if (!rawHash || rawHash === handledHashRef.current) return;
     const intent = parseRemoteHashIntent(rawHash);
     if (!intent) return;
-    if (intent.peer && intent.sessionId) {
+    if (intent.peer === 'local' && intent.sessionId) {
+      handledHashRef.current = rawHash;
+      const localMatch = sessions.find((s) => s.id === intent.sessionId);
+      const harnessLabel = localMatch
+        ? (localHarnesses.find((h) => h.id === localMatch.provider)?.label ?? localMatch.provider)
+        : ta('remote.defaultHarness');
+      openOrFocusTuiTab({
+        scope: 'local',
+        peer: 'local',
+        deviceLabel: ta('common.local'),
+        sessionId: intent.sessionId,
+        harnessLabel,
+        workspace: localMatch?.workspace ?? null,
+      });
+    } else if (intent.peer && intent.sessionId) {
       handledHashRef.current = rawHash;
       const peerMatch = remotePeers.find(
         (p) => p.nodeId === intent.peer || p.alias === intent.peer,
@@ -773,7 +787,7 @@ export function RemoteAgentView({ tab = 'workspace', socket }: RemoteAgentViewPr
       handledHashRef.current = rawHash;
       setSearch(intent.peer);
     }
-  }, [tab, remotePeers, openOrFocusTuiTab, locale]);
+  }, [tab, loading, sessions, localHarnesses, remotePeers, openOrFocusTuiTab, locale]);
 
   const harnessLabelById = useMemo(() => {
     const map = new Map<string, string>();

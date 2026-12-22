@@ -1500,10 +1500,16 @@ impl ApprovalRuntime {
     /// 即使策略里有显式 Allow 规则，也必须经过人工审批；但显式 Deny 仍然拒绝，
     /// 已授予的有效租约与已批准的一次性记录照常放行，`allow_admin_without_approval`
     /// 不能绕过信任模式（安全边界不降级）。
+    /// Phase 2：信任模式触发的统一挂起/审批/租约裁决。
+    ///
+    /// `enforce_policy` 仅在节点实际启用了 `agent-policy.json` 时为 `true`：未配置策略的节点
+    /// 使用默认拒绝策略占位，但信任模式（团队受控/严格零信任）应能正常挂起审批，不能被占位策略
+    /// 直接拒绝；显式配置了策略（含损坏失败关闭）时仍先按策略评估。
     pub fn authorize_trust_approval(
         &self,
         ctx: &AuthorizationContext,
         reason: &str,
+        enforce_policy: bool,
     ) -> RuntimeDecision {
         if self.lease_matches(ctx) {
             return RuntimeDecision::Allow;
@@ -1517,10 +1523,12 @@ impl ApprovalRuntime {
                 return RuntimeDecision::Allow;
             }
         }
-        let policy = self.policy();
-        let detailed = policy.evaluate_detailed(ctx);
-        if let AuthorizationDecision::Deny { reason } = detailed.decision {
-            return RuntimeDecision::Deny { reason };
+        if enforce_policy {
+            let policy = self.policy();
+            let detailed = policy.evaluate_detailed(ctx);
+            if let AuthorizationDecision::Deny { reason } = detailed.decision {
+                return RuntimeDecision::Deny { reason };
+            }
         }
         let (approval_id, created) = {
             let mut store = self.store();

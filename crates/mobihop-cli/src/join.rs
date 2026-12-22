@@ -89,6 +89,9 @@ pub struct JoinPayload {
     /// 可选网络别名。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
+    /// ADR-0022：网络签发者公钥（load-bearing 入网信任锚，十六进制 64 字符）。
+    #[serde(default, rename = "issuer", skip_serializing_if = "Option::is_none")]
+    pub issuer_pubkey: Option<String>,
     /// D5：官方默认盲中继模式标记（`"official"`）；未知模式提示升级。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_mode: Option<String>,
@@ -124,6 +127,8 @@ struct InviteSource {
     psk: String,
     #[serde(default)]
     seeds: Vec<SourceSeed>,
+    #[serde(default)]
+    data_dir: Option<String>,
     #[serde(default)]
     relays: Vec<SourceRelay>,
     #[serde(default)]
@@ -368,6 +373,10 @@ fn validate_structure(p: &JoinPayload) -> Result<()> {
     if relay_len > MAX_RELAYS || seed_len > MAX_SEEDS {
         bail!("relays/seeds 数量超过上限（{MAX_RELAYS}/{MAX_SEEDS}）");
     }
+    if let Some(pk) = &p.issuer_pubkey {
+        check_len("issuer", pk, MAX_PUBKEY)?;
+        parse_hex_array::<32>(pk).map_err(|e| anyhow::anyhow!("issuer 公钥非法：{e}"))?;
+    }
     if let Some(mode) = p.edge_mode.as_deref() {
         if mode != "official" && mode != "custom" {
             bail!("join URI 使用了当前版本不支持的边缘模式「{mode}」，请升级 MobiHop 后再入网");
@@ -566,6 +575,18 @@ pub fn build_invite_payload(opts: &InviteOpts) -> Result<JoinPayload> {
     } else {
         Some(now_secs().saturating_add(opts.ttl_seconds))
     };
+    let issuer_pubkey = src
+        .data_dir
+        .as_deref()
+        .filter(|d| !d.trim().is_empty())
+        .and_then(|dir| mobihop_node::device_admission::load_issuer(Path::new(dir)))
+        .map(|key| {
+            key.public()
+                .to_bytes()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        });
     let p = JoinPayload {
         v: JOIN_VERSION,
         network_name: src.network_name,
@@ -575,6 +596,7 @@ pub fn build_invite_payload(opts: &InviteOpts) -> Result<JoinPayload> {
         suggested_ipv4: opts.virtual_ipv4.clone(),
         exp,
         alias: opts.alias.clone(),
+        issuer_pubkey,
         edge_mode,
         edge_url,
     };
@@ -693,10 +715,7 @@ pub fn build_config_toml(
     s.push_str("# 由 `mobihop join` 生成；含网络 PSK，请限制文件权限（Unix 0600）。\n");
     if let Some(alias) = node_alias {
         if !alias.is_empty() {
-            s.push_str(&format!(
-                "# node-alias: {}\n",
-                alias.replace(['\r', '\n'], " ")
-            ));
+            s.push_str(&format!("node_alias = {}\n", toml_quote(alias)));
         }
     }
     if let Some(a) = &p.alias {
@@ -715,6 +734,9 @@ pub fn build_config_toml(
         "data_dir = {}\n",
         toml_quote(&data_dir.display().to_string())
     ));
+    if let Some(issuer) = p.issuer_pubkey.as_deref() {
+        s.push_str(&format!("trusted_issuer_pubkey = {}\n", toml_quote(issuer)));
+    }
     if p.edge_mode.as_deref() == Some("official") {
         s.push_str("\n[edge]\nmode = \"official\"\nconnect_ip_mode = \"official_auto\"\n");
     } else if let Some(url) = p.edge_url.as_deref() {
@@ -1001,6 +1023,7 @@ mod tests {
             suggested_ipv4: Some("10.91.0.3/24".into()),
             exp: None,
             alias: Some("lab".into()),
+            issuer_pubkey: None,
             edge_mode: None,
             edge_url: None,
         }
@@ -1205,6 +1228,7 @@ mod tests {
             suggested_ipv4: None,
             exp: None,
             alias: None,
+            issuer_pubkey: None,
             edge_mode: None,
             edge_url: None,
         };

@@ -197,6 +197,14 @@ pub struct RemoteWebOpenParams {
     pub launch_path: Option<String>,
 }
 
+/// `web/close` RPC 请求：控制端撤销最后一个浏览器授权后，回收目标节点上的回环反代。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteWebCloseParams {
+    pub proxy_id: String,
+    pub session_id: String,
+}
+
 /// Phase R-3（ADR-0025）：`web/open` RPC 响应（含隧道模式反代信息或网内直连端口）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -242,6 +250,15 @@ pub trait RemoteHarnessHost: Send + Sync {
         _params: &RemoteWebOpenParams,
     ) -> Result<RemoteWebOpened, String> {
         Err("本节点未实现远程 WebUI 打开能力".into())
+    }
+
+    /// 回收远程 WebUI 隧道对应的回环反代（仅匹配 owner 会话，供 `web/close` 调用）。
+    fn close_web(
+        &self,
+        _caller_node_id: &str,
+        _params: &RemoteWebCloseParams,
+    ) -> Result<(), String> {
+        Err("本节点未实现远程 WebUI 关闭能力".into())
     }
 }
 
@@ -614,7 +631,7 @@ impl RemoteAgentEndpoint {
             };
         };
         if let Some(reason) = forced_reason {
-            return runtime.authorize_trust_approval(ctx, &reason);
+            return runtime.authorize_trust_approval(ctx, &reason, policy_enforced);
         }
         if !policy_enforced {
             return RuntimeDecision::Allow;
@@ -1304,6 +1321,39 @@ impl RemoteAgentEndpoint {
                             }
                         }
                     }
+                }
+            }
+            // 控制端关闭远程 WebUI：撤销最后一个授权后回收目标节点回环反代（只允许匹配 owner 会话）。
+            "web/close" => {
+                let parsed: Result<RemoteWebCloseParams, _> =
+                    serde_json::from_value(req.params.clone().unwrap_or(Value::Null));
+                match (self.harness_host.clone(), parsed) {
+                    (None, _) => Err((
+                        error_codes::METHOD_NOT_FOUND,
+                        "本节点未接入跨设备 WebUI 关闭能力".into(),
+                    )),
+                    (Some(_), Err(err)) => Err((
+                        error_codes::INVALID_PARAMS,
+                        format!("web/close 参数无效: {err}"),
+                    )),
+                    (Some(host), Ok(params)) => match host.close_web(&peer.to_string(), &params) {
+                        Ok(()) => {
+                            self.audit.record(AuditEntry {
+                                at_ms: crate::mcp::now_millis(),
+                                caller_node_id: peer.to_string(),
+                                caller_alias: peer.to_string(),
+                                tool_name: "web/close".into(),
+                                args_summary: format!("proxy={}", params.proxy_id),
+                                outcome: "done".into(),
+                                call_id: Some(req.id.as_str().to_string()),
+                                session_id: Some(params.session_id.clone()),
+                                principal: Some(Principal::device(peer.to_string())),
+                                ..Default::default()
+                            });
+                            Ok(serde_json::json!({ "ok": true }))
+                        }
+                        Err(reason) => Err((error_codes::PERMISSION_DENIED, reason)),
+                    },
                 }
             }
             // G-3：按需取回本机工具的参数 schema（**只读**；不进 gossip 描述符）。

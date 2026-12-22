@@ -818,21 +818,40 @@ impl McpBridge {
                 .cloned()
                 .collect()
         };
-        for (alias, node_id) in targets {
-            match self
-                .transport
-                .fetch_remote_tool_schemas(&node_id, &self.self_node_id)
-                .await
-            {
-                Ok(schemas) => {
+        if targets.is_empty() {
+            return;
+        }
+        // Phase 3：跨机发现必须**并发 + 短超时**，任一节点离线/重启时
+        // `tools/list` 不能被它拖到完整调用超时（30s）。
+        let transport = self.transport.clone();
+        let caller = self.self_node_id.clone();
+        let timeout = std::time::Duration::from_secs(3);
+        let jobs = targets.into_iter().map(|(alias, node_id)| {
+            let transport = transport.clone();
+            let caller = caller.clone();
+            async move {
+                let outcome = tokio::time::timeout(
+                    timeout,
+                    transport.fetch_remote_tool_schemas(&node_id, &caller),
+                )
+                .await;
+                (alias, outcome)
+            }
+        });
+        for (alias, outcome) in futures_util::future::join_all(jobs).await {
+            match outcome {
+                Ok(Ok(schemas)) => {
                     self.set_remote_schemas(&alias, schemas);
                     self.remote_schema_fetched_at
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(alias, now);
                 }
-                Err(error) => {
+                Ok(Err(error)) => {
                     tracing::debug!(alias = %alias, error = %error, "取回远端工具 schema 失败（保留旧缓存）");
+                }
+                Err(_) => {
+                    tracing::debug!(alias = %alias, "取回远端工具 schema 超时（保留旧缓存）");
                 }
             }
         }

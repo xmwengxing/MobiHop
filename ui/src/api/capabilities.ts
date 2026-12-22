@@ -251,7 +251,7 @@ export const FALLBACK_CAPABILITIES: CapabilitiesResponse = {
     'remote.agent': feature(
       '远程智能体 会话',
       'supported',
-      ['webui'],
+      ['webui', 'gui'],
       '远程智能体 页面：本机 Host 会话的创建 / 附着 / 终端与 Web 反代，查看会话卡片与控制租约；页面内审批队列与只读调用链（callId / 会话 / 耗时）同页可用。跨设备接管需目标设备签发 Session Token。',
       '厂商目录（显示名 / 默认 argv / 12 项能力 / 安装探测）由核心 mobihop-host::providers 提供，GET /api/v1/host/sessions 与 /api/v1/host/providers 如实返回；前端不再硬编码厂商知识。原 plugins/remote-agent 已并入核心并删除（其 agent-request 从未被产品调用）。审批队列与安全页共用 GET/POST /api/v1/agent/approvals（批准只放行一次），不新增写端点。终端写入需 Session Token + 控制租约；跨设备接管走 E-1 会话发现 + E-2 令牌签发。',
       'R6',
@@ -383,7 +383,7 @@ export const FALLBACK_CAPABILITIES: CapabilitiesResponse = {
     'agent.approvals': feature(
       '智能体调用审批',
       'supported',
-      ['webui'],
+      ['webui', 'gui'],
       '策略要求审批的远端工具调用挂起并回审批 id；审批队列可列出、批准或拒绝，批准只放行一次相同调用。',
       '未配置策略文件时端点返回 503（不伪造空队列）；策略文件损坏时节点按默认拒绝运行。',
       'Phase D',

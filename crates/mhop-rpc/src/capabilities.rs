@@ -603,6 +603,7 @@ pub(crate) fn snapshot_for_platform(platform: &str) -> CapabilitySnapshot {
         "doctor.fix",
         "agent.inventory",
         "agent.fuse",
+        "agent.approvals",
     ] {
         if let Some(feature) = features.get_mut(id) {
             feature.surfaces.push("gui".to_string());
@@ -620,6 +621,11 @@ pub(crate) fn snapshot_for_platform(platform: &str) -> CapabilitySnapshot {
           true,
         ),
     );
+    // 快速面板的「远程会话」页可直接打开本机/远端会话终端与审批通知，
+    // 因此该能力同时挂到 `gui`，否则通知里的批准/拒绝按钮会被误置灰。
+    if let Some(feature) = features.get_mut("remote.agent") {
+        feature.surfaces.push("gui".to_string());
+    }
 
     // Phase G1 只交付端点与库；Phase 7 把同一组能力以 Host Function
     // （host-sessions / host-terminal / host-webproxy）暴露给内置插件。
@@ -757,7 +763,7 @@ mod tests {
         assert!(snap.features["doctor.run"].writable);
     }
 
-    /// 迭代 6 双界面回归：GUI 只能看到计划裁决的精简能力（当前 16 项），
+    /// 迭代 6 双界面回归：GUI 只能看到计划裁决的精简能力（当前 19 项），
     /// 且不含任何高级/危险能力（防 §7.1 "GUI 不出现高级入口"）。
     #[test]
     fn gui_surfaces_are_exactly_the_approved_set() {
@@ -783,7 +789,9 @@ mod tests {
             "doctor.run",
             "doctor.fix",
             "agent.inventory",
+            "agent.approvals",
             "agent.fuse",
+            "remote.agent",
             "plugin.config",
             "i18n",
         ];

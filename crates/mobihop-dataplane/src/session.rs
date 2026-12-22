@@ -1940,8 +1940,17 @@ impl Actor {
                 self.counters.record_session_missing();
                 tracing::warn!(
                     peer = %peer,
-                    "收到加密智能体帧但本端无该对端会话（对端可能已重启/会话已失效），帧已丢弃"
+                    "收到加密智能体帧但本端无该对端会话（对端可能已重启/会话已失效），帧已丢弃并主动重新握手"
                 );
+                // 对端可能刚重启/重新建链，本端还没有会话槽；只丢帧不会自愈（本端若
+                // 没有后续出站，对端会持续把帧丢进「无会话」黑洞）。这里主动发起一次
+                // 握手，让双方会话重新对齐。
+                self.invalidate_stale_session(peer);
+                if !self.pending.contains_key(&peer) {
+                    if let Some(back) = self.start_initiator(peer, VecDeque::new()).await {
+                        self.park_deferred(peer, back);
+                    }
+                }
                 return;
             };
             let mut ps = entry.session.lock().unwrap_or_else(|e| e.into_inner());
@@ -1996,8 +2005,14 @@ impl Actor {
                 self.counters.record_session_missing();
                 tracing::warn!(
                     peer = %peer,
-                    "收到加密数据帧但本端无该对端会话（对端可能已重启/会话已失效），帧已丢弃"
+                    "收到加密数据帧但本端无该对端会话（对端可能已重启/会话已失效），帧已丢弃并主动重新握手"
                 );
+                self.invalidate_stale_session(peer);
+                if !self.pending.contains_key(&peer) {
+                    if let Some(back) = self.start_initiator(peer, VecDeque::new()).await {
+                        self.park_deferred(peer, back);
+                    }
+                }
                 return;
             };
             let mut ps = entry.session.lock().unwrap_or_else(|e| e.into_inner());

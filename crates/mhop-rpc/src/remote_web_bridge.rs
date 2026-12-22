@@ -75,6 +75,14 @@ pub struct CreateRemoteWebGrantSpec {
     pub renewer: Option<RemoteWebTokenRenewer>,
 }
 
+/// 被撤销授权的归属信息，用于在关闭最后一个浏览器授权时回收目标节点反代。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevokedRemoteWebGrant {
+    pub peer: String,
+    pub session_id: String,
+    pub proxy_id: String,
+}
+
 /// 返回给前端的远程 WebUI 授权视图（不含任何 SessionToken）。
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -93,6 +101,9 @@ pub struct RemoteWebGrantView {
 
 struct RemoteWebGrant {
     id: String,
+    peer: String,
+    session_id: String,
+    proxy_id: String,
     gateway_addr: SocketAddr,
     gateway_path_prefix: String,
     /// 当前内部 sessionToken（续签后原地替换，不进浏览器）。
@@ -300,6 +311,9 @@ impl RemoteWebBridgeManager {
         let (revoke, _) = watch::channel(false);
         let grant = Arc::new(RemoteWebGrant {
             id: grant_id.clone(),
+            peer: spec.peer.clone(),
+            session_id: spec.session_id.clone(),
+            proxy_id: spec.proxy_id.clone(),
             gateway_addr: spec.gateway_addr,
             gateway_path_prefix: spec.gateway_path_prefix.trim_end_matches('/').to_string(),
             session_token: Mutex::new(spec.session_token),
@@ -344,18 +358,31 @@ impl RemoteWebBridgeManager {
 
     /// 撤销授权并立即截断其正在进行的 SSE / WebSocket 流。
     pub fn revoke_grant(&self, grant_id: &str) -> bool {
+        self.revoke_grant_info(grant_id).is_some()
+    }
+
+    /// 撤销授权并返回被撤销授权的对端/会话/反代信息（供关闭最后一个授权时回收对端反代）。
+    pub fn revoke_grant_info(&self, grant_id: &str) -> Option<RevokedRemoteWebGrant> {
         let mut map = self.grants.lock().unwrap_or_else(|e| e.into_inner());
         let label = map
             .iter()
             .find(|(_, g)| g.id == grant_id)
-            .map(|(k, _)| k.clone());
-        if let Some(label) = label {
-            if let Some(grant) = map.remove(&label) {
-                grant.revoke();
-                return true;
-            }
-        }
-        false
+            .map(|(k, _)| k.clone())?;
+        let grant = map.remove(&label)?;
+        grant.revoke();
+        Some(RevokedRemoteWebGrant {
+            peer: grant.peer.clone(),
+            session_id: grant.session_id.clone(),
+            proxy_id: grant.proxy_id.clone(),
+        })
+    }
+
+    /// 同一对端 + 反代上是否仍有其它未撤销的有效授权。
+    pub fn has_grant_for_proxy(&self, peer: &str, proxy_id: &str) -> bool {
+        let mut map = self.grants.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, g| g.live());
+        map.values()
+            .any(|g| g.peer == peer && g.proxy_id == proxy_id)
     }
 
     /// 当前有效授权数（测试/诊断）。

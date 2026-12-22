@@ -213,13 +213,15 @@ $gradle = Find-Gradle
 if (-not $gradle) { Fail '未找到 gradle：装 Gradle 8.9、把 gradle 放 PATH，或生成 wrapper' }
 
 $cargoToml = Get-Content -Raw (Join-Path $root 'Cargo.toml')
-if ($cargoToml -notmatch '(?ms)\[workspace\.package\].*?^version\s*=\s*"(\d+)\.(\d+)\.(\d+)"') {
+if ($cargoToml -notmatch '(?ms)\[workspace\.package\].*?^version\s*=\s*"(\d+)\.(\d+)\.(\d+)([^"]*)"') {
     Fail '无法从 Cargo.toml 解析 [workspace.package].version'
 }
 $verMajor = [int]$Matches[1]
 $verMinor = [int]$Matches[2]
 $verPatch = [int]$Matches[3]
-$versionName = "$verMajor.$verMinor.$verPatch"
+# 预发布后缀（如 `-beta.3`）原样保留在 versionName 中，versionCode 仍只由数字段计算。
+$verSuffix = $Matches[4]
+$versionName = "$verMajor.$verMinor.$verPatch$verSuffix"
 $versionCode = $verMajor * 10000 + $verMinor * 100 + $verPatch
 Write-Host "Version: $versionName (versionCode=$versionCode)" -ForegroundColor DarkGray
 
