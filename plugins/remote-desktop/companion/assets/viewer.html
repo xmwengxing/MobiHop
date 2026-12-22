@@ -410,7 +410,7 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
       </div>
       <div class="row-between">
         <span>HDR10 透传（10 位 P010）</span>
-        <input id="chk-hdr10" type="checkbox" title="被控端显示器为 HDR 且本机浏览器能解 10 位 H.264（High 10）时，请求 10 位透传；否则如实回落 SDR 色调映射" />
+        <input id="chk-hdr10" type="checkbox" title="探测浏览器是否具备 HEVC Main10 10 位硬件解码能力；Web 查看器统一由被控端 GPU 输出 BT.2446/SDR 色调映射，不启用 HDR 透传，避免浏览器色彩管线不可控" />
       </div>
       <div class="btn-row">
         <button id="btn-kf" class="btn">刷新关键帧</button>
@@ -1330,8 +1330,9 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
   let activeCodec = "h264";
   let appliedPixelFormat = "nv12";
   const elChk444 = document.getElementById("chk-chroma-444");
-  function applyPixelFormat(fmt) {
-    // Phase 4：p010 = HDR10 透传（10 位 4:2:0），yuv444 与 nv12 维持原语义。
+  function applyPixelFormat(fmt, hdrActive) {
+    // Phase 1：P010 只允许与 HEVC Main10 组合；Web 查看器由 Host 输出 SDR 色调映射，
+    // 仅当 Host 明确回报 hdr_active 时才标注 HDR 透传状态。
     const next = fmt === "p010" ? "p010" : fmt === "yuv444" ? "yuv444" : "nv12";
     const changed = next !== appliedPixelFormat;
     appliedPixelFormat = next;
@@ -1340,10 +1341,10 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
     if (el) {
       el.textContent =
         appliedPixelFormat === "p010"
-          ? codecLabel + " 10 位 HDR"
+          ? codecLabel + (hdrActive ? " 10 位 HDR" : " 10 位 → SDR 映射")
           : appliedPixelFormat === "yuv444"
             ? codecLabel + " 4:4:4"
-            : codecLabel + " 4:2:0";
+            : codecLabel + " 4:2:0 SDR";
     }
     return changed;
   }
@@ -1358,37 +1359,34 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
       return false;
     }
   }
-  // Phase 4：10 位 High10（profile_idc 110=0x6E）探测，与 444 同款「先探测再请求」。
+  // Phase 1：10 位探测改为 HEVC Main10（HQ 只与 HEVC 协商 P010，H.264 High10 已移除）。
   async function decoderSupports10bit() {
-    try {
-      const sup = await VideoDecoder.isConfigSupported({
-        codec: "avc1.6e0033",
-        optimizeForLatency: true,
-      });
-      return !!(sup && sup.supported);
-    } catch (_) {
-      return false;
+    for (const codec of ["hev1.2.4.L153.B0", "hvc1.2.4.L153.B0", "hev1.2.4.L120.90"]) {
+      for (const hardwareAcceleration of ["prefer-hardware", "no-preference"]) {
+        try {
+          const sup = await VideoDecoder.isConfigSupported({
+            codec,
+            optimizeForLatency: true,
+            hardwareAcceleration,
+          });
+          if (sup && sup.supported) return true;
+        } catch (_) {}
+      }
     }
+    return false;
   }
   const elChkHdr10 = document.getElementById("chk-hdr10");
   if (elChkHdr10) {
     elChkHdr10.addEventListener("change", async () => {
-      if (elChkHdr10.checked) {
-        if (!(await decoderSupports10bit())) {
-          elChkHdr10.checked = false;
-          toast("本机浏览器硬解不支持 H.264 10 位（High 10），保持 SDR 色调映射");
-          return;
-        }
-        sendJson({
-          type: "update_stream_config",
-          abr_enabled: true,
-          pixel_format: "p010",
-        });
-        toast("已请求 HDR10 透传；被控端非 HDR 或编码器不支持时将如实回落 SDR 色调映射");
-      } else {
-        sendJson({ type: "update_stream_config", abr_enabled: true, pixel_format: "nv12" });
-        toast("已恢复标准 4:2:0（SDR）");
-      }
+      // 浏览器色彩管线无法可靠声明 HDR 交换链：统一由 Host GPU 做色域/亮度映射后以 SDR 发出。
+      const canDecode = await decoderSupports10bit();
+      elChkHdr10.checked = false;
+      sendJson({ type: "update_stream_config", abr_enabled: true, pixel_format: "nv12" });
+      toast(
+        canDecode
+          ? "检测到 HEVC Main10 10 位解码能力；Web 查看器统一由被控端 GPU 输出 SDR 色调映射"
+          : "未检测到 HEVC Main10 10 位硬解；由被控端 GPU 输出 SDR 色调映射",
+      );
     });
   }
   if (elChk444) {
@@ -2084,12 +2082,6 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
       list.unshift({ codec: "avc1.f400" + hex444, hardwareAcceleration: "no-preference" });
       list.unshift({ codec: "avc1.f400" + hex444, hardwareAcceleration: "prefer-hardware" });
     }
-    // Phase 4：HDR10 透传时 Host 送 High10（profile_idc 0x6E，avc1.6e00XX），必须前置协商。
-    if (appliedPixelFormat === "p010") {
-      const hex10 = levelIdcHex(Math.max(idc, 51));
-      list.unshift({ codec: "avc1.6e00" + hex10, hardwareAcceleration: "no-preference" });
-      list.unshift({ codec: "avc1.6e00" + hex10, hardwareAcceleration: "prefer-hardware" });
-    }
     return list;
   }
 
@@ -2578,21 +2570,17 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
         syncBitrateQuickButtons(kbps);
         elChkAbr.checked = msg.abr_enabled !== false;
         // 以 Host 回报的实际格式为准（请求 4:4:4 被回落时这里会显示 4:2:0，开关同步复位）。
-        const fmtChanged = applyPixelFormat(msg.pixel_format);
+        const fmtChanged = applyPixelFormat(msg.pixel_format, !!msg.hdr_active);
         if (elChk444 && appliedPixelFormat !== "yuv444" && elChk444.checked && msg.pixel_format) {
           prefer444 = false;
           elChk444.checked = false;
           toast("本机编码器不支持真 4:4:4，已回落到 4:2:0");
         }
-        // Phase 4：请求了透传却被回落到 SDR 时，复位开关并如实提示（编码器/显示器不支持）。
-        if (
-          elChkHdr10 &&
-          appliedPixelFormat !== "p010" &&
-          elChkHdr10.checked &&
-          msg.pixel_format
-        ) {
-          elChkHdr10.checked = false;
-          toast("HDR10 透传未生效（显示器非 HDR 或编码器不支持 10 位），已回落 SDR 色调映射");
+        // Phase 1：HDR 透传仅在双端 HDR + HEVC Main10 下生效；未生效时如实提示回落原因
+        // （浏览器查看器始终由 Host GPU 输出 SDR 映射）。
+        if (elChkHdr10) elChkHdr10.checked = false;
+        if (msg.pixel_format === "p010" && !msg.hdr_active) {
+          toast("HDR10 透传未生效（" + (msg.fallback_reason || "显示器非 HDR 或编码器回落") + "），已使用 SDR 色调映射");
         }
         elPresetMeta.textContent = msg.max_width + "×" + msg.max_height + " · " + currentFps + "fps";
         elHudProto.textContent = (msg.transport || "quic").toUpperCase();

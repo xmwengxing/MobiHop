@@ -1,13 +1,251 @@
-//! D3D11 video processor → allocator-owned NV12 surfaces. The MFT may retain
-//! input samples after ProcessInput, so only MF decides when to recycle them.
+//! D3D11 纹理 → 编码器输入表面（NV12 / P010）。
+//!
+//! - BGRA8 + NV12：保留 D3D11 VideoProcessor 路径（零着色器、驱动色彩矩阵）；
+//! - scRGB FP16 / P010 / HDR 色调映射：运行时动态加载 `d3dcompiler_47.dll` 编译
+//!   Compute Shader，把源纹理直接转换为 BT.709 SDR NV12 或 BT.2020 PQ/HLG P010，
+//!   避免 Session 0 / 缺 D3DCompiler 环境的加载期依赖。编译或设备能力不可用时返回
+//!   明确错误，由流水线回落到 CPU 转换路径。
+use std::ffi::c_void;
 use std::mem::ManuallyDrop;
-use windows::core::{Interface, Result};
+use std::sync::OnceLock;
+use windows::core::{w, Interface, Result};
 use windows::Win32::{
+    Foundation::HMODULE,
     Graphics::{Direct3D11::*, Dxgi::Common::*},
     Media::MediaFoundation::*,
+    System::LibraryLoader::{GetProcAddress, LoadLibraryW},
 };
 
-pub(super) struct Converter {
+use crate::video::{HdrTransfer, PixelFormat};
+
+const COMPUTE_SHADER: &str = r#"
+cbuffer Params : register(b0) {
+    // x=srcW, y=srcH, z=dstW, w=dstH
+    float4 src_dst;
+    // x=sdr_white_nits, y=peak_nits, z=src_kind(0=srgb bgra,1=scrgb fp16), w=target_kind(0=sdr709,1=pq,2=hlg)
+    float4 color;
+};
+Texture2D<float4> src_tex : register(t0);
+SamplerState lin_sampler : register(s0);
+RWTexture2D<float> y_out : register(u0);
+RWTexture2D<float2> uv_out : register(u1);
+
+float3 linearize_srgb(float3 c) {
+    float3 lo = c / 12.92;
+    float3 hi = pow((max(c, 0.0) + 0.055) / 1.055, 2.4);
+    return float3(c.r <= 0.04045 ? lo.r : hi.r,
+                  c.g <= 0.04045 ? lo.g : hi.g,
+                  c.b <= 0.04045 ? lo.b : hi.b);
+}
+float3 linear_to_srgb(float3 c) {
+    c = max(c, 0.0);
+    float3 lo = c * 12.92;
+    float3 hi = 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+    return float3(c.r <= 0.0031308 ? lo.r : hi.r,
+                  c.g <= 0.0031308 ? lo.g : hi.g,
+                  c.b <= 0.0031308 ? lo.b : hi.b);
+}
+float pq_oetf(float x) {
+    x = clamp(x, 0.0, 1.0);
+    float m1 = 0.1593017578125;
+    float m2 = 78.84375;
+    float c1 = 0.8359375;
+    float c2 = 18.8515625;
+    float c3 = 18.6875;
+    float l = pow(x, m1);
+    return pow((c1 + c2 * l) / (1.0 + c3 * l), m2);
+}
+float3 pq_oetf_rgb(float3 nits) {
+    float3 x = max(nits, 0.0) / 10000.0;
+    return float3(pq_oetf(x.r), pq_oetf(x.g), pq_oetf(x.b));
+}
+float hlg_oetf(float x) {
+    x = max(x, 0.0);
+    float a = 0.17883277;
+    float b = 0.28466892;
+    float c = 0.55991073;
+    if (x <= 0.0833333333) return sqrt(3.0 * x);
+    return a * log(12.0 * x - b) + c;
+}
+float3 hlg_oetf_rgb(float3 nits) {
+    float3 x = max(nits, 0.0) / 1000.0;
+    return float3(hlg_oetf(x.r), hlg_oetf(x.g), hlg_oetf(x.b));
+}
+float3 rec709_to_2020(float3 c) {
+    return float3(
+        dot(c, float3(0.6274039, 0.3292830, 0.0433131)),
+        dot(c, float3(0.0690973, 0.9195404, 0.0113623)),
+        dot(c, float3(0.0163914, 0.0880133, 0.8955953)));
+}
+float3 eval_yuv(float2 uv) {
+    float4 s = src_tex.SampleLevel(lin_sampler, uv, 0.0);
+    float3 rgb = s.rgb;
+    bool is_scrgb = color.z > 0.5;
+    if (color.w < 0.5) {
+        // SDR BT.709 limited：scRGB 按 SDR 白电平归一，高光做连续保色肩部压缩。
+        float3 lin = is_scrgb ? max(rgb, 0.0) * (80.0 / max(color.x, 80.0))
+                              : linearize_srgb(rgb);
+        float peak = max(color.y / max(color.x, 80.0), 1.0);
+        float l = max(dot(lin, float3(0.2126, 0.7152, 0.0722)), 1e-6);
+        if (l > 1.0 && peak > 1.001) {
+            float k = (peak / 0.98 - 1.0) / max(peak - 1.0, 1e-4);
+            float tm = l / (1.0 + (l - 1.0) * k);
+            lin *= tm / l;
+        }
+        float3 enc = linear_to_srgb(lin);
+        float y = dot(enc, float3(0.2126, 0.7152, 0.0722));
+        float cb = (enc.b - y) / 1.8556;
+        float cr = (enc.r - y) / 1.5748;
+        return float3(16.0 + 219.0 * y, 128.0 + 224.0 * cb, 128.0 + 224.0 * cr) / 255.0;
+    }
+    // HDR10 / HLG：scRGB 线性 1.0 = 80 nits；先转 Rec.2020 线性光，再 PQ/HLG + BT.2020 NCL limited。
+    float3 nits709 = is_scrgb ? max(rgb, 0.0) * 80.0 : linearize_srgb(rgb) * 80.0;
+    float3 lin2020 = max(rec709_to_2020(nits709), 0.0);
+    float3 enc = (color.w < 1.5) ? pq_oetf_rgb(lin2020) : hlg_oetf_rgb(lin2020);
+    float y = dot(enc, float3(0.2627, 0.6780, 0.0593));
+    float cb = (enc.b - y) / 1.8814;
+    float cr = (enc.r - y) / 1.4746;
+    return float3(64.0 + 876.0 * y, 512.0 + 896.0 * cb, 512.0 + 896.0 * cr);
+}
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint2 dst = uint2(id.x, id.y);
+    uint w = (uint)src_dst.z;
+    uint h = (uint)src_dst.w;
+    if (dst.x >= w || dst.y >= h) return;
+    float inv_w = 1.0 / src_dst.z;
+    float inv_h = 1.0 / src_dst.w;
+    float3 c0 = eval_yuv((float2(dst) + 0.5) * float2(inv_w, inv_h));
+    bool is_hdr = color.w >= 0.5;
+    if (!is_hdr) {
+        y_out[dst] = c0.x;
+    } else {
+        y_out[dst] = (c0.x * 64.0) / 65535.0;
+    }
+    if ((dst.x & 1u) == 0u && (dst.y & 1u) == 0u) {
+        float3 acc = float3(0.0, 0.0, 0.0);
+        for (uint oy = 0; oy < 2; ++oy) {
+            for (uint ox = 0; ox < 2; ++ox) {
+                uint2 p = dst + uint2(ox, oy);
+                if (p.x < w && p.y < h) {
+                    acc += eval_yuv((float2(p) + 0.5) * float2(inv_w, inv_h));
+                } else {
+                    acc += c0;
+                }
+            }
+        }
+        float2 uv = float2(acc.y, acc.z) * 0.25;
+        if (!is_hdr) {
+            uv_out[dst >> 1] = uv;
+        } else {
+            uv_out[dst >> 1] = (uv * 64.0) / 65535.0;
+        }
+    }
+}
+"#;
+
+type D3dCompileFn = unsafe extern "system" fn(
+    *const c_void,
+    usize,
+    *const i8,
+    *const c_void,
+    *const c_void,
+    *const i8,
+    *const i8,
+    u32,
+    u32,
+    *mut *mut c_void,
+    *mut *mut c_void,
+) -> i32;
+
+struct D3dCompiler {
+    _module: HMODULE,
+    compile: D3dCompileFn,
+}
+
+// SAFETY: d3dcompiler_47.dll 的 D3DCompile 是线程安全的纯函数入口；模块句柄不释放。
+unsafe impl Send for D3dCompiler {}
+unsafe impl Sync for D3dCompiler {}
+
+fn d3d_compiler() -> Result<&'static D3dCompiler> {
+    static COMPILER: OnceLock<std::result::Result<D3dCompiler, String>> = OnceLock::new();
+    match COMPILER.get_or_init(|| unsafe {
+        let module = LoadLibraryW(w!("d3dcompiler_47.dll"))
+            .map_err(|e| format!("LoadLibraryW(d3dcompiler_47.dll): {e}"))?;
+        let sym = GetProcAddress(module, windows::core::s!("D3DCompile"))
+            .ok_or_else(|| "GetProcAddress(D3DCompile) failed".to_string())?;
+        let compile: D3dCompileFn = std::mem::transmute(sym);
+        Ok(D3dCompiler {
+            _module: module,
+            compile,
+        })
+    }) {
+        Ok(c) => Ok(c),
+        Err(e) => Err(windows::core::Error::new(
+            windows::Win32::Foundation::E_FAIL,
+            e.clone(),
+        )),
+    }
+}
+
+pub(crate) fn compile_hlsl(
+    source: &str,
+    entry: &str,
+    profile: &str,
+) -> std::result::Result<Vec<u8>, String> {
+    let compiler = d3d_compiler().map_err(|e| e.to_string())?;
+    let mut code: *mut c_void = std::ptr::null_mut();
+    let mut errors: *mut c_void = std::ptr::null_mut();
+    let entry_c = std::ffi::CString::new(entry).map_err(|e| e.to_string())?;
+    let profile_c = std::ffi::CString::new(profile).map_err(|e| e.to_string())?;
+    let hr = unsafe {
+        (compiler.compile)(
+            source.as_ptr().cast(),
+            source.len(),
+            c"remote_desktop_present.hlsl".as_ptr().cast(),
+            std::ptr::null(),
+            std::ptr::null(),
+            entry_c.as_ptr(),
+            profile_c.as_ptr(),
+            0x8000, // D3DCOMPILE_OPTIMIZATION_LEVEL3
+            0,
+            &mut code,
+            &mut errors,
+        )
+    };
+    let err_msg = if !errors.is_null() {
+        let blob = unsafe { windows::Win32::Graphics::Direct3D::ID3DBlob::from_raw(errors) };
+        unsafe {
+            let ptr = blob.GetBufferPointer().cast::<u8>();
+            let len = blob.GetBufferSize();
+            String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).to_string()
+        }
+    } else {
+        String::new()
+    };
+    if hr < 0 || code.is_null() {
+        if !code.is_null() {
+            let _ = unsafe { windows::Win32::Graphics::Direct3D::ID3DBlob::from_raw(code) };
+        }
+        return Err(format!(
+            "D3DCompile {entry}/{profile} failed (0x{hr:08x}): {err_msg}"
+        ));
+    }
+    let blob = unsafe { windows::Win32::Graphics::Direct3D::ID3DBlob::from_raw(code) };
+    let bytes = unsafe {
+        let ptr = blob.GetBufferPointer().cast::<u8>();
+        let len = blob.GetBufferSize();
+        std::slice::from_raw_parts(ptr, len).to_vec()
+    };
+    Ok(bytes)
+}
+
+fn compile_compute_shader() -> Result<Vec<u8>> {
+    compile_hlsl(COMPUTE_SHADER, "main", "cs_5_0")
+        .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e))
+}
+
+struct VpConverter {
     device: ID3D11VideoDevice,
     d3d_context: ID3D11DeviceContext,
     context: ID3D11VideoContext,
@@ -17,23 +255,79 @@ pub(super) struct Converter {
     _manager: IMFDXGIDeviceManager,
 }
 
+struct ComputeConverter {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    shader: ID3D11ComputeShader,
+    sampler: ID3D11SamplerState,
+    cbuffer: ID3D11Buffer,
+    y_tex: ID3D11Texture2D,
+    uv_tex: ID3D11Texture2D,
+    y_uav: ID3D11UnorderedAccessView,
+    uv_uav: ID3D11UnorderedAccessView,
+    out_tex: ID3D11Texture2D,
+    allocator: IMFVideoSampleAllocatorEx,
+    _manager: IMFDXGIDeviceManager,
+    width: u32,
+    height: u32,
+    dst_w: u32,
+    dst_h: u32,
+    src_is_scrgb: bool,
+    target_kind: u32,
+    sdr_white_nits: f32,
+    peak_nits: f32,
+}
+
+enum ConverterMode {
+    Vp(VpConverter),
+    Compute(ComputeConverter),
+}
+
+fn gpu_err(step: &str, e: windows::core::Error) -> windows::core::Error {
+    windows::core::Error::new(
+        windows::Win32::Foundation::E_FAIL,
+        format!("gpu {step}: {e} (0x{:08x})", e.code().0),
+    )
+}
+
+pub(super) struct Converter {
+    mode: ConverterMode,
+}
+
 impl Converter {
     pub fn bind(
         texture: &ID3D11Texture2D,
         transform: &IMFTransform,
-        width: u32,
-        height: u32,
-        fps: u32,
+        config: &crate::video::EncoderConfig,
     ) -> Result<Self> {
         unsafe {
             let d = texture.GetDevice()?;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            texture.GetDesc(&mut desc);
+            let src_supported = desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM
+                || desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+            let need_compute = config.pixel_format == PixelFormat::P010
+                || desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+            if need_compute {
+                if !src_supported {
+                    return Err(windows::core::Error::new(
+                        windows::Win32::Foundation::E_FAIL,
+                        format!(
+                            "unsupported GPU source format for HDR conversion: {:?}",
+                            desc.Format
+                        ),
+                    ));
+                }
+                let mode = Self::bind_compute(&d, texture, transform, config, desc)?;
+                return Ok(Self {
+                    mode: ConverterMode::Compute(mode),
+                });
+            }
             let device: ID3D11VideoDevice = d.cast()?;
             let d3d_context = d.GetImmediateContext()?;
             let context: ID3D11VideoContext = d3d_context.cast()?;
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            texture.GetDesc(&mut desc);
             let rate = DXGI_RATIONAL {
-                Numerator: fps,
+                Numerator: config.fps,
                 Denominator: 1,
             };
             let enumerator =
@@ -41,8 +335,8 @@ impl Converter {
                     InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
                     InputWidth: desc.Width,
                     InputHeight: desc.Height,
-                    OutputWidth: width,
-                    OutputHeight: height,
+                    OutputWidth: config.width,
+                    OutputHeight: config.height,
                     InputFrameRate: rate,
                     OutputFrameRate: rate,
                     Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
@@ -61,45 +355,251 @@ impl Converter {
                     DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
                 );
             }
-            let mut token = 0;
-            let mut manager = None;
-            MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
-            let manager = manager.unwrap();
-            manager.ResetDevice(&d, token)?;
-            transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
-            let mut raw = std::ptr::null_mut();
-            MFCreateVideoSampleAllocatorEx(&IMFVideoSampleAllocatorEx::IID, &mut raw)?;
-            let allocator = IMFVideoSampleAllocatorEx::from_raw(raw);
-            allocator.SetDirectXManager(&manager)?;
-            let mut attrs = None;
-            MFCreateAttributes(&mut attrs, 1)?;
-            let attrs = attrs.unwrap();
-            attrs.SetUINT32(&MF_SA_D3D11_BINDFLAGS, D3D11_BIND_RENDER_TARGET.0 as u32)?;
-            let ty = MFCreateMediaType()?;
-            ty.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            ty.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
-            ty.SetUINT64(&MF_MT_FRAME_SIZE, ((width as u64) << 32) | height as u64)?;
-            ty.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-            allocator.InitializeSampleAllocatorEx(3, 12, &attrs, &ty)?;
+            let (manager, allocator) = create_manager_and_allocator(
+                &d,
+                transform,
+                config.width,
+                config.height,
+                MFVideoFormat_NV12,
+            )?;
             Ok(Self {
-                device,
-                d3d_context,
-                context,
-                enumerator,
-                processor,
-                allocator,
-                _manager: manager,
+                mode: ConverterMode::Vp(VpConverter {
+                    device,
+                    d3d_context,
+                    context,
+                    enumerator,
+                    processor,
+                    allocator,
+                    _manager: manager,
+                }),
             })
         }
     }
 
+    unsafe fn bind_compute(
+        d: &ID3D11Device,
+        _texture: &ID3D11Texture2D,
+        transform: &IMFTransform,
+        config: &crate::video::EncoderConfig,
+        desc: D3D11_TEXTURE2D_DESC,
+    ) -> Result<ComputeConverter> {
+        let context = d.GetImmediateContext()?;
+        let code = compile_compute_shader()?;
+        let mut shader = None;
+        d.CreateComputeShader(&code, None, Some(&mut shader))?;
+        let shader = shader.ok_or_else(|| {
+            windows::core::Error::new(
+                windows::Win32::Foundation::E_FAIL,
+                "CreateComputeShader returned null",
+            )
+        })?;
+        let sampler_desc = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            ComparisonFunc: D3D11_COMPARISON_NEVER,
+            MinLOD: 0.0,
+            MaxLOD: f32::MAX,
+            ..Default::default()
+        };
+        let mut sampler = None;
+        d.CreateSamplerState(&sampler_desc, Some(&mut sampler))?;
+        let cb_desc = D3D11_BUFFER_DESC {
+            ByteWidth: 32,
+            Usage: D3D11_USAGE_DYNAMIC,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+            ..Default::default()
+        };
+        let mut cbuffer = None;
+        d.CreateBuffer(&cb_desc, None, Some(&mut cbuffer))?;
+        let make_tex = |w: u32, h: u32, fmt: DXGI_FORMAT| -> Result<ID3D11Texture2D> {
+            let mut t = None;
+            d.CreateTexture2D(
+                &D3D11_TEXTURE2D_DESC {
+                    Width: w,
+                    Height: h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: fmt,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: (D3D11_BIND_UNORDERED_ACCESS.0
+                        | D3D11_BIND_SHADER_RESOURCE.0
+                        | D3D11_BIND_RENDER_TARGET.0) as u32,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut t),
+            )?;
+            t.ok_or_else(|| {
+                windows::core::Error::new(
+                    windows::Win32::Foundation::E_FAIL,
+                    "compute texture null",
+                )
+            })
+        };
+        let is_p010 = config.pixel_format == PixelFormat::P010;
+        let (y_tex, uv_tex, out_tex) = if is_p010 {
+            (
+                make_tex(config.width, config.height, DXGI_FORMAT_R16_UNORM)?,
+                make_tex(
+                    config.width.div_ceil(2),
+                    config.height.div_ceil(2),
+                    DXGI_FORMAT_R16G16_UNORM,
+                )?,
+                make_tex(config.width, config.height, DXGI_FORMAT_P010)?,
+            )
+        } else {
+            (
+                make_tex(config.width, config.height, DXGI_FORMAT_R8_UNORM)?,
+                make_tex(
+                    config.width.div_ceil(2),
+                    config.height.div_ceil(2),
+                    DXGI_FORMAT_R8G8_UNORM,
+                )?,
+                make_tex(config.width, config.height, DXGI_FORMAT_NV12)?,
+            )
+        };
+        let make_uav =
+            |t: &ID3D11Texture2D, fmt: DXGI_FORMAT| -> Result<ID3D11UnorderedAccessView> {
+                let mut uav = None;
+                d.CreateUnorderedAccessView(
+                    t,
+                    Some(&D3D11_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: fmt,
+                        ViewDimension: D3D11_UAV_DIMENSION_TEXTURE2D,
+                        Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
+                            Texture2D: D3D11_TEX2D_UAV { MipSlice: 0 },
+                        },
+                    }),
+                    Some(&mut uav),
+                )?;
+                uav.ok_or_else(|| {
+                    windows::core::Error::new(
+                        windows::Win32::Foundation::E_FAIL,
+                        "CreateUnorderedAccessView null",
+                    )
+                })
+            };
+        let (y_uav, uv_uav) = if is_p010 {
+            (
+                make_uav(&y_tex, DXGI_FORMAT_R16_UNORM)?,
+                make_uav(&uv_tex, DXGI_FORMAT_R16G16_UNORM)?,
+            )
+        } else {
+            (
+                make_uav(&y_tex, DXGI_FORMAT_R8_UNORM)?,
+                make_uav(&uv_tex, DXGI_FORMAT_R8G8_UNORM)?,
+            )
+        };
+        let (manager, allocator) = create_manager_and_allocator(
+            d,
+            transform,
+            config.width,
+            config.height,
+            if is_p010 {
+                MFVideoFormat_P010
+            } else {
+                MFVideoFormat_NV12
+            },
+        )?;
+        let target_kind = if is_p010 {
+            if config.hdr_transfer == HdrTransfer::Hlg {
+                2
+            } else {
+                1
+            }
+        } else {
+            0
+        };
+        Ok(ComputeConverter {
+            device: d.clone(),
+            context,
+            shader,
+            sampler: sampler.ok_or_else(|| {
+                windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "sampler null")
+            })?,
+            cbuffer: cbuffer.ok_or_else(|| {
+                windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "cbuffer null")
+            })?,
+            y_tex,
+            uv_tex,
+            y_uav,
+            uv_uav,
+            out_tex,
+            allocator,
+            _manager: manager,
+            width: desc.Width,
+            height: desc.Height,
+            dst_w: config.width,
+            dst_h: config.height,
+            src_is_scrgb: desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT,
+            target_kind,
+            sdr_white_nits: config.sdr_white_nits.max(80.0),
+            peak_nits: config.max_display_nits.max(80.0),
+        })
+    }
+
     pub fn convert(&self, texture: &ID3D11Texture2D, pts: i64, duration: i64) -> Result<IMFSample> {
+        match &self.mode {
+            ConverterMode::Vp(v) => v.convert(texture, pts, duration),
+            ConverterMode::Compute(c) => c.convert(texture, pts, duration),
+        }
+    }
+}
+
+unsafe fn create_manager_and_allocator(
+    d: &ID3D11Device,
+    transform: &IMFTransform,
+    width: u32,
+    height: u32,
+    subtype: windows::core::GUID,
+) -> Result<(IMFDXGIDeviceManager, IMFVideoSampleAllocatorEx)> {
+    let mut token = 0;
+    let mut manager = None;
+    MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+    let manager = manager.unwrap();
+    manager.ResetDevice(d, token)?;
+    transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
+    let mut raw = std::ptr::null_mut();
+    MFCreateVideoSampleAllocatorEx(&IMFVideoSampleAllocatorEx::IID, &mut raw)?;
+    let allocator = IMFVideoSampleAllocatorEx::from_raw(raw);
+    allocator.SetDirectXManager(&manager)?;
+    let mut attrs = None;
+    MFCreateAttributes(&mut attrs, 1)?;
+    let attrs = attrs.unwrap();
+    attrs.SetUINT32(&MF_SA_D3D11_BINDFLAGS, D3D11_BIND_RENDER_TARGET.0 as u32)?;
+    let ty = MFCreateMediaType()?;
+    ty.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+    ty.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
+    ty.SetUINT64(&MF_MT_FRAME_SIZE, ((width as u64) << 32) | height as u64)?;
+    ty.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+    allocator.InitializeSampleAllocatorEx(3, 12, &attrs, &ty)?;
+    Ok((manager, allocator))
+}
+
+impl VpConverter {
+    fn convert(&self, texture: &ID3D11Texture2D, pts: i64, duration: i64) -> Result<IMFSample> {
         unsafe {
-            let sample = self.allocator.AllocateSample()?;
-            let buffer = sample.GetBufferByIndex(0)?;
-            let surface: IMFDXGIBuffer = buffer.cast()?;
+            let sample = self
+                .allocator
+                .AllocateSample()
+                .map_err(|e| gpu_err("AllocateSample", e))?;
+            let buffer = sample
+                .GetBufferByIndex(0)
+                .map_err(|e| gpu_err("GetBufferByIndex", e))?;
+            let surface: IMFDXGIBuffer = buffer
+                .cast()
+                .map_err(|e| gpu_err("cast IMFDXGIBuffer", e))?;
             let mut raw = std::ptr::null_mut();
-            surface.GetResource(&ID3D11Texture2D::IID, &mut raw)?;
+            surface
+                .GetResource(&ID3D11Texture2D::IID, &mut raw)
+                .map_err(|e| gpu_err("GetResource", e))?;
             let output = ID3D11Texture2D::from_raw(raw);
             let mut input_view = None;
             self.device.CreateVideoProcessorInputView(
@@ -116,7 +616,9 @@ impl Converter {
                 ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
                 ..Default::default()
             };
-            let index = surface.GetSubresourceIndex()?;
+            let index = surface
+                .GetSubresourceIndex()
+                .map_err(|e| gpu_err("GetSubresourceIndex", e))?;
             let mut td = D3D11_TEXTURE2D_DESC::default();
             output.GetDesc(&mut td);
             if td.ArraySize > 1 {
@@ -157,16 +659,119 @@ impl Converter {
     }
 }
 
+impl ComputeConverter {
+    fn convert(&self, texture: &ID3D11Texture2D, pts: i64, duration: i64) -> Result<IMFSample> {
+        unsafe {
+            let mut srv = None;
+            self.device
+                .CreateShaderResourceView(texture, None, Some(&mut srv))?;
+            let srv = srv.ok_or_else(|| {
+                windows::core::Error::new(
+                    windows::Win32::Foundation::E_FAIL,
+                    "CreateShaderResourceView null",
+                )
+            })?;
+            let params: [f32; 8] = [
+                self.width as f32,
+                self.height as f32,
+                self.dst_w as f32,
+                self.dst_h as f32,
+                self.sdr_white_nits,
+                self.peak_nits,
+                if self.src_is_scrgb { 1.0 } else { 0.0 },
+                self.target_kind as f32,
+            ];
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context.Map(
+                &self.cbuffer,
+                0,
+                D3D11_MAP_WRITE_DISCARD,
+                0,
+                Some(&mut mapped),
+            )?;
+            std::ptr::copy_nonoverlapping(
+                params.as_ptr().cast::<u8>(),
+                mapped.pData.cast::<u8>(),
+                std::mem::size_of::<[f32; 8]>(),
+            );
+            self.context.Unmap(&self.cbuffer, 0);
+
+            self.context.CSSetShader(&self.shader, None);
+            let cbs = [Some(self.cbuffer.clone())];
+            self.context.CSSetConstantBuffers(0, Some(&cbs));
+            let srvs = [Some(srv)];
+            self.context.CSSetShaderResources(0, Some(&srvs));
+            let samplers = [Some(self.sampler.clone())];
+            self.context.CSSetSamplers(0, Some(&samplers));
+            let uavs = [Some(self.y_uav.clone()), Some(self.uv_uav.clone())];
+            self.context
+                .CSSetUnorderedAccessViews(0, 2, Some(uavs.as_ptr()), None);
+            self.context
+                .Dispatch(self.dst_w.div_ceil(8), self.dst_h.div_ceil(8), 1);
+            // 解除 UAV/SRV 绑定，避免 copy 时同一资源的读写 hazard。
+            let null_uavs: [Option<ID3D11UnorderedAccessView>; 2] = [None, None];
+            self.context
+                .CSSetUnorderedAccessViews(0, 2, Some(null_uavs.as_ptr()), None);
+            let null_srvs: [Option<ID3D11ShaderResourceView>; 1] = [None];
+            self.context.CSSetShaderResources(0, Some(&null_srvs));
+            // Y/UV → 编码器输入平面（NV12 或 P010），全部留在 GPU 显存内。
+            self.context
+                .CopySubresourceRegion(&self.out_tex, 0, 0, 0, 0, &self.y_tex, 0, None);
+            self.context
+                .CopySubresourceRegion(&self.out_tex, 1, 0, 0, 0, &self.uv_tex, 0, None);
+
+            let sample = self
+                .allocator
+                .AllocateSample()
+                .map_err(|e| gpu_err("AllocateSample", e))?;
+            let buffer = sample
+                .GetBufferByIndex(0)
+                .map_err(|e| gpu_err("GetBufferByIndex", e))?;
+            let surface: IMFDXGIBuffer = buffer
+                .cast()
+                .map_err(|e| gpu_err("cast IMFDXGIBuffer", e))?;
+            let mut raw = std::ptr::null_mut();
+            surface
+                .GetResource(&ID3D11Texture2D::IID, &mut raw)
+                .map_err(|e| gpu_err("GetResource", e))?;
+            let output = ID3D11Texture2D::from_raw(raw);
+            let index = surface
+                .GetSubresourceIndex()
+                .map_err(|e| gpu_err("GetSubresourceIndex", e))?;
+            let mut td = D3D11_TEXTURE2D_DESC::default();
+            output.GetDesc(&mut td);
+            if td.ArraySize > 1 {
+                self.context
+                    .CopySubresourceRegion(&output, index, 0, 0, 0, &self.out_tex, 0, None);
+            } else {
+                self.context.CopyResource(&output, &self.out_tex);
+            }
+            self.context.Flush();
+            sample.SetSampleTime(pts)?;
+            sample.SetSampleDuration(duration)?;
+            Ok(sample)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::video::{BgraFrame, CaptureError, FrameSource, FrameStatus};
-    use crate::video::{EncoderConfig, EncoderPreference, PixelFormat};
+    use crate::video::{
+        BgraFrame, CaptureError, EncoderConfig, EncoderPreference, FrameSource, FrameStatus,
+    };
     use std::result::Result;
     use std::sync::Arc;
     use windows::Win32::{Foundation::HMODULE, Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE};
 
-    fn test_texture(bind: u32) -> ID3D11Texture2D {
+    fn test_texture_with(
+        fmt: DXGI_FORMAT,
+        width: u32,
+        height: u32,
+        bind: u32,
+        data: Option<&[u8]>,
+        pitch: u32,
+    ) -> ID3D11Texture2D {
         let mut device = None;
         let mut context = None;
         let mut texture = None;
@@ -190,9 +795,9 @@ mod tests {
                 .unwrap()
                 .SetMultithreadProtected(true);
             let desc = D3D11_TEXTURE2D_DESC {
-                Width: 1920,
-                Height: 1080,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Width: width,
+                Height: height,
+                Format: fmt,
                 MipLevels: 1,
                 ArraySize: 1,
                 SampleDesc: DXGI_SAMPLE_DESC {
@@ -202,17 +807,36 @@ mod tests {
                 BindFlags: bind,
                 ..Default::default()
             };
-            let pixels = vec![0xff3399ccu32; 1920 * 1080];
-            let data = D3D11_SUBRESOURCE_DATA {
-                pSysMem: pixels.as_ptr().cast(),
-                SysMemPitch: 1920 * 4,
-                SysMemSlicePitch: 0,
-            };
-            device
-                .CreateTexture2D(&desc, Some(&data), Some(&mut texture))
-                .unwrap();
+            if let Some(bytes) = data {
+                let init = D3D11_SUBRESOURCE_DATA {
+                    pSysMem: bytes.as_ptr().cast(),
+                    SysMemPitch: pitch,
+                    SysMemSlicePitch: 0,
+                };
+                device
+                    .CreateTexture2D(&desc, Some(&init), Some(&mut texture))
+                    .unwrap();
+            } else {
+                device
+                    .CreateTexture2D(&desc, None, Some(&mut texture))
+                    .unwrap();
+            }
         }
         texture.unwrap()
+    }
+
+    fn test_texture(bind: u32) -> ID3D11Texture2D {
+        let pixels = vec![0xff3399ccu32; 1920 * 1080];
+        test_texture_with(
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            1920,
+            1080,
+            bind,
+            Some(unsafe {
+                std::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), pixels.len() * 4)
+            }),
+            1920 * 4,
+        )
     }
 
     struct TextureSource {
@@ -238,8 +862,15 @@ mod tests {
             self.enabled.then(|| self.texture.clone())
         }
     }
+
     #[test]
-    #[ignore = "requires Windows hardware encoding"]
+    fn compute_shader_compiles_on_windows() {
+        let code = compile_compute_shader().expect("D3DCompile cs_5_0");
+        assert!(!code.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires Windows hardware H.264 encoding"]
     fn hardware_pipeline_and_fallback() {
         use crate::pipeline::{self, PipelineConfig};
         for (bind, compatible) in [
@@ -300,6 +931,9 @@ mod tests {
                 preference: EncoderPreference::Hardware,
                 pixel_format: PixelFormat::Nv12,
                 codec: crate::video::VideoCodec::H264,
+                hdr_transfer: crate::video::HdrTransfer::Sdr,
+                sdr_white_nits: 80.0,
+                max_display_nits: 1000.0,
             };
             let mut encoder = super::super::mf::open_gpu(&config, &texture).unwrap();
             let mut frames = Vec::new();
@@ -341,5 +975,57 @@ mod tests {
                 .take(5)
                 .any(|f| crate::annexb::inspect(&f.data).has_idr));
         }
+    }
+
+    #[test]
+    #[ignore = "requires a D3D11 GPU and a hardware HEVC Main10 MFT"]
+    fn hardware_scrgb_to_p010_texture_roundtrip() {
+        // 1080p scRGB 3.0（SDR 白电平 240 → 桌面白）转 P010，校验 GPU compute 路径能完成编码。
+        let w = 1920u32;
+        let h = 1080u32;
+        let mut half = vec![0u8; (w * h * 8) as usize];
+        let h3 = 0x4200u16; // half 3.0
+        for px in half.as_chunks_mut::<8>().0 {
+            px[0..2].copy_from_slice(&h3.to_le_bytes());
+            px[2..4].copy_from_slice(&h3.to_le_bytes());
+            px[4..6].copy_from_slice(&h3.to_le_bytes());
+            px[6..8].copy_from_slice(&0x3c00u16.to_le_bytes());
+        }
+        let texture = test_texture_with(
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            w,
+            h,
+            (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+            Some(&half),
+            w * 8,
+        );
+        let config = EncoderConfig {
+            width: w,
+            height: h,
+            fps: 30,
+            bitrate_bps: 8_000_000,
+            gop: 30,
+            preference: EncoderPreference::Hardware,
+            pixel_format: PixelFormat::P010,
+            codec: crate::video::VideoCodec::Hevc,
+            hdr_transfer: crate::video::HdrTransfer::Pq,
+            sdr_white_nits: 240.0,
+            max_display_nits: 1000.0,
+        };
+        let mut encoder = super::super::mf::open_gpu(&config, &texture).unwrap();
+        assert_eq!(encoder.pixel_format(), PixelFormat::P010);
+        let mut frames = Vec::new();
+        for i in 0..8 {
+            frames.extend(
+                encoder
+                    .encode_texture(&texture, i * 10_000_000 / 30)
+                    .unwrap(),
+            );
+        }
+        frames.extend(encoder.flush().unwrap());
+        assert!(!frames.is_empty());
+        assert!(frames
+            .iter()
+            .any(|f| crate::annexb::inspect_hevc(&f.data).has_idr));
     }
 }

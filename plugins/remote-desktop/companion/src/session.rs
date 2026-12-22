@@ -890,6 +890,9 @@ pub struct NegotiationCaps {
     /// 仅在形状/显隐变更时推送 `ControlMsg::CursorShape`，本地光标延迟 <5ms）。
     #[serde(default)]
     pub client_cursor: bool,
+    /// Phase 1：本端是否存在可用 HDR 输出显示。
+    #[serde(default)]
+    pub hdr_output: bool,
 }
 
 impl NegotiationCaps {
@@ -914,6 +917,7 @@ impl NegotiationCaps {
             transport_modes: vec!["uni_stream".into()],
             generation,
             client_cursor: true,
+            hdr_output: false,
         }
     }
 
@@ -940,6 +944,18 @@ impl NegotiationCaps {
                     bandwidth_saving_pct: 35,
                 },
             );
+        }
+        self
+    }
+
+    /// Phase 1：声明本端可进行 HDR10/HLG 输出。只在已验证的 HEVC 能力上追加 `p010`，
+    /// 绝不把 10 位能力挂到 H.264 上。
+    pub fn with_hdr_output(mut self) -> Self {
+        self.hdr_output = true;
+        if let Some(hevc) = self.codecs.iter_mut().find(|c| c.codec == "hevc") {
+            if !hevc.pixel_formats.iter().any(|f| f == "p010") {
+                hevc.pixel_formats.insert(0, "p010".into());
+            }
         }
         self
     }
@@ -1027,12 +1043,25 @@ pub fn negotiate_profile(
                 ));
                 continue;
             }
-            let fmt = hc
-                .pixel_formats
-                .iter()
-                .find(|f| vc.pixel_formats.iter().any(|vf| vf == *f))
-                .cloned()
-                .unwrap_or_else(|| "nv12".into());
+            // Phase 1：只有 HEVC 双端声明 p010 且双端 HDR 输出均可用时才透传 P010；
+            // 其它情况优先 NV12，避免 SDR 显示器误走 10 位或 H.264 误挂 P010。
+            let common = |fmt: &str| {
+                hc.pixel_formats.iter().any(|f| f == fmt)
+                    && vc.pixel_formats.iter().any(|f| f == fmt)
+            };
+            let hdr_passthrough =
+                hc.codec == "hevc" && common("p010") && host.hdr_output && v.hdr_output;
+            let fmt = if hdr_passthrough {
+                "p010".to_string()
+            } else if common("nv12") {
+                "nv12".to_string()
+            } else {
+                hc.pixel_formats
+                    .iter()
+                    .find(|f| vc.pixel_formats.iter().any(|vf| vf == *f))
+                    .cloned()
+                    .unwrap_or_else(|| "nv12".into())
+            };
             return NegotiatedProfile {
                 codec: hc.codec.clone(),
                 pixel_format: fmt,
@@ -1043,7 +1072,7 @@ pub fn negotiate_profile(
                 transport_mode,
                 generation,
                 fallback_reason: None,
-                hdr_passthrough: false,
+                hdr_passthrough,
                 client_cursor,
             };
         }
@@ -1063,19 +1092,9 @@ pub fn negotiate_profile(
     prof.max_payload_bytes = max_payload;
     prof.transport_mode = transport_mode;
     prof.generation = generation;
-    // Phase 4：双端 H.264 能力都声明 p010 且 Viewer 也声明了 10 位，
-    // 才开启 HDR10 透传（Host 侧还须显示器本身为 HDR，见 host.rs 的二次门禁）。
-    if let (Some(hc), Some(vc)) = (
-        host.codecs.iter().find(|c| c.codec == "h264"),
-        v.codecs.iter().find(|c| c.codec == "h264"),
-    ) {
-        if hc.pixel_formats.iter().any(|f| f == "p010")
-            && vc.pixel_formats.iter().any(|f| f == "p010")
-        {
-            prof.hdr_passthrough = true;
-            prof.pixel_format = "p010".into();
-        }
-    }
+    // H.264 兜底始终 8 位 NV12 SDR；HDR 透传只在 HEVC 协商分支开启。
+    prof.hdr_passthrough = false;
+    prof.pixel_format = "nv12".into();
     prof
 }
 
@@ -1228,6 +1247,15 @@ pub enum ControlMsg {
         /// Phase D：双端均为新端时回传协商后的能力摘要（对旧端省略，保证反序列化零破坏）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         capabilities: Option<NegotiationCaps>,
+        /// Phase 1：实际生效的编码与色彩信息，供查看器在首帧前初始化呈现路径。
+        #[serde(default)]
+        pixel_format: String,
+        #[serde(default)]
+        color_space: String,
+        #[serde(default)]
+        hdr_active: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback_reason: Option<String>,
     },
     Reject {
         code: String,
@@ -1303,6 +1331,15 @@ pub enum ControlMsg {
         #[serde(default)]
         pixel_format: String,
         transport: String,
+        /// Phase 1：真实生效的编码器与色彩信息（由编码线程打开/回落编码器后回填）。
+        #[serde(default)]
+        codec: String,
+        #[serde(default)]
+        color_space: String,
+        #[serde(default)]
+        hdr_active: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback_reason: Option<String>,
     },
     /// RD8：Viewer 请求执行系统电源/锁屏指令（Host 默认拒绝，需显式开启 `allow_power_actions` 且具备控制权）。
     SystemAction {
@@ -2013,32 +2050,41 @@ mod tests {
         assert_eq!(ok.fallback_reason, None);
     }
 
-    /// Phase 4：仅双端 H.264 都声明 p010 才开启透传；任一端缺失或旧端都回落 NV12。
+    /// Phase 1：HEVC 8 位基线 + 双端 HDR 输出 + 双端 HEVC 声明 p010；旧端或无 HDR 屏回落 NV12。
     #[test]
-    fn phase4_hdr_passthrough_requires_both_sides_p010() {
-        let mut host = NegotiationCaps::h264_baseline(3840, 2160, 60, 1);
-        let mut viewer = NegotiationCaps::h264_baseline(3840, 2160, 60, 1);
+    fn phase1_hdr_passthrough_requires_hevc_and_both_hdr() {
+        let host = NegotiationCaps::h264_baseline(3840, 2160, 60, 1)
+            .with_verified_hevc(3840, 2160, 60)
+            .with_hdr_output();
+        let mut viewer =
+            NegotiationCaps::h264_baseline(3840, 2160, 60, 1).with_verified_hevc(3840, 2160, 60);
 
-        // 双端都没声明 → NV12、无透传（旧端行为不变）。
+        // Viewer 无 HDR 输出：走 HEVC 8 位 NV12，不透传。
         let p = negotiate_profile(&host, Some(&viewer));
+        assert_eq!(p.codec, "hevc");
+        assert_eq!(p.pixel_format, "nv12");
+        assert!(!p.hdr_passthrough);
+
+        // 双端 HDR：HEVC + P010 透传。
+        viewer = viewer.with_hdr_output();
+        let p = negotiate_profile(&host, Some(&viewer));
+        assert_eq!(p.codec, "hevc");
+        assert_eq!(p.pixel_format, "p010");
+        assert!(p.hdr_passthrough);
+
+        // 只有 H.264 声明 p010 也绝不透传（10 位只允许挂 HEVC）。
+        let h264 = NegotiationCaps::h264_baseline(1920, 1080, 60, 1);
+        let mut h264_hdr = h264.clone();
+        h264_hdr.codecs[0].pixel_formats.push("p010".into());
+        h264_hdr.hdr_output = true;
+        let p = negotiate_profile(&h264_hdr, Some(&h264_hdr));
         assert_eq!(p.codec, "h264");
         assert_eq!(p.pixel_format, "nv12");
         assert!(!p.hdr_passthrough);
 
-        // 只有 Host 声明 → 仍不透传。
-        host.codecs[0].pixel_formats.push("p010".into());
-        let p = negotiate_profile(&host, Some(&viewer));
-        assert_eq!(p.pixel_format, "nv12");
-        assert!(!p.hdr_passthrough);
-
-        // 双端都声明 → 透传 P010。
-        viewer.codecs[0].pixel_formats.push("p010".into());
-        let p = negotiate_profile(&host, Some(&viewer));
-        assert_eq!(p.pixel_format, "p010");
-        assert!(p.hdr_passthrough);
-
         // 旧 Viewer（无 capabilities）→ 恒 NV12，绝不误开透传。
         let p = negotiate_profile(&host, None);
+        assert_eq!(p.codec, "h264");
         assert_eq!(p.pixel_format, "nv12");
         assert!(!p.hdr_passthrough);
     }
@@ -2097,6 +2143,10 @@ mod tests {
             fps: 60,
             permissions: vec!["view".into()],
             capabilities: None,
+            pixel_format: String::new(),
+            color_space: String::new(),
+            hdr_active: false,
+            fallback_reason: None,
         };
         let wire = serde_json::to_string(&welcome_for_legacy).unwrap();
         assert!(

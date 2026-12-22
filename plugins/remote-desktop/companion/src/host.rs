@@ -1475,6 +1475,7 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                 let perms_now = session_permissions(session_control.load(Ordering::Acquire));
                 // 连接建立时读取最新的「初始画质预设」：运行中保存的设置对新连接立即生效。
                 let def = *shared.default_stream.lock().unwrap();
+                #[allow(unused_mut)]
                 let mut host_caps = crate::session::NegotiationCaps::h264_baseline(
                     def.max_width,
                     def.max_height,
@@ -1494,16 +1495,18 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                     .map(|h| h.load(Ordering::Acquire))
                     .unwrap_or(false);
                 if display_is_hdr {
-                    if let Some(h264) = host_caps.codecs.iter_mut().find(|c| c.codec == "h264") {
-                        if !h264.pixel_formats.iter().any(|f| f == "p010") {
-                            h264.pixel_formats.push("p010".into());
-                        }
+                    // 只有硬件 HEVC 编码器实测支持 P010/Main10 才声明 HDR 输出，
+                    // 否则协商直接落到 NV12 SDR，避免握完手才发现只能输出 8 位。
+                    #[cfg(windows)]
+                    if crate::win::mf::probe_hevc_hardware_encode_p010_verified() {
+                        host_caps = host_caps.with_hdr_output();
                     }
                 }
                 let negotiated =
                     crate::session::negotiate_profile(&host_caps, viewer_caps.as_ref());
                 let negotiated_codec = crate::video::VideoCodec::parse(&negotiated.codec)
                     .unwrap_or(crate::video::VideoCodec::H264);
+                let hdr_negotiated = negotiated.hdr_passthrough && display_is_hdr;
                 let welcome = ControlMsg::Welcome {
                     session_id: session_id.clone(),
                     display: opts.display,
@@ -1513,7 +1516,15 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                     fps: def.fps,
                     permissions: perms_now.clone(),
                     // 仅对携带扩展能力的新端回传 capabilities，对旧端保持原样零破坏。
-                    capabilities: viewer_caps.map(|_| host_caps),
+                    capabilities: viewer_caps.map(|_| host_caps.clone()),
+                    pixel_format: negotiated.pixel_format.clone(),
+                    color_space: if hdr_negotiated {
+                        "bt2020-pq".into()
+                    } else {
+                        "bt709-sdr".into()
+                    },
+                    hdr_active: hdr_negotiated,
+                    fallback_reason: negotiated.fallback_reason.clone(),
                 };
                 if channel.ctrl_tx.send(welcome).await.is_err() {
                     shared.inbound.lock().unwrap().remove(&inbound_id);
@@ -1571,6 +1582,7 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                     .clone()
                     .unwrap_or_else(crate::file_transfer::default_inbox_dir);
                 let client_cursor = negotiated.client_cursor;
+                let hdr_passthrough = negotiated.hdr_passthrough;
                 tokio::spawn(async move {
                     run_streaming_session(
                         channel,
@@ -1578,6 +1590,7 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                         session_backends,
                         pcfg,
                         client_cursor,
+                        hdr_passthrough,
                         session_control,
                         session_notify,
                         session_stop,
@@ -1623,6 +1636,38 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
     })
 }
 
+/// Phase 1：等待编码线程产生新的「真实生效」配置回报，返回
+/// `(codec, color_space, hdr_active, fallback_reason)`。
+/// 超时未回报时不得谎报 HDR：回落到 SDR 标签并附带 `encoder_not_ready`。
+async fn wait_stream_applied(
+    controls: &DynamicStreamControls,
+    prev_seq: u64,
+    timeout: Duration,
+) -> (String, String, bool, Option<String>) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if controls.applied_seq.load(Ordering::Acquire) != prev_seq {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return (
+                String::new(),
+                "bt709-sdr".into(),
+                false,
+                Some("encoder_not_ready".into()),
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let (codec, _fmt, transfer, reason, _seq) = controls.applied_snapshot();
+    (
+        codec.as_str().to_string(),
+        transfer.color_space_label().to_string(),
+        transfer != crate::video::HdrTransfer::Sdr,
+        reason,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_streaming_session(
     mut channel: PeerChannel,
@@ -1630,6 +1675,7 @@ async fn run_streaming_session(
     backends: HostBackends,
     pcfg: PipelineConfig,
     client_cursor: bool,
+    hdr_passthrough: bool,
     session_control: Arc<AtomicBool>,
     session_notify: Arc<Notify>,
     session_stop: Arc<AtomicBool>,
@@ -1652,6 +1698,9 @@ async fn run_streaming_session(
         client_cursor && session_control.load(Ordering::Acquire),
         Ordering::Relaxed,
     );
+    controls
+        .allow_hdr_passthrough
+        .store(hdr_passthrough, Ordering::Release);
     let (cursor_tx, mut cursor_rx) =
         tokio::sync::mpsc::channel::<crate::video::CursorShapeUpdate>(16);
     if client_cursor {
@@ -1703,24 +1752,6 @@ async fn run_streaming_session(
         .unwrap()
         .as_str()
         .to_string();
-    let _ = channel
-        .ctrl_tx
-        .send(ControlMsg::StreamConfigApplied {
-            display: shared.display.load(Ordering::Relaxed),
-            max_width: controls.target_max_width.load(Ordering::Relaxed),
-            max_height: controls.target_max_height.load(Ordering::Relaxed),
-            fps: controls.target_fps.load(Ordering::Relaxed),
-            bitrate_bps: controls.target_bitrate.load(Ordering::Relaxed),
-            abr_enabled: true,
-            encoder_preference: init_pref,
-            pixel_format: crate::video::PixelFormat::from_code(
-                controls.pixel_format.load(Ordering::Relaxed),
-            )
-            .as_str()
-            .to_string(),
-            transport: shared.transport.clone(),
-        })
-        .await;
 
     let pipe_handle = {
         let stop = session_stop.clone();
@@ -1858,6 +1889,45 @@ async fn run_streaming_session(
             })
             .ok()
     };
+    // Phase 1：初始 StreamConfigApplied 立即发送当前已知的生效配置（不阻塞会话启动）；
+    // 编码线程完成真实协商后，后续配置变更/ABR 回报会携带真实 pixel_format、
+    // color_space、hdr_active 与 fallback_reason。
+    let (init_codec, init_color, init_hdr, init_reason) =
+        wait_stream_applied(&controls, u64::MAX, Duration::ZERO).await;
+    let init_fmt =
+        crate::video::PixelFormat::from_code(controls.applied_pixel_format.load(Ordering::Acquire))
+            .as_str()
+            .to_string();
+    let _ = channel
+        .ctrl_tx
+        .send(ControlMsg::StreamConfigApplied {
+            display: shared.display.load(Ordering::Relaxed),
+            max_width: controls.target_max_width.load(Ordering::Relaxed),
+            max_height: controls.target_max_height.load(Ordering::Relaxed),
+            fps: controls.target_fps.load(Ordering::Relaxed),
+            bitrate_bps: controls.target_bitrate.load(Ordering::Relaxed),
+            abr_enabled: true,
+            encoder_preference: init_pref,
+            pixel_format: init_fmt,
+            transport: shared.transport.clone(),
+            codec: init_codec,
+            color_space: init_color,
+            hdr_active: init_hdr,
+            fallback_reason: init_reason,
+        })
+        .await;
+    // 首帧编码器可能晚于 1s 才打开时，回报的 fallback_reason 已如实标记 encoder_not_ready；
+    // 后续配置变更/关键帧请求会再次走真实 applied 路径。
+    // Phase 1：记录已回报给 Viewer 的真实生效配置；ABR tick 检测到编码线程异步应用/回落
+    // （例如 P010 编码器在目标分辨率打开失败回落 NV12）时主动补发 StreamConfigApplied。
+    let (last_codec, last_fmt, last_transfer, last_reason, _) = controls.applied_snapshot();
+    let mut last_reported_applied = (
+        last_codec.as_str(),
+        last_fmt.as_str(),
+        last_transfer.color_space_label(),
+        last_transfer != crate::video::HdrTransfer::Sdr,
+        last_reason,
+    );
 
     let mut abr_enabled = true;
     // Phase B：默认瓶颈分类驱动 ABR，可通过 `MRD_ABR_LEGACY=1` 一键回退 Phase A 策略。
@@ -2185,19 +2255,34 @@ async fn run_streaming_session(
                     ControlMsg::SwitchDisplay { index } => {
                         let allowed = displays.is_empty() || displays.iter().any(|d| d.index == index);
                         if allowed {
+                            let prev_applied = controls.applied_seq.load(Ordering::Acquire);
+                            let mut reset_sdr = false;
                             if let Some(sw) = &switch_display {
                                 sw.store(index, Ordering::Release);
                                 shared.display.store(index, Ordering::Relaxed);
-                                // Phase 4：切到 HDR 显示器且当前为 P010 透传时保持；
-                                // 切到 SDR 显示器则由流水线自然回落（frame10 为空），
-                                // 这里同步 active_hdr 供 Host 能力声明与审计使用。
+                                // Phase 1：切到 SDR 显示器必须主动复位 P010→NV12 并重建编码器，
+                                // 不得继续透传 10 位（Host GPU 输出 SDR 色调映射）。
+                                let is_hdr = displays
+                                    .iter()
+                                    .find(|d| d.index == index)
+                                    .map(|d| d.hdr)
+                                    .unwrap_or(false);
                                 if let Some(h) = &active_hdr {
-                                    let is_hdr = displays
-                                        .iter()
-                                        .find(|d| d.index == index)
-                                        .map(|d| d.hdr)
-                                        .unwrap_or(false);
                                     h.store(is_hdr, Ordering::Release);
+                                }
+                                if !is_hdr
+                                    && crate::video::PixelFormat::from_code(
+                                        controls.pixel_format.load(Ordering::Acquire),
+                                    ) == crate::video::PixelFormat::P010
+                                {
+                                    controls.pixel_format.store(
+                                        crate::video::PixelFormat::Nv12.code(),
+                                        Ordering::Release,
+                                    );
+                                    controls
+                                        .encoder_reconfigure_seq
+                                        .fetch_add(1, Ordering::AcqRel);
+                                    reset_sdr = true;
                                 }
                                 controls.display_switch_seq.fetch_add(1, Ordering::AcqRel);
                                 keyframe_req.store(true, Ordering::Release);
@@ -2227,6 +2312,21 @@ async fn run_streaming_session(
                                 .unwrap()
                                 .as_str()
                                 .to_string();
+                            let (codec, color_space, hdr_active, fallback_reason) = if reset_sdr {
+                                wait_stream_applied(
+                                    &controls,
+                                    prev_applied,
+                                    Duration::from_millis(1500),
+                                )
+                                .await
+                            } else {
+                                wait_stream_applied(&controls, u64::MAX, Duration::ZERO).await
+                            };
+                            let fmt = crate::video::PixelFormat::from_code(
+                                controls.applied_pixel_format.load(Ordering::Acquire),
+                            )
+                            .as_str()
+                            .to_string();
                             let _ = channel
                                 .ctrl_tx
                                 .send(ControlMsg::StreamConfigApplied {
@@ -2237,12 +2337,12 @@ async fn run_streaming_session(
                                     bitrate_bps: controls.target_bitrate.load(Ordering::Relaxed),
                                     abr_enabled,
                                     encoder_preference: cur_pref,
-                                    pixel_format: crate::video::PixelFormat::from_code(
-                                        controls.pixel_format.load(Ordering::Relaxed),
-                                    )
-                                    .as_str()
-                                    .to_string(),
+                                    pixel_format: fmt,
                                     transport: shared.transport.clone(),
+                                    codec,
+                                    color_space,
+                                    hdr_active,
+                                    fallback_reason,
                                 })
                                 .await;
                         }
@@ -2257,6 +2357,7 @@ async fn run_streaming_session(
                         encoder_preference,
                         pixel_format,
                     } => {
+                        let prev_applied = controls.applied_seq.load(Ordering::Acquire);
                         let mut cur_w = controls.target_max_width.load(Ordering::Relaxed);
                         let mut cur_h = controls.target_max_height.load(Ordering::Relaxed);
                         let mut cur_fps = controls.target_fps.load(Ordering::Relaxed);
@@ -2364,6 +2465,21 @@ async fn run_streaming_session(
                                 cur_br / 1000
                             )),
                         });
+                        let (codec, color_space, hdr_active, fallback_reason) = if need_enc_reconfig {
+                            wait_stream_applied(
+                                &controls,
+                                prev_applied,
+                                Duration::from_millis(1500),
+                            )
+                            .await
+                        } else {
+                            wait_stream_applied(&controls, u64::MAX, Duration::ZERO).await
+                        };
+                        let applied_fmt = crate::video::PixelFormat::from_code(
+                            controls.applied_pixel_format.load(Ordering::Acquire),
+                        )
+                        .as_str()
+                        .to_string();
                         let _ = channel
                             .ctrl_tx
                             .send(ControlMsg::StreamConfigApplied {
@@ -2374,12 +2490,12 @@ async fn run_streaming_session(
                                 bitrate_bps: cur_br,
                                 abr_enabled,
                                 encoder_preference: pref_label,
-                                pixel_format: crate::video::PixelFormat::from_code(
-                                    controls.pixel_format.load(Ordering::Relaxed),
-                                )
-                                .as_str()
-                                .to_string(),
+                                pixel_format: applied_fmt,
                                 transport: shared.transport.clone(),
+                                codec,
+                                color_space,
+                                hdr_active,
+                                fallback_reason,
                             })
                             .await;
                     }
@@ -3311,6 +3427,42 @@ async fn run_streaming_session(
                     keyframe_req.store(true, Ordering::Release);
                     last_keyframe_at = std::time::Instant::now();
                 }
+                // Phase 1：编码线程异步应用真实格式或回落时，主动通知 Viewer 更新
+                // 解码输出格式/HDR 标签（只在真实生效配置变化时发送，不制造额外消息）。
+                let (cur_c, cur_f, cur_t, cur_r, _) = controls.applied_snapshot();
+                let cur_key = (
+                    cur_c.as_str(),
+                    cur_f.as_str(),
+                    cur_t.color_space_label(),
+                    cur_t != crate::video::HdrTransfer::Sdr,
+                    cur_r.clone(),
+                );
+                if cur_key != last_reported_applied {
+                    if std::env::var_os("MRD_DEBUG_PROBE").is_some() {
+                        eprintln!("[rd-host] applied config changed -> {cur_key:?}");
+                    }
+                    last_reported_applied = cur_key;
+                    let _ = channel.ctrl_tx.try_send(ControlMsg::StreamConfigApplied {
+                        display: shared.display.load(Ordering::Relaxed),
+                        max_width: controls.target_max_width.load(Ordering::Relaxed),
+                        max_height: controls.target_max_height.load(Ordering::Relaxed),
+                        fps: controls.target_fps.load(Ordering::Relaxed),
+                        bitrate_bps: controls.target_bitrate.load(Ordering::Relaxed),
+                        abr_enabled: true,
+                        encoder_preference: controls
+                            .encoder_preference
+                            .lock()
+                            .unwrap()
+                            .as_str()
+                            .to_string(),
+                        pixel_format: cur_f.as_str().to_string(),
+                        transport: shared.transport.clone(),
+                        codec: cur_c.as_str().to_string(),
+                        color_space: cur_t.color_space_label().to_string(),
+                        hdr_active: cur_t != crate::video::HdrTransfer::Sdr,
+                        fallback_reason: cur_r,
+                    });
+                }
                 if abr_enabled {
                     let now = std::time::Instant::now();
                     let drops_now = dropped_frames.load(Ordering::Relaxed);
@@ -3380,6 +3532,8 @@ async fn run_streaming_session(
                             .fetch_add(1, Ordering::AcqRel);
                         keyframe_req.store(true, Ordering::Release);
                         let cur = adaptive.current();
+                        let (codec_auto, color_auto, hdr_auto, reason_auto) =
+                            wait_stream_applied(&controls, u64::MAX, Duration::ZERO).await;
                         let _ = channel
                             .ctrl_tx
                             .try_send(ControlMsg::StreamConfigApplied {
@@ -3395,10 +3549,16 @@ async fn run_streaming_session(
                                     .unwrap()
                                     .as_str()
                                     .to_string(),
-                                pixel_format: crate::video::PixelFormat::Nv12
-                                    .as_str()
-                                    .to_string(),
+                                pixel_format: crate::video::PixelFormat::from_code(
+                                    controls.applied_pixel_format.load(Ordering::Acquire),
+                                )
+                                .as_str()
+                                .to_string(),
                                 transport: shared.transport.clone(),
+                                codec: codec_auto,
+                                color_space: color_auto,
+                                hdr_active: hdr_auto,
+                                fallback_reason: reason_auto,
                             });
                     }
                     if let Some(next) = next_opt {
@@ -3431,6 +3591,8 @@ async fn run_streaming_session(
                             source_height: src_h,
                         });
                         // ABR 变动后同步通知 Viewer，确保 HUD 与控制面板显示真实生效参数。
+                        let (codec_abr, color_abr, hdr_abr, reason_abr) =
+                            wait_stream_applied(&controls, u64::MAX, Duration::ZERO).await;
                         let _ = channel
                             .ctrl_tx
                             .try_send(ControlMsg::StreamConfigApplied {
@@ -3447,11 +3609,15 @@ async fn run_streaming_session(
                                     .as_str()
                                     .to_string(),
                                 pixel_format: crate::video::PixelFormat::from_code(
-                                    controls.pixel_format.load(Ordering::Relaxed),
+                                    controls.applied_pixel_format.load(Ordering::Acquire),
                                 )
                                 .as_str()
                                 .to_string(),
                                 transport: shared.transport.clone(),
+                                codec: codec_abr,
+                                color_space: color_abr,
+                                hdr_active: hdr_abr,
+                                fallback_reason: reason_abr,
                             });
                     }
                 } else {

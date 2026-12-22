@@ -15,6 +15,7 @@ pub const HEVC_NAL_CRA_NUT: u8 = 21;
 pub const HEVC_NAL_VPS: u8 = 32;
 pub const HEVC_NAL_SPS: u8 = 33;
 pub const HEVC_NAL_PPS: u8 = 34;
+pub const HEVC_NAL_SEI: u8 = 39;
 
 /// 返回每个 NAL 单元（不含起始码）的字节范围。
 pub fn nal_units(data: &[u8]) -> Vec<std::ops::Range<usize>> {
@@ -147,6 +148,60 @@ pub fn sps_facts(sps_nal: &[u8]) -> Option<(u8, u32)> {
         _ => 1,
     };
     Some((profile, chroma))
+}
+
+/// 从 HEVC SPS 读取 `(general_profile_idc, bit_depth_luma)`。
+/// Main10 应为 `(2, 10)`；用于验证硬件 MFT 是否真的协商出了 10 位输出而不是静默降级。
+pub fn hevc_sps_facts(sps_nal: &[u8]) -> Option<(u8, u32)> {
+    if sps_nal.len() < 4 || hevc_nal_type(sps_nal)? != HEVC_NAL_SPS {
+        return None;
+    }
+    let rbsp = unescape(&sps_nal[2..]);
+    let mut r = BitReader::new(&rbsp);
+    r.bits(4)?; // sps_video_parameter_set_id
+    let max_sub_layers_minus1 = r.bits(3)? as usize;
+    r.bits(1)?; // sps_temporal_id_nesting_flag
+    let profile_byte = r.bits(8)? as u8;
+    let profile_idc = profile_byte & 0x1f;
+    r.bits(32)?; // general_profile_compatibility_flags
+    r.bits(48)?; // general_constraint_indicator_flags
+    r.bits(8)?; // general_level_idc
+    let mut sub_profile_present = [false; 8];
+    let mut sub_level_present = [false; 8];
+    for i in 0..max_sub_layers_minus1 {
+        sub_profile_present[i] = r.bits(1)? == 1;
+        sub_level_present[i] = r.bits(1)? == 1;
+    }
+    if max_sub_layers_minus1 > 0 {
+        for _ in max_sub_layers_minus1..8 {
+            r.bits(2)?;
+        }
+    }
+    for i in 0..max_sub_layers_minus1 {
+        if sub_profile_present[i] {
+            // 2+1+5 profile + 32 compat + 48 constraint = 88 bits
+            r.bits(88)?;
+        }
+        if sub_level_present[i] {
+            r.bits(8)?;
+        }
+    }
+    r.ue()?; // sps_seq_parameter_set_id
+    let chroma = r.ue()?;
+    if chroma == 3 {
+        r.bits(1)?; // separate_colour_plane_flag
+    }
+    r.ue()?; // pic_width_in_luma_samples
+    r.ue()?; // pic_height_in_luma_samples
+    if r.bits(1)? == 1 {
+        r.ue()?;
+        r.ue()?;
+        r.ue()?;
+        r.ue()?;
+    }
+    let bit_depth_luma = r.ue()? + 8;
+    let _bit_depth_chroma = r.ue()? + 8;
+    Some((profile_idc, bit_depth_luma))
 }
 
 /// 从 SPS 中解析宽高（仅支持 baseline/main/high 常见子集，不处理缩放表以外的特殊 profile 分支）。

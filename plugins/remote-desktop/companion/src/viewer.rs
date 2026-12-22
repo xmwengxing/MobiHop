@@ -505,7 +505,15 @@ fn build_viewer_caps(window_mode: WindowLaunchMode) -> crate::session::Negotiati
     if window_mode == WindowLaunchMode::Native
         && crate::win::mf_dec::probe_hevc_hardware_decode_verified()
     {
-        return caps.with_verified_hevc(3840, 2160, 120);
+        let caps = caps.with_verified_hevc(3840, 2160, 120);
+        // Phase 1：只有原生查看器且本机显示器确实处于 HDR 模式、且 HEVC 解码器
+        // 实测能以 P010 输出打开时才声明 HDR 输出；否则 Host 输出 Host GPU 色调映射后的 SDR NV12。
+        if crate::win::dxgi::primary_display_hdr_supported()
+            && crate::win::mf_dec::probe_hevc_p010_decode_verified()
+        {
+            return caps.with_hdr_output();
+        }
+        return caps;
     }
     #[cfg(not(windows))]
     let _ = window_mode;
@@ -883,7 +891,17 @@ async fn finish_viewer_handshake(
         .map_err(|_| "handshake_timeout: host did not respond".to_string())?
         .ok_or_else(|| "connect_failed: host closed before welcome".to_string())?;
 
-    let (session_id, codec, width, height, fps, permissions) = match reply {
+    let (
+        session_id,
+        codec,
+        width,
+        height,
+        fps,
+        permissions,
+        welcome_fmt,
+        welcome_color,
+        welcome_hdr,
+    ) = match reply {
         ControlMsg::Welcome {
             session_id,
             codec,
@@ -891,8 +909,21 @@ async fn finish_viewer_handshake(
             height,
             fps,
             permissions,
+            pixel_format,
+            color_space,
+            hdr_active,
             ..
-        } => (session_id, codec, width, height, fps, permissions),
+        } => (
+            session_id,
+            codec,
+            width,
+            height,
+            fps,
+            permissions,
+            pixel_format,
+            color_space,
+            hdr_active,
+        ),
         ControlMsg::Reject { code, message } => return Err(format!("{code}: {message}")),
         _ => return Err("protocol_error: unexpected handshake message".into()),
     };
@@ -953,6 +984,9 @@ async fn finish_viewer_handshake(
             stop.clone(),
             stats.clone(),
             initial_preset,
+            &welcome_fmt,
+            &welcome_color,
+            welcome_hdr,
         ) {
             Ok(started) => {
                 let handle_ctrl_tx = channel.ctrl_tx.clone();
@@ -1093,6 +1127,9 @@ fn try_start_native_viewer(
     stop: Arc<AtomicBool>,
     stats: Arc<ViewerStats>,
     initial_preset: Option<&'static str>,
+    welcome_fmt: &str,
+    welcome_color: &str,
+    welcome_hdr: bool,
 ) -> Result<
     (
         Arc<crate::win::viewer::NativeViewerHandle>,
@@ -1118,7 +1155,18 @@ fn try_start_native_viewer(
         active_display: Mutex::new(None),
         preset: Mutex::new(initial_preset.map(str::to_string)),
         resolution_mode: Mutex::new(None),
-        pixel_format: Mutex::new(None),
+        pixel_format: Mutex::new(if welcome_fmt.is_empty() {
+            None
+        } else {
+            Some(welcome_fmt.to_string())
+        }),
+        stream_hdr_active: AtomicBool::new(welcome_hdr),
+        stream_color_space: Mutex::new(if welcome_color.is_empty() {
+            None
+        } else {
+            Some(welcome_color.to_string())
+        }),
+        hdr_presenting: AtomicBool::new(false),
         target_fps: Mutex::new(None),
         bitrate_bps: Mutex::new(None),
         transport: Mutex::new(None),
@@ -1141,6 +1189,9 @@ fn try_start_native_viewer(
             stop,
             host_dead,
             metrics: metrics.clone(),
+            pixel_format: welcome_fmt.to_string(),
+            color_space: welcome_color.to_string(),
+            hdr_active: welcome_hdr,
         })?;
     let _ = stats;
     Ok((Arc::new(handle), metrics))
@@ -1158,6 +1209,9 @@ fn try_start_native_viewer(
     _stop: Arc<AtomicBool>,
     _stats: Arc<ViewerStats>,
     _initial_preset: Option<&'static str>,
+    _welcome_fmt: &str,
+    _welcome_color: &str,
+    _welcome_hdr: bool,
 ) -> Result<(), String> {
     Err("unsupported_platform_non_windows".into())
 }
@@ -1551,13 +1605,19 @@ async fn run_native_session(
                         *metrics.active_display.lock().unwrap() = Some(active_display);
                     }
                     ControlMsg::StreamConfigApplied {
+                        display: _,
+                        abr_enabled: _,
+                        encoder_preference: _,
                         max_width,
                         max_height,
                         fps,
                         bitrate_bps,
                         pixel_format,
                         transport,
-                        ..
+                        codec: _,
+                        color_space,
+                        hdr_active,
+                        fallback_reason: _,
                     } => {
                         // 供控制中心勾选当前预设、HUD 显示格式/码率/通道；
                         // 预设名由生效分辨率+帧率反推（与网页版 syncPresetButtons 同口径）。
@@ -1583,6 +1643,14 @@ async fn run_native_session(
                         *metrics.bitrate_bps.lock().unwrap() = Some(bitrate_bps);
                         *metrics.transport.lock().unwrap() =
                             if transport.is_empty() { None } else { Some(transport) };
+                        metrics
+                            .stream_hdr_active
+                            .store(hdr_active, Ordering::Release);
+                        *metrics.stream_color_space.lock().unwrap() = if color_space.is_empty() {
+                            None
+                        } else {
+                            Some(color_space)
+                        };
                     }
                     ControlMsg::ClipboardSync { text, sha256 } => {
                         // 远端剪贴板变化时直接写入本机系统剪贴板并记录哈希防回环，
@@ -1997,6 +2065,10 @@ async fn run_local_server(
                             encoder_preference,
                             pixel_format,
                             transport,
+                            codec,
+                            color_space,
+                            hdr_active,
+                            fallback_reason,
                         } => {
                             let _ = ws_stat_tx.try_send(
                                 json!({
@@ -2010,6 +2082,10 @@ async fn run_local_server(
                                     "encoder_preference": encoder_preference,
                                     "pixel_format": pixel_format,
                                     "transport": transport,
+                                    "codec": codec,
+                                    "color_space": color_space,
+                                    "hdr_active": hdr_active,
+                                    "fallback_reason": fallback_reason,
                                 })
                                 .to_string(),
                             );

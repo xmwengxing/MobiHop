@@ -6,7 +6,7 @@
 
 use std::sync::OnceLock;
 
-use windows::core::{Interface, GUID};
+use windows::core::{Interface, GUID, PWSTR};
 use windows::Win32::Foundation::{HMODULE, VARIANT_BOOL, VARIANT_TRUE};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
@@ -14,17 +14,19 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
 };
 use windows::Win32::Media::MediaFoundation::{
+    eAVEncH265VProfile_Main_420_10, eAVEncH265VProfile_Main_420_8,
     CODECAPI_AVDecVideoAcceleration_H264, CODECAPI_AVLowLatencyMode, IMFActivate, IMFDXGIBuffer,
     IMFDXGIDeviceManager, IMFMediaType, IMFSample, IMFTransform, MFCreateDXGIDeviceManager,
     MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFTEnumEx,
-    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-    MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-    MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE,
+    MFT_FRIENDLY_NAME_Attribute, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+    MFVideoFormat_P010, MFVideoInterlace_Progressive, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG,
+    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_E_NOTACCEPTING,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MPEG2_PROFILE,
+    MF_MT_SUBTYPE, MF_SA_D3D11_AWARE,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL};
@@ -43,6 +45,8 @@ pub struct DecodedSurface {
     pub width: u32,
     pub height: u32,
     pub hw_d3d11: bool,
+    /// Phase 1：解码输出纹理的实际像素格式（NV12 或 P010）。
+    pub pixel_format: crate::video::PixelFormat,
     _sample: IMFSample,
 }
 
@@ -58,6 +62,7 @@ struct MfVideoArea {
 pub struct MfH264Decoder {
     _runtime: MfRuntime,
     codec: VideoCodec,
+    pixel_format: crate::video::PixelFormat,
     transform: IMFTransform,
     _manager: IMFDXGIDeviceManager,
     width: u32,
@@ -81,6 +86,27 @@ impl MfH264Decoder {
         width: u32,
         height: u32,
     ) -> Result<Self, String> {
+        Self::open_with_codec_and_format(
+            device,
+            codec,
+            crate::video::PixelFormat::Nv12,
+            width,
+            height,
+        )
+    }
+
+    /// Phase 1：按请求的输出像素格式（NV12 / P010）打开 D3D11 硬件解码器。
+    /// P010 只允许与 HEVC 组合；协商不到时直接报错，由调用方显式回退 NV12。
+    pub fn open_with_codec_and_format(
+        device: &ID3D11Device,
+        codec: VideoCodec,
+        pixel_format: crate::video::PixelFormat,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
+        if pixel_format == crate::video::PixelFormat::P010 && codec != VideoCodec::Hevc {
+            return Err("p010 decoder output requires hevc".into());
+        }
         let runtime = MfRuntime::init().map_err(|e| format!("mf_init: {e}"))?;
 
         let mut token = 0u32;
@@ -92,18 +118,33 @@ impl MfH264Decoder {
         unsafe { manager.ResetDevice(device, token) }
             .map_err(|e| format!("IMFDXGIDeviceManager::ResetDevice: {e}"))?;
 
-        let activates = enumerate_decoders(codec)?;
+        let mut activates = enumerate_decoders(codec, pixel_format)?;
+        if pixel_format == crate::video::PixelFormat::P010 {
+            // 部分硬件解码器按 NV12 枚举可见但支持 P010 输出，追加候选兜底尝试。
+            if let Ok(extra) = enumerate_decoders(codec, crate::video::PixelFormat::Nv12) {
+                activates.extend(extra);
+            }
+        }
         if activates.is_empty() {
             return Err(format!(
-                "no_{}_decoder: no Media Foundation {} decoder found",
+                "no_{}_decoder: no Media Foundation {} decoder found for {}",
                 codec.as_str(),
-                codec.display_label()
+                codec.display_label(),
+                pixel_format.as_str()
             ));
         }
 
         let mut errors = Vec::new();
         for activate in activates {
-            match Self::try_open_activate(&runtime, codec, activate, &manager, width, height) {
+            match Self::try_open_activate(
+                &runtime,
+                codec,
+                pixel_format,
+                activate,
+                &manager,
+                width,
+                height,
+            ) {
                 Ok(dec) => return Ok(dec),
                 Err(e) => errors.push(e),
             }
@@ -118,6 +159,7 @@ impl MfH264Decoder {
     fn try_open_activate(
         _runtime: &MfRuntime,
         codec: VideoCodec,
+        pixel_format: crate::video::PixelFormat,
         activate: IMFActivate,
         manager: &IMFDXGIDeviceManager,
         width: u32,
@@ -125,6 +167,29 @@ impl MfH264Decoder {
     ) -> Result<Self, String> {
         let transform: IMFTransform =
             unsafe { activate.ActivateObject() }.map_err(|e| format!("ActivateObject: {e}"))?;
+        if std::env::var_os("MRD_DEBUG_PROBE").is_some() {
+            let mut buf = PWSTR::null();
+            let mut len = 0u32;
+            let name = unsafe {
+                activate
+                    .GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut buf, &mut len)
+                    .ok()
+                    .map(|_| {
+                        let s = String::from_utf16_lossy(std::slice::from_raw_parts(
+                            buf.0,
+                            len as usize,
+                        ));
+                        CoTaskMemFree(Some(buf.0 as *const _));
+                        s
+                    })
+                    .unwrap_or_default()
+            };
+            eprintln!(
+                "[rd-dec] candidate={name} codec={} requested={}",
+                codec.as_str(),
+                pixel_format.as_str()
+            );
+        }
 
         // 配置低延迟 + DXVA 加速，并确认支持 D3D11 设备管理器。
         if let Ok(attrs) = unsafe { transform.GetAttributes() } {
@@ -172,10 +237,22 @@ impl MfH264Decoder {
             VideoCodec::Hevc => &MFVideoFormat_HEVC,
         };
         let in_type = make_video_type(in_subtype, init_w, init_h)?;
+        if codec == VideoCodec::Hevc {
+            // HEVC 解码器依据输入类型的 Profile 决定可暴露的输出格式：
+            // 10 位 Main10 必须显式声明，否则 Windows HEVC 扩展默认按 Main 只给出 NV12。
+            let profile = if pixel_format == PixelFormat::P010 {
+                eAVEncH265VProfile_Main_420_10.0 as u32
+            } else {
+                eAVEncH265VProfile_Main_420_8.0 as u32
+            };
+            unsafe { in_type.SetUINT32(&MF_MT_MPEG2_PROFILE, profile) }
+                .map_err(|e| format!("SetUINT32(hevc profile): {e}"))?;
+        }
         unsafe { transform.SetInputType(0, &in_type, 0) }
             .map_err(|e| format!("SetInputType({}): {e}", codec.display_label()))?;
 
-        let (out_w, out_h, vis_w, vis_h) = negotiate_nv12_output(&transform, init_w, init_h)?;
+        let (out_w, out_h, vis_w, vis_h) =
+            negotiate_output(&transform, pixel_format, init_w, init_h)?;
 
         let out_info = unsafe { transform.GetOutputStreamInfo(0) }
             .map_err(|e| format!("GetOutputStreamInfo: {e}"))?;
@@ -191,6 +268,7 @@ impl MfH264Decoder {
         Ok(Self {
             _runtime: runtime,
             codec,
+            pixel_format,
             transform,
             _manager: manager.clone(),
             width: out_w,
@@ -294,8 +372,12 @@ impl MfH264Decoder {
                 }
                 Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                    let (w, h, vw, vh) =
-                        negotiate_nv12_output(&self.transform, self.width, self.height)?;
+                    let (w, h, vw, vh) = negotiate_output(
+                        &self.transform,
+                        self.pixel_format,
+                        self.width,
+                        self.height,
+                    )?;
                     self.width = w;
                     self.height = h;
                     self.visible_width = vw;
@@ -330,18 +412,59 @@ impl MfH264Decoder {
             width: self.visible_width,
             height: self.visible_height,
             hw_d3d11: true,
+            pixel_format: self.pixel_format,
             _sample: sample,
         })
     }
+}
+
+/// Phase 1：实测本机 HEVC 解码器是否能以 P010 输出打开（HDR10/HLG 10 位呈现前置条件）。
+///
+/// 仅确认 NV12 输出可用还不够：部分 Windows 11 机器的 HEVC 解码器（如应用商店扩展）
+/// 只暴露 NV12。此时 Viewer 不得声明 HDR 输出，Host 会改为输出色调映射后的 SDR NV12。
+pub fn probe_hevc_p010_decode_verified() -> bool {
+    if std::env::var("MRD_DISABLE_HEVC").as_deref() == Ok("1") {
+        return false;
+    }
+    static VERIFIED: OnceLock<bool> = OnceLock::new();
+    *VERIFIED.get_or_init(|| {
+        let mut device = None;
+        let ok = unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+            .is_ok()
+        };
+        if !ok {
+            return false;
+        }
+        let Some(device) = device else {
+            return false;
+        };
+        MfH264Decoder::open_with_codec_and_format(
+            &device,
+            VideoCodec::Hevc,
+            PixelFormat::P010,
+            640,
+            360,
+        )
+        .is_ok()
+    })
 }
 
 /// Phase 5：实测本机 D3D11 + Media Foundation HEVC DXVA 硬解是否可用（含样帧实测，结果进程内缓存）。
 ///
 /// 默认需显式设置 `MRD_ENABLE_HEVC=1` 启用，避免在缺 HEVC 扩展或驱动异常的机器上阻塞/崩溃握手。
 pub fn probe_hevc_hardware_decode_verified() -> bool {
-    if std::env::var("MRD_ENABLE_HEVC").as_deref() != Ok("1")
-        || std::env::var("MRD_DISABLE_HEVC").as_deref() == Ok("1")
-    {
+    if std::env::var("MRD_DISABLE_HEVC").as_deref() == Ok("1") {
         return false;
     }
     static VERIFIED: OnceLock<bool> = OnceLock::new();
@@ -388,6 +511,9 @@ pub fn probe_hevc_hardware_decode_verified() -> bool {
             preference: EncoderPreference::Hardware,
             pixel_format: PixelFormat::Nv12,
             codec: VideoCodec::Hevc,
+            hdr_transfer: crate::video::HdrTransfer::Sdr,
+            sdr_white_nits: 80.0,
+            max_display_nits: 1000.0,
         };
         if let Ok(mut enc) = crate::win::mf::open_encoder(&cfg) {
             let blank = vec![16u8; PixelFormat::Nv12.frame_len(640, 360)];
@@ -422,7 +548,10 @@ pub fn probe_hevc_hardware_decode_verified() -> bool {
     })
 }
 
-fn enumerate_decoders(codec: VideoCodec) -> Result<Vec<IMFActivate>, String> {
+fn enumerate_decoders(
+    codec: VideoCodec,
+    pixel_format: crate::video::PixelFormat,
+) -> Result<Vec<IMFActivate>, String> {
     let input = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
         guidSubtype: match codec {
@@ -432,7 +561,11 @@ fn enumerate_decoders(codec: VideoCodec) -> Result<Vec<IMFActivate>, String> {
     };
     let output = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
-        guidSubtype: MFVideoFormat_NV12,
+        guidSubtype: if pixel_format == crate::video::PixelFormat::P010 {
+            MFVideoFormat_P010
+        } else {
+            MFVideoFormat_NV12
+        },
     };
 
     let mut out = Vec::new();
@@ -494,26 +627,43 @@ fn make_video_type(subtype: &GUID, width: u32, height: u32) -> Result<IMFMediaTy
     Ok(ty)
 }
 
-fn negotiate_nv12_output(
+fn negotiate_output(
     transform: &IMFTransform,
+    pixel_format: crate::video::PixelFormat,
     fallback_w: u32,
     fallback_h: u32,
 ) -> Result<(u32, u32, u32, u32), String> {
+    let wanted = if pixel_format == crate::video::PixelFormat::P010 {
+        MFVideoFormat_P010
+    } else {
+        MFVideoFormat_NV12
+    };
+    let label = pixel_format.as_str().to_ascii_uppercase();
     let mut idx = 0u32;
     loop {
         let ty = match unsafe { transform.GetOutputAvailableType(0, idx) } {
             Ok(t) => t,
             Err(_) => {
-                return Err("decoder does not expose NV12 output type".into());
+                return Err(format!("decoder does not expose {label} output type"));
             }
         };
         idx += 1;
         let sub = unsafe { ty.GetGUID(&MF_MT_SUBTYPE) }.ok();
-        if sub != Some(MFVideoFormat_NV12) {
+        if std::env::var_os("MRD_DEBUG_PROBE").is_some() {
+            let kind = if sub == Some(MFVideoFormat_P010) {
+                "P010"
+            } else if sub == Some(MFVideoFormat_NV12) {
+                "NV12"
+            } else {
+                "other"
+            };
+            eprintln!("[rd-dec] output[{idx}] subtype={kind} raw={sub:?}");
+        }
+        if sub != Some(wanted) {
             continue;
         }
         unsafe { transform.SetOutputType(0, &ty, 0) }
-            .map_err(|e| format!("SetOutputType(NV12): {e}"))?;
+            .map_err(|e| format!("SetOutputType({label}): {e}"))?;
 
         let (mut w, mut h) = unsafe { ty.GetUINT64(&MF_MT_FRAME_SIZE) }
             .map(|packed| ((packed >> 32) as u32, (packed & 0xffff_ffff) as u32))
@@ -636,6 +786,9 @@ mod tests {
             preference: EncoderPreference::Hardware,
             pixel_format: PixelFormat::Nv12,
             codec: VideoCodec::H264,
+            hdr_transfer: crate::video::HdrTransfer::Sdr,
+            sdr_white_nits: 80.0,
+            max_display_nits: 1000.0,
         };
         let mut encoder = crate::win::mf::open_gpu(&enc_cfg, &texture).unwrap();
         let mut decoder = MfH264Decoder::open(&device, 1920, 1080).unwrap();
@@ -736,6 +889,9 @@ mod tests {
             preference: EncoderPreference::Hardware,
             pixel_format: PixelFormat::Nv12,
             codec: VideoCodec::Hevc,
+            hdr_transfer: crate::video::HdrTransfer::Sdr,
+            sdr_white_nits: 80.0,
+            max_display_nits: 1000.0,
         };
         let mut encoder = crate::win::mf::open_gpu(&enc_cfg, &texture).unwrap();
         let mut decoder =

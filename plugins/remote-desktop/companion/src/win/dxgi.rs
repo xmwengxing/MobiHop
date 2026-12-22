@@ -20,10 +20,11 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IDXGIOutput1, IDXGIOutput6,
-    IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED,
-    DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_SESSION_DISCONNECTED,
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IDXGIOutput1, IDXGIOutput5,
+    IDXGIOutput6, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_NOT_FOUND,
+    DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO,
 };
 use windows::Win32::Graphics::Gdi::{HMONITOR, MONITORINFO};
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
@@ -31,6 +32,7 @@ use windows::Win32::System::Threading::GetCurrentProcessId;
 
 use crate::video::{
     BgraFrame, CaptureError, DisplayInfo, FrameSource, FrameStatus, HdrDisplayInfo, Rgba10Frame,
+    ScRgbFrame,
 };
 
 const MONITORINFOF_PRIMARY: u32 = 1;
@@ -273,8 +275,9 @@ fn enumerate_raw() -> Result<Vec<RawOutput>, CaptureError> {
                 unsafe { output.GetDesc() }.map_err(|e| os_err("IDXGIOutput::GetDesc", e))?;
             if desc.AttachedToDesktop.as_bool() {
                 let rect = desc.DesktopCoordinates;
-                // Phase 4：IDXGIOutput6::GetDesc1 探测 HDR（旧系统/老驱动 cast 失败 → SDR 回退）。
-                let hdr = probe_hdr(&output);
+                // Phase 4/Phase 1：IDXGIOutput6::GetDesc1 探测色彩空间，DisplayConfig 补充 ACM/SDR 白电平。
+                let device_name = wide_to_string(&desc.DeviceName);
+                let hdr = probe_hdr(&output, &device_name);
                 result.push(RawOutput {
                     adapter: adapter.clone(),
                     output,
@@ -282,7 +285,7 @@ fn enumerate_raw() -> Result<Vec<RawOutput>, CaptureError> {
                         index: flat,
                         adapter_index: a,
                         output_index: o,
-                        name: wide_to_string(&desc.DeviceName),
+                        name: device_name,
                         adapter_name: adapter_name.clone(),
                         width: (rect.right - rect.left).max(0) as u32,
                         height: (rect.bottom - rect.top).max(0) as u32,
@@ -303,9 +306,82 @@ fn enumerate_raw() -> Result<Vec<RawOutput>, CaptureError> {
     Ok(result)
 }
 
-/// Phase 4 HDR 探测：经 `IDXGIOutput6::GetDesc1` 读取色彩空间与亮度。
-/// 任何失败（旧系统、无此接口）都回退 SDR，绝不让枚举整体失败。
-fn probe_hdr(output: &IDXGIOutput) -> HdrDisplayInfo {
+/// DisplayConfig 查询单台显示器的 ACM/HDR 与 SDR 白电平（失败返回 None，不阻断枚举）。
+fn probe_display_config(gdi_name: &str) -> Option<(bool, bool, bool, Option<f32>)> {
+    use windows::Win32::Devices::Display::*;
+    const ERROR_SUCCESS: u32 = 0;
+    let mut paths_n = 0u32;
+    let mut modes_n = 0u32;
+    let err =
+        unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths_n, &mut modes_n) };
+    if err.0 != ERROR_SUCCESS || paths_n == 0 {
+        return None;
+    }
+    let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); paths_n as usize];
+    let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); modes_n as usize];
+    let err = unsafe {
+        QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut paths_n,
+            paths.as_mut_ptr(),
+            &mut modes_n,
+            modes.as_mut_ptr(),
+            None,
+        )
+    };
+    if err.0 != ERROR_SUCCESS {
+        return None;
+    }
+    let want: Vec<u16> = gdi_name.encode_utf16().collect();
+    for path in paths.iter().take(paths_n as usize) {
+        let mut src = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+        src.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        src.header.size = std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+        src.header.adapterId = path.sourceInfo.adapterId;
+        src.header.id = path.sourceInfo.id;
+        if unsafe { DisplayConfigGetDeviceInfo(&mut src.header) } != 0 {
+            continue;
+        }
+        let got: Vec<u16> = src
+            .viewGdiDeviceName
+            .iter()
+            .take_while(|&&c| c != 0)
+            .copied()
+            .collect();
+        if got.len() != want.len()
+            || !got
+                .iter()
+                .zip(want.iter())
+                .all(|(a, b)| (*a as u32 | 0x20) == (*b as u32 | 0x20))
+        {
+            continue;
+        }
+        let mut adv = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO::default();
+        adv.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+        adv.header.size = std::mem::size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32;
+        adv.header.adapterId = path.targetInfo.adapterId;
+        adv.header.id = path.targetInfo.id;
+        let adv_ok = unsafe { DisplayConfigGetDeviceInfo(&mut adv.header) } == 0;
+        let bits = unsafe { adv.Anonymous.value };
+        let supported = adv_ok && (bits & 1) != 0;
+        let enabled = adv_ok && (bits & 2) != 0;
+        let wide_color = adv_ok && (bits & 4) != 0;
+        let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL::default();
+        white.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+        white.header.size = std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32;
+        white.header.adapterId = path.targetInfo.adapterId;
+        white.header.id = path.targetInfo.id;
+        let sdr_white = (unsafe { DisplayConfigGetDeviceInfo(&mut white.header) } == 0
+            && white.SDRWhiteLevel > 0)
+            .then(|| white.SDRWhiteLevel as f32 * 80.0 / 1000.0);
+        return Some((supported, enabled, wide_color, sdr_white));
+    }
+    None
+}
+
+/// HDR 探测：经 `IDXGIOutput6::GetDesc1` 读取色彩空间与亮度，再由 DisplayConfig
+/// 补充 ACM 启用态与 SDR 白电平。任何失败都回退 SDR，绝不让枚举整体失败。
+fn probe_hdr(output: &IDXGIOutput, gdi_name: &str) -> HdrDisplayInfo {
     let Ok(out6) = output.cast::<IDXGIOutput6>() else {
         return HdrDisplayInfo::sdr();
     };
@@ -316,6 +392,9 @@ fn probe_hdr(output: &IDXGIOutput) -> HdrDisplayInfo {
         HdrDisplayInfo::from_dxgi(desc.ColorSpace.0, desc.BitsPerColor, desc.MaxLuminance);
     info.min_luminance = desc.MinLuminance;
     info.max_full_frame_luminance = desc.MaxFullFrameLuminance;
+    if let Some((supported, enabled, wide_color, sdr_white)) = probe_display_config(gdi_name) {
+        info = info.with_advanced_color(supported, enabled, wide_color, sdr_white);
+    }
     info
 }
 
@@ -346,6 +425,37 @@ fn monitor_dpi_percent(monitor: HMONITOR) -> u32 {
     } else {
         100
     }
+}
+
+/// Phase 1：探测指定窗口所在（或主）显示器的 HDR 状态；失败回退 SDR，不阻断。
+pub fn hdr_info_for_window(hwnd: windows::Win32::Foundation::HWND) -> HdrDisplayInfo {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
+    };
+    let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut mi = MONITORINFOEXW::default();
+    mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    let ok = unsafe {
+        GetMonitorInfoW(mon, &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool()
+    };
+    if !ok {
+        return HdrDisplayInfo::sdr();
+    }
+    let want = wide_to_string(&mi.szDevice);
+    if let Ok(raws) = enumerate_raw() {
+        if let Some(found) = raws
+            .into_iter()
+            .find(|r| r.info.name.eq_ignore_ascii_case(&want))
+        {
+            return found.info.hdr;
+        }
+    }
+    HdrDisplayInfo::sdr()
+}
+
+/// Phase 1：主显示器当前是否可用于 HDR 输出（握手前探测客户端 HDR 能力）。
+pub fn primary_display_hdr_supported() -> bool {
+    hdr_info_for_window(windows::Win32::Foundation::HWND::default()).is_hdr
 }
 
 /// 枚举接入桌面的显示器（序号稳定，按 DXGI 顺序）。
@@ -401,7 +511,12 @@ pub struct Capturer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
-    staging: Option<(ID3D11Texture2D, u32, u32)>,
+    staging: Option<(
+        ID3D11Texture2D,
+        u32,
+        u32,
+        windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    )>,
     frame: BgraFrame,
     /// Phase 4：HDR 显示器 10 位帧（`R10G10B10A2` 解包）；SDR 显示器恒为 `None`。
     frame10: Option<Rgba10Frame>,
@@ -640,23 +755,49 @@ impl Capturer {
             .output
             .cast()
             .map_err(|e| os_err("IDXGIOutput1 cast", e))?;
-        let duplication = unsafe { output1.DuplicateOutput(&device) }.map_err(|e| {
-            if e.code() == E_ACCESSDENIED {
-                CaptureError::SecureDesktop(
-                    input_desktop_name().unwrap_or_else(|| "input desktop unavailable".into()),
-                )
-            } else if e.code() == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE {
-                CaptureError::Busy("too many desktop duplications for this output".into())
-            } else if e.code() == DXGI_ERROR_SESSION_DISCONNECTED {
-                CaptureError::NotInteractiveSession
-            } else {
-                os_err("DuplicateOutput", e)
+        // HDR 显示器优先 DuplicateOutput1 请求 FP16 scRGB 桌面纹理（DWM 高级颜色合成输出）；
+        // 系统/显卡不支持时回退经典 DuplicateOutput（SDR BGRA8，HDR→SDR 由 DWM 完成）。
+        let duplication = if raw.info.hdr.is_hdr {
+            let fp16 = raw.output.cast::<IDXGIOutput5>().ok().and_then(|o5| {
+                unsafe { o5.DuplicateOutput1(&device, 0, &[DXGI_FORMAT_R16G16B16A16_FLOAT]) }.ok()
+            });
+            match fp16 {
+                Some(d) => Some(d),
+                None => Some(unsafe { output1.DuplicateOutput(&device) }.map_err(|e| {
+                    if e.code() == E_ACCESSDENIED {
+                        CaptureError::SecureDesktop(
+                            input_desktop_name()
+                                .unwrap_or_else(|| "input desktop unavailable".into()),
+                        )
+                    } else if e.code() == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE {
+                        CaptureError::Busy("too many desktop duplications for this output".into())
+                    } else if e.code() == DXGI_ERROR_SESSION_DISCONNECTED {
+                        CaptureError::NotInteractiveSession
+                    } else {
+                        os_err("DuplicateOutput", e)
+                    }
+                })?),
             }
-        })?;
+        } else {
+            Some(unsafe { output1.DuplicateOutput(&device) }.map_err(|e| {
+                if e.code() == E_ACCESSDENIED {
+                    CaptureError::SecureDesktop(
+                        input_desktop_name().unwrap_or_else(|| "input desktop unavailable".into()),
+                    )
+                } else if e.code() == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE {
+                    CaptureError::Busy("too many desktop duplications for this output".into())
+                } else if e.code() == DXGI_ERROR_SESSION_DISCONNECTED {
+                    CaptureError::NotInteractiveSession
+                } else {
+                    os_err("DuplicateOutput", e)
+                }
+            })?)
+        }
+        .expect("duplication selected");
 
         let desc = unsafe { duplication.GetDesc() };
         let (w, h) = (desc.ModeDesc.Width, desc.ModeDesc.Height);
-        let is_hdr = raw.info.hdr.is_hdr;
+        let hdr = raw.info.hdr;
         Ok(Self {
             display: raw.info,
             gpu_enabled: false,
@@ -668,12 +809,8 @@ impl Capturer {
             context,
             duplication,
             staging: None,
-            frame: BgraFrame::new(w, h),
-            frame10: if is_hdr {
-                Some(Rgba10Frame::new(w, h))
-            } else {
-                None
-            },
+            frame: BgraFrame::new(w, h).with_hdr(hdr),
+            frame10: None,
             has_frame: false,
             pointer_shape: Vec::new(),
             pointer_info: DXGI_OUTDUPL_POINTER_SHAPE_INFO::default(),
@@ -935,6 +1072,12 @@ impl Capturer {
             t
         };
         unsafe { self.context.CopyResource(&*dst, clean) };
+        // HDR/FP16/R10 表面不能按 BGRA8 做 CPU 光标合成；交给客户端本地硬件光标路径，
+        // 未启用时保持原始表面（绝不把 8 位像素写进 10/16 位纹理）。
+        if desc.Format != windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM {
+            self.surface = Some(dst);
+            return Ok(());
+        }
         // 启用客户端本地硬件光标时彻底跳过 GPU Map(READ) + CPU 光标合成（消除每帧管线停顿）。
         if !self.hide_video_cursor && self.pointer_visible && self.pointer_info.Type == 2 {
             let x = self.pointer_pos.x;
@@ -1030,8 +1173,7 @@ impl Capturer {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { texture.GetDesc(&mut desc) };
 
-        let reusable =
-            matches!(&self.staging, Some((_, w, h)) if *w == desc.Width && *h == desc.Height);
+        let reusable = matches!(&self.staging, Some((_, w, h, f)) if *w == desc.Width && *h == desc.Height && *f == desc.Format);
         if !reusable {
             let staging_desc = D3D11_TEXTURE2D_DESC {
                 Width: desc.Width,
@@ -1056,10 +1198,12 @@ impl Capturer {
             .map_err(|e| os_err("CreateTexture2D(staging)", e))?;
             let staging =
                 staging.ok_or_else(|| CaptureError::Os("staging texture missing".into()))?;
-            self.staging = Some((staging, desc.Width, desc.Height));
-            self.frame = BgraFrame::new(desc.Width, desc.Height);
+            self.staging = Some((staging, desc.Width, desc.Height, desc.Format));
+            self.frame = BgraFrame::new(desc.Width, desc.Height).with_hdr(self.display.hdr);
+            self.frame.scrgb = None;
+            self.frame10 = None;
         }
-        let (staging, _, _) = self.staging.as_ref().expect("staging allocated");
+        let (staging, _, _, _) = self.staging.as_ref().expect("staging allocated");
         unsafe { self.context.CopyResource(staging, &texture) };
 
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -1068,26 +1212,71 @@ impl Capturer {
                 .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
         }
         .map_err(|e| os_err("Map(staging)", e))?;
-        let is_10bit_source = desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM
-            || desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
-        let row_bytes = desc.Width as usize * 4;
-        let pitch = mapped.RowPitch as usize;
-        if is_10bit_source {
-            // Phase 4：HDR 源（R10G10B10A2）逐行压紧后解包到 frame10；
-            // 同时把 8 位近似（>>2）写入 frame 供光标合成/状态查询走原有路径，
-            // 后续流水线按协商决定读 frame10（透传/色调映射）还是 frame。
-            // R16G16B16A16_FLOAT 同样按 4B/px 假设处理仅在 R10G10B10A2 时成立，
-            // FP16 源退化为「只填 8 位近似、高 10 位近似于 FP16 低位」的保守路径。
-            let want10 = self
+        if mapped.pData.is_null() {
+            unsafe { self.context.Unmap(staging, 0) };
+            return Err(CaptureError::Os("Map(staging) returned null".into()));
+        }
+        let width = desc.Width as usize;
+        let height = desc.Height as usize;
+        if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+            // scRGB FP16：RGBA half（8 字节/像素）。保留原始线性数据给 GPU/CPU HDR 转换；
+            // frame.data 同步一份 8 位近似供光标合成与旧路径状态显示。
+            let row_bytes = width * 8;
+            let pitch = mapped.RowPitch as usize;
+            if self
+                .frame
+                .scrgb
+                .as_ref()
+                .is_none_or(|f| f.width != desc.Width || f.height != desc.Height)
+            {
+                self.frame.scrgb = Some(ScRgbFrame::new(desc.Width, desc.Height));
+            }
+            self.frame10 = None;
+            for y in 0..height {
+                let src = unsafe {
+                    std::slice::from_raw_parts(
+                        (mapped.pData as *const u8).add(y * pitch),
+                        row_bytes,
+                    )
+                };
+                {
+                    let sc = self.frame.scrgb.as_mut().expect("scrgb allocated");
+                    for x in 0..width {
+                        let p = x * 8;
+                        let b = u16::from_le_bytes([src[p], src[p + 1]]);
+                        let g = u16::from_le_bytes([src[p + 2], src[p + 3]]);
+                        let r = u16::from_le_bytes([src[p + 4], src[p + 5]]);
+                        let a = u16::from_le_bytes([src[p + 6], src[p + 7]]);
+                        let o = (y * width + x) * 4;
+                        sc.data[o] = r;
+                        sc.data[o + 1] = g;
+                        sc.data[o + 2] = b;
+                        sc.data[o + 3] = a;
+                        let d = (y * width + x) * 4;
+                        let conv = |h: u16| -> u8 {
+                            (crate::video::half_to_f32(h).clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+                        };
+                        self.frame.data[d] = conv(b);
+                        self.frame.data[d + 1] = conv(g);
+                        self.frame.data[d + 2] = conv(r);
+                        self.frame.data[d + 3] = 255;
+                    }
+                }
+            }
+        } else if desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM {
+            // R10G10B10A2 源逐行压紧后解包到 frame10；同时填 8 位近似。
+            let row_bytes = width * 4;
+            let pitch = mapped.RowPitch as usize;
+            if self
                 .frame10
                 .as_ref()
-                .is_some_and(|f| f.width == desc.Width && f.height == desc.Height);
-            if !want10 {
+                .is_none_or(|f| f.width != desc.Width || f.height != desc.Height)
+            {
                 self.frame10 = Some(Rgba10Frame::new(desc.Width, desc.Height));
             }
-            let mut packed = vec![0u8; desc.Width as usize * desc.Height as usize * 4];
-            for y in 0..desc.Height as usize {
-                // SAFETY: Map 保证行区可读；RowPitch 可能大于 Width*4（对齐填充）。
+            self.frame.scrgb = None;
+            let mut packed = vec![0u8; width * height * 4];
+            for y in 0..height {
                 let src = unsafe {
                     std::slice::from_raw_parts(
                         (mapped.pData as *const u8).add(y * pitch),
@@ -1095,7 +1284,6 @@ impl Capturer {
                     )
                 };
                 packed[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src);
-                // 8 位近似帧：R10G10B10A2 的 BGR 高 8 位近似。
                 let dst = &mut self.frame.data[y * row_bytes..(y + 1) * row_bytes];
                 for (d, s) in dst
                     .as_chunks_mut::<4>()
@@ -1113,13 +1301,19 @@ impl Capturer {
                     d[3] = 255;
                 }
             }
-            if desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM {
-                if let Some(f10) = self.frame10.as_mut() {
-                    let _ = f10.unpack_r10g10b10a2(&packed);
-                }
+            if let Some(f10) = self.frame10.as_mut() {
+                let _ = f10.unpack_r10g10b10a2(&packed);
             }
         } else {
-            for y in 0..desc.Height as usize {
+            let row_bytes = width * 4;
+            let pitch = mapped.RowPitch as usize;
+            if self.frame.scrgb.is_some() {
+                self.frame.scrgb = None;
+            }
+            if self.frame10.is_some() {
+                self.frame10 = None;
+            }
+            for y in 0..height {
                 // SAFETY: Map 保证 `pData` 起 `RowPitch * Height` 字节可读，直到 Unmap。
                 let src = unsafe {
                     std::slice::from_raw_parts(
@@ -1191,7 +1385,8 @@ impl Capturer {
             let mut ok = false;
             if blt_ok {
                 if self.frame.width != w || self.frame.height != h {
-                    self.frame = BgraFrame::new(w, h);
+                    self.frame = BgraFrame::new(w, h).with_hdr(self.display.hdr);
+                    self.frame.scrgb = None;
                 }
                 let mut bih = BitmapInfoHeader {
                     bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
@@ -1263,6 +1458,23 @@ impl FrameSource for Capturer {
     }
     fn frame10(&self) -> Option<&Rgba10Frame> {
         Capturer::frame10(self)
+    }
+    fn texture_is_hdr(&self) -> bool {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+        };
+        let mut desc = windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC::default();
+        if let Some(texture) = self.surface.as_ref() {
+            unsafe { texture.GetDesc(&mut desc) };
+        } else if let Some(texture) = self.clean.as_ref() {
+            unsafe { texture.GetDesc(&mut desc) };
+        } else {
+            return false;
+        }
+        matches!(
+            desc.Format,
+            DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R10G10B10A2_UNORM
+        )
     }
     fn has_frame(&self) -> bool {
         Capturer::has_frame(self)

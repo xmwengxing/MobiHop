@@ -222,6 +222,9 @@ mod linux_main {
                         preference: EncoderPreference::Auto,
                         pixel_format: PixelFormat::Yuv444,
                         codec: mrd_companion::video::VideoCodec::H264,
+                        hdr_transfer: mrd_companion::video::HdrTransfer::Sdr,
+                        sdr_white_nits: 80.0,
+                        max_display_nits: 1000.0,
                     };
                     let probe = encode::probe_sps_format(&c, &cfg);
                     rows.push(json!({
@@ -520,6 +523,9 @@ mod macos_main {
                     preference: EncoderPreference::Auto,
                     pixel_format: PixelFormat::Yuv444,
                     codec: mrd_companion::video::VideoCodec::H264,
+                    hdr_transfer: mrd_companion::video::HdrTransfer::Sdr,
+                    sdr_white_nits: 80.0,
+                    max_display_nits: 1000.0,
                 };
                 let probe = encode::probe_sps_format(&cfg);
                 println!(
@@ -775,6 +781,7 @@ mod windows_main {
                 let value = json!({
                     "sessionZero": dxgi::is_session_zero(),
                     "inputDesktop": dxgi::input_desktop_name(),
+                    "primaryHdr": dxgi::primary_display_hdr_supported(),
                     "displays": displays.iter().map(|d| json!({
                         "index": d.index, "name": d.name, "adapter": d.adapter_name,
                         "width": d.width, "height": d.height, "x": d.x, "y": d.y,
@@ -807,6 +814,9 @@ mod windows_main {
                     preference: EncoderPreference::Auto,
                     pixel_format: PixelFormat::Yuv444,
                     codec: mrd_companion::video::VideoCodec::H264,
+            hdr_transfer: mrd_companion::video::HdrTransfer::Sdr,
+            sdr_white_nits: 80.0,
+            max_display_nits: 1000.0,
                 };
                 let mut rows = Vec::new();
                 for c in mf::enumerate_encoders().map_err(|e| e.to_string())? {
@@ -954,9 +964,10 @@ mod windows_main {
 
     fn run_viewer(args: &Args) -> Result<(), String> {
         use mrd_companion::transport::TransportMode;
-        use mrd_companion::viewer;
+        use mrd_companion::viewer::{self, WindowLaunchMode};
 
         let invite = args.value("--invite").ok_or("--invite is required")?;
+        let native = args.0.iter().any(|a| a == "--native");
         let transport = match args.value("--transport") {
             None => None,
             Some(v) => Some(TransportMode::parse(v).ok_or("--transport must be quic|tcp")?),
@@ -968,12 +979,19 @@ mod windows_main {
             .build()
             .map_err(|e| e.to_string())?;
         rt.block_on(async move {
-            let mut handle = viewer::open_viewer(invite, transport).await?;
+            let mode = if native {
+                WindowLaunchMode::Native
+            } else {
+                WindowLaunchMode::None
+            };
+            let mut handle = viewer::open_viewer_with_mode(invite, transport, mode, None).await?;
             let info = json!({
                 "ok": true,
                 "sessionId": handle.session_id,
                 "viewerUrl": handle.viewer_url,
                 "transport": handle.transport.as_str(),
+                "launchedMode": handle.launched_mode,
+                "fallbackReason": handle.fallback_reason,
                 "width": handle.width,
                 "height": handle.height,
                 "fps": handle.fps,

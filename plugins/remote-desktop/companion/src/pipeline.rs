@@ -19,8 +19,8 @@ use serde::Serialize;
 
 use crate::video::{
     bgra_to_nv12, bgra_to_yuv444, fit_even, CaptureError, EncodeError, EncodedFrame, Encoder,
-    EncoderConfig, EncoderKind, EncoderPreference, FrameSource, FrameStatus, PixelFormat,
-    VideoCodec,
+    EncoderConfig, EncoderKind, EncoderPreference, FrameSource, FrameStatus, HdrTransfer,
+    PixelFormat, VideoCodec,
 };
 
 /// 静止画面重复帧输出间隔上限：与目标帧间隔取大，保证高帧率预设下静止输出不超过 60fps，
@@ -162,6 +162,10 @@ struct Nv12Frame {
     queued_at: Instant,
     repeated: bool,
     format: PixelFormat,
+    /// 本帧对应的编码色彩传递函数（P010 时为 PQ/HLG，NV12/YUV444 恒为 SDR）。
+    hdr_transfer: HdrTransfer,
+    sdr_white_nits: f32,
+    max_display_nits: f32,
 }
 
 #[derive(Debug, Default, Clone, Serialize)]
@@ -292,10 +296,26 @@ pub struct DynamicStreamControls {
     pub hide_video_cursor: AtomicBool,
     /// Phase 2：采集端检测到光标形状/显隐变更时推送给 Host 控制流发送。
     pub cursor_tx: Mutex<Option<tokio::sync::mpsc::Sender<crate::video::CursorShapeUpdate>>>,
+    /// Phase 1：本会话是否已协商允许 P010/HDR 透传；未协商时拒绝切到 P010。
+    pub allow_hdr_passthrough: AtomicBool,
+    /// Phase 1：编码器实际生效结果与版本号（每次重建编码器后递增，Host 据此同步回报）。
+    pub applied_seq: AtomicU64,
+    pub applied_codec: AtomicU32,
+    pub applied_pixel_format: AtomicU32,
+    pub applied_transfer: AtomicU32,
+    pub applied_fallback_reason: Mutex<Option<String>>,
 }
 
 impl DynamicStreamControls {
     pub fn from_config(cfg: &PipelineConfig) -> Self {
+        // 初始回报与协商请求保持一致：P010+HEVC 视作 HDR10，真实编码器打开后
+        // encode_loop 会再次回报实际生效值（含失败回落原因）。
+        let initial_transfer =
+            if cfg.pixel_format == PixelFormat::P010 && cfg.codec == VideoCodec::Hevc {
+                HdrTransfer::Pq
+            } else {
+                HdrTransfer::Sdr
+            };
         Self {
             target_bitrate: Arc::new(AtomicU32::new(cfg.bitrate_bps)),
             target_fps: Arc::new(AtomicU32::new(cfg.fps.max(1))),
@@ -311,7 +331,42 @@ impl DynamicStreamControls {
             live_queue_dropped: AtomicU64::new(0),
             hide_video_cursor: AtomicBool::new(false),
             cursor_tx: Mutex::new(None),
+            allow_hdr_passthrough: AtomicBool::new(false),
+            applied_seq: AtomicU64::new(0),
+            applied_codec: AtomicU32::new(cfg.codec.code()),
+            applied_pixel_format: AtomicU32::new(cfg.pixel_format.code()),
+            applied_transfer: AtomicU32::new(initial_transfer.code()),
+            applied_fallback_reason: Mutex::new(None),
         }
+    }
+
+    pub fn set_applied(
+        &self,
+        codec: VideoCodec,
+        pixel_format: PixelFormat,
+        transfer: HdrTransfer,
+        fallback_reason: Option<String>,
+    ) {
+        self.applied_codec.store(codec.code(), Ordering::Release);
+        self.applied_pixel_format
+            .store(pixel_format.code(), Ordering::Release);
+        self.applied_transfer
+            .store(transfer.code(), Ordering::Release);
+        *self.applied_fallback_reason.lock().unwrap() = fallback_reason;
+        self.applied_seq.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// 当前实际生效的 `(codec, pixel_format, hdr_transfer, fallback_reason, seq)`。
+    pub fn applied_snapshot(&self) -> (VideoCodec, PixelFormat, HdrTransfer, Option<String>, u64) {
+        let seq = self.applied_seq.load(Ordering::Acquire);
+        let codec = match self.applied_codec.load(Ordering::Acquire) {
+            1 => VideoCodec::Hevc,
+            _ => VideoCodec::H264,
+        };
+        let fmt = PixelFormat::from_code(self.applied_pixel_format.load(Ordering::Acquire));
+        let transfer = HdrTransfer::from_code(self.applied_transfer.load(Ordering::Acquire));
+        let reason = self.applied_fallback_reason.lock().unwrap().clone();
+        (codec, fmt, transfer, reason, seq)
     }
 }
 
@@ -342,6 +397,18 @@ pub fn run_adaptive(
         live_queue_dropped: AtomicU64::new(0),
         hide_video_cursor: AtomicBool::new(false),
         cursor_tx: Mutex::new(None),
+        allow_hdr_passthrough: AtomicBool::new(false),
+        applied_seq: AtomicU64::new(0),
+        applied_codec: AtomicU32::new(cfg.codec.code()),
+        applied_pixel_format: AtomicU32::new(cfg.pixel_format.code()),
+        applied_transfer: AtomicU32::new(
+            if cfg.pixel_format == PixelFormat::P010 && cfg.codec == VideoCodec::Hevc {
+                HdrTransfer::Pq.code()
+            } else {
+                HdrTransfer::Sdr.code()
+            },
+        ),
+        applied_fallback_reason: Mutex::new(None),
     });
     run_dynamic(
         cfg,
@@ -595,7 +662,7 @@ fn sleep_unless_stopped(stop: &AtomicBool, dur: Duration) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 fn capture_loop(
-    _cfg: PipelineConfig,
+    cfg: PipelineConfig,
     mut source: Box<dyn FrameSource>,
     mut make_source: SourceFactory,
     shared: Arc<Shared>,
@@ -661,15 +728,16 @@ fn capture_loop(
             0
         };
         #[cfg(windows)]
-        let status = source
-            .gpu_mode(
-                allow_gpu
-                    && !shared.disable_gpu.load(Ordering::Acquire)
-                    && PixelFormat::from_code(controls.pixel_format.load(Ordering::Relaxed))
-                        == PixelFormat::Nv12
-                    && *controls.encoder_preference.lock().unwrap() != EncoderPreference::Software,
-            )
-            .and_then(|_| source.next_frame(vblank_wait_ms));
+        let status = {
+            let target = PixelFormat::from_code(controls.pixel_format.load(Ordering::Relaxed));
+            let gpu_ok = allow_gpu
+                && !shared.disable_gpu.load(Ordering::Acquire)
+                && target != PixelFormat::Yuv444
+                && *controls.encoder_preference.lock().unwrap() != EncoderPreference::Software;
+            source
+                .gpu_mode(gpu_ok)
+                .and_then(|_| source.next_frame(vblank_wait_ms))
+        };
         #[cfg(not(windows))]
         let status = source.next_frame(vblank_wait_ms);
         shared.capture_ms.record(capture_start.elapsed());
@@ -729,10 +797,40 @@ fn capture_loop(
                 // RD17：目标像素格式变化（清晰文字模式）时丢弃缓存缓冲，按新格式重转。
                 // RD21.5：缓存复用只允许用于「画面未变」的重复帧；Fresh 帧必须重新转换，
                 // 否则尺寸/格式不变时旧像素会被无限复用、画面冻在首帧（真机症状：2fps 幻灯片 + 输入看似无效）。
-                let format = PixelFormat::from_code(controls.pixel_format.load(Ordering::Relaxed));
-                // Phase 4：HDR 源（frame10 非空）时，P010 目标走透传、其余走色调映射 NV12；
-                // SDR 源保持原有 BgraFrame 路径不变。
+                let mut format =
+                    PixelFormat::from_code(controls.pixel_format.load(Ordering::Relaxed));
+                // Phase 1：HDR 源（scRGB FP16 或 10 位帧）才允许 P010 透传；源为 SDR 或编码
+                // 不是 HEVC 时自动复位为 NV12（HEVC 10 位能力只挂在 HEVC 上）。
                 let hdr10 = source.frame10();
+                // GPU 直通采集时像素留在 D3D11 纹理里，BgraFrame::scrgb/frame10 均为空；
+                // 需要检查采集纹理本身是否为 HDR 格式（FP16 scRGB / R10G10B10A2）。
+                #[cfg(windows)]
+                let gpu_texture_hdr = source.texture().is_some() && source.texture_is_hdr();
+                #[cfg(not(windows))]
+                let gpu_texture_hdr = false;
+                let source_is_hdr = frame.scrgb.is_some() || hdr10.is_some() || gpu_texture_hdr;
+                if format == PixelFormat::P010
+                    && (!controls.allow_hdr_passthrough.load(Ordering::Acquire)
+                        || !source_is_hdr
+                        || cfg.codec != VideoCodec::Hevc)
+                {
+                    format = PixelFormat::Nv12;
+                    controls
+                        .pixel_format
+                        .store(format.code(), Ordering::Release);
+                }
+                let hdr_info = frame.hdr;
+                let hdr_transfer = if format == PixelFormat::P010 {
+                    if hdr_info.is_hlg {
+                        HdrTransfer::Hlg
+                    } else {
+                        HdrTransfer::Pq
+                    }
+                } else {
+                    HdrTransfer::Sdr
+                };
+                let sdr_white_nits = hdr_info.sdr_white_nits.max(80.0);
+                let max_display_nits = hdr_info.effective_peak_nits();
                 let cached = if repeated {
                     cached_nv12
                         .as_ref()
@@ -743,13 +841,13 @@ fn capture_loop(
                 #[cfg(windows)]
                 let texture = source.texture();
                 #[cfg(windows)]
-                // Phase 4：HDR 源不走 GPU 纹理直编（gpu.rs 只做 NV12），强制走 CPU 转换；
-                // 其余格式维持原有「非 NV12 跳过纹理帧」语义。
-                if texture.is_some() && format != PixelFormat::Nv12 && hdr10.is_none() {
+                // GPU 转换器支持 BGRA/scRGB → NV12/P010；YUV444 仍走 CPU 路径。
+                if texture.is_some() && format == PixelFormat::Yuv444 {
                     continue;
                 }
                 #[cfg(windows)]
-                let gpu = texture.is_some() && format == PixelFormat::Nv12 && hdr10.is_none();
+                let gpu =
+                    texture.is_some() && matches!(format, PixelFormat::Nv12 | PixelFormat::P010);
                 #[cfg(not(windows))]
                 let gpu = false;
                 let data: Arc<Vec<u8>> = if gpu {
@@ -761,10 +859,16 @@ fn capture_loop(
                         Some((_, _, buf, _)) => Arc::clone(buf),
                         None => {
                             let conversion_start = Instant::now();
-                            // Phase 4：有 10 位源时按目标分发（P010 透传 / 色调映射 NV12），
-                            // 峰值亮度默认 1000 nits（无显示器实时亮度时取 HDR10 常见标称）。
-                            let fresh = Arc::new(if let Some(f10) = hdr10 {
-                                convert_hdr_frame(f10, w, h, format, 1000.0)
+                            let fresh = Arc::new(if let Some(sc) = frame.scrgb.as_ref() {
+                                let mut out = Vec::new();
+                                if format == PixelFormat::P010 {
+                                    crate::video::scrgb_to_p010(sc, w, h, hdr_transfer, &mut out);
+                                } else {
+                                    crate::video::scrgb_to_nv12(sc, w, h, &hdr_info, &mut out);
+                                }
+                                out
+                            } else if let Some(f10) = hdr10 {
+                                convert_hdr_frame(f10, w, h, format, max_display_nits)
                             } else {
                                 convert_bgra(frame, w, h, format)
                             });
@@ -789,6 +893,9 @@ fn capture_loop(
                     queued_at: Instant::now(),
                     repeated,
                     format,
+                    hdr_transfer,
+                    sdr_white_nits,
+                    max_display_nits,
                 });
                 if dropped > 0 {
                     // RD18：采集侧丢帧 = 编码跟不上，Host 的自适应必须看得见。
@@ -869,6 +976,7 @@ fn encode_loop(
     let mut encoder: Option<Box<dyn Encoder>> = None;
     let mut current: (u32, u32) = (0, 0);
     let mut active_fps: u32 = 0;
+    let mut active_transfer = HdrTransfer::Sdr;
     let mut applied_bitrate = 0;
     let mut active_generation = None;
     #[cfg(windows)]
@@ -913,6 +1021,7 @@ fn encode_loop(
         let need_rebuild = encoder
             .as_ref()
             .is_none_or(|e| e.pixel_format() != frame.format)
+            || active_transfer != frame.hdr_transfer
             || current != (frame.width, frame.height)
             || active_fps != cur_fps
             || active_generation != Some(frame.generation)
@@ -946,13 +1055,20 @@ fn encode_loop(
                 preference: effective_pref,
                 pixel_format: frame.format,
                 codec: cfg.codec,
+                hdr_transfer: frame.hdr_transfer,
+                sdr_white_nits: frame.sdr_white_nits,
+                max_display_nits: frame.max_display_nits,
             };
+            let mut fallback_reason: Option<String> = None;
             #[cfg(windows)]
             let mut opened = if let Some(texture) = &frame.texture {
                 pending_gpu = 0;
                 match crate::win::mf::open_gpu(&ec, texture) {
                     Ok(enc) => Ok(enc),
                     Err(err) => {
+                        if std::env::var_os("MRD_DEBUG_PROBE").is_some() {
+                            eprintln!("[rd-pipe] open_gpu({:?}) failed: {err}", ec.pixel_format);
+                        }
                         shared.stats.lock().unwrap().gpu_fallback = Some(err.to_string());
                         shared.disable_gpu.store(true, Ordering::Release);
                         keyframe_req.store(true, Ordering::Release);
@@ -965,9 +1081,21 @@ fn encode_loop(
             #[cfg(not(windows))]
             let mut opened = make_encoder(&ec);
             if opened.is_err() && ec.pixel_format != PixelFormat::Nv12 {
-                // Phase 4：Yuv444/P010 都可能因 MFT 不支持而打不开；统一回落 NV12 并写回共享状态，
-                // 让采集线程下一帧就按 NV12 转换（HDR 源走色调映射由转换层决定）。
+                if std::env::var_os("MRD_DEBUG_PROBE").is_some() {
+                    eprintln!(
+                        "[rd-pipe] encoder {:?} open failed: {}",
+                        ec.pixel_format,
+                        opened
+                            .as_ref()
+                            .err()
+                            .map(|e| e.to_string())
+                            .unwrap_or_default()
+                    );
+                }
+                // Phase 1：P010/YUV444 编码器打不开时统一回落 NV12，并记录真实回退原因。
+                fallback_reason = Some(format!("{}_encoder_unavailable", ec.pixel_format.as_str()));
                 ec.pixel_format = PixelFormat::Nv12;
+                ec.hdr_transfer = HdrTransfer::Sdr;
                 controls
                     .pixel_format
                     .store(PixelFormat::Nv12.code(), Ordering::Release);
@@ -978,15 +1106,42 @@ fn encode_loop(
                 Ok(new_encoder) => {
                     let accepted = new_encoder.pixel_format();
                     if accepted != ec.pixel_format {
+                        if std::env::var_os("MRD_DEBUG_PROBE").is_some() {
+                            eprintln!(
+                                "[rd-pipe] encoder accepted {:?} instead of {:?}",
+                                accepted, ec.pixel_format
+                            );
+                        }
                         // 编码器内部协商后回落：让采集线程下一帧直接产它要的格式。
+                        fallback_reason.get_or_insert_with(|| {
+                            format!("encoder_fallback_{}", accepted.as_str())
+                        });
                         controls
                             .pixel_format
                             .store(accepted.code(), Ordering::Release);
+                    }
+                    let accepted_transfer = if accepted == PixelFormat::P010 {
+                        frame.hdr_transfer
+                    } else {
+                        HdrTransfer::Sdr
+                    };
+                    active_transfer = accepted_transfer;
+                    if std::env::var_os("MRD_DEBUG_PROBE").is_some() {
+                        eprintln!(
+                            "[rd-pipe] applied codec={:?} accepted={:?} transfer={:?} fallback={fallback_reason:?}",
+                            cfg.codec, accepted, accepted_transfer
+                        );
+                    }
+                    controls.set_applied(
+                        cfg.codec,
+                        accepted,
+                        accepted_transfer,
+                        fallback_reason.clone(),
+                    );
+                    if frame.format != accepted {
                         // 已建好的编码器只认 accepted；本帧是旧格式，跳过它等下一帧，
                         // 否则长度校验会一直失败、永远追不上。
-                        if frame.format != accepted {
-                            continue;
-                        }
+                        continue;
                     }
                     let mut stats = shared.stats.lock().unwrap();
                     stats.encoder_name = new_encoder.name().to_string();
@@ -1268,6 +1423,19 @@ mod tests {
             pixel_format: PixelFormat::Nv12,
             codec: VideoCodec::H264,
         }
+    }
+
+    #[test]
+    fn initial_applied_snapshot_matches_p010_hdr_negotiation() {
+        let mut c = cfg();
+        c.pixel_format = PixelFormat::P010;
+        c.codec = VideoCodec::Hevc;
+        let controls = DynamicStreamControls::from_config(&c);
+        let (codec, fmt, transfer, reason, _) = controls.applied_snapshot();
+        assert_eq!(codec, VideoCodec::Hevc);
+        assert_eq!(fmt, PixelFormat::P010);
+        assert_eq!(transfer, HdrTransfer::Pq);
+        assert!(reason.is_none());
     }
 
     fn source(

@@ -974,15 +974,10 @@ mod tests {
         backend.last_refresh_at = Instant::now() - Duration::from_secs(10);
         backend.refresh_geometry_live();
         let (lx, ly, lw, lh, _) = sig;
-        assert_eq!(
-            (
-                backend.geometry.x,
-                backend.geometry.y,
-                backend.geometry.width,
-                backend.geometry.height
-            ),
-            (lx, ly, lw, lh)
-        );
+        // 实时布局签名必须已更新（可能按进程 DPI 感知缩放为逻辑像素，宽度/高度不超过物理尺寸）。
+        assert_eq!(backend.last_layout, Some((lx, ly, lw, lh, sig.4)));
+        assert!(backend.geometry.width <= lw && backend.geometry.height <= lh);
+        assert_eq!((backend.geometry.x, backend.geometry.y), (lx, ly));
         assert_ne!(
             (backend.geometry.width, backend.geometry.height),
             (2874, 1458)

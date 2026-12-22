@@ -16,27 +16,33 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
-    ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor,
-    ID3D11VideoProcessorEnumerator, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_TEX2D_VPIV, D3D11_VIDEO_COLOR,
-    D3D11_VIDEO_COLOR_0, D3D11_VIDEO_COLOR_RGBA, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
-    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
+    ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VideoContext,
+    ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_RENDER_TARGET_VIEW_DESC,
+    D3D11_RENDER_TARGET_VIEW_DESC_0, D3D11_RTV_DIMENSION_TEXTURE2D, D3D11_SDK_VERSION,
+    D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_RTV,
+    D3D11_TEX2D_SRV, D3D11_TEX2D_VPIV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0, D3D11_VIDEO_COLOR_RGBA,
+    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_STREAM,
+    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VIEWPORT, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_IGNORE, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
-    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN,
-    DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    DXGI_ALPHA_MODE_IGNORE, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16_UNORM,
+    DXGI_FORMAT_UNKNOWN, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIFactory2, IDXGIFactory5, IDXGISwapChain1, IDXGISwapChain2,
     DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
-    DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
-    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    DXGI_HDR_METADATA_HDR10, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateBitmap, CreateDIBSection, CreatePen, CreateSolidBrush, DeleteObject,
@@ -1128,6 +1134,11 @@ pub struct NativeViewerMetrics {
     /// `None` = 固定档位/自定义分辨率。用于显示菜单两项的勾选状态并互斥。
     pub resolution_mode: Mutex<Option<String>>,
     pub pixel_format: Mutex<Option<String>>,
+    /// Phase 1：Host 实际生效的 HDR 状态与色彩空间（StreamConfigApplied 写入）。
+    pub stream_hdr_active: AtomicBool,
+    pub stream_color_space: Mutex<Option<String>>,
+    /// 当前帧是否正以本地 HDR10 交换链呈现（HUD/诊断用）。
+    pub hdr_presenting: AtomicBool,
     /// HUD 补全字段：目标帧率/码率/通道（同由 StreamConfigApplied 写入）。
     pub target_fps: Mutex<Option<u32>>,
     pub bitrate_bps: Mutex<Option<u32>>,
@@ -1154,6 +1165,10 @@ pub struct NativeViewerLaunch {
     pub stop: Arc<AtomicBool>,
     pub host_dead: Arc<AtomicBool>,
     pub metrics: Arc<NativeViewerMetrics>,
+    /// Phase 1：Welcome / 首份配置回报中的真实流格式，用于首帧前选择解码与呈现路径。
+    pub pixel_format: String,
+    pub color_space: String,
+    pub hdr_active: bool,
 }
 
 /// 原生查看器句柄：供 `viewer.rs` 泵任务直接投递压缩帧与光标形状更新。
@@ -1206,6 +1221,232 @@ impl NativeViewerHandle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HdrOutputMode {
+    Pq,
+    Hlg,
+}
+
+const P010_PRESENT_SHADER: &str = r#"
+cbuffer P : register(b0) {
+    float4 dst_ndc;   // x0,y0,x1,y1
+    float4 src_norm;  // l,t,w,h normalized to the actual texture allocation
+    float4 params;    // x=mode(0 SDR BGRA8, 1 HDR RGB10), y=sdr_white_nits, z=peak_nits, w=hlg(0 PQ,1 HLG)
+};
+Texture2D<float> y_tex : register(t0);
+Texture2D<float2> uv_tex : register(t1);
+SamplerState lin_sampler : register(s0);
+
+struct VsOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+
+VsOut vs_main(uint id : SV_VertexID) {
+    float2 t = float2((id << 1u) & 2u, id & 2u);
+    VsOut o;
+    o.pos = float4(lerp(dst_ndc.x, dst_ndc.z, t.x), lerp(dst_ndc.y, dst_ndc.w, t.y), 0.0, 1.0);
+    o.uv = t;
+    return o;
+}
+
+float3 yuv_to_rgb(float3 ycc) {
+    float y = ycc.x, cb = ycc.y, cr = ycc.z;
+    return float3(y + 1.4746 * cr, y - 0.5714 * cr - 0.1646 * cb, y + 1.8814 * cb);
+}
+float pq_eotf(float e) {
+    e = clamp(e, 0.0, 1.0);
+    float m1 = 0.1593017578125, m2 = 78.84375;
+    float c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
+    float p = pow(e, 1.0 / m2);
+    return pow(max(p - c1, 0.0) / max(c2 - c3 * p, 1e-6), 1.0 / m1);
+}
+float hlg_inverse(float e) {
+    e = max(e, 0.0);
+    if (e <= 0.5) return e * e / 3.0;
+    return (exp((e - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
+}
+float pq_oetf(float x) {
+    x = clamp(x, 0.0, 1.0);
+    float m1 = 0.1593017578125, m2 = 78.84375;
+    float c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
+    float l = pow(x, m1);
+    return pow((c1 + c2 * l) / (1.0 + c3 * l), m2);
+}
+float tonemap_shoulder(float x) {
+    const float knee = 0.8;
+    if (x <= knee) return x;
+    return knee + (1.0 - knee) * tanh((x - knee) / (1.0 - knee) * 0.8);
+}
+
+float4 ps_main(VsOut i) : SV_Target {
+    float2 uv = src_norm.xy + i.uv * src_norm.zw;
+    float yv = y_tex.Sample(lin_sampler, uv);
+    float2 uvv = uv_tex.Sample(lin_sampler, uv);
+    float3 ycc = float3((yv * 1023.0 - 64.0) / 876.0,
+                        (uvv.x * 1023.0 - 512.0) / 896.0,
+                        (uvv.y * 1023.0 - 512.0) / 896.0);
+    float3 enc = saturate(yuv_to_rgb(ycc));
+    bool hlg = params.w > 0.5;
+    if (params.x > 0.5 && !hlg) return float4(enc, 1.0);
+    float3 lin = float3(hlg ? hlg_inverse(enc.r) : pq_eotf(enc.r),
+                        hlg ? hlg_inverse(enc.g) : pq_eotf(enc.g),
+                        hlg ? hlg_inverse(enc.b) : pq_eotf(enc.b));
+    if (params.x > 0.5) {
+        // HLG 输入写 PQ 交换链：解码到显示线性光后重新按 PQ/10000nits 编码。
+        float3 nits = pow(max(lin, 0.0), 1.2) * max(params.z, 80.0);
+        return float4(pq_oetf(nits.r / 10000.0), pq_oetf(nits.g / 10000.0),
+                      pq_oetf(nits.b / 10000.0), 1.0);
+    }
+    float3 nits = hlg ? pow(max(lin, 0.0), 1.2) * max(params.z, 80.0) : lin * 10000.0;
+    float3 x = max(nits, 0.0) / max(params.y, 80.0);
+    x = float3(tonemap_shoulder(x.r), tonemap_shoulder(x.g), tonemap_shoulder(x.b));
+    // BT.2020 -> BT.709 线性光（保持 SDR 白点后按 2.2 gamma 输出到 BGRA8）。
+    float3 l709 = float3(dot(x, float3(1.6605, -0.5876, -0.0728)),
+                         dot(x, float3(-0.1246, 1.1329, -0.0083)),
+                         dot(x, float3(-0.0182, -0.1006, 1.1187)));
+    l709 = saturate(l709);
+    return float4(pow(l709, 1.0 / 2.2), 1.0);
+}
+"#;
+
+/// Phase 1：P010 10 位平面（解码器输出）→ SwapChain 的 GPU 着色器呈现器。
+///
+/// HDR 交换链（R10G10B10A2）直接输出 BT.2020 PQ/HLG 编码信号；SDR 交换链（BGRA8）在
+/// 同一着色器内完成 PQ/HLG 解码与 BT.2020→BT.709 连续保色肩部色调映射。
+struct P010Blitter {
+    vs: windows::Win32::Graphics::Direct3D11::ID3D11VertexShader,
+    ps: windows::Win32::Graphics::Direct3D11::ID3D11PixelShader,
+    cb: windows::Win32::Graphics::Direct3D11::ID3D11Buffer,
+    raster: windows::Win32::Graphics::Direct3D11::ID3D11RasterizerState,
+    sampler: windows::Win32::Graphics::Direct3D11::ID3D11SamplerState,
+}
+
+impl P010Blitter {
+    fn new(device: &ID3D11Device) -> Result<Self, String> {
+        use windows::Win32::Graphics::Direct3D11::*;
+        let vs_bytes = crate::win::gpu::compile_hlsl(P010_PRESENT_SHADER, "vs_main", "vs_5_0")?;
+        let ps_bytes = crate::win::gpu::compile_hlsl(P010_PRESENT_SHADER, "ps_main", "ps_5_0")?;
+        let mut vs = None;
+        unsafe { device.CreateVertexShader(&vs_bytes, None, Some(&mut vs)) }
+            .map_err(|e| format!("CreateVertexShader(present): {e}"))?;
+        let vs = vs.ok_or_else(|| "CreateVertexShader returned null".to_string())?;
+        let mut ps = None;
+        unsafe { device.CreatePixelShader(&ps_bytes, None, Some(&mut ps)) }
+            .map_err(|e| format!("CreatePixelShader(present): {e}"))?;
+        let ps = ps.ok_or_else(|| "CreatePixelShader returned null".to_string())?;
+        let mut cb = None;
+        unsafe {
+            device.CreateBuffer(
+                &D3D11_BUFFER_DESC {
+                    ByteWidth: 48,
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                    StructureByteStride: 0,
+                },
+                None,
+                Some(&mut cb),
+            )
+        }
+        .map_err(|e| format!("CreateBuffer(present cb): {e}"))?;
+        let cb = cb.ok_or_else(|| "CreateBuffer returned null".to_string())?;
+        let mut raster = None;
+        unsafe {
+            device.CreateRasterizerState(
+                &D3D11_RASTERIZER_DESC {
+                    FillMode: D3D11_FILL_SOLID,
+                    CullMode: D3D11_CULL_NONE,
+                    ..Default::default()
+                },
+                Some(&mut raster),
+            )
+        }
+        .map_err(|e| format!("CreateRasterizerState(present): {e}"))?;
+        let raster = raster.ok_or_else(|| "CreateRasterizerState returned null".to_string())?;
+        let sd = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            ComparisonFunc: D3D11_COMPARISON_NEVER,
+            ..Default::default()
+        };
+        let mut sampler = None;
+        unsafe { device.CreateSamplerState(&sd, Some(&mut sampler)) }
+            .map_err(|e| format!("CreateSamplerState(present): {e}"))?;
+        let sampler = sampler.ok_or_else(|| "CreateSamplerState returned null".to_string())?;
+        Ok(Self {
+            vs,
+            ps,
+            cb,
+            raster,
+            sampler,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw(
+        &self,
+        context: &ID3D11DeviceContext,
+        ysrv: &ID3D11ShaderResourceView,
+        uvsrv: &ID3D11ShaderResourceView,
+        rtv: &ID3D11RenderTargetView,
+        out_w: u32,
+        out_h: u32,
+        tex_w: u32,
+        tex_h: u32,
+        src: RECT,
+        dst: RECT,
+        hdr: bool,
+        hlg: bool,
+        white_nits: f32,
+        peak_nits: f32,
+    ) {
+        let ow = out_w.max(1) as f32;
+        let oh = out_h.max(1) as f32;
+        let tw = tex_w.max(1) as f32;
+        let th = tex_h.max(1) as f32;
+        let params: [f32; 12] = [
+            -1.0 + 2.0 * dst.left as f32 / ow,
+            1.0 - 2.0 * dst.top as f32 / oh,
+            -1.0 + 2.0 * dst.right as f32 / ow,
+            1.0 - 2.0 * dst.bottom as f32 / oh,
+            src.left as f32 / tw,
+            src.top as f32 / th,
+            (src.right - src.left) as f32 / tw,
+            (src.bottom - src.top) as f32 / th,
+            if hdr { 1.0 } else { 0.0 },
+            white_nits.max(80.0),
+            peak_nits.max(80.0),
+            if hlg { 1.0 } else { 0.0 },
+        ];
+        unsafe {
+            context.UpdateSubresource(&self.cb, 0, None, params.as_ptr().cast(), 0, 0);
+            context.RSSetState(&self.raster);
+            context.IASetPrimitiveTopology(
+                windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+            );
+            context.VSSetShader(&self.vs, None);
+            context.PSSetShader(&self.ps, None);
+            context.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+            context.PSSetShaderResources(0, Some(&[Some(ysrv.clone()), Some(uvsrv.clone())]));
+            context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: ow,
+                Height: oh,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]));
+            context.Draw(3, 0);
+            context.OMSetRenderTargets(None, None);
+            let nulls: [Option<ID3D11ShaderResourceView>; 2] = [None, None];
+            context.PSSetShaderResources(0, Some(&nulls));
+        }
+    }
+}
+
 #[derive(Debug)]
 enum PresentError {
     DeviceLost,
@@ -1227,10 +1468,31 @@ struct D3dPresenter {
     vp_key: (u32, u32, u32, u32),
     enumerator: Option<ID3D11VideoProcessorEnumerator>,
     processor: Option<ID3D11VideoProcessor>,
+    hdr_mode: Option<HdrOutputMode>,
+    blitter: Option<P010Blitter>,
+    p010_copy: Option<(u32, u32, ID3D11Texture2D)>,
 }
 
 impl D3dPresenter {
     fn create(hwnd: HWND, client_w: u32, client_h: u32) -> Result<Self, String> {
+        Self::create_inner(hwnd, client_w, client_h, None)
+    }
+
+    fn create_hdr(
+        hwnd: HWND,
+        client_w: u32,
+        client_h: u32,
+        mode: HdrOutputMode,
+    ) -> Result<Self, String> {
+        Self::create_inner(hwnd, client_w, client_h, Some(mode))
+    }
+
+    fn create_inner(
+        hwnd: HWND,
+        client_w: u32,
+        client_h: u32,
+        hdr_mode: Option<HdrOutputMode>,
+    ) -> Result<Self, String> {
         let w = client_w.max(1);
         let h = client_h.max(1);
         let mut device = None;
@@ -1300,7 +1562,11 @@ impl D3dPresenter {
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: w,
             Height: h,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Format: if hdr_mode.is_some() {
+                DXGI_FORMAT_R10G10B10A2_UNORM
+            } else {
+                DXGI_FORMAT_B8G8R8A8_UNORM
+            },
             Stereo: false.into(),
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
@@ -1325,6 +1591,40 @@ impl D3dPresenter {
             .map_err(|e| format!("SetMaximumFrameLatency(1): {e}"))?;
         let waitable = unsafe { sc2.GetFrameLatencyWaitableObject() };
 
+        // Phase 1：真 HDR10 交换链 —— 声明 PQ/HLG 色彩空间并写入 BT.2020 静态元数据。
+        if let Some(mode) = hdr_mode {
+            let sc3: windows::Win32::Graphics::Dxgi::IDXGISwapChain3 = swap_chain
+                .cast()
+                .map_err(|e| format!("cast IDXGISwapChain3: {e}"))?;
+            let cs = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+            let _ = mode;
+            unsafe { sc3.SetColorSpace1(cs) }.map_err(|e| format!("SetColorSpace1(HDR): {e}"))?;
+            let meta = DXGI_HDR_METADATA_HDR10 {
+                RedPrimary: [35400, 14600],
+                GreenPrimary: [8500, 39850],
+                BluePrimary: [6550, 2300],
+                WhitePoint: [15635, 16450],
+                MaxMasteringLuminance: 1000 * 10000,
+                MinMasteringLuminance: 50,
+                MaxContentLightLevel: 1000,
+                MaxFrameAverageLightLevel: 400,
+            };
+            if let Ok(sc4) = swap_chain.cast::<windows::Win32::Graphics::Dxgi::IDXGISwapChain4>() {
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        (&meta as *const DXGI_HDR_METADATA_HDR10).cast::<u8>(),
+                        std::mem::size_of::<DXGI_HDR_METADATA_HDR10>(),
+                    )
+                };
+                let _ = unsafe {
+                    sc4.SetHDRMetaData(
+                        windows::Win32::Graphics::Dxgi::DXGI_HDR_METADATA_TYPE_HDR10,
+                        Some(bytes),
+                    )
+                };
+            }
+        }
+
         Ok(Self {
             device,
             _context: context,
@@ -1340,6 +1640,9 @@ impl D3dPresenter {
             vp_key: (0, 0, 0, 0),
             enumerator: None,
             processor: None,
+            hdr_mode,
+            blitter: None,
+            p010_copy: None,
         })
     }
 
@@ -1380,8 +1683,18 @@ impl D3dPresenter {
         }
     }
 
-    fn ensure_video_processor(&mut self, src_w: u32, src_h: u32) -> Result<(), PresentError> {
-        let key = (src_w, src_h, self.swap_w, self.swap_h);
+    fn ensure_video_processor(
+        &mut self,
+        src_w: u32,
+        src_h: u32,
+        src_fmt: crate::video::PixelFormat,
+    ) -> Result<(), PresentError> {
+        let mode_code = match self.hdr_mode {
+            None => 0,
+            Some(HdrOutputMode::Pq) => 1,
+            Some(HdrOutputMode::Hlg) => 2,
+        };
+        let key = (src_w, src_h, src_fmt.code(), mode_code);
         if self.vp_key == key && self.processor.is_some() && self.enumerator.is_some() {
             return Ok(());
         }
@@ -1418,17 +1731,31 @@ impl D3dPresenter {
             };
             self.video_context
                 .VideoProcessorSetOutputBackgroundColor(&processor, false, &bg);
-            // 统一色彩管线为 BT.709 Limited NV12 -> Full sRGB BGRA，消除发灰与色偏。
+            // SDR：BT.709 Limited NV12/P010 → Full sRGB BGRA；
+            // HDR：BT.2020 PQ/HLG P010 → Full PQ R10G10B10A2（交给 HDR10 交换链直出）。
             if let Ok(vc1) = self.video_context.cast::<ID3D11VideoContext1>() {
-                vc1.VideoProcessorSetStreamColorSpace1(
-                    &processor,
-                    0,
-                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
-                );
-                vc1.VideoProcessorSetOutputColorSpace1(
-                    &processor,
-                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
-                );
+                let (stream_cs, output_cs) = match (self.hdr_mode, src_fmt) {
+                    (
+                        Some(HdrOutputMode::Pq),
+                        crate::video::PixelFormat::P010,
+                    ) => (
+                        windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020,
+                        windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+                    ),
+                    (
+                        Some(HdrOutputMode::Hlg),
+                        crate::video::PixelFormat::P010,
+                    ) => (
+                        windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020,
+                        windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+                    ),
+                    _ => (
+                        windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+                        windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                    ),
+                };
+                vc1.VideoProcessorSetStreamColorSpace1(&processor, 0, stream_cs);
+                vc1.VideoProcessorSetOutputColorSpace1(&processor, output_cs);
             }
         }
         self.enumerator = Some(enumerator);
@@ -1446,8 +1773,16 @@ impl D3dPresenter {
         client_h: u32,
         plan: ViewportPlan,
     ) -> Result<f64, PresentError> {
+        // HDR10/HLG 10 位流由硬件 VideoProcessor 直接输出到 R10G10B10A2 HDR10 交换链；
+        // 本地 SDR 显示器仍走自定义着色器做 PQ/HLG→BT.709 色调映射。
+        if surface.pixel_format == crate::video::PixelFormat::P010 && self.hdr_mode.is_none() {
+            return self.present_p010(surface, client_w, client_h, plan);
+        }
+        if surface.pixel_format != crate::video::PixelFormat::P010 && self.hdr_mode.is_some() {
+            return Err(PresentError::Other);
+        }
         self.ensure_size(client_w, client_h)?;
-        self.ensure_video_processor(surface.width, surface.height)?;
+        self.ensure_video_processor(surface.width, surface.height, surface.pixel_format)?;
 
         let wait_start = Instant::now();
         if !self.waitable.is_invalid() {
@@ -1585,6 +1920,173 @@ impl D3dPresenter {
 }
 
 impl D3dPresenter {
+    fn make_p010_views(
+        device: &ID3D11Device,
+        texture: &ID3D11Texture2D,
+    ) -> Result<(ID3D11ShaderResourceView, ID3D11ShaderResourceView), String> {
+        let srv = |fmt: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT| {
+            let desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                Format: fmt,
+                ViewDimension: windows::Win32::Graphics::Direct3D::D3D_SRV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 1,
+                    },
+                },
+            };
+            let mut view = None;
+            unsafe { device.CreateShaderResourceView(texture, Some(&desc), Some(&mut view)) }
+                .map_err(|e| format!("CreateSRV(P010 plane {fmt:?}): {e}"))?;
+            view.ok_or_else(|| format!("CreateSRV(P010 plane {fmt:?}) returned null"))
+        };
+        Ok((srv(DXGI_FORMAT_R16_UNORM)?, srv(DXGI_FORMAT_R16G16_UNORM)?))
+    }
+
+    /// Phase 1：P010 解码表面经 GPU 着色器呈现。HDR 交换链直接输出 PQ/HLG 信号；
+    /// SDR 交换链（本地非 HDR 显示器或流已回落）输出 BT.709 色调映射结果。
+    fn present_p010(
+        &mut self,
+        surface: &DecodedSurface,
+        client_w: u32,
+        client_h: u32,
+        plan: ViewportPlan,
+    ) -> Result<f64, PresentError> {
+        self.ensure_size(client_w, client_h)?;
+        if self.blitter.is_none() {
+            self.blitter = Some(P010Blitter::new(&self.device).map_err(|e| {
+                crate::log_diag(&format!("[rd-viewer] P010 blitter init failed: {e}"));
+                PresentError::Other
+            })?);
+        }
+        let wait_start = Instant::now();
+        if !self.waitable.is_invalid() {
+            unsafe {
+                let _ = WaitForSingleObjectEx(self.waitable, 4, false);
+            }
+        }
+
+        // 解码器表面未必带 SHADER_RESOURCE 绑定；失败时先拷贝到自己的 P010 纹理再建 SRV。
+        let (ysrv, uvsrv) = match Self::make_p010_views(&self.device, &surface.texture) {
+            Ok(v) => v,
+            Err(first_err) => {
+                let mut td = D3D11_TEXTURE2D_DESC::default();
+                unsafe { surface.texture.GetDesc(&mut td) };
+                let need_new = self
+                    .p010_copy
+                    .as_ref()
+                    .is_none_or(|(w, h, _)| *w != td.Width || *h != td.Height);
+                if need_new {
+                    td.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+                    td.Usage = D3D11_USAGE_DEFAULT;
+                    td.CPUAccessFlags = 0;
+                    td.MiscFlags = 0;
+                    let mut copy = None;
+                    unsafe { self.device.CreateTexture2D(&td, None, Some(&mut copy)) }
+                        .map_err(|_| PresentError::Other)?;
+                    self.p010_copy = Some((td.Width, td.Height, copy.unwrap()));
+                }
+                let (_, _, copy) = self.p010_copy.as_ref().unwrap();
+                unsafe {
+                    self._context.CopyResource(copy, &surface.texture);
+                }
+                Self::make_p010_views(&self.device, copy).map_err(|e| {
+                    crate::log_diag(&format!(
+                        "[rd-viewer] P010 SRV failed ({first_err}); copy fallback failed: {e}"
+                    ));
+                    PresentError::Other
+                })?
+            }
+        };
+
+        let backbuffer: ID3D11Texture2D =
+            unsafe { self.swap_chain.GetBuffer(0) }.map_err(|_| PresentError::Other)?;
+        let rtv_desc = D3D11_RENDER_TARGET_VIEW_DESC {
+            Format: if self.hdr_mode.is_some() {
+                DXGI_FORMAT_R10G10B10A2_UNORM
+            } else {
+                DXGI_FORMAT_B8G8R8A8_UNORM
+            },
+            ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_RTV { MipSlice: 0 },
+            },
+        };
+        let mut rtv = None;
+        unsafe {
+            self.device
+                .CreateRenderTargetView(&backbuffer, Some(&rtv_desc), Some(&mut rtv))
+        }
+        .map_err(|_| PresentError::Other)?;
+        let rtv = rtv.ok_or(PresentError::Other)?;
+
+        let mut td = D3D11_TEXTURE2D_DESC::default();
+        unsafe { surface.texture.GetDesc(&mut td) };
+
+        let sw_i = surface.width.max(1) as i32;
+        let sh_i = surface.height.max(1) as i32;
+        let src_rect = if plan.src_l >= 0
+            && plan.src_t >= 0
+            && plan.src_w > 0
+            && plan.src_h > 0
+            && plan.src_l + plan.src_w <= sw_i
+            && plan.src_t + plan.src_h <= sh_i
+        {
+            RECT {
+                left: plan.src_l,
+                top: plan.src_t,
+                right: plan.src_l + plan.src_w,
+                bottom: plan.src_t + plan.src_h,
+            }
+        } else {
+            RECT {
+                left: 0,
+                top: 0,
+                right: sw_i,
+                bottom: sh_i,
+            }
+        };
+        let dst_rect = plan.dst.to_rect();
+        let (hdr, hlg) = match self.hdr_mode {
+            Some(HdrOutputMode::Pq) => (true, false),
+            Some(HdrOutputMode::Hlg) => (true, true),
+            None => (false, false),
+        };
+        self.blitter.as_ref().unwrap().draw(
+            &self._context,
+            &ysrv,
+            &uvsrv,
+            &rtv,
+            self.swap_w,
+            self.swap_h,
+            td.Width,
+            td.Height,
+            src_rect,
+            dst_rect,
+            hdr,
+            hlg,
+            203.0,
+            1000.0,
+        );
+
+        let (sync_interval, present_flags) = if self.tearing_enabled && self.allow_tearing {
+            (0u32, DXGI_PRESENT_ALLOW_TEARING)
+        } else {
+            (1u32, DXGI_PRESENT(0))
+        };
+        let present_res = unsafe { self.swap_chain.Present(sync_interval, present_flags) };
+        let present_ms = wait_start.elapsed().as_secs_f64() * 1000.0;
+        match present_res.ok() {
+            Ok(()) => Ok(present_ms),
+            Err(e)
+                if e.code() == DXGI_ERROR_DEVICE_REMOVED || e.code() == DXGI_ERROR_DEVICE_RESET =>
+            {
+                Err(PresentError::DeviceLost)
+            }
+            Err(_) => Err(PresentError::Other),
+        }
+    }
+
     /// 把已解码 NV12 表面回读到 CPU 并转码为 PNG 字节（面板「本地截屏」用，零上传）。
     fn capture_png(&self, surface: &DecodedSurface) -> Result<Vec<u8>, String> {
         use windows::Win32::Graphics::Direct3D11::{
@@ -2198,6 +2700,14 @@ impl WindowState {
             .clone()
             .unwrap_or_else(|| "nv12".into())
             .to_ascii_uppercase();
+        let hdr_badge = if self.metrics.hdr_presenting.load(Ordering::Relaxed) {
+            " · HDR10"
+        } else if self.metrics.stream_hdr_active.load(Ordering::Relaxed) && fmt == "P010" {
+            " · HDR→SDR"
+        } else {
+            ""
+        };
+        let fmt = format!("{fmt}{hdr_badge}");
         let proto = self
             .metrics
             .transport
@@ -3635,34 +4145,94 @@ fn run_viewer_thread(
     let render_codec = launch.codec;
     let render_init_w = launch.width;
     let render_init_h = launch.height;
+    let render_init_fmt = crate::video::PixelFormat::parse(&launch.pixel_format)
+        .unwrap_or(crate::video::PixelFormat::Nv12);
+    let render_init_color = launch.color_space.clone();
+    let render_init_hdr = launch.hdr_active;
     let render_thread = std::thread::Builder::new()
         .name("mrd-native-render".into())
         .spawn(move || {
             let _timer_guard = crate::win::HighResTimerGuard::acquire(1);
             let vhwnd = HWND(render_video_hwnd_raw as *mut std::ffi::c_void);
-            let mut presenter = match D3dPresenter::create(vhwnd, area_w0, area_h0) {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = render_init_tx.send(Err(format!("d3d11_presenter_init: {e}")));
-                    return;
-                }
+            let mut local_hdr = crate::win::dxgi::hdr_info_for_window(vhwnd);
+            let mut presenter_hdr_mode: Option<HdrOutputMode> = None;
+            let open_pair = |hdr_mode: Option<HdrOutputMode>,
+                             fmt: crate::video::PixelFormat,
+                             w: u32,
+                             h: u32|
+             -> Result<(D3dPresenter, MfH264Decoder), String> {
+                let presenter = match hdr_mode {
+                    Some(m) => D3dPresenter::create_hdr(vhwnd, w, h, m)?,
+                    None => D3dPresenter::create(vhwnd, w, h)?,
+                };
+                let decoder = MfH264Decoder::open_with_codec_and_format(
+                    presenter.device(),
+                    render_codec,
+                    fmt,
+                    render_init_w,
+                    render_init_h,
+                )?;
+                Ok((presenter, decoder))
             };
-            let mut decoder = match MfH264Decoder::open_with_codec(
-                presenter.device(),
-                render_codec,
-                render_init_w,
-                render_init_h,
-            ) {
-                Ok(d) => d,
-                Err(e) => {
-                    drop(presenter);
-                    let _ = render_init_tx.send(Err(format!(
-                        "mf_{}_decoder_init: {e}",
-                        render_codec.as_str()
-                    )));
-                    return;
-                }
+            let initial_want_hdr = if local_hdr.is_hdr
+                && render_init_hdr
+                && render_init_fmt == crate::video::PixelFormat::P010
+            {
+                Some(if render_init_color.contains("hlg") {
+                    HdrOutputMode::Hlg
+                } else {
+                    HdrOutputMode::Pq
+                })
+            } else {
+                None
             };
+            let (mut presenter, mut decoder) = match initial_want_hdr {
+                Some(mode) => match open_pair(Some(mode), render_init_fmt, area_w0, area_h0) {
+                    Ok(pair) => {
+                        presenter_hdr_mode = Some(mode);
+                        pair
+                    }
+                    Err(e) => {
+                        crate::log_diag(&format!(
+                            "[rd-viewer] HDR presenter init failed ({e}), falling back to SDR mapping"
+                        ));
+                        match open_pair(None, render_init_fmt, area_w0, area_h0) {
+                            Ok(pair) => pair,
+                            Err(e2) => {
+                                let _ = render_init_tx
+                                    .send(Err(format!("d3d11_presenter_init: {e2}")));
+                                return;
+                            }
+                        }
+                    }
+                },
+                None => match open_pair(None, render_init_fmt, area_w0, area_h0) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        let _ = render_init_tx
+                            .send(Err(format!("mf_{}_decoder_init: {e}", render_codec.as_str())));
+                        return;
+                    }
+                },
+            };
+            render_metrics
+                .hdr_presenting
+                .store(presenter_hdr_mode.is_some(), Ordering::Relaxed);
+            let mut decoder_fmt = render_init_fmt;
+            if std::env::var_os("MRD_DEBUG_PROBE").is_some() {
+                crate::log_diag(&format!(
+                    "[rd-viewer] initial fmt={} hdr_active={} color={} presenter_hdr={}",
+                    render_init_fmt.as_str(),
+                    render_init_hdr,
+                    render_init_color,
+                    presenter_hdr_mode.is_some()
+                ));
+            }
+            let mut last_hdr_probe = Instant::now();
+            let mut last_stream_state = (render_init_fmt, render_init_hdr, render_init_color.clone());
+            // 某一流状态组合下 HDR 交换链/解码打开失败后停止反复重试，直到配置再次变化。
+            let mut hdr_failed_state: Option<(crate::video::PixelFormat, bool, String)> = None;
+            let mut sdr_hdr_hint_shown = false;
             let _ = render_init_tx.send(Ok(()));
 
             let mut decode_win = LatencyWindow::new(256);
@@ -3676,6 +4246,133 @@ fn run_viewer_thread(
             loop {
                 if render_stop.load(Ordering::Relaxed) || render_host_dead.load(Ordering::Relaxed) {
                     break;
+                }
+                if last_hdr_probe.elapsed() >= Duration::from_secs(1) {
+                    last_hdr_probe = Instant::now();
+                    local_hdr = crate::win::dxgi::hdr_info_for_window(vhwnd);
+                }
+                // Phase 1：跟随 Host 真实 StreamConfigApplied 切换解码输出（NV12/P010）与
+                // 呈现交换链（HDR10 R10G10B10A2 或 SDR BGRA8）。本地非 HDR 显示器严禁透传。
+                let cur_fmt = render_metrics
+                    .pixel_format
+                    .lock()
+                    .unwrap()
+                    .as_deref()
+                    .and_then(crate::video::PixelFormat::parse)
+                    .unwrap_or(last_stream_state.0);
+                let cur_hdr_active = render_metrics.stream_hdr_active.load(Ordering::Acquire);
+                let cur_color = render_metrics
+                    .stream_color_space
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_default();
+                let state_changed = (cur_fmt, cur_hdr_active, cur_color.clone())
+                    != last_stream_state;
+                if state_changed {
+                    if std::env::var_os("MRD_DEBUG_PROBE").is_some() {
+                        crate::log_diag(&format!(
+                            "[rd-viewer] stream state changed fmt={} hdr_active={} color={}",
+                            cur_fmt.as_str(),
+                            cur_hdr_active,
+                            cur_color
+                        ));
+                    }
+                    last_stream_state = (cur_fmt, cur_hdr_active, cur_color.clone());
+                    hdr_failed_state = None;
+                }
+                let want_hdr = if local_hdr.is_hdr
+                    && cur_hdr_active
+                    && cur_fmt == crate::video::PixelFormat::P010
+                {
+                    Some(if cur_color.contains("hlg") {
+                        HdrOutputMode::Hlg
+                    } else {
+                        HdrOutputMode::Pq
+                    })
+                } else {
+                    None
+                };
+                let hdr_blocked = hdr_failed_state.as_ref().is_some_and(|(f, h, c)| {
+                    *f == cur_fmt && *h == cur_hdr_active && *c == cur_color
+                });
+                let need_switch = (presenter_hdr_mode != want_hdr || decoder_fmt != cur_fmt)
+                    && !(want_hdr.is_some() && hdr_blocked && decoder_fmt == cur_fmt);
+                if need_switch {
+                    let aw = render_shared_t.area_w.load(Ordering::Relaxed).max(1);
+                    let ah = render_shared_t.area_h.load(Ordering::Relaxed).max(1);
+                    let old_mode = presenter_hdr_mode;
+                    let old_fmt = decoder_fmt;
+                    // DXGI flip-model 同一 HWND 同时只允许一个交换链：必须先释放旧 presenter
+                    // （以及引用其 D3D 设备的解码器）再创建新的，否则 CreateSwapChainForHwnd
+                    // 会返回 E_ACCESSDENIED。
+                    drop(decoder);
+                    drop(presenter);
+                    let opened = match open_pair(want_hdr, cur_fmt, aw, ah) {
+                        Ok(p) => Ok((p, want_hdr)),
+                        Err(e) if want_hdr.is_some() => {
+                            crate::log_diag(&format!(
+                                "[rd-viewer] HDR presenter switch failed ({e}), using SDR mapping"
+                            ));
+                            open_pair(None, cur_fmt, aw, ah).map(|p| (p, None))
+                        }
+                        Err(e) => Err(e),
+                    };
+                    match opened {
+                        Ok(((new_presenter, new_decoder), mode)) => {
+                            presenter = new_presenter;
+                            decoder = new_decoder;
+                            presenter_hdr_mode = mode;
+                            decoder_fmt = cur_fmt;
+                            if want_hdr.is_some() && mode.is_none() {
+                                hdr_failed_state =
+                                    Some((cur_fmt, cur_hdr_active, cur_color.clone()));
+                            } else if mode == want_hdr {
+                                hdr_failed_state = None;
+                            }
+                            render_metrics
+                                .hdr_presenting
+                                .store(mode.is_some(), Ordering::Relaxed);
+                            let _ = render_ctrl_tx.try_send(ControlMsg::RequestKeyframe);
+                        }
+                        Err(e) => {
+                            crate::log_diag(&format!(
+                                "[rd-viewer] decoder format switch to {} failed: {e}",
+                                cur_fmt.as_str()
+                            ));
+                            if want_hdr.is_some() {
+                                hdr_failed_state =
+                                    Some((cur_fmt, cur_hdr_active, cur_color.clone()));
+                            }
+                            // 新组合打不开时恢复旧组合，保持已有画面可继续呈现。
+                            match open_pair(old_mode, old_fmt, aw, ah) {
+                                Ok((restored_presenter, restored_decoder)) => {
+                                    presenter = restored_presenter;
+                                    decoder = restored_decoder;
+                                    presenter_hdr_mode = old_mode;
+                                    decoder_fmt = old_fmt;
+                                    render_metrics
+                                        .hdr_presenting
+                                        .store(old_mode.is_some(), Ordering::Relaxed);
+                                }
+                                Err(restore_err) => {
+                                    crate::log_diag(&format!(
+                                        "[rd-viewer] restore presenter failed: {restore_err}"
+                                    ));
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                if cur_hdr_active
+                    && cur_fmt == crate::video::PixelFormat::P010
+                    && !local_hdr.is_hdr
+                    && !sdr_hdr_hint_shown
+                {
+                    sdr_hdr_hint_shown = true;
+                    *render_metrics.action_hint.lock().unwrap() =
+                        "本机显示器非 HDR：已改用高精度 SDR 色调映射呈现".into();
                 }
                 let (batch, reset_seq, closed) =
                     render_queue.pop_batch_wait(Duration::from_millis(50));
@@ -3721,7 +4418,13 @@ fn run_viewer_thread(
                                 latest_surface = Some(last);
                             }
                         }
-                        Err(_) => {
+                        Err(e) => {
+                            if std::env::var_os("MRD_DEBUG_PROBE").is_some() {
+                                crate::log_diag(&format!(
+                                    "[rd-viewer] decode error (fmt={:?} codec={}): {e}",
+                                    decoder_fmt, render_codec.as_str()
+                                ));
+                            }
                             decoder.reset();
                             let _ = render_ctrl_tx.try_send(ControlMsg::RequestKeyframe);
                             break;
@@ -3797,12 +4500,17 @@ fn run_viewer_thread(
                             device_recoveries += 1;
                             let vw2 = render_shared_t.area_w.load(Ordering::Relaxed).max(1);
                             let vh2 = render_shared_t.area_h.load(Ordering::Relaxed).max(1);
-                            if let Ok(new_presenter) = D3dPresenter::create(vhwnd, vw2, vh2) {
+                            let rebuilt = match presenter_hdr_mode {
+                                Some(mode) => D3dPresenter::create_hdr(vhwnd, vw2, vh2, mode),
+                                None => D3dPresenter::create(vhwnd, vw2, vh2),
+                            };
+                            if let Ok(new_presenter) = rebuilt {
                                 let cur_vw = render_shared_t.video_w.load(Ordering::Relaxed);
                                 let cur_vh = render_shared_t.video_h.load(Ordering::Relaxed);
-                                if let Ok(new_decoder) = MfH264Decoder::open_with_codec(
+                                if let Ok(new_decoder) = MfH264Decoder::open_with_codec_and_format(
                                     new_presenter.device(),
                                     render_codec,
+                                    decoder_fmt,
                                     cur_vw,
                                     cur_vh,
                                 ) {
@@ -5919,6 +6627,15 @@ mod tests {
     use crate::input::dom_code_to_vk;
 
     #[test]
+    fn p010_present_shader_compiles_on_windows() {
+        // Phase 1：HDR/SDR 共用的 P010 呈现着色器必须在 D3DCompiler 上编译通过。
+        let vs = crate::win::gpu::compile_hlsl(P010_PRESENT_SHADER, "vs_main", "vs_5_0");
+        let ps = crate::win::gpu::compile_hlsl(P010_PRESENT_SHADER, "ps_main", "ps_5_0");
+        assert!(vs.is_ok(), "vs compile failed: {:?}", vs.err());
+        assert!(ps.is_ok(), "ps compile failed: {:?}", ps.err());
+    }
+
+    #[test]
     fn fullscreen_edge_bar_stays_hidden_in_windowed_and_reveals_at_top_edge_in_fullscreen() {
         let mut bar = FullscreenEdgeBarState::default();
         // 窗口模式下永不悬浮显示控制按钮
@@ -6195,6 +6912,9 @@ mod tests {
             preference: EncoderPreference::Hardware,
             pixel_format: PixelFormat::Nv12,
             codec: crate::video::VideoCodec::H264,
+            hdr_transfer: crate::video::HdrTransfer::Sdr,
+            sdr_white_nits: 80.0,
+            max_display_nits: 1000.0,
         };
         let mut encoder = crate::win::mf::open_gpu(&enc_cfg, &src_tex).unwrap();
 
