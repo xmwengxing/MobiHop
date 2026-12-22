@@ -2568,9 +2568,10 @@ impl WindowState {
         if let Some(st) = self.mic_stop.take() {
             st.store(true, Ordering::SeqCst);
             self.mic_en = false;
-            let _ = self
-                .ctrl_tx
-                .try_send(ControlMsg::MicControl { enabled: false });
+            let _ = self.ctrl_tx.try_send(ControlMsg::MicControl {
+                enabled: false,
+                output_device: None,
+            });
         }
     }
 
@@ -5953,6 +5954,7 @@ unsafe fn dispatch_viewer_command(
         }
         let _ = state.ctrl_tx.try_send(ControlMsg::MicControl {
             enabled: state.mic_en,
+            output_device: None,
         });
         if state.mic_en {
             let stop_m = Arc::new(AtomicBool::new(false));
@@ -5965,17 +5967,40 @@ unsafe fn dispatch_viewer_command(
                     std::thread::spawn(move || {
                         use base64::Engine as _;
                         let mut seq = 1u32;
+                        let mut opus = crate::audio::OpusStreamEncoder::new(
+                            crate::audio::AUDIO_SAMPLE_RATE,
+                            2,
+                            None,
+                        )
+                        .ok();
+                        let mut ima_dec = crate::audio::AudioPlaybackDecoder::new();
                         while !stop_m.load(Ordering::Relaxed)
                             && !session_stop.load(Ordering::Relaxed)
                         {
                             match rx_m.blocking_recv() {
                                 Some(pkt) => {
+                                    let (payload, codec) = match opus.as_mut() {
+                                        Some(enc) => match ima_dec
+                                            .decode(
+                                                &pkt,
+                                                crate::audio::AUDIO_FRAME_SAMPLES,
+                                                2,
+                                                crate::audio::AUDIO_SAMPLE_RATE,
+                                            )
+                                            .and_then(|pcm| enc.encode_pcm16(&pcm))
+                                        {
+                                            Ok(out) => (out, "opus"),
+                                            Err(_) => (pkt, "ima_adpcm"),
+                                        },
+                                        None => (pkt, "ima_adpcm"),
+                                    };
                                     let _ = ctrl_tx_m.try_send(ControlMsg::MicFrame {
                                         seq,
                                         sample_rate: crate::audio::AUDIO_SAMPLE_RATE,
                                         channels: 2,
+                                        codec: codec.to_string(),
                                         data_b64: base64::engine::general_purpose::STANDARD
-                                            .encode(&pkt),
+                                            .encode(&payload),
                                     });
                                     seq = seq.wrapping_add(1);
                                 }
@@ -5987,9 +6012,10 @@ unsafe fn dispatch_viewer_command(
                 Err(e) => {
                     state.mic_en = false;
                     *state.metrics.mic_state_text.lock().unwrap() = format!("麦克风不可用：{e}");
-                    let _ = state
-                        .ctrl_tx
-                        .try_send(ControlMsg::MicControl { enabled: false });
+                    let _ = state.ctrl_tx.try_send(ControlMsg::MicControl {
+                        enabled: false,
+                        output_device: None,
+                    });
                 }
             }
         }

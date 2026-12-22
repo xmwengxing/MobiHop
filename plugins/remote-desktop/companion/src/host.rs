@@ -1504,6 +1504,19 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                 }
                 let negotiated =
                     crate::session::negotiate_profile(&host_caps, viewer_caps.as_ref());
+                // Phase 2：从 Viewer 扩展能力读取 Opus 音频与目标峰值亮度。
+                let viewer_audio_opus = viewer_caps
+                    .as_ref()
+                    .map(|c| {
+                        c.audio_codecs
+                            .iter()
+                            .any(|a| a.eq_ignore_ascii_case("opus"))
+                    })
+                    .unwrap_or(false);
+                let viewer_peak_nits = viewer_caps
+                    .as_ref()
+                    .map(|c| c.preferred_peak_nits)
+                    .unwrap_or(0);
                 let negotiated_codec = crate::video::VideoCodec::parse(&negotiated.codec)
                     .unwrap_or(crate::video::VideoCodec::H264);
                 let hdr_negotiated = negotiated.hdr_passthrough && display_is_hdr;
@@ -1591,6 +1604,8 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                         pcfg,
                         client_cursor,
                         hdr_passthrough,
+                        viewer_audio_opus,
+                        viewer_peak_nits,
                         session_control,
                         session_notify,
                         session_stop,
@@ -1676,6 +1691,8 @@ async fn run_streaming_session(
     pcfg: PipelineConfig,
     client_cursor: bool,
     hdr_passthrough: bool,
+    viewer_audio_opus: bool,
+    viewer_peak_nits: u32,
     session_control: Arc<AtomicBool>,
     session_notify: Arc<Notify>,
     session_stop: Arc<AtomicBool>,
@@ -1701,6 +1718,9 @@ async fn run_streaming_session(
     controls
         .allow_hdr_passthrough
         .store(hdr_passthrough, Ordering::Release);
+    controls
+        .hdr_target_peak_nits
+        .store(viewer_peak_nits, Ordering::Relaxed);
     let (cursor_tx, mut cursor_rx) =
         tokio::sync::mpsc::channel::<crate::video::CursorShapeUpdate>(16);
     if client_cursor {
@@ -1930,6 +1950,15 @@ async fn run_streaming_session(
     );
 
     let mut abr_enabled = true;
+    let mut base_total_bitrate_bps = pcfg.bitrate_bps;
+    // Phase 2：动态 RS FEC 控制器（仅 QUIC Datagram 模式生效），与编码净码率共享总预算。
+    let fec_transport_enabled = channel.mode == crate::transport::TransportMode::Quic
+        && crate::transport::QuicVideoMode::from_env() == crate::transport::QuicVideoMode::Datagram;
+    let mut fec_ctrl =
+        crate::fec::DynamicFecController::new(pcfg.bitrate_bps, fec_transport_enabled);
+    channel
+        .fec_parity
+        .store(fec_ctrl.parity() as u32, Ordering::Relaxed);
     // Phase B：默认瓶颈分类驱动 ABR，可通过 `MRD_ABR_LEGACY=1` 一键回退 Phase A 策略。
     let mut adaptive = crate::abr::AdaptiveController::for_target_with_source(
         pcfg.max_width,
@@ -1980,8 +2009,15 @@ async fn run_streaming_session(
     let mut audio_rx: Option<tokio::sync::mpsc::Receiver<Vec<u8>>> = None;
     let mut audio_capture_mode: &'static str = "";
     let mut audio_seq = 0u32;
+    // Phase 2：平台采集仍输出 IMA-ADPCM，启用 Opus 时在宿主机转码为 Opus。
+    let mut audio_transcoder: Option<(
+        crate::audio::OpusStreamEncoder,
+        crate::audio::AudioPlaybackDecoder,
+    )> = None;
+    let mut last_audio_emit = tokio::time::Instant::now();
     let mut mic_stop: Option<Arc<AtomicBool>> = None;
     let mut mic_tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>> = None;
+    let mut mic_output_device: Option<String> = None;
     #[cfg(windows)]
     let mut host_mute_guard: Option<
         crate::audio::HostMuteGuard<crate::win::audio::WinEndpointMute>,
@@ -2229,13 +2265,43 @@ async fn run_streaming_session(
                 }
             } => {
                 use base64::Engine;
+                last_audio_emit = tokio::time::Instant::now();
+                let (payload, codec) = match audio_transcoder.as_mut() {
+                    Some((enc, dec)) => match dec
+                        .decode(&pkt, crate::audio::AUDIO_FRAME_SAMPLES, 2, crate::audio::AUDIO_SAMPLE_RATE)
+                        .and_then(|pcm| enc.encode_pcm16(&pcm))
+                    {
+                        Ok(opus) => (opus, "opus"),
+                        Err(_) => (pkt, "ima_adpcm"),
+                    },
+                    None => (pkt, "ima_adpcm"),
+                };
                 audio_seq = audio_seq.wrapping_add(1);
                 let _ = channel.ctrl_tx.try_send(ControlMsg::AudioFrame {
                     seq: audio_seq,
                     sample_rate: crate::audio::AUDIO_SAMPLE_RATE,
                     channels: crate::audio::AUDIO_CHANNELS,
-                    data_b64: base64::engine::general_purpose::STANDARD.encode(&pkt),
+                    codec: codec.to_string(),
+                    data_b64: base64::engine::general_purpose::STANDARD.encode(&payload),
                 });
+            }
+            _ = tokio::time::sleep(Duration::from_millis(100)), if audio_transcoder.is_some()
+                && last_audio_emit.elapsed() >= Duration::from_millis(crate::audio::SILENCE_KEEPALIVE_MS) =>
+            {
+                if let Some((enc, _)) = audio_transcoder.as_mut() {
+                    use base64::Engine;
+                    if let Ok(opus) = enc.encode_silence(crate::audio::AUDIO_FRAME_SAMPLES) {
+                        audio_seq = audio_seq.wrapping_add(1);
+                        last_audio_emit = tokio::time::Instant::now();
+                        let _ = channel.ctrl_tx.try_send(ControlMsg::AudioFrame {
+                            seq: audio_seq,
+                            sample_rate: crate::audio::AUDIO_SAMPLE_RATE,
+                            channels: crate::audio::AUDIO_CHANNELS,
+                            codec: "opus".to_string(),
+                            data_b64: base64::engine::general_purpose::STANDARD.encode(&opus),
+                        });
+                    }
+                }
             }
             m = channel.ctrl_rx.recv() => {
                 let Some(msg) = m else {
@@ -2420,7 +2486,11 @@ async fn run_streaming_session(
                         controls.target_max_width.store(cur_w, Ordering::Relaxed);
                         controls.target_max_height.store(cur_h, Ordering::Relaxed);
                         controls.target_fps.store(cur_fps, Ordering::Relaxed);
-                        controls.target_bitrate.store(cur_br, Ordering::Relaxed);
+                        base_total_bitrate_bps = cur_br;
+                        fec_ctrl.set_base_bitrate(cur_br);
+                        controls
+                            .target_bitrate
+                            .store(fec_ctrl.decision().media_bitrate_bps, Ordering::Relaxed);
                         // RD18：手动改档后，自适应控制器的上限跟着回到用户请求的档位。
                         let (sw, sh) = source_dims(shared.display.load(Ordering::Relaxed));
                         adaptive = crate::abr::AdaptiveController::for_target_with_source(
@@ -2613,6 +2683,9 @@ async fn run_streaming_session(
                     }
                     ControlMsg::Input { events } => {
                         if session_control.load(Ordering::Acquire) {
+                            if !events.is_empty() {
+                                controls.note_input();
+                            }
                             // RD21.7：首次注入留环境诊断（会话/桌面/完整性）到快照与审计。
                             {
                                 let mut slot = shared.input_diag.lock().unwrap();
@@ -3192,6 +3265,22 @@ async fn run_streaming_session(
                                         audio_stop = Some(st);
                                         audio_rx = Some(arx);
                                         audio_capture_mode = mode_label;
+                                        audio_transcoder = if viewer_audio_opus {
+                                            match (
+                                                crate::audio::OpusStreamEncoder::new(
+                                                    crate::audio::AUDIO_SAMPLE_RATE,
+                                                    2,
+                                                    None,
+                                                ),
+                                                crate::audio::AudioPlaybackDecoder::new(),
+                                            ) {
+                                                (Ok(enc), dec) => Some((enc, dec)),
+                                                (Err(_), _) => None,
+                                            }
+                                        } else {
+                                            None
+                                        };
+                                        last_audio_emit = tokio::time::Instant::now();
                                         active = true;
                                         message = format!("audio streaming active ({mode_label})");
                                     }
@@ -3213,6 +3302,7 @@ async fn run_streaming_session(
                                 st.store(true, Ordering::SeqCst);
                             }
                             audio_rx = None;
+                            audio_transcoder = None;
                             audio_capture_mode = "";
                             message = "audio stopped".into();
                         }
@@ -3268,7 +3358,7 @@ async fn run_streaming_session(
                             })
                             .await;
                     }
-                    ControlMsg::MicControl { enabled } => {
+                    ControlMsg::MicControl { enabled, output_device } => {
                         let mut active = false;
                         let mut available = cfg!(any(windows, target_os = "linux", target_os = "macos"));
                         let message: String;
@@ -3277,8 +3367,12 @@ async fn run_streaming_session(
                                 message = "control permission required for remote microphone input".into();
                             } else if mic_stop.is_some() {
                                 active = true;
+                                if output_device.is_some() {
+                                    mic_output_device = output_device;
+                                }
                                 message = "remote microphone active".into();
                             } else {
+                                mic_output_device = output_device;
                                 // 跨平台统一桥接：SyncSender(16) -> std::sync::mpsc::channel -> 平台播放器
                                 let st = Arc::new(AtomicBool::new(false));
                                 let (mtx, mrx) = std::sync::mpsc::sync_channel::<Vec<u8>>(16);
@@ -3300,7 +3394,11 @@ async fn run_streaming_session(
                                         }
                                     });
                                 #[cfg(windows)]
-                                let spawn_result = crate::win::audio::spawn_mic_player(st.clone(), prx);
+                                let spawn_result = crate::win::audio::spawn_mic_player_on_device(
+                                    st.clone(),
+                                    prx,
+                                    mic_output_device.clone(),
+                                );
                                 #[cfg(target_os = "linux")]
                                 let spawn_result = crate::linux::audio::spawn_mic_player(st.clone(), prx);
                                 #[cfg(target_os = "macos")]
@@ -3335,6 +3433,7 @@ async fn run_streaming_session(
                                 st.store(true, Ordering::SeqCst);
                             }
                             mic_tx = None;
+                            mic_output_device = None;
                             message = "remote microphone stopped".into();
                         }
                         let _ = channel
@@ -3344,18 +3443,19 @@ async fn run_streaming_session(
                                 available,
                                 sample_rate: crate::audio::AUDIO_SAMPLE_RATE,
                                 channels: crate::audio::AUDIO_CHANNELS,
+                                output_device: mic_output_device.clone(),
                                 message,
                             })
                             .await;
                     }
-                    ControlMsg::MicFrame { data_b64, .. } => {
+                    ControlMsg::MicFrame { codec, data_b64, .. } => {
                         if session_control.load(Ordering::Acquire) && data_b64.len() <= 8192 {
                             if let Some(tx) = mic_tx.as_ref() {
                                 use base64::Engine;
                                 if let Ok(bytes) =
                                     base64::engine::general_purpose::STANDARD.decode(data_b64.as_bytes())
                                 {
-                                    let _ = tx.try_send(bytes);
+                                    let _ = tx.try_send(crate::audio::player_packet(&codec, &bytes));
                                 }
                             }
                         }
@@ -3371,6 +3471,7 @@ async fn run_streaming_session(
                         // 只在真正持有控制权限时注入；没有虚拟手柄后端时后端返回 not_supported，
                         // 这里吞掉错误即可——Viewer 的开关本来就按 capabilities 位灰掉。
                         if session_control.load(Ordering::Acquire) {
+                            controls.note_input();
                             if gamepad.is_none() && !gamepad_probed {
                                 gamepad_probed = true;
                                 gamepad = crate::gamepad::SystemGamepadInjector::probe();
@@ -3410,6 +3511,28 @@ async fn run_streaming_session(
                             }
                             last_viewer_dropped = n;
                         }
+                    }
+                    ControlMsg::FecSummary {
+                        seq,
+                        data_shards,
+                        missing_shards,
+                        recovered_shards,
+                    } => {
+                        let now_ms = now_epoch_ms();
+                        let decision = fec_ctrl.on_summary(
+                            crate::fec::FecSummary {
+                                seq,
+                                data_shards,
+                                missing_shards,
+                                recovered_shards,
+                            },
+                            now_ms,
+                        );
+                        channel
+                            .fec_parity
+                            .store(decision.parity_per_block as u32, Ordering::Relaxed);
+                        let effective = decision.media_bitrate_bps.min(base_total_bitrate_bps);
+                        controls.target_bitrate.store(effective, Ordering::Relaxed);
                     }
                     ControlMsg::Stop { reason } => {
                         end_reason = reason;
@@ -3561,9 +3684,26 @@ async fn run_streaming_session(
                                 fallback_reason: reason_auto,
                             });
                     }
+                    // Phase 2：即使没有新的 FecSummary，也按 250ms tick 推进 FEC 退避释放。
+                    let fec_decision = fec_ctrl.tick(now_epoch_ms());
+                    channel
+                        .fec_parity
+                        .store(fec_decision.parity_per_block as u32, Ordering::Relaxed);
+                    let fec_media = fec_decision
+                        .media_bitrate_bps
+                        .min(base_total_bitrate_bps);
+                    if controls.target_bitrate.load(Ordering::Relaxed) != fec_media {
+                        controls.target_bitrate.store(fec_media, Ordering::Relaxed);
+                        channel
+                            .video_bitrate_bps
+                            .store(fec_media, Ordering::Relaxed);
+                    }
                     if let Some(next) = next_opt {
                         let prev_fps = controls.target_fps.load(Ordering::Relaxed);
-                        controls.target_bitrate.store(next.bitrate_bps, Ordering::Relaxed);
+                        base_total_bitrate_bps = next.bitrate_bps;
+                        fec_ctrl.set_base_bitrate(next.bitrate_bps);
+                        let next_media = fec_ctrl.decision().media_bitrate_bps;
+                        controls.target_bitrate.store(next_media, Ordering::Relaxed);
                         controls.target_fps.store(next.fps, Ordering::Relaxed);
                         controls
                             .target_max_width
@@ -3573,7 +3713,7 @@ async fn run_streaming_session(
                             .store(next.height, Ordering::Relaxed);
                         channel
                             .video_bitrate_bps
-                            .store(next.bitrate_bps, Ordering::Relaxed);
+                            .store(next_media, Ordering::Relaxed);
                         if next.fps != prev_fps {
                             controls
                                 .encoder_reconfigure_seq

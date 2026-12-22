@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::audio::{decode_stereo_ima_adpcm, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE};
+use crate::audio::{AudioPlaybackDecoder, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE};
 
 type OSStatus = c_int;
 type AudioQueueRef = *mut c_void;
@@ -190,25 +190,30 @@ fn run_mic_playback(
         let stop_decode = stop.clone();
         let decode_handle = std::thread::Builder::new()
             .name("mrd-macos-mic-decode".into())
-            .spawn(move || loop {
-                if stop_decode.load(Ordering::Relaxed) {
-                    break;
-                }
-                match rx.recv_timeout(Duration::from_millis(50)) {
-                    Ok(pkt) => {
-                        if let Ok(samples) = decode_stereo_ima_adpcm(&pkt) {
-                            let frames = samples.len().min(AUDIO_FRAME_SAMPLES * 2);
-                            let mut bytes = Vec::with_capacity(frames * 2);
-                            for s in &samples[..frames] {
-                                bytes.extend_from_slice(&s.to_le_bytes());
-                            }
-                            if pcm_tx.send(bytes).is_err() {
-                                break;
+            .spawn(move || {
+                let mut decoder = AudioPlaybackDecoder::new();
+                loop {
+                    if stop_decode.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    match rx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(pkt) => {
+                            if let Ok(samples) =
+                                decoder.decode(&pkt, AUDIO_FRAME_SAMPLES, 2, AUDIO_SAMPLE_RATE)
+                            {
+                                let frames = samples.len().min(AUDIO_FRAME_SAMPLES * 2);
+                                let mut bytes = Vec::with_capacity(frames * 2);
+                                for s in &samples[..frames] {
+                                    bytes.extend_from_slice(&s.to_le_bytes());
+                                }
+                                if pcm_tx.send(bytes).is_err() {
+                                    break;
+                                }
                             }
                         }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             });
 

@@ -144,6 +144,212 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+/// Phase 2：GPU 亮度直方图（256 桶，0..1000 nits 线性映射；原子累加）。
+const HISTOGRAM_SHADER: &str = r#"
+cbuffer Params : register(b0) {
+    float4 src_dst;
+    float4 color;
+};
+Texture2D<float4> src_tex : register(t0);
+SamplerState lin_sampler : register(s0);
+RWBuffer<uint> hist : register(u0);
+
+float3 linearize_srgb(float3 c) {
+    float3 lo = c / 12.92;
+    float3 hi = pow((max(c, 0.0) + 0.055) / 1.055, 2.4);
+    return float3(c.r <= 0.04045 ? lo.r : hi.r,
+                  c.g <= 0.04045 ? lo.g : hi.g,
+                  c.b <= 0.04045 ? lo.b : hi.b);
+}
+[numthreads(16, 16, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint w = (uint)src_dst.x;
+    uint h = (uint)src_dst.y;
+    if (id.x >= w || id.y >= h) return;
+    float2 uv = (float2(id.xy) + 0.5) / src_dst.xy;
+    float3 rgb = src_tex.SampleLevel(lin_sampler, uv, 0.0).rgb;
+    float3 lin = color.z > 0.5 ? max(rgb, 0.0) : linearize_srgb(rgb);
+    float nits = dot(lin, float3(0.2126, 0.7152, 0.0722)) * 80.0;
+    uint bucket = (uint)clamp(nits / 1000.0 * 255.0, 0.0, 255.0);
+    InterlockedAdd(hist[bucket], 1u);
+}
+"#;
+
+struct HistogramAnalyzer {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    shader: ID3D11ComputeShader,
+    sampler: ID3D11SamplerState,
+    cbuffer: ID3D11Buffer,
+    hist_buf: ID3D11Buffer,
+    hist_uav: ID3D11UnorderedAccessView,
+    hist_stage: ID3D11Buffer,
+}
+
+impl HistogramAnalyzer {
+    fn new(d: &ID3D11Device) -> Result<Self> {
+        unsafe {
+            let context = d.GetImmediateContext()?;
+            let code = compile_hlsl(HISTOGRAM_SHADER, "main", "cs_5_0")
+                .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e))?;
+            let mut shader = None;
+            d.CreateComputeShader(&code, None, Some(&mut shader))?;
+            let shader = shader.ok_or_else(|| {
+                windows::core::Error::new(
+                    windows::Win32::Foundation::E_FAIL,
+                    "CreateComputeShader(hist) null",
+                )
+            })?;
+            let mut sampler = None;
+            d.CreateSamplerState(
+                &D3D11_SAMPLER_DESC {
+                    Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                    AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    ComparisonFunc: D3D11_COMPARISON_NEVER,
+                    MinLOD: 0.0,
+                    MaxLOD: f32::MAX,
+                    ..Default::default()
+                },
+                Some(&mut sampler),
+            )?;
+            let mut cbuffer = None;
+            d.CreateBuffer(
+                &D3D11_BUFFER_DESC {
+                    ByteWidth: 32,
+                    Usage: D3D11_USAGE_DYNAMIC,
+                    BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut cbuffer),
+            )?;
+            let mut hist_buf = None;
+            d.CreateBuffer(
+                &D3D11_BUFFER_DESC {
+                    ByteWidth: 256 * 4,
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut hist_buf),
+            )?;
+            let mut hist_stage = None;
+            d.CreateBuffer(
+                &D3D11_BUFFER_DESC {
+                    ByteWidth: 256 * 4,
+                    Usage: D3D11_USAGE_STAGING,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut hist_stage),
+            )?;
+            let mut hist_uav = None;
+            d.CreateUnorderedAccessView(
+                hist_buf.as_ref().unwrap(),
+                Some(&D3D11_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_UINT,
+                    ViewDimension: D3D11_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D11_BUFFER_UAV {
+                            FirstElement: 0,
+                            NumElements: 256,
+                            Flags: 1, // D3D11_BUFFER_UAV_FLAG_ATOMIC
+                        },
+                    },
+                }),
+                Some(&mut hist_uav),
+            )?;
+            Ok(Self {
+                device: d.clone(),
+                context,
+                shader,
+                sampler: sampler.ok_or_else(|| {
+                    windows::core::Error::from(windows::Win32::Foundation::E_FAIL)
+                })?,
+                cbuffer: cbuffer.ok_or_else(|| {
+                    windows::core::Error::from(windows::Win32::Foundation::E_FAIL)
+                })?,
+                hist_buf: hist_buf.unwrap(),
+                hist_uav: hist_uav.unwrap(),
+                hist_stage: hist_stage.unwrap(),
+            })
+        }
+    }
+
+    fn analyze(&self, texture: &ID3D11Texture2D) -> Result<crate::hdr_meta::HistogramStats> {
+        unsafe {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            texture.GetDesc(&mut desc);
+            let mut srv = None;
+            self.device
+                .CreateShaderResourceView(texture, None, Some(&mut srv))?;
+            let srv =
+                srv.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+            let params: [f32; 8] = [
+                desc.Width as f32,
+                desc.Height as f32,
+                0.0,
+                0.0,
+                80.0,
+                1000.0,
+                if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                    1.0
+                } else {
+                    0.0
+                },
+                0.0,
+            ];
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context.Map(
+                &self.cbuffer,
+                0,
+                D3D11_MAP_WRITE_DISCARD,
+                0,
+                Some(&mut mapped),
+            )?;
+            std::ptr::copy_nonoverlapping(
+                params.as_ptr().cast::<u8>(),
+                mapped.pData.cast::<u8>(),
+                32,
+            );
+            self.context.Unmap(&self.cbuffer, 0);
+            // 清零：用 UAV clear 的方式写入 256 个 0（先拷贝清零源不需要）。
+            self.context
+                .ClearUnorderedAccessViewUint(&self.hist_uav, &[0u32; 4]);
+            self.context.CSSetShader(&self.shader, None);
+            let cbs = [Some(self.cbuffer.clone())];
+            self.context.CSSetConstantBuffers(0, Some(&cbs));
+            let srvs = [Some(srv)];
+            self.context.CSSetShaderResources(0, Some(&srvs));
+            let samplers = [Some(self.sampler.clone())];
+            self.context.CSSetSamplers(0, Some(&samplers));
+            let uavs = [Some(self.hist_uav.clone())];
+            self.context
+                .CSSetUnorderedAccessViews(0, 1, Some(uavs.as_ptr()), None);
+            self.context
+                .Dispatch(desc.Width.div_ceil(16), desc.Height.div_ceil(16), 1);
+            let null_uav: [Option<ID3D11UnorderedAccessView>; 1] = [None];
+            self.context
+                .CSSetUnorderedAccessViews(0, 1, Some(null_uav.as_ptr()), None);
+            let null_srv: [Option<ID3D11ShaderResourceView>; 1] = [None];
+            self.context.CSSetShaderResources(0, Some(&null_srv));
+            self.context.CopyResource(&self.hist_stage, &self.hist_buf);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context
+                .Map(&self.hist_stage, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let mut bins = [0u32; 256];
+            std::ptr::copy_nonoverlapping(mapped.pData.cast::<u32>(), bins.as_mut_ptr(), 256);
+            self.context.Unmap(&self.hist_stage, 0);
+            Ok(crate::hdr_meta::stats_from_histogram(&bins, 1000.0))
+        }
+    }
+}
+
 type D3dCompileFn = unsafe extern "system" fn(
     *const c_void,
     usize,
@@ -292,6 +498,7 @@ fn gpu_err(step: &str, e: windows::core::Error) -> windows::core::Error {
 
 pub(super) struct Converter {
     mode: ConverterMode,
+    hist: Option<HistogramAnalyzer>,
 }
 
 impl Converter {
@@ -321,6 +528,7 @@ impl Converter {
                 let mode = Self::bind_compute(&d, texture, transform, config, desc)?;
                 return Ok(Self {
                     mode: ConverterMode::Compute(mode),
+                    hist: HistogramAnalyzer::new(&d).ok(),
                 });
             }
             let device: ID3D11VideoDevice = d.cast()?;
@@ -372,6 +580,7 @@ impl Converter {
                     allocator,
                     _manager: manager,
                 }),
+                hist: HistogramAnalyzer::new(&d).ok(),
             })
         }
     }
@@ -550,6 +759,14 @@ impl Converter {
             ConverterMode::Vp(v) => v.convert(texture, pts, duration),
             ConverterMode::Compute(c) => c.convert(texture, pts, duration),
         }
+    }
+
+    /// Phase 2：读取 GPU 亮度直方图。
+    pub fn analyze_texture(
+        &self,
+        texture: &ID3D11Texture2D,
+    ) -> Option<crate::hdr_meta::HistogramStats> {
+        self.hist.as_ref()?.analyze(texture).ok()
     }
 }
 

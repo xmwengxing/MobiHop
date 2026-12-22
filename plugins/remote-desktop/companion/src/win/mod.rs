@@ -7,11 +7,13 @@ mod gpu;
 pub mod input;
 pub mod mf;
 pub mod mf_dec;
+pub mod native_enc;
 pub mod privacy;
 pub mod session;
 pub mod viewer;
 pub mod viewer_status;
 pub mod viewer_ui;
+pub mod wgc;
 
 use windows::core::PCSTR;
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};

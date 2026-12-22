@@ -192,6 +192,14 @@ fn friendly_name(activate: &IMFActivate) -> Option<String> {
 /// 打开满足偏好的第一个能成功配置的编码器（按 `config.codec` 选择 H.264 或 HEVC）。
 pub fn open_encoder(config: &EncoderConfig) -> Result<Box<dyn Encoder>, EncodeError> {
     config.validate()?;
+    // Phase 2：优先尝试运行时动态加载的原生硬件编码器（NVENC），不可用时回退 MF。
+    if config.preference != EncoderPreference::Software
+        && std::env::var("MRD_DISABLE_NATIVE_ENC").as_deref() != Ok("1")
+    {
+        if let Ok(enc) = super::native_enc::open_native(config) {
+            return Ok(enc);
+        }
+    }
     let candidates = enumerate_encoders_for(config.codec)?;
     let mut errors = Vec::new();
     for candidate in candidates {
@@ -477,6 +485,9 @@ pub struct MfEncoder {
     hevc_parameter_sets: Option<(Vec<u8>, Vec<u8>, Vec<u8>)>,
     ready: VecDeque<EncodedFrame>,
     draining: bool,
+    pending_sei: Vec<Vec<u8>>,
+    dynamic_hdr_enabled: bool,
+    hdr_target_peak_nits: u32,
     _runtime: MfRuntime,
 }
 
@@ -766,6 +777,9 @@ impl MfEncoder {
             hevc_parameter_sets: None,
             ready: VecDeque::new(),
             draining: false,
+            pending_sei: Vec::new(),
+            dynamic_hdr_enabled: false,
+            hdr_target_peak_nits: 0,
             _runtime: runtime,
         };
         encoder.refresh_parameter_sets();
@@ -922,7 +936,7 @@ impl MfEncoder {
         }
     }
 
-    fn convert_sample(&self, sample: &IMFSample) -> Result<EncodedFrame, EncodeError> {
+    fn convert_sample(&mut self, sample: &IMFSample) -> Result<EncodedFrame, EncodeError> {
         unsafe {
             let buffer = sample
                 .ConvertToContiguousBuffer()
@@ -977,6 +991,10 @@ impl MfEncoder {
                             with_sei.extend_from_slice(&data);
                             data = with_sei;
                         }
+                    }
+                    // Phase 2：插入本帧动态 HDR 元数据 SEI（参数集之后）。
+                    for sei in self.pending_sei.drain(..) {
+                        data = crate::hdr_meta::insert_hevc_prefix_sei(&data, &sei);
                     }
                     kf
                 }
@@ -1221,6 +1239,28 @@ impl Encoder for MfEncoder {
     }
     fn kind(&self) -> EncoderKind {
         self.kind
+    }
+
+    fn configure_dynamic_hdr(&mut self, enabled: bool, target_peak_nits: u32) {
+        self.dynamic_hdr_enabled = enabled;
+        self.hdr_target_peak_nits = target_peak_nits;
+    }
+
+    fn push_sei(&mut self, sei_nal: Vec<u8>) {
+        if sei_nal.len() <= 4096 {
+            self.pending_sei.push(sei_nal);
+            if self.pending_sei.len() > 4 {
+                self.pending_sei.remove(0);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn analyze_texture(
+        &mut self,
+        texture: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    ) -> Option<crate::hdr_meta::HistogramStats> {
+        self.gpu.as_ref()?.analyze_texture(texture)
     }
 
     fn name(&self) -> &str {

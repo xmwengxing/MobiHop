@@ -26,6 +26,12 @@ use crate::video::{
 /// 静止画面重复帧输出间隔上限：与目标帧间隔取大，保证高帧率预设下静止输出不超过 60fps，
 /// 又不会像旧 500ms 保活那样把帧率读数压到 2fps（真机反馈：看起来像卡住）。
 const IDLE_REPEAT_MIN_INTERVAL: Duration = Duration::from_micros(16_700);
+/// Phase 2：静止画面 VRR 最低刷新间隔（5 fps 保活）。
+const VRR_IDLE_INTERVAL: Duration = Duration::from_millis(200);
+/// Phase 2：静止时仍以 50ms 拍点轮询输入/变化，保证输入加速响应 < 100ms。
+const VRR_IDLE_POLL: Duration = Duration::from_millis(50);
+/// Phase 2：键鼠输入触发满帧突发的窗口（150ms）。
+const VRR_INPUT_BOOST_MS: u64 = 150;
 /// 活跃画面停止变化后额外输出的尾帧数，帮助编码器收敛最后残差块质量。
 const TAIL_REPEAT_FRAMES: u32 = 3;
 /// 节拍尾段的自旋窗口：先 `sleep` 到距拍点这么远，再用 `spin_loop` 补齐，
@@ -304,6 +310,12 @@ pub struct DynamicStreamControls {
     pub applied_pixel_format: AtomicU32,
     pub applied_transfer: AtomicU32,
     pub applied_fallback_reason: Mutex<Option<String>>,
+    /// Phase 2 VRR：最近一次键鼠/手柄输入活动时间（epoch ms）。
+    pub last_input_ms: AtomicU64,
+    /// Phase 2：客户端显示峰值亮度目标（尼特，0=未知）。
+    pub hdr_target_peak_nits: AtomicU32,
+    /// Phase 2：是否注入动态 HDR 元数据（HDR10+ / HDR Vivid）。
+    pub dynamic_hdr_metadata: AtomicBool,
 }
 
 impl DynamicStreamControls {
@@ -337,7 +349,25 @@ impl DynamicStreamControls {
             applied_pixel_format: AtomicU32::new(cfg.pixel_format.code()),
             applied_transfer: AtomicU32::new(initial_transfer.code()),
             applied_fallback_reason: Mutex::new(None),
+            last_input_ms: AtomicU64::new(0),
+            hdr_target_peak_nits: AtomicU32::new(0),
+            dynamic_hdr_metadata: AtomicBool::new(true),
         }
+    }
+
+    /// Phase 2：记录输入活动，开启 150ms 满帧突发窗口。
+    pub fn note_input(&self) {
+        self.last_input_ms
+            .store(crate::transport::now_epoch_ms(), Ordering::Relaxed);
+    }
+
+    /// Phase 2：输入突发窗口内返回 true。
+    pub fn input_boost_active(&self) -> bool {
+        let last = self.last_input_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            return false;
+        }
+        crate::transport::now_epoch_ms().saturating_sub(last) <= VRR_INPUT_BOOST_MS
     }
 
     pub fn set_applied(
@@ -409,6 +439,9 @@ pub fn run_adaptive(
             },
         ),
         applied_fallback_reason: Mutex::new(None),
+        last_input_ms: AtomicU64::new(0),
+        hdr_target_peak_nits: AtomicU32::new(0),
+        dynamic_hdr_metadata: AtomicBool::new(true),
     });
     run_dynamic(
         cfg,
@@ -772,6 +805,12 @@ fn capture_loop(
                 let cur_reconfig = controls.encoder_reconfigure_seq.load(Ordering::Acquire);
                 let repeated = status == FrameStatus::Unchanged;
                 if repeated {
+                    let input_boosted = controls.input_boost_active();
+                    let idle_interval = if input_boosted {
+                        interval.max(IDLE_REPEAT_MIN_INTERVAL)
+                    } else {
+                        interval.max(VRR_IDLE_INTERVAL)
+                    };
                     let urgent = last_emitted_at.is_none()
                         || consecutive_unchanged < TAIL_REPEAT_FRAMES
                         || keyframe_req.load(Ordering::Acquire)
@@ -779,15 +818,12 @@ fn capture_loop(
                         || (w, h) != last_dims
                         || last_emitted_at.is_some_and(|t| {
                             // 80% 阈值吸收节拍抖动，避免每隔一拍就跳帧导致帧率读数锯齿。
-                            now.duration_since(t) >= interval.max(IDLE_REPEAT_MIN_INTERVAL) * 4 / 5
+                            now.duration_since(t) >= idle_interval * 4 / 5
                         });
                     consecutive_unchanged = consecutive_unchanged.saturating_add(1);
                     if !urgent {
                         shared.stats.lock().unwrap().skipped_idle += 1;
-                        next_tick += interval;
-                        if next_tick + interval * 4 < Instant::now() {
-                            next_tick = Instant::now() + interval;
-                        }
+                        next_tick = now + VRR_IDLE_POLL.min(interval);
                         continue;
                     }
                 } else {
@@ -961,6 +997,11 @@ fn capture_loop(
     }
 }
 
+/// Phase 2：判断编码器输入像素格式是否为 HDR（P010）。
+fn accepted_pixel_is_hdr(p: PixelFormat) -> bool {
+    p == PixelFormat::P010
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_loop(
     cfg: PipelineConfig,
@@ -1103,7 +1144,13 @@ fn encode_loop(
             }
 
             match opened {
-                Ok(new_encoder) => {
+                Ok(mut new_encoder) => {
+                    new_encoder.configure_dynamic_hdr(
+                        controls.allow_hdr_passthrough.load(Ordering::Relaxed)
+                            && ec.codec == VideoCodec::Hevc
+                            && accepted_pixel_is_hdr(new_encoder.pixel_format()),
+                        controls.hdr_target_peak_nits.load(Ordering::Relaxed),
+                    );
                     let accepted = new_encoder.pixel_format();
                     if accepted != ec.pixel_format {
                         if std::env::var_os("MRD_DEBUG_PROBE").is_some() {
@@ -1192,6 +1239,23 @@ fn encode_loop(
         let pts_100ns = raw_pts.max(last_pts_100ns + 1);
         last_pts_100ns = pts_100ns;
         let started = Instant::now();
+        #[cfg(windows)]
+        if let Some(texture) = &frame.texture {
+            let dynamic_hdr = controls.allow_hdr_passthrough.load(Ordering::Relaxed)
+                && enc.pixel_format() == PixelFormat::P010;
+            let target_peak = controls.hdr_target_peak_nits.load(Ordering::Relaxed);
+            enc.configure_dynamic_hdr(dynamic_hdr, target_peak);
+            if dynamic_hdr {
+                if let Some(stats) = enc.analyze_texture(texture) {
+                    if let Some(meta) =
+                        crate::hdr_meta::DynamicHdrMeta::from_stats(stats, target_peak)
+                    {
+                        enc.push_sei(crate::hdr_meta::build_hdr10plus_sei_nal(&meta));
+                        enc.push_sei(crate::hdr_meta::build_hdr_vivid_sei_nal(&meta));
+                    }
+                }
+            }
+        }
         #[cfg(windows)]
         let encoded = if let Some(texture) = &frame.texture {
             match enc.encode_texture(texture, pts_100ns) {
@@ -1621,6 +1685,26 @@ mod tests {
     }
 
     #[test]
+    fn input_boost_reactivates_full_fps_window() {
+        let controls = DynamicStreamControls::from_config(&cfg());
+        assert!(!controls.input_boost_active());
+        controls.note_input();
+        assert!(
+            controls.input_boost_active(),
+            "input must boost within window"
+        );
+        // 人为把最后输入时间往后推，超过 150ms 窗口后应自动失效。
+        let old = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            - VRR_INPUT_BOOST_MS
+            - 10;
+        controls.last_input_ms.store(old, Ordering::Relaxed);
+        assert!(!controls.input_boost_active());
+    }
+
+    #[test]
     fn static_screen_emits_steady_repeats_at_tick_rate() {
         let opens = Arc::new(AtomicUsize::new(0));
         let written = Arc::new(Mutex::new(Vec::<bool>::new()));
@@ -1637,19 +1721,18 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
         )
         .unwrap();
-        // RD21.13：静止画面按节拍稳定出重复帧（50fps×1.2s≈60 帧），不再压到 2fps 保活；
-        // 帧率读数须稳定在预设值，画面变化也总在下一拍跟随。允许启动期少量节拍丢失。
+        // Phase 2 VRR：静止桌面降到 5fps 保活（50fps×1.2s 仅约 6 帧），节省带宽与 GPU。
         assert!(
-            stats.encoded_frames >= 40,
-            "static screen should emit steady repeats, got {}",
+            (3..=15).contains(&stats.encoded_frames),
+            "static screen should emit 5fps keepalive, got {}",
             stats.encoded_frames
         );
         assert!(
-            stats.skipped_idle <= 15,
-            "static screen should rarely skip ticks now, skipped={}",
+            stats.skipped_idle >= 20,
+            "static screen should skip most ticks, skipped={}",
             stats.skipped_idle
         );
-        assert!(stats.captured_repeated >= 20);
+        assert!(stats.captured_repeated >= 3);
         assert!(stats.keyframes >= 1);
         assert_eq!((stats.output_width, stats.output_height), (640, 360));
         assert_eq!(stats.encoder_name, "fake");
@@ -1690,10 +1773,10 @@ mod tests {
             "first frame + 2 keyframe requests must produce >=3 keyframes, got {}",
             keyframes.load(Ordering::SeqCst)
         );
-        // RD21.13：静止期也按节拍出帧（650ms×50fps≈32），关键帧请求在下一拍内被消费。
+        // Phase 2 VRR：静止保活 + 输入关键帧请求立即唤醒，总帧数受 5fps 保活约束。
         assert!(
-            stats.encoded_frames >= 20,
-            "steady emission expected, got {}",
+            (3..=16).contains(&stats.encoded_frames),
+            "VRR keepalive + keyframe wake expected, got {}",
             stats.encoded_frames
         );
     }

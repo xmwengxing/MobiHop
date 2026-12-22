@@ -893,6 +893,12 @@ pub struct NegotiationCaps {
     /// Phase 1：本端是否存在可用 HDR 输出显示。
     #[serde(default)]
     pub hdr_output: bool,
+    /// Phase 2：支持的音频编码（按偏好排序；缺省表示旧端仅 IMA-ADPCM）。
+    #[serde(default)]
+    pub audio_codecs: Vec<String>,
+    /// Phase 2：客户端显示峰值亮度目标（尼特，0 表示未知）。
+    #[serde(default)]
+    pub preferred_peak_nits: u32,
 }
 
 impl NegotiationCaps {
@@ -918,7 +924,25 @@ impl NegotiationCaps {
             generation,
             client_cursor: true,
             hdr_output: false,
+            audio_codecs: vec!["ima_adpcm".into()],
+            preferred_peak_nits: 0,
         }
+    }
+
+    /// Phase 2：声明支持 Opus 音频（保留 IMA 作为旧端回退）。
+    pub fn with_opus_audio(mut self) -> Self {
+        self.audio_codecs.retain(|c| c != "opus");
+        self.audio_codecs.insert(0, "opus".into());
+        if !self.audio_codecs.iter().any(|c| c == "ima_adpcm") {
+            self.audio_codecs.push("ima_adpcm".into());
+        }
+        self
+    }
+
+    /// Phase 2：声明客户端显示峰值亮度目标（尼特）。
+    pub fn with_peak_brightness(mut self, nits: u32) -> Self {
+        self.preferred_peak_nits = nits.clamp(80, 10_000);
+        self
     }
 
     /// Phase 5：在已通过本机硬件真编/真解验证的设备上，将 HEVC (H.265) 硬件能力前置到协商列表。
@@ -1285,6 +1309,17 @@ pub enum ControlMsg {
         #[serde(default)]
         dropped_frames: Option<u64>,
     },
+    /// Phase 2：Viewer 每秒回报的 FEC 丢片/恢复统计（QUIC Datagram 模式）。
+    FecSummary {
+        #[serde(default)]
+        seq: u32,
+        #[serde(default)]
+        data_shards: u32,
+        #[serde(default)]
+        missing_shards: u32,
+        #[serde(default)]
+        recovered_shards: u32,
+    },
     /// Host 实时变更权限（例如在同意面板授予或收回控制权）。
     PermissionsUpdated {
         permissions: Vec<String>,
@@ -1433,31 +1468,40 @@ pub enum ControlMsg {
         available: bool,
         message: String,
     },
-    /// RD10：Host 推送 20 ms IMA-ADPCM 编码音频帧（48 kHz 立体声）。
+    /// RD10 / Phase 2：Host 推送 20 ms 音频帧（48 kHz 立体声；默认 Opus，旧端回退 IMA-ADPCM）。
     AudioFrame {
         seq: u32,
         sample_rate: u32,
         channels: u8,
         data_b64: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        codec: String,
     },
-    /// Phase 3：Viewer 开关远程麦克风输入（将主控端麦克风声音传至被控端，需 `control` 权限）。
+    /// Phase 3 / Phase 2：Viewer 开关远程麦克风输入（将主控端麦克风声音传至被控端，需 `control` 权限）。
     MicControl {
         enabled: bool,
+        /// Phase 2：显式指定的被控端输出设备（None/空 = 系统默认播放设备）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_device: Option<String>,
     },
-    /// Phase 3：Host 回报当前远程麦克风输入接收状态。
+    /// Phase 3 / Phase 2：Host 回报当前远程麦克风输入接收状态。
     MicState {
         enabled: bool,
         available: bool,
         sample_rate: u32,
         channels: u8,
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_device: Option<String>,
     },
-    /// Phase 3：Viewer 上行 20 ms IMA-ADPCM 编码麦克风帧（48 kHz 立体声）。
+    /// Phase 3 / Phase 2：Viewer 上行 20 ms 麦克风帧（默认 Opus，兼容旧端 IMA-ADPCM）。
     MicFrame {
         seq: u32,
         sample_rate: u32,
         channels: u8,
         data_b64: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        codec: String,
     },
     /// Phase 2：Host 推送光标形状与显隐变更（供客户端本地 OS 硬件光标渲染）。
     CursorShape {

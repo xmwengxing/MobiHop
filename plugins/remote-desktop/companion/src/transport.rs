@@ -210,6 +210,8 @@ pub struct PeerChannel {
     /// datagram 发送任务按 2.5× 目标码率令牌桶限速，避免整帧分片瞬间齐发冲垮
     /// QUIC/TUN 队列造成丢片马赛克。
     pub video_bitrate_bps: Arc<AtomicU32>,
+    /// Phase 2：动态 RS FEC 每 8 分片块校验片数（0/1/2），由 Host FEC 控制器更新。
+    pub fec_parity: Arc<AtomicU32>,
     /// RD21.15：诊断计数——成功发出的数据报数（TCP 模式计视频帧）。
     pub datagrams_sent: Arc<AtomicU64>,
     /// RD21.15：诊断计数——收到的数据报数（TCP 模式计视频帧）。
@@ -536,6 +538,8 @@ fn spawn_quic_pumps(
     let (video_in_tx, video_rx) = mpsc::channel::<WireVideoFrame>(8);
     let (lost_tx, lost_rx) = mpsc::channel::<u64>(8);
     let video_send_errors = Arc::new(AtomicU64::new(0));
+    let fec_parity = Arc::new(AtomicU32::new(0));
+    let fec_parity_send = fec_parity.clone();
 
     // 控制流设为最高 QUIC 调度优先级（10 > 视频流默认 0），保证键鼠输入与光标形状绝不被大关键帧堵住。
     let _ = ctrl_send.set_priority(10);
@@ -713,13 +717,25 @@ fn spawn_quic_pumps(
                         }
                         let fec_dec =
                             crate::frag::decide_fec(loss_pct, congested, rate_bps.max(1_000_000));
-                        let fec_on = !congested && (frame.keyframe || fec_dec.enabled);
-                        if let Ok(parts) = crate::frag::fragment_with_options(
+                        let configured_parity = fec_parity_send
+                            .load(Ordering::Relaxed)
+                            .min(crate::frag::FEC_PARITY as u32)
+                            as usize;
+                        let parity = if congested {
+                            0
+                        } else if configured_parity > 0 {
+                            configured_parity
+                        } else if fec_dec.enabled {
+                            1
+                        } else {
+                            0
+                        };
+                        if let Ok(parts) = crate::frag::fragment_with_fec_parity(
                             frame.frame_id,
                             frame.keyframe,
                             &frame.data,
                             mtu,
-                            fec_on,
+                            parity,
                         ) {
                             let mut all_ok = true;
                             for p in parts {
@@ -802,14 +818,32 @@ fn spawn_quic_pumps(
     let datagrams_received_task = datagrams_received.clone();
     let lost_uni = lost_tx.clone();
     let received_uni = datagrams_received.clone();
+    let fec_report_tx = ctrl_tx.clone();
     tokio::spawn(async move {
         // RD18：重组窗口 4 → 16 帧。120fps 下 4 帧只有 33ms，抖动/乱序会误丢整帧。
         let mut reassembler = Reassembler::new(16);
         let mut last_dropped = 0u64;
-        while let Ok(dgram) = tokio::select! {
-            _ = vtx_dgram.closed() => return,
-            d = conn_dgram.read_datagram() => d,
-        } {
+        let mut fec_seq = 0u32;
+        let mut fec_tick = tokio::time::interval(Duration::from_secs(1));
+        fec_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        fec_tick.tick().await;
+        loop {
+            let dgram = tokio::select! {
+                _ = vtx_dgram.closed() => return,
+                _ = fec_tick.tick() => {
+                    let w = reassembler.take_fec_window();
+                    let _ = fec_report_tx.try_send(ControlMsg::FecSummary {
+                        seq: fec_seq,
+                        data_shards: w.data_shards,
+                        missing_shards: w.missing_shards,
+                        recovered_shards: w.recovered_shards,
+                    });
+                    fec_seq = fec_seq.wrapping_add(1);
+                    continue;
+                }
+                d = conn_dgram.read_datagram() => d,
+            };
+            let Ok(dgram) = dgram else { break };
             datagrams_received_task.fetch_add(1, Ordering::Relaxed);
             if let Ok(Some(done)) = reassembler.push_at(&dgram, now_epoch_ms()) {
                 let frame = WireVideoFrame {
@@ -921,6 +955,7 @@ fn spawn_quic_pumps(
         lost_rx,
         video_send_errors,
         video_bitrate_bps,
+        fec_parity,
         datagrams_sent,
         datagrams_received,
         queue_delay_ms,
@@ -1187,6 +1222,7 @@ where
         lost_rx,
         video_send_errors,
         video_bitrate_bps,
+        fec_parity: Arc::new(AtomicU32::new(0)),
         datagrams_sent,
         datagrams_received,
         queue_delay_ms,

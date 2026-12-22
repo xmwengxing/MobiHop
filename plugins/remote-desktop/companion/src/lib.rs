@@ -13,9 +13,11 @@ pub mod audit;
 pub mod clipboard;
 pub mod consent;
 pub mod device_account;
+pub mod fec;
 pub mod file_transfer;
 pub mod frag;
 pub mod gamepad;
+pub mod hdr_meta;
 pub mod host;
 pub mod input;
 #[cfg(target_os = "linux")]

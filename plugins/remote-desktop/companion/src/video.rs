@@ -754,6 +754,18 @@ pub trait Encoder: Send {
     }
     /// 排空编码器内部缓冲。
     fn flush(&mut self) -> Result<Vec<EncodedFrame>, EncodeError>;
+    /// Phase 2：配置动态 HDR 元数据注入（按客户端峰值亮度目标裁剪）。
+    fn configure_dynamic_hdr(&mut self, _enabled: bool, _target_peak_nits: u32) {}
+    /// Phase 2：把一条 HEVC 前缀 SEI NAL 插入下一帧码流（用于每帧动态 HDR 元数据）。
+    fn push_sei(&mut self, _sei_nal: Vec<u8>) {}
+    /// Phase 2：分析当前 D3D11 纹理的亮度直方图（GPU 渲染路径，不额外读回整帧）。
+    #[cfg(windows)]
+    fn analyze_texture(
+        &mut self,
+        _texture: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    ) -> Option<crate::hdr_meta::HistogramStats> {
+        None
+    }
 }
 
 /// 在 `max_w × max_h` 内保持宽高比缩放，结果宽高取偶数且不放大。

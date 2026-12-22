@@ -164,6 +164,24 @@ pub fn fragment_with_options(
     max_datagram_bytes: usize,
     fec_enabled: bool,
 ) -> Result<Vec<Vec<u8>>, FragError> {
+    fragment_with_fec_parity(
+        frame_id,
+        keyframe,
+        data,
+        max_datagram_bytes,
+        if fec_enabled { FEC_PARITY } else { 0 },
+    )
+}
+
+/// Phase 2：按动态 FEC 决策生成 0/1/2 个校验片（RS(8+F, 8)）。
+pub fn fragment_with_fec_parity(
+    frame_id: u32,
+    keyframe: bool,
+    data: &[u8],
+    max_datagram_bytes: usize,
+    parity_count: usize,
+) -> Result<Vec<Vec<u8>>, FragError> {
+    let parity_count = parity_count.min(FEC_PARITY);
     if data.is_empty() {
         return Err(FragError::EmptyFrame);
     }
@@ -178,8 +196,8 @@ pub fn fragment_with_options(
     }
     let flags = if keyframe { FLAG_KEYFRAME } else { 0 };
     let chunks: Vec<&[u8]> = data.chunks(payload).collect();
-    let parity_cap = if fec_enabled {
-        count.div_ceil(FEC_BLOCK) * FEC_PARITY
+    let parity_cap = if parity_count > 0 {
+        count.div_ceil(FEC_BLOCK) * parity_count
     } else {
         0
     };
@@ -201,7 +219,7 @@ pub fn fragment_with_options(
             emit(&mut out, flags, block_start + i, 0, chunk);
         }
         // 单片帧或拥塞关闭 FEC 时不发校验片。
-        if fec_enabled && count >= 2 {
+        if parity_count > 0 && count >= 2 {
             let parity_len = block_chunks.iter().map(|c| c.len()).max().unwrap_or(0);
             let reserved = if block_start + block_chunks.len() >= count {
                 // 本组含尾片：保留字段带尾片真实载荷长度，供恢复尾片时精确截断。
@@ -209,7 +227,7 @@ pub fn fragment_with_options(
             } else {
                 0
             };
-            for p in 0..FEC_PARITY {
+            for p in 0..parity_count {
                 let mut parity = vec![0u8; parity_len];
                 for (i, chunk) in block_chunks.iter().enumerate() {
                     let coeff = gf_coeff(p, block_start + i);
@@ -307,6 +325,14 @@ pub const DEFAULT_MAX_FRAME_AGE_MS: u64 = 500;
 /// 有界重组器：同时限制未完成帧数、总字节数与单帧重组期限，过期/超额直接丢弃并计入 `dropped_frames`。
 /// RD21.15：完成帧先进 `ready` 缓冲，只按 frame_id 严格顺序交付（next_deliver）——
 /// 乱序到达的迟完成帧要么在宽限内补齐后顺序交付，要么被静默丢弃，永不打乱解码顺序。
+/// 接收端当前统计窗口的 FEC 观测计数。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FecReceiverWindow {
+    pub data_shards: u32,
+    pub missing_shards: u32,
+    pub recovered_shards: u32,
+}
+
 pub struct Reassembler {
     max_inflight: usize,
     max_pending_bytes: usize,
@@ -317,6 +343,9 @@ pub struct Reassembler {
     /// 下一个待交付 frame_id；None = 尚无完成帧定锚。
     next_deliver: Option<u32>,
     pub dropped_frames: u64,
+    fec_window_data: u64,
+    fec_window_missing: u64,
+    fec_window_recovered: u64,
 }
 
 impl Reassembler {
@@ -341,6 +370,29 @@ impl Reassembler {
             ready: BTreeMap::new(),
             next_deliver: None,
             dropped_frames: 0,
+            fec_window_data: 0,
+            fec_window_missing: 0,
+            fec_window_recovered: 0,
+        }
+    }
+
+    /// 取出并清零当前 1 秒窗口的 FEC 统计。
+    pub fn take_fec_window(&mut self) -> FecReceiverWindow {
+        let w = FecReceiverWindow {
+            data_shards: self.fec_window_data.min(u32::MAX as u64) as u32,
+            missing_shards: self.fec_window_missing.min(u32::MAX as u64) as u32,
+            recovered_shards: self.fec_window_recovered.min(u32::MAX as u64) as u32,
+        };
+        self.fec_window_data = 0;
+        self.fec_window_missing = 0;
+        self.fec_window_recovered = 0;
+        w
+    }
+
+    fn account_missing_pending(&mut self, id: u32) {
+        if let Some(p) = self.pending.remove(&id) {
+            let unrecovered = (p.count as usize).saturating_sub(p.parts.len()) as u64;
+            self.fec_window_missing = self.fec_window_missing.saturating_add(unrecovered);
         }
     }
 
@@ -393,7 +445,7 @@ impl Reassembler {
                 .map(|(id, _)| *id)
                 .collect();
             for id in expired {
-                self.pending.remove(&id);
+                self.account_missing_pending(id);
                 self.dropped_frames += 1;
                 if self.next_deliver == Some(id) {
                     self.next_deliver = Some(self.next_candidate(id));
@@ -411,6 +463,8 @@ impl Reassembler {
                 return Ok(None);
             }
         }
+        let mut new_data_shard = false;
+        let mut recovered_shards = 0u64;
         let entry = self
             .pending
             .entry(frag.frame_id)
@@ -433,7 +487,10 @@ impl Reassembler {
                 entry.last_len = Some(frag.reserved);
             }
         } else {
-            entry.parts.insert(frag.index, frag.payload.to_vec());
+            entry.parts.entry(frag.index).or_insert_with(|| {
+                new_data_shard = true;
+                frag.payload.to_vec()
+            });
         }
         // FEC 恢复（RD21.14 RS 双校验）：某组缺 1 片用任一校验片重构；
         // 缺 2 片且两片校验都在时解二元 GF(256) 方程组重构。
@@ -493,6 +550,7 @@ impl Reassembler {
                         }
                     }
                     entry.parts.insert(miss, rec);
+                    recovered_shards += 1;
                 }
             } else if missing.len() == 2 {
                 let p0 = entry.parity.get(&(block_start, 0)).cloned();
@@ -532,10 +590,19 @@ impl Reassembler {
                     }
                     entry.parts.insert(a, da);
                     entry.parts.insert(b, db);
+                    recovered_shards += 2;
                 }
             }
         }
-        if entry.parts.len() == entry.count as usize {
+        if new_data_shard {
+            self.fec_window_data = self.fec_window_data.saturating_add(1);
+        }
+        if recovered_shards > 0 {
+            self.fec_window_missing = self.fec_window_missing.saturating_add(recovered_shards);
+            self.fec_window_recovered = self.fec_window_recovered.saturating_add(recovered_shards);
+        }
+        let completed = entry.parts.len() == entry.count as usize;
+        if completed {
             let done = self.pending.remove(&frag.frame_id).expect("present");
             let mut data = Vec::new();
             for (_, part) in done.parts {
@@ -552,7 +619,7 @@ impl Reassembler {
                 })
                 .collect();
             for id in stale {
-                self.pending.remove(&id);
+                self.account_missing_pending(id);
                 self.dropped_frames += 1;
                 if self.next_deliver == Some(id) {
                     self.next_deliver = Some(self.next_candidate(id));
@@ -580,7 +647,7 @@ impl Reassembler {
                     .filter(|id| is_older(*id, smallest))
                     .collect();
                 for id in pre {
-                    self.pending.remove(&id);
+                    self.account_missing_pending(id);
                     self.dropped_frames += 1;
                 }
             }
@@ -594,7 +661,7 @@ impl Reassembler {
                 .copied()
                 .reduce(|a, b| if is_older(a, b) { a } else { b })
                 .expect("non-empty");
-            self.pending.remove(&oldest);
+            self.account_missing_pending(oldest);
             self.dropped_frames += 1;
             if self.next_deliver == Some(oldest) {
                 self.next_deliver = Some(self.next_candidate(oldest));
@@ -703,6 +770,40 @@ mod tests {
                 "drop {d1},{d2}"
             );
         }
+    }
+
+    #[test]
+    fn dynamic_fec_parity_controls_redundancy_and_reports_window() {
+        let data = frame(30_000);
+        let zero = fragment_with_fec_parity(21, false, &data, MAX_DATAGRAM, 0).unwrap();
+        let one = fragment_with_fec_parity(22, false, &data, MAX_DATAGRAM, 1).unwrap();
+        let two = fragment_with_fec_parity(23, false, &data, MAX_DATAGRAM, 2).unwrap();
+        let parity_count = |parts: &[Vec<u8>]| -> usize {
+            parts.iter().filter(|p| parse(p).unwrap().parity).count()
+        };
+        assert_eq!(parity_count(&zero), 0);
+        assert!(parity_count(&one) > 0);
+        assert!(parity_count(&two) > parity_count(&one));
+
+        // 丢 1 片，parity=1 应能恢复并计数。
+        let mut r = Reassembler::new(4);
+        let mut done = None;
+        let mut dropped = false;
+        for d in &one {
+            let f = parse(d).unwrap();
+            if !f.parity && f.index == 9 && !dropped {
+                dropped = true;
+                continue;
+            }
+            if let Some(frame) = r.push(d).unwrap() {
+                done = Some(frame);
+            }
+        }
+        assert_eq!(done.expect("1 parity recovers 1 loss").data, data);
+        let win = r.take_fec_window();
+        assert!(win.data_shards > 0);
+        assert!(win.missing_shards >= 1);
+        assert!(win.recovered_shards >= 1);
     }
 
     #[test]

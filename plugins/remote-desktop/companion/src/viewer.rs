@@ -500,7 +500,14 @@ impl Drop for ViewerHandle {
 
 /// 解析邀请串、连接 Host、完成 SPKI Pin + Token 认证，并启动本地 `127.0.0.1` 查看器服务（默认无头，供测试兼容）。
 fn build_viewer_caps(window_mode: WindowLaunchMode) -> crate::session::NegotiationCaps {
-    let caps = crate::session::NegotiationCaps::h264_baseline(3840, 2160, 120, 1);
+    let mut caps =
+        crate::session::NegotiationCaps::h264_baseline(3840, 2160, 120, 1).with_opus_audio();
+    if let Some(nits) = std::env::var("MRD_TARGET_PEAK_NITS")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+    {
+        caps = caps.with_peak_brightness(nits);
+    }
     #[cfg(windows)]
     if window_mode == WindowLaunchMode::Native
         && crate::win::mf_dec::probe_hevc_hardware_decode_verified()
@@ -1822,10 +1829,11 @@ async fn run_native_session(
                             message
                         );
                     }
-                    ControlMsg::AudioFrame { data_b64, .. } => {
+                    ControlMsg::AudioFrame { data_b64, codec, .. } => {
                         if let Ok(bytes) = base64::engine::general_purpose::STANDARD
                             .decode(data_b64.as_bytes())
                         {
+                            let packet = crate::audio::player_packet(&codec, &bytes);
                             if audio_tx.is_none() {
                                 let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(16);
                                 if crate::win::audio::spawn_audio_player_with_control(
@@ -1839,7 +1847,7 @@ async fn run_native_session(
                                 }
                             }
                             if let Some(tx) = &audio_tx {
-                                let _ = tx.try_send(bytes);
+                                let _ = tx.try_send(packet);
                             }
                         }
                     }
@@ -2232,6 +2240,7 @@ async fn run_local_server(
                             seq,
                             sample_rate,
                             channels,
+                            codec,
                             data_b64,
                         } => {
                             let _ = ws_stat_tx.try_send(
@@ -2240,6 +2249,7 @@ async fn run_local_server(
                                     "seq": seq,
                                     "sample_rate": sample_rate,
                                     "channels": channels,
+                                    "codec": codec,
                                     "data_b64": data_b64,
                                 })
                                 .to_string(),
@@ -2250,6 +2260,7 @@ async fn run_local_server(
                             available,
                             sample_rate,
                             channels,
+                            output_device,
                             message,
                         } => {
                             let _ = ws_stat_tx.try_send(
@@ -2259,6 +2270,7 @@ async fn run_local_server(
                                     "available": available,
                                     "sample_rate": sample_rate,
                                     "channels": channels,
+                                    "output_device": output_device,
                                     "message": message,
                                 })
                                 .to_string(),
@@ -2686,8 +2698,14 @@ async fn run_local_server(
                                             .get("enabled")
                                             .and_then(Value::as_bool)
                                             .unwrap_or(false);
-                                        let _ =
-                                            ctrl_tx_ws.try_send(ControlMsg::MicControl { enabled });
+                                        let output_device = v
+                                            .get("output_device")
+                                            .and_then(Value::as_str)
+                                            .map(|s| s.to_string());
+                                        let _ = ctrl_tx_ws.try_send(ControlMsg::MicControl {
+                                            enabled,
+                                            output_device,
+                                        });
                                     }
                                     Some("mic_frame") => {
                                         let seq = v.get("seq").and_then(Value::as_u64).unwrap_or(0)
@@ -2706,10 +2724,16 @@ async fn run_local_server(
                                             v.get("data_b64").and_then(Value::as_str)
                                         {
                                             if data_b64.len() <= 8192 {
+                                                let codec = v
+                                                    .get("codec")
+                                                    .and_then(Value::as_str)
+                                                    .unwrap_or("ima_adpcm")
+                                                    .to_string();
                                                 let _ = ctrl_tx_ws.try_send(ControlMsg::MicFrame {
                                                     seq,
                                                     sample_rate,
                                                     channels,
+                                                    codec,
                                                     data_b64: data_b64.to_string(),
                                                 });
                                             }

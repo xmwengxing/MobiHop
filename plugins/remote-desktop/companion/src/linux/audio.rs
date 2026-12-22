@@ -8,7 +8,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use crate::audio::{
-    decode_stereo_ima_adpcm, encode_stereo_ima_adpcm, is_silent_pcm16, AUDIO_FRAME_SAMPLES,
+    encode_stereo_ima_adpcm, is_silent_pcm16, AudioPlaybackDecoder, AUDIO_FRAME_SAMPLES,
     AUDIO_SAMPLE_RATE,
 };
 
@@ -176,13 +176,16 @@ pub fn spawn_mic_player(
             };
             use std::io::Write as _;
             let mut pcm_buf = vec![0i16; AUDIO_FRAME_SAMPLES * 2];
+            let mut decoder = AudioPlaybackDecoder::new();
             loop {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
                 match rx.recv_timeout(std::time::Duration::from_millis(50)) {
                     Ok(pkt) => {
-                        if let Ok(samples) = decode_stereo_ima_adpcm(&pkt) {
+                        if let Ok(samples) =
+                            decoder.decode(&pkt, AUDIO_FRAME_SAMPLES, 2, AUDIO_SAMPLE_RATE)
+                        {
                             pcm_buf.clear();
                             pcm_buf.extend_from_slice(&samples);
                             // 丢弃过长帧，只播放标准 20ms 帧（960 samples/ch）

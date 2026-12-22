@@ -30,8 +30,8 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Variant::VT_BLOB;
 
 use crate::audio::{
-    encode_stereo_ima_adpcm, is_silent_pcm16, resample_f32_to_stereo_i16, HostMuteGuard,
-    MuteBackend, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE,
+    encode_stereo_ima_adpcm, is_silent_pcm16, resample_f32_to_stereo_i16, AudioPlaybackDecoder,
+    HostMuteGuard, MuteBackend, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE,
 };
 
 /// 主控端播放音量百分比（0–100，由原生查看器声音页滑杆/静音按钮驱动）。
@@ -582,8 +582,31 @@ pub fn spawn_mic_player(
     stop: Arc<AtomicBool>,
     rx: std::sync::mpsc::Receiver<Vec<u8>>,
 ) -> Result<(std::thread::JoinHandle<()>, &'static str), String> {
-    let handle = spawn_audio_player(stop, rx)?;
+    spawn_mic_player_on_device(stop, rx, None)
+}
+
+/// Phase 2：把远程麦克风显式输出到指定 WASAPI render 设备（设备 ID 为空=默认设备）。
+pub fn spawn_mic_player_on_device(
+    stop: Arc<AtomicBool>,
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    output_device_id: Option<String>,
+) -> Result<(std::thread::JoinHandle<()>, &'static str), String> {
+    let handle = spawn_audio_player_on_device(stop, rx, None, output_device_id)?;
     Ok((handle, "wasapi_render"))
+}
+
+pub fn spawn_audio_player_on_device(
+    stop: Arc<AtomicBool>,
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    control: Option<Arc<PlayerControl>>,
+    output_device_id: Option<String>,
+) -> Result<std::thread::JoinHandle<()>, String> {
+    std::thread::Builder::new()
+        .name("mrd-win-audio-play".into())
+        .spawn(move || {
+            let _ = run_audio_playback(stop, rx, control, output_device_id);
+        })
+        .map_err(|e| format!("spawn audio player thread failed: {e}"))
 }
 
 /// 启动 Windows WASAPI 共享模式音频播放线程：接收 Host 传来的 IMA-ADPCM 压缩包并解码播放。
@@ -603,27 +626,35 @@ pub fn spawn_audio_player_with_control(
     rx: std::sync::mpsc::Receiver<Vec<u8>>,
     control: Option<Arc<PlayerControl>>,
 ) -> Result<std::thread::JoinHandle<()>, String> {
-    std::thread::Builder::new()
-        .name("mrd-win-audio-play".into())
-        .spawn(move || {
-            let _ = run_audio_playback(stop, rx, control);
-        })
-        .map_err(|e| format!("spawn audio player thread failed: {e}"))
+    spawn_audio_player_on_device(stop, rx, control, None)
 }
 
 fn run_audio_playback(
     stop: Arc<AtomicBool>,
     rx: std::sync::mpsc::Receiver<Vec<u8>>,
     control: Option<Arc<PlayerControl>>,
+    output_device_id: Option<String>,
 ) -> Result<(), String> {
     let _com = ComInitGuard::init();
     unsafe {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                 .map_err(|e| format!("MMDeviceEnumerator: {e}"))?;
-        let device = enumerator
-            .GetDefaultAudioEndpoint(eRender, eConsole)
-            .map_err(|e| format!("GetDefaultAudioEndpoint: {e}"))?;
+        let device = match output_device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(id) => {
+                let wide = windows::core::HSTRING::from(id);
+                enumerator
+                    .GetDevice(windows::core::PCWSTR(wide.as_ptr()))
+                    .map_err(|e| format!("GetDevice({id}): {e}"))?
+            }
+            None => enumerator
+                .GetDefaultAudioEndpoint(eRender, eConsole)
+                .map_err(|e| format!("GetDefaultAudioEndpoint: {e}"))?,
+        };
         let client: IAudioClient = device
             .Activate(CLSCTX_ALL, None)
             .map_err(|e| format!("Activate IAudioClient: {e}"))?;
@@ -663,16 +694,21 @@ fn run_audio_playback(
         // P1-14：已解码 PCM 用 VecDeque 排队，按设备真实可用帧数分段写入，
         // 不贪婪丢包、不截断半帧（截断立体声半帧会产生持续咔哒声）。
         let mut pcm_queue: std::collections::VecDeque<i16> = std::collections::VecDeque::new();
+        let mut decoder = AudioPlaybackDecoder::new();
         while !stop.load(Ordering::Relaxed) {
             match rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(p) => {
-                    if let Ok(samples) = crate::audio::decode_stereo_ima_adpcm(&p) {
+                    if let Ok(samples) =
+                        decoder.decode(&p, AUDIO_FRAME_SAMPLES, 2, AUDIO_SAMPLE_RATE)
+                    {
                         pcm_queue.extend(samples);
                     }
                     // 继续排空积压（最多 32 包），全部保留在队列里而不是丢弃旧包。
                     let mut drained = 0usize;
                     while let Ok(newer) = rx.try_recv() {
-                        if let Ok(samples) = crate::audio::decode_stereo_ima_adpcm(&newer) {
+                        if let Ok(samples) =
+                            decoder.decode(&newer, AUDIO_FRAME_SAMPLES, 2, AUDIO_SAMPLE_RATE)
+                        {
                             pcm_queue.extend(samples);
                         }
                         drained += 1;
