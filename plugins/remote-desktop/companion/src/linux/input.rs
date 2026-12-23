@@ -258,6 +258,27 @@ impl InputBackend for X11InputBackend {
                         }
                     }
                 }
+                InputEvent::WheelSmooth { dx, dy } => {
+                    let px = (*dx * 120.0).round() as i32;
+                    let py = (*dy * 120.0).round() as i32;
+                    if py != 0 {
+                        let btn = if py < 0 { 4 } else { 5 };
+                        for _ in 0..((py.abs() / 120).clamp(1, 10)) {
+                            (api.fake_button)(self.dpy, btn, 1, 0);
+                            (api.fake_button)(self.dpy, btn, 0, 0);
+                        }
+                    }
+                    if px != 0 {
+                        let btn = if px < 0 { 7 } else { 6 };
+                        for _ in 0..((px.abs() / 120).clamp(1, 10)) {
+                            (api.fake_button)(self.dpy, btn, 1, 0);
+                            (api.fake_button)(self.dpy, btn, 0, 0);
+                        }
+                    }
+                }
+                InputEvent::Pointer { .. } => {
+                    // X11 后端目前只注入鼠标/键盘；原生触控与笔由平台特定路径处理。
+                }
                 InputEvent::Key { code, down } => {
                     let Some(sym) = dom_code_to_keysym(code) else {
                         return Ok(());

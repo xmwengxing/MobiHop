@@ -165,7 +165,8 @@ fn decode_png(bytes: &[u8]) -> Result<DecodedImage, String> {
     let channels = if color_type == 6 { 4usize } else { 3usize };
     let stride = width as usize * channels;
     let expected = (stride + 1) * height as usize;
-    let mut decoder = flate2::read::ZlibDecoder::new(idat.as_slice());
+    let mut decoder =
+        flate2::read::ZlibDecoder::new(idat.as_slice()).take(expected.saturating_add(1) as u64);
     let mut raw = Vec::with_capacity(expected.min(16 * 1024 * 1024));
     decoder
         .read_to_end(&mut raw)

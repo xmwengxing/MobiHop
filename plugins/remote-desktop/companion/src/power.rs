@@ -304,7 +304,7 @@ mod platform {
             false
         }
 
-        pub fn refresh(&mut self) -> bool {
+        pub fn refresh(&mut self, _away_mode: bool) -> bool {
             false
         }
 

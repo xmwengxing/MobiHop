@@ -379,6 +379,17 @@ impl InputBackend for CGEventInputBackend {
                     }
                 }
             }
+            InputEvent::WheelSmooth { dx, dy } => {
+                // 平滑滚动按 120 单位折算为整格，避免 macOS 原生回退路径丢弃事件。
+                let wheel = InputEvent::MouseWheel {
+                    dx: (*dx * 120.0).round() as i32,
+                    dy: (*dy * 120.0).round() as i32,
+                };
+                return self.apply(&wheel);
+            }
+            InputEvent::Pointer { .. } => {
+                // macOS 原生后端尚未接入触控/笔注入。
+            }
             InputEvent::Key { code, down } => {
                 let Some(vk) = dom_code_to_vk(code) else {
                     if !source.is_null() {

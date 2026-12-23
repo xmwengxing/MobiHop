@@ -265,7 +265,15 @@ pub struct ZakoDisplayModeGuard {
 
 impl ZakoDisplayModeGuard {
     pub fn device_name(&self) -> Option<&str> {
-        self.inner.as_ref().map(|g| g.device_name.as_str())
+        #[cfg(windows)]
+        {
+            self.inner.as_ref().map(|g| g.device_name.as_str())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = &self.inner;
+            None
+        }
     }
 
     pub fn restore(&mut self) {

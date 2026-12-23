@@ -266,20 +266,39 @@ impl FileTransferManager {
         }
 
         let (mut file, written_bytes) = if resume && part_path.exists() {
-            let f = OpenOptions::new()
-                .read(true)
-                .write(true)
+            let mut part_opts = OpenOptions::new();
+            part_opts.read(true).write(true).create(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                part_opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                part_opts.custom_flags(0x0020_0000);
+            }
+            let f = part_opts
+                .truncate(false)
                 .open(&part_path)
                 .map_err(|e| format!("open part file failed: {e}"))?;
             let existing = f.metadata().map(|m| m.len()).unwrap_or(0);
             let offset = existing.min(total_bytes);
             (f, offset)
         } else {
-            let f = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .read(true)
-                .write(true)
+            let mut part_opts = OpenOptions::new();
+            part_opts.read(true).write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                part_opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                part_opts.custom_flags(0x0020_0000);
+            }
+            let f = part_opts
                 .open(&part_path)
                 .map_err(|e| format!("create part file failed: {e}"))?;
             (f, 0)
@@ -393,16 +412,8 @@ impl FileTransferManager {
     /// 打开收件箱中的文件供下载，返回 `(File, total_bytes, sha256_hex)`。
     pub fn open_download(&self, raw_name: &str) -> Result<(File, u64, String), String> {
         let (path, _) = self.root_file_path(raw_name)?;
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut file = opts
-            .open(&path)
-            .map_err(|e| format!("open download file failed: {e}"))?;
+        let mut file =
+            open_read_nofollow(&path).map_err(|e| format!("open download file failed: {e}"))?;
         let meta = file
             .metadata()
             .map_err(|e| format!("stat download file failed: {e}"))?;
@@ -462,7 +473,7 @@ impl FileTransferManager {
             let Ok(mut out) = OpenOptions::new().write(true).create_new(true).open(&dst) else {
                 continue;
             };
-            let mut src_file = match File::open(src) {
+            let mut src_file = match open_read_nofollow(src) {
                 Ok(f) => f,
                 Err(_) => {
                     let _ = fs::remove_file(&dst);
@@ -477,6 +488,24 @@ impl FileTransferManager {
         }
         Ok(staged)
     }
+}
+
+/// 以不可跟随符号链接/重解析点的方式只读打开文件。
+pub fn open_read_nofollow(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    opts.open(path)
 }
 
 fn sha256_file(file: &mut File) -> Result<String, String> {

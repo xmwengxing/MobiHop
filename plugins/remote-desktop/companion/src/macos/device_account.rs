@@ -30,7 +30,7 @@ use crate::device_account::{DeviceAccountError, DeviceAccountVerifier};
 /// `kCFStringEncodingUTF8`
 const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 /// `kODNodeTypeAuthentication`（ODNodeTypes.h）
-const OD_NODE_TYPE_AUTHENTICATION: u32 = 2;
+const OD_NODE_TYPE_AUTHENTICATION: u32 = 0x2201;
 
 type CFStringCreateWithCStringFn = unsafe extern "C" fn(
     allocator: *mut c_void,

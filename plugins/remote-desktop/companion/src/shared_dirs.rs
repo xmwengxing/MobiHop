@@ -37,21 +37,29 @@ pub struct SharedDirGrant {
     pub allowed_devices: Vec<String>,
 }
 
+fn peer_ip_matches(peer_ip: &str, allowed: &str) -> bool {
+    let allowed = allowed.trim().trim_matches(['[', ']']);
+    if let Ok(ip) = allowed.parse::<std::net::IpAddr>() {
+        let peer = peer_ip
+            .trim()
+            .parse::<std::net::SocketAddr>()
+            .map(|a| a.ip())
+            .ok()
+            .or_else(|| peer_ip.trim().trim_matches(['[', ']']).parse().ok());
+        return peer == Some(ip);
+    }
+    false
+}
+
 impl SharedDirGrant {
-    pub fn allows(&self, viewer_name: &str, peer_ip: &str) -> bool {
+    /// 只按经过网络连接确认的对端 IP 或通配符授权；不接受对端自报的 viewer_name。
+    pub fn allows(&self, _viewer_name: &str, peer_ip: &str) -> bool {
         if self.allowed_devices.is_empty() {
             return false;
         }
-        let ip = peer_ip
-            .split(':')
-            .next()
-            .unwrap_or(peer_ip)
-            .trim_matches(['[', ']']);
         self.allowed_devices.iter().any(|dev| {
             let d = dev.trim();
-            d == "*"
-                || (!viewer_name.is_empty() && d.eq_ignore_ascii_case(viewer_name.trim()))
-                || (!ip.is_empty() && d.eq_ignore_ascii_case(ip))
+            d == "*" || peer_ip_matches(peer_ip, d)
         })
     }
 }
@@ -219,34 +227,45 @@ fn walk_dir(
     Ok(())
 }
 
-/// 安全读取授权目录内单个文件，返回 `(bytes, sha256)`。
-pub fn read_shared_file(
-    grant: &SharedDirGrant,
-    rel_path: &str,
-) -> Result<(Vec<u8>, String), String> {
+/// 安全打开授权目录内单个文件（不跟随链接，返回有界 reader）。
+pub fn open_shared_file(grant: &SharedDirGrant, rel_path: &str) -> Result<(fs::File, u64), String> {
     let norm = sanitize_shared_rel_path(rel_path)?;
     let candidate = grant
         .root
         .join(norm.replace('/', std::path::MAIN_SEPARATOR_STR));
-    let meta = fs::symlink_metadata(&candidate).map_err(|e| format!("stat shared file: {e}"))?;
-    if meta.is_dir() {
-        return Err("shared path is a directory".into());
-    }
+    let file = crate::file_transfer::open_read_nofollow(&candidate)
+        .map_err(|e| format!("open shared file: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("stat shared file: {e}"))?;
     if !meta.is_file() {
         return Err("shared path is not a regular file".into());
     }
     if meta.len() > MAX_SHARED_FILE_BYTES {
         return Err("shared file exceeds size limit".into());
     }
-    if crate::file_transfer::path_is_link_or_reparse(&candidate) {
-        return Err("shared path is a symlink/reparse point".into());
-    }
     let canonical =
         fs::canonicalize(&candidate).map_err(|e| format!("canonicalize shared file: {e}"))?;
     if !canonical.starts_with(&grant.root) {
         return Err("shared path escapes authorized root".into());
     }
-    let bytes = fs::read(&canonical).map_err(|e| format!("read shared file: {e}"))?;
+    Ok((file, meta.len()))
+}
+
+/// 安全读取授权目录内单个文件，返回 `(bytes, sha256)`。
+pub fn read_shared_file(
+    grant: &SharedDirGrant,
+    rel_path: &str,
+) -> Result<(Vec<u8>, String), String> {
+    use std::io::Read;
+    let (file, len) = open_shared_file(grant, rel_path)?;
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.take(MAX_SHARED_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read shared file: {e}"))?;
+    if bytes.len() as u64 > MAX_SHARED_FILE_BYTES {
+        return Err("shared file exceeds size limit".into());
+    }
     let sha = crate::clipboard_offer::sha256_hex(&bytes);
     Ok((bytes, sha))
 }
@@ -267,13 +286,14 @@ mod tests {
     }
 
     #[test]
-    fn parses_spec_and_enforces_device_authorization() {
+    fn parses_spec_and_enforces_ip_authorization() {
         let dir = tmp("auth");
-        let spec = format!("docs={}@alice,bob,10.0.0.3", dir.display());
+        let spec = format!("docs={}@10.0.0.2,fd7a:115c::1", dir.display());
         let grant = parse_share_dir_spec(0, &spec).unwrap();
         assert!(grant.allows("Alice", "10.0.0.2:5000"));
-        assert!(grant.allows("other", "10.0.0.3"));
-        assert!(!grant.allows("carol", "10.0.0.4"));
+        assert!(grant.allows("other", "[fd7a:115c::1]:5000"));
+        assert!(!grant.allows("10.0.0.2", "10.0.0.4"));
+        assert!(!grant.allows("other", "10.0.0.3"));
         assert!(parse_share_dir_spec(1, &format!("docs={}", dir.display())).is_err());
         let _ = fs::remove_dir_all(&dir);
     }

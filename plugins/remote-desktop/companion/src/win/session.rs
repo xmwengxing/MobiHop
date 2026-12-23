@@ -26,6 +26,7 @@ use windows::Win32::Security::{
 use windows::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
+use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::RemoteDesktop::{
     WTSActive, WTSEnumerateSessionsW, WTSFreeMemory, WTSQueryUserToken, WTS_CURRENT_SERVER_HANDLE,
@@ -170,11 +171,16 @@ fn enable_all_token_groups(token: HANDLE) -> Result<(), String> {
         .map_err(|e| format!("GetTokenInformation(TokenGroups) 失败：{e}"))?;
         let base = buf.as_mut_ptr() as *mut u8;
         let count = std::ptr::read_unaligned(base as *const u32) as usize;
-        let max_groups = (needed.saturating_sub(8)) / std::mem::size_of::<SID_AND_ATTRIBUTES>();
+        let groups_offset = std::mem::offset_of!(TOKEN_GROUPS, Groups);
+        let max_groups =
+            (needed.saturating_sub(groups_offset)) / std::mem::size_of::<SID_AND_ATTRIBUTES>();
         if count > max_groups {
             return Err("GetTokenInformation(TokenGroups) 返回的组数越界".into());
         }
-        let groups = std::slice::from_raw_parts_mut(base.add(8) as *mut SID_AND_ATTRIBUTES, count);
+        let groups = std::slice::from_raw_parts_mut(
+            base.add(groups_offset) as *mut SID_AND_ATTRIBUTES,
+            count,
+        );
         for g in groups.iter_mut() {
             g.Attributes = (g.Attributes | 0x4) & !0x10;
         }
@@ -317,6 +323,22 @@ pub fn relaunch_in_interactive_session() -> Result<(), String> {
             ..Default::default()
         };
         let mut pi = PROCESS_INFORMATION::default();
+        let mut env_block: *mut core::ffi::c_void = null_mut();
+        let env_ok = CreateEnvironmentBlock(&mut env_block, Some(primary), false).is_ok()
+            && !env_block.is_null();
+        if !env_ok {
+            env_block = null_mut();
+        }
+        let env_arg = if env_ok {
+            Some(env_block as *const _)
+        } else {
+            None
+        };
+        let creation_flags = if env_ok {
+            CREATE_UNICODE_ENVIRONMENT
+        } else {
+            windows::Win32::System::Threading::CREATE_NO_WINDOW
+        };
 
         let mut created = CreateProcessAsUserW(
             Some(primary),
@@ -325,8 +347,8 @@ pub fn relaunch_in_interactive_session() -> Result<(), String> {
             None,
             None,
             true,
-            CREATE_UNICODE_ENVIRONMENT,
-            None,
+            creation_flags,
+            env_arg,
             PCWSTR::null(),
             &si,
             &mut pi,
@@ -353,6 +375,9 @@ pub fn relaunch_in_interactive_session() -> Result<(), String> {
                 &si,
                 &mut pi,
             );
+        }
+        if env_ok {
+            let _ = DestroyEnvironmentBlock(env_block);
         }
         let _ = CloseHandle(primary);
         let _ = CloseHandle(child_in_read);

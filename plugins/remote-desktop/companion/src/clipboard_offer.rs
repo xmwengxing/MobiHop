@@ -134,6 +134,15 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// 校验并规范化 64 位十六进制 SHA-256；空值/非法长度一律拒绝。
+pub fn parse_sha256_hex(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("sha256 must be a 64-character hex digest".into());
+    }
+    Ok(s.to_ascii_lowercase())
+}
+
 /// 校验并规范化相对路径；拒绝绝对路径、`..`、空段、Windows 保留名与非法字符。
 pub fn sanitize_rel_path(raw: &str) -> Result<String, String> {
     let normalized = raw.replace('\\', "/");

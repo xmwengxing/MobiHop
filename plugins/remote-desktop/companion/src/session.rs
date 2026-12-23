@@ -460,14 +460,32 @@ impl EphemeralCert {
             std::process::id(),
             random_token_128().chars().take(8).collect::<String>()
         ));
-        std::fs::write(&tmp, serde_json::to_string(&payload).unwrap_or_default())
-            .map_err(|e| format!("write identity failed: {e}"))?;
+        let body = zeroize::Zeroizing::new(
+            serde_json::to_string(&payload).map_err(|e| format!("serialize identity: {e}"))?,
+        );
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)
+                .map_err(|e| format!("write identity failed: {e}"))?;
+            f.write_all(body.as_bytes())
+                .map_err(|e| format!("write identity failed: {e}"))?;
+            let _ = f.sync_all();
         }
-        std::fs::rename(&tmp, path).map_err(|e| format!("save identity failed: {e}"))?;
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&tmp, body.as_bytes())
+                .map_err(|e| format!("write identity failed: {e}"))?;
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("save identity failed: {e}"));
+        }
         Ok(())
     }
 
@@ -748,6 +766,10 @@ impl TokenGate {
     }
 
     pub fn verify(&mut self, candidate: &str, now_ms: u64) -> AuthDecision {
+        // 过期检查优先于已消费检查：过期邀请即使令牌正确也不得给出 AlreadyUsed。
+        if self.is_expired(now_ms) {
+            return AuthDecision::Expired;
+        }
         if self.consumed {
             return if self.matches(candidate) {
                 AuthDecision::AlreadyUsed
@@ -757,9 +779,6 @@ impl TokenGate {
         }
         if self.failures >= MAX_AUTH_FAILURES {
             return AuthDecision::LockedOut;
-        }
-        if self.is_expired(now_ms) {
-            return AuthDecision::Expired;
         }
         if self.matches(candidate) {
             self.consumed = true;

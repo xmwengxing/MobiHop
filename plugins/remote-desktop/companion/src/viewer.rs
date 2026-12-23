@@ -637,33 +637,97 @@ fn verify_or_pin_host_key(addr: &std::net::SocketAddr, peer_fp: &str) -> Result<
     if peer_fp.is_empty() {
         return Err("host_key_missing: peer certificate fingerprint unavailable".into());
     }
-    let key = addr.to_string();
+    static TOFU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _inproc = TOFU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = known_hosts_path();
-    let mut map: serde_json::Map<String, Value> = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
-    if let Some(existing) = map.get(&key).and_then(Value::as_str) {
-        if existing.eq_ignore_ascii_case(peer_fp) {
-            return Ok(());
-        }
-        let short = |s: &str| s.chars().take(24).collect::<String>();
-        return Err(format!(
-            "host_key_changed: peer identity fingerprint changed (pinned {}, got {})",
-            short(existing),
-            short(peer_fp)
-        ));
-    }
-    map.insert(key, Value::String(peer_fp.to_string()));
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("host_key_store: cannot create dir: {e}"))?;
     }
-    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
-    if std::fs::write(&tmp, serde_json::to_string(&map).unwrap_or_default()).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
+    // 跨进程锁：首次写入与读取都在锁内重新进行，避免并发首连各自写入覆盖。
+    let lock_path = path.with_extension("json.lock");
+    let mut lock_file = None;
+    for _ in 0..100 {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(f) => {
+                lock_file = Some(f);
+                break;
+            }
+            Err(_) => {
+                if let Ok(meta) = std::fs::metadata(&lock_path) {
+                    if meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|d| d > std::time::Duration::from_secs(10))
+                    {
+                        let _ = std::fs::remove_file(&lock_path);
+                        continue;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
     }
-    Ok(())
+    if lock_file.is_none() {
+        return Err("host_key_store: timed out acquiring known-hosts lock".into());
+    }
+    let result = (|| {
+        let key = addr.to_string();
+        let mut map: serde_json::Map<String, Value> = std::fs::read_to_string(&path)
+            .map_err(|e| format!("host_key_store: cannot read known-hosts: {e}"))
+            .and_then(|t| {
+                serde_json::from_str::<Value>(&t).map_err(|e| {
+                    format!("host_key_store: known-hosts file is corrupt/refusing fail-open: {e}")
+                })
+            })
+            .and_then(|v| {
+                v.as_object()
+                    .cloned()
+                    .ok_or_else(|| "host_key_store: known-hosts root must be an object".to_string())
+            })
+            .or_else(|e| {
+                if !path.exists() {
+                    Ok(serde_json::Map::new())
+                } else {
+                    Err(e)
+                }
+            })?;
+        if let Some(existing) = map.get(&key).and_then(Value::as_str) {
+            if existing.eq_ignore_ascii_case(peer_fp) {
+                return Ok(());
+            }
+            let short = |s: &str| s.chars().take(24).collect::<String>();
+            return Err(format!(
+                "host_key_changed: peer identity fingerprint changed (pinned {}, got {})",
+                short(existing),
+                short(peer_fp)
+            ));
+        }
+        map.insert(key, Value::String(peer_fp.to_string()));
+        let body = serde_json::to_string(&map)
+            .map_err(|e| format!("host_key_store: serialize failed: {e}"))?;
+        let tmp = path.with_extension(format!(
+            "json.tmp-{}-{}",
+            std::process::id(),
+            crate::session::now_epoch_ms()
+        ));
+        std::fs::write(&tmp, body).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("host_key_store: write temp failed: {e}")
+        })?;
+        std::fs::rename(&tmp, &path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("host_key_store: persist failed (refusing fail-open): {e}")
+        })
+    })();
+    drop(lock_file.take());
+    let _ = std::fs::remove_file(&lock_path);
+    result
 }
 
 /// RD14：按 MobiHop 虚拟 IP + 端口 + 设备访问密码直连同网设备（TLS 1.3 TOFU + 密码鉴权，绝不回显密码）。
@@ -1443,16 +1507,16 @@ impl NativeClipPull {
                     use sha2::Digest;
                     hasher.update(&hbuf[..n]);
                 }
-                if let Some(expected) = sha256.filter(|s| !s.is_empty()) {
-                    use sha2::Digest;
-                    let got: String = hasher
-                        .finalize()
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect();
-                    if got != expected {
-                        return Err("clipboard file checksum mismatch".into());
-                    }
+                let expected = sha256
+                    .ok_or_else(|| "clipboard file missing sha256 at eof".to_string())
+                    .and_then(crate::clipboard_offer::parse_sha256_hex)?;
+                let got: String = hasher
+                    .finalize()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                if got != expected {
+                    return Err("clipboard file checksum mismatch".into());
                 }
             }
             self.completed.insert(entry_id.to_string());
@@ -1511,10 +1575,11 @@ impl NativeClipPull {
             if img.data.len() as u64 != meta.size {
                 return Err("clipboard image incomplete at eof".into());
             }
-            if let Some(expected) = sha256.filter(|s| !s.is_empty()) {
-                if crate::clipboard_offer::sha256_hex(&img.data) != expected {
-                    return Err("clipboard image checksum mismatch".into());
-                }
+            let expected = sha256
+                .ok_or_else(|| "clipboard image missing sha256 at eof".to_string())
+                .and_then(crate::clipboard_offer::parse_sha256_hex)?;
+            if crate::clipboard_offer::sha256_hex(&img.data) != expected {
+                return Err("clipboard image checksum mismatch".into());
             }
             img.done = true;
         }
@@ -1744,10 +1809,18 @@ fn native_download_chunk(
     use sha2::Digest as _;
     use std::io::{Read, Seek, SeekFrom, Write};
     std::fs::create_dir_all(&dir).map_err(|e| format!("create download dir failed: {e}"))?;
-    let root = std::fs::canonicalize(&dir).map_err(|e| format!("canonicalize dir failed: {e}"))?;
-    if path_is_link(&root) {
-        return Err("download dir is a symlink/reparse point".into());
+    // 在 canonicalize 之前逐级检查符号链接/重解析点，防止链接绕过根目录校验。
+    let mut probe = dir.clone();
+    loop {
+        if path_is_link(&probe) {
+            return Err("download dir is a symlink/reparse point".into());
+        }
+        match probe.parent() {
+            Some(p) if p != probe => probe = p.to_path_buf(),
+            _ => break,
+        }
     }
+    let root = std::fs::canonicalize(&dir).map_err(|e| format!("canonicalize dir failed: {e}"))?;
     let safe_name = crate::file_transfer::sanitize_filename(name)?;
     let final_path = root.join(&safe_name);
     if final_path.parent() != Some(root.as_path()) {
@@ -1789,7 +1862,7 @@ fn native_download_chunk(
             "incomplete download: got {on_disk} of {total_bytes} bytes"
         ));
     }
-    let mut f = std::fs::File::open(&part_path).map_err(|e| e.to_string())?;
+    let mut f = crate::file_transfer::open_read_nofollow(&part_path).map_err(|e| e.to_string())?;
     let mut hasher = sha2::Sha256::new();
     let mut buf = [0u8; 16 * 1024];
     loop {
@@ -1805,7 +1878,11 @@ fn native_download_chunk(
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    if !expected_sha.is_empty() && !expected_sha.eq_ignore_ascii_case(&actual) {
+    let expected_sha = crate::clipboard_offer::parse_sha256_hex(expected_sha).map_err(|_| {
+        let _ = std::fs::remove_file(&part_path);
+        "sha256 missing or malformed".to_string()
+    })?;
+    if !expected_sha.eq_ignore_ascii_case(&actual) {
         let _ = std::fs::remove_file(&part_path);
         return Err("sha256 mismatch".into());
     }

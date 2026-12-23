@@ -160,14 +160,16 @@ pub async fn write_control<W: AsyncWrite + Unpin>(
     w: &mut W,
     msg: &ControlMsg,
 ) -> Result<(), String> {
-    let bytes = serde_json::to_vec(msg).map_err(|e| format!("encode control: {e}"))?;
+    let bytes = zeroize::Zeroizing::new(
+        serde_json::to_vec(msg).map_err(|e| format!("encode control: {e}"))?,
+    );
     if bytes.len() > MAX_CONTROL_MSG_BYTES {
         return Err("control message exceeds 64 KiB".into());
     }
     w.write_all(&(bytes.len() as u32).to_be_bytes())
         .await
         .map_err(|e| format!("write control len: {e}"))?;
-    w.write_all(&bytes)
+    w.write_all(bytes.as_slice())
         .await
         .map_err(|e| format!("write control body: {e}"))?;
     w.flush().await.map_err(|e| format!("flush control: {e}"))?;
@@ -278,10 +280,15 @@ impl Listener {
                 let (accepted_tx, accepted_rx) = mpsc::channel::<Result<PeerChannel, String>>(4);
                 let accept_endpoint = endpoint.clone();
                 let accept_loop = tokio::spawn(async move {
+                    let handshake_slots = Arc::new(tokio::sync::Semaphore::new(16));
                     while let Some(incoming) = accept_endpoint.accept().await {
+                        let Ok(permit) = handshake_slots.clone().acquire_owned().await else {
+                            break;
+                        };
                         let tx = accepted_tx.clone();
                         tokio::spawn(async move {
-                            let result = async {
+                            let _permit = permit;
+                            let result = match tokio::time::timeout(Duration::from_secs(5), async {
                                 let conn = incoming
                                     .await
                                     .map_err(|e| format!("quic accept handshake: {e}"))?;
@@ -291,8 +298,12 @@ impl Listener {
                                     .await
                                     .map_err(|e| format!("quic accept control bi: {e}"))?;
                                 Ok(spawn_quic_pumps(conn, send, recv, peer_addr))
-                            }
-                            .await;
+                            })
+                            .await
+                            {
+                                Ok(r) => r,
+                                Err(_) => Err("quic accept handshake timeout".to_string()),
+                            };
                             let _ = tx.send(result).await;
                         });
                     }
@@ -1089,6 +1100,18 @@ where
         let mut awaiting_keyframe = false;
         loop {
             tokio::select! {
+                biased;
+                Some(msg) = ctrl_out_rx.recv() => {
+                    let Ok(bytes) = serde_json::to_vec(&msg) else { continue; };
+                    let bytes = zeroize::Zeroizing::new(bytes);
+                    if bytes.len() > MAX_CONTROL_MSG_BYTES { continue; }
+                    let mut hdr = [0u8; 5];
+                    hdr[0] = CHAN_CONTROL;
+                    hdr[1..5].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
+                    if !write_tcp_packet(&mut writer,&hdr,&bytes).await {
+                        break;
+                    }
+                }
                 _ = tokio::time::sleep_until(deadline), if pending.is_some() => {
                     let frame: WireVideoFrame = pending.take().unwrap();
                     if frame.enqueued_ms > 0 {
@@ -1104,16 +1127,6 @@ where
                     hdr[10..18].copy_from_slice(&frame.pts_us.to_be_bytes());
                     if !write_tcp_packet(&mut writer,&hdr,&frame.data).await {break;}
                     datagrams_sent_task.fetch_add(1, Ordering::Relaxed);
-                }
-                Some(msg) = ctrl_out_rx.recv() => {
-                    let Ok(bytes) = serde_json::to_vec(&msg) else { continue; };
-                    if bytes.len() > MAX_CONTROL_MSG_BYTES { continue; }
-                    let mut hdr = [0u8; 5];
-                    hdr[0] = CHAN_CONTROL;
-                    hdr[1..5].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
-                    if !write_tcp_packet(&mut writer,&hdr,&bytes).await {
-                        break;
-                    }
                 }
                 Some(frame) = video_out_rx.recv(), if pending.is_none() => {
                     let payload_len = 13 + frame.data.len();
@@ -1156,6 +1169,7 @@ where
         let mut dropped = 0u64;
         let mut hdr = [0u8; 5];
         while tokio::select! {
+            biased;
             _ = ctrl_in_tx.closed() => return,
             result = reader.read_exact(&mut hdr) => result,
         }
@@ -1172,7 +1186,9 @@ where
                     if tokio::select! { _ = ctrl_in_tx.closed() => return, r = reader.read_exact(&mut buf) => r }.is_err() {
                         break;
                     }
-                    if let Ok(msg) = serde_json::from_slice::<ControlMsg>(&buf) {
+                    let parsed = serde_json::from_slice::<ControlMsg>(&buf);
+                    buf.zeroize();
+                    if let Ok(msg) = parsed {
                         if ctrl_in_tx.send(msg).await.is_err() {
                             break;
                         }

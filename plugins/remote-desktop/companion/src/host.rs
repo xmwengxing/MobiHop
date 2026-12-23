@@ -298,7 +298,8 @@ fn capture_input_diag() -> String {
             if !ok_s {
                 "?".to_string()
             } else {
-                let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+                let label: TOKEN_MANDATORY_LABEL =
+                    std::ptr::read_unaligned(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
                 let mut sid_str = windows::core::PWSTR::null();
                 if windows::Win32::Security::Authorization::ConvertSidToStringSidW(
                     label.Label.Sid,
@@ -307,8 +308,11 @@ fn capture_input_diag() -> String {
                 .is_ok()
                     && !sid_str.is_null()
                 {
-                    // SID 字符串只读一次（进程级诊断），不释放避免 API 路径差异。
-                    sid_str.to_string().unwrap_or_else(|_| "?".into())
+                    let text = sid_str.to_string().unwrap_or_else(|_| "?".into());
+                    let _ = windows::Win32::Foundation::LocalFree(Some(
+                        windows::Win32::Foundation::HLOCAL(sid_str.0 as *mut core::ffi::c_void),
+                    ));
+                    text
                 } else {
                     "?".to_string()
                 }
@@ -1768,9 +1772,11 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                 };
                 if channel.ctrl_tx.send(welcome).await.is_err() {
                     shared.inbound.lock().unwrap().remove(&inbound_id);
-                    shared.active_viewer.store(false, Ordering::Release);
-                    if !persistent {
-                        break;
+                    if !observer_role {
+                        shared.active_viewer.store(false, Ordering::Release);
+                        if !persistent {
+                            break;
+                        }
                     }
                     continue;
                 }
@@ -1983,6 +1989,115 @@ fn clipboard_fingerprint(
     format!("{files}|{img}")
 }
 
+/// 以 48 KiB 分块异步流式发送共享目录文件，发送进程内实时计算 SHA-256 并在 EOF 附带。
+#[allow(clippy::too_many_arguments)]
+fn spawn_shared_dir_stream(
+    mut file: std::fs::File,
+    total: u64,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    ctrl_tx: tokio::sync::mpsc::Sender<ControlMsg>,
+    qdelay: Arc<AtomicU32>,
+    congested: Option<Arc<AtomicBool>>,
+    stop: Arc<AtomicBool>,
+    gstop: Arc<AtomicBool>,
+    control: Arc<AtomicBool>,
+    transfer_id: String,
+    rel_path: String,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let _permit = _permit;
+        use base64::Engine;
+        use sha2::Digest;
+        let mut hasher = sha2::Sha256::new();
+        let mut offset = 0u64;
+        loop {
+            if stop.load(Ordering::Relaxed)
+                || gstop.load(Ordering::Relaxed)
+                || !control.load(Ordering::Relaxed)
+            {
+                break;
+            }
+            if let Some(c) = &congested {
+                while (c.load(Ordering::Relaxed)
+                    || (qdelay.load(Ordering::Relaxed) != u32::MAX
+                        && qdelay.load(Ordering::Relaxed) >= 80)
+                    || ctrl_tx.capacity() < 16)
+                    && !stop.load(Ordering::Relaxed)
+                    && !gstop.load(Ordering::Relaxed)
+                    && control.load(Ordering::Relaxed)
+                {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+            } else {
+                while qdelay.load(Ordering::Relaxed) != u32::MAX
+                    && qdelay.load(Ordering::Relaxed) >= 80
+                    && !stop.load(Ordering::Relaxed)
+                {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+            }
+            let read_res = tokio::task::spawn_blocking(move || {
+                use std::io::Read;
+                let mut buf = vec![0u8; crate::file_transfer::FILE_CHUNK_BYTES];
+                let r = file.read(&mut buf);
+                (file, buf, r)
+            })
+            .await;
+            let Ok((returned, buf, r)) = read_res else {
+                break;
+            };
+            file = returned;
+            let Ok(n) = r else { break };
+            hasher.update(&buf[..n]);
+            let eof = n == 0 || offset + n as u64 >= total;
+            let sha = if eof {
+                Some(
+                    hasher
+                        .clone()
+                        .finalize()
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect(),
+                )
+            } else {
+                None
+            };
+            if ctrl_tx
+                .send(ControlMsg::SharedDirChunk {
+                    transfer_id: transfer_id.clone(),
+                    rel_path: rel_path.clone(),
+                    offset,
+                    total_bytes: total,
+                    data_b64: base64::engine::general_purpose::STANDARD.encode(&buf[..n]),
+                    eof,
+                    sha256: sha,
+                })
+                .await
+                .is_err()
+            {
+                break;
+            }
+            offset += n as u64;
+            if eof {
+                break;
+            }
+        }
+    })
+}
+
+/// 仅允许只读观摩端接收的非敏感状态消息白名单。
+fn is_hub_broadcast_msg(msg: &ControlMsg) -> bool {
+    matches!(
+        msg,
+        ControlMsg::DisplaysList { .. }
+            | ControlMsg::StreamConfigApplied { .. }
+            | ControlMsg::HostCapabilities { .. }
+            | ControlMsg::PrivacyState { .. }
+            | ControlMsg::CursorShape { .. }
+            | ControlMsg::CodecSwitchAck { .. }
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn stream_clipboard_file(
     ctrl_tx: tokio::sync::mpsc::Sender<ControlMsg>,
@@ -1990,6 +2105,7 @@ async fn stream_clipboard_file(
     congested: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     global_stop: Arc<AtomicBool>,
+    control: Arc<AtomicBool>,
     offer_id: String,
     entry_id: String,
     rel_path: String,
@@ -2015,7 +2131,10 @@ async fn stream_clipboard_file(
     let mut offset = 0u64;
     let mut buf = vec![0u8; crate::file_transfer::FILE_CHUNK_BYTES];
     loop {
-        if stop.load(Ordering::Relaxed) || global_stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Relaxed)
+            || global_stop.load(Ordering::Relaxed)
+            || !control.load(Ordering::Relaxed)
+        {
             break;
         }
         while (congested.load(Ordering::Relaxed)
@@ -2024,6 +2143,7 @@ async fn stream_clipboard_file(
             || ctrl_tx.capacity() < 16)
             && !stop.load(Ordering::Relaxed)
             && !global_stop.load(Ordering::Relaxed)
+            && control.load(Ordering::Relaxed)
         {
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
@@ -2072,12 +2192,14 @@ async fn stream_clipboard_file(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stream_clipboard_image(
     ctrl_tx: tokio::sync::mpsc::Sender<ControlMsg>,
     queue_delay_ms: Arc<AtomicU32>,
     congested: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     global_stop: Arc<AtomicBool>,
+    control: Arc<AtomicBool>,
     offer_id: String,
     image: crate::clipboard_offer::ClipboardImageData,
 ) {
@@ -2086,7 +2208,10 @@ async fn stream_clipboard_image(
     let sha = crate::clipboard_offer::sha256_hex(&image.data);
     let mut offset = 0usize;
     loop {
-        if stop.load(Ordering::Relaxed) || global_stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Relaxed)
+            || global_stop.load(Ordering::Relaxed)
+            || !control.load(Ordering::Relaxed)
+        {
             break;
         }
         while (congested.load(Ordering::Relaxed)
@@ -2095,6 +2220,7 @@ async fn stream_clipboard_image(
             || ctrl_tx.capacity() < 16)
             && !stop.load(Ordering::Relaxed)
             && !global_stop.load(Ordering::Relaxed)
+            && control.load(Ordering::Relaxed)
         {
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
@@ -2139,6 +2265,8 @@ async fn run_observer_session(
     peer_addr: String,
     shared_dirs: Arc<crate::shared_dirs::SharedDirSet>,
 ) {
+    let shared_dir_downloads = Arc::new(tokio::sync::Semaphore::new(2));
+    let observer_control = Arc::new(AtomicBool::new(true));
     let hub_subs = {
         let hub = shared.view_hub.lock().unwrap();
         hub.as_ref()
@@ -2201,7 +2329,12 @@ async fn run_observer_session(
                 // 共享目录按观摩端自身身份鉴权并在本会话直接应答，不转发到主会话；
                 // 否则主会话会用主控的设备名/地址判定，导致未授权观摩端越权看到/下载共享目录。
                 Some(ControlMsg::SharedDirListRequest) => {
-                    let dirs = shared_dirs.list_for(&viewer_name, &peer_addr);
+                    let sd = shared_dirs.clone();
+                    let vn = viewer_name.clone();
+                    let pa = peer_addr.clone();
+                    let dirs = tokio::task::spawn_blocking(move || sd.list_for(&vn, &pa))
+                        .await
+                        .unwrap_or_default();
                     if channel.ctrl_tx.send(ControlMsg::SharedDirList { dirs }).await.is_err() {
                         break;
                     }
@@ -2226,22 +2359,38 @@ async fn run_observer_session(
                         continue;
                     };
                     let rel_for_task = rel_path.clone();
-                    let read_res = tokio::task::spawn_blocking(move || {
-                        crate::shared_dirs::read_shared_file(&grant, &rel_for_task)
+                    let Some(permit) = shared_dir_downloads.clone().try_acquire_owned().ok() else {
+                        let _ = channel
+                            .ctrl_tx
+                            .send(ControlMsg::ActionResult {
+                                action: "shared_dir_download".into(),
+                                ok: false,
+                                message: "too many concurrent shared dir downloads".into(),
+                            })
+                            .await;
+                        continue;
+                    };
+                    let open_res = tokio::task::spawn_blocking(move || {
+                        crate::shared_dirs::open_shared_file(&grant, &rel_for_task)
                     })
                     .await
-                    .unwrap_or_else(|e| Err(format!("shared dir read task failed: {e}")));
-                    match read_res {
-                        Ok((bytes, sha)) => {
+                    .unwrap_or_else(|e| Err(format!("shared dir open task failed: {e}")));
+                    match open_res {
+                        Ok((mut file, total)) => {
                             let ctrl_tx = channel.ctrl_tx.clone();
                             let stop = session_stop.clone();
+                            let control = observer_control.clone();
                             let qdelay = channel.queue_delay_ms.clone();
                             tokio::spawn(async move {
                                 use base64::Engine;
-                                let total = bytes.len() as u64;
-                                let mut offset = 0usize;
+                                use sha2::Digest;
+                                let _permit = permit;
+                                let mut hasher = sha2::Sha256::new();
+                                let mut offset = 0u64;
                                 loop {
-                                    if stop.load(Ordering::Relaxed) {
+                                    if stop.load(Ordering::Relaxed)
+                                        || !control.load(Ordering::Relaxed)
+                                    {
                                         break;
                                     }
                                     while qdelay.load(Ordering::Relaxed) != u32::MAX
@@ -2250,27 +2399,53 @@ async fn run_observer_session(
                                     {
                                         tokio::time::sleep(Duration::from_millis(40)).await;
                                     }
-                                    let end = (offset + crate::file_transfer::FILE_CHUNK_BYTES)
-                                        .min(bytes.len());
-                                    let eof = end >= bytes.len();
+                                    let read_res = tokio::task::spawn_blocking(move || {
+                                        use std::io::Read;
+                                        let mut buf = vec![
+                                            0u8;
+                                            crate::file_transfer::FILE_CHUNK_BYTES
+                                        ];
+                                        let r = file.read(&mut buf);
+                                        (file, buf, r)
+                                    })
+                                    .await;
+                                    let Ok((returned, buf, r)) = read_res else {
+                                        break;
+                                    };
+                                    file = returned;
+                                    let Ok(n) = r else { break };
+                                    hasher.update(&buf[..n]);
+                                    let eof = n == 0 || offset + n as u64 >= total;
+                                    let sha = if eof {
+                                        Some(
+                                            hasher
+                                                .clone()
+                                                .finalize()
+                                                .iter()
+                                                .map(|b| format!("{b:02x}"))
+                                                .collect(),
+                                        )
+                                    } else {
+                                        None
+                                    };
                                     if ctrl_tx
                                         .send(ControlMsg::SharedDirChunk {
                                             transfer_id: transfer_id.clone(),
                                             rel_path: rel_path.clone(),
-                                            offset: offset as u64,
+                                            offset,
                                             total_bytes: total,
                                             data_b64:
                                                 base64::engine::general_purpose::STANDARD
-                                                    .encode(&bytes[offset..end]),
+                                                    .encode(&buf[..n]),
                                             eof,
-                                            sha256: if eof { Some(sha.clone()) } else { None },
+                                            sha256: sha,
                                         })
                                         .await
                                         .is_err()
                                     {
                                         break;
                                     }
-                                    offset = end;
+                                    offset += n as u64;
                                     if eof {
                                         break;
                                     }
@@ -2291,9 +2466,7 @@ async fn run_observer_session(
                 }
                 // 只读观摩端严格白名单转发：剪贴板按需拉取、关键帧与能力探测。
                 Some(
-                    msg @ (ControlMsg::ClipboardPull { .. }
-                    | ControlMsg::RequestKeyframe
-                    | ControlMsg::ProbeCapabilities),
+                    msg @ (ControlMsg::RequestKeyframe | ControlMsg::ProbeCapabilities),
                 ) => {
                     if let Some(tx) = &request_tx {
                         if tx.send(msg).await.is_err() {
@@ -2344,6 +2517,7 @@ async fn run_streaming_session(
     follow_viewer_resolution: bool,
 ) {
     let keyframe_req = Arc::new(AtomicBool::new(true));
+    let shared_dir_downloads = Arc::new(tokio::sync::Semaphore::new(2));
     let mut display_guard = layout_guard::DisplayLayoutGuard::capture();
     let frame_id = Arc::new(AtomicU32::new(1));
     // Phase 3：多客户端共享开启时，主会话的编码帧与控制响应通过中枢广播给观摩端，
@@ -2368,7 +2542,10 @@ async fn run_streaming_session(
         let real_ctrl = std::mem::replace(&mut channel.ctrl_tx, tap_tx);
         tokio::spawn(async move {
             while let Some(msg) = tap_rx.recv().await {
-                let _ = hub_ctrl.send(msg.clone());
+                // 观摩端只接收非敏感的共享状态消息，剪贴板/文件/共享目录/权限等严禁广播。
+                if is_hub_broadcast_msg(&msg) {
+                    let _ = hub_ctrl.send(msg.clone());
+                }
                 if real_ctrl.send(msg).await.is_err() {
                     break;
                 }
@@ -2921,6 +3098,13 @@ async fn run_streaming_session(
                     tracker.release_all();
                     // 取消所有进行中的上传并清理 .part（撤权后不得继续落盘或改写剪贴板）。
                     file_mgr.lock().unwrap_or_else(|e| e.into_inner()).cancel_all_uploads();
+                    clipboard_uploads.clear();
+                    clipboard_batch_paths.clear();
+                    clipboard_upload_image = None;
+                    outgoing_clip_offer = None;
+                    if let Some(dir) = clipboard_batch_dir.take() {
+                        let _ = std::fs::remove_dir_all(dir);
+                    }
                     // 虚拟手柄同样复位到「全部松开」，否则远端游戏会卡在一个按住的方向上。
                     if let Some(pad) = gamepad.as_mut() {
                         let _ = pad.release();
@@ -3604,6 +3788,9 @@ async fn run_streaming_session(
                         want_files,
                         want_image,
                     } => {
+                        if !session_control.load(Ordering::Acquire) {
+                            continue;
+                        }
                         let Some(local) = outgoing_clip_offer.as_ref().cloned() else {
                             continue;
                         };
@@ -3621,6 +3808,7 @@ async fn run_streaming_session(
                                 let congested = net_congested.clone();
                                 let stop = session_stop.clone();
                                 let gstop = global_stop.clone();
+                                let control = session_control.clone();
                                 let offer_id = offer_id.clone();
                                 let entry_id = entry.entry_id.clone();
                                 let rel_path = entry.rel_path.clone();
@@ -3632,6 +3820,7 @@ async fn run_streaming_session(
                                         congested,
                                         stop,
                                         gstop,
+                                        control,
                                         offer_id,
                                         entry_id,
                                         rel_path,
@@ -3649,6 +3838,7 @@ async fn run_streaming_session(
                                 let congested = net_congested.clone();
                                 let stop = session_stop.clone();
                                 let gstop = global_stop.clone();
+                                let control = session_control.clone();
                                 let offer_id = offer_id.clone();
                                 tokio::spawn(async move {
                                     stream_clipboard_image(
@@ -3657,6 +3847,7 @@ async fn run_streaming_session(
                                         congested,
                                         stop,
                                         gstop,
+                                        control,
                                         offer_id,
                                         image,
                                     )
@@ -3808,6 +3999,25 @@ async fn run_streaming_session(
                         sha256,
                         clipboard_last,
                     } => {
+                        if !session_control.load(Ordering::Acquire) {
+                            clipboard_uploads.clear();
+                            clipboard_batch_paths.clear();
+                            clipboard_upload_image = None;
+                            if let Some(dir) = clipboard_batch_dir.take() {
+                                let _ = std::fs::remove_dir_all(dir);
+                            }
+                            let _ = channel
+                                .ctrl_tx
+                                .send(ControlMsg::ClipboardTransferDone {
+                                    transfer_id,
+                                    offer_id: String::new(),
+                                    ok: false,
+                                    saved_path: None,
+                                    message: "control permission required to write host clipboard".into(),
+                                })
+                                .await;
+                            continue;
+                        }
                         let Some(mut up) = clipboard_uploads.remove(&transfer_id) else {
                             let _ = channel
                                 .ctrl_tx
@@ -3833,9 +4043,12 @@ async fn run_streaming_session(
                         let batch = clipboard_batch_dir.clone().unwrap_or_else(|| transfer_dir.clone());
                         let saved = batch.join(up.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
                         if ok {
-                            if let Some(expected) = sha256.as_deref().filter(|s| !s.is_empty()) {
-                                match std::fs::read(&saved) {
-                                    Ok(bytes) if crate::clipboard_offer::sha256_hex(&bytes) == expected => {}
+                            if let Some(expected) = sha256.as_deref() {
+                                match crate::clipboard_offer::parse_sha256_hex(expected) {
+                                    Ok(expected)
+                                        if std::fs::read(&saved).is_ok_and(|bytes| {
+                                            crate::clipboard_offer::sha256_hex(&bytes) == expected
+                                        }) => {}
                                     _ => {
                                         ok = false;
                                         message = "clipboard file checksum mismatch".into();
@@ -3965,13 +4178,16 @@ async fn run_streaming_session(
                                     if eof {
                                         if entry.2.len() as u64 != total_bytes {
                                             fail = Some("clipboard image incomplete at eof".into());
-                                        } else if let Some(expected) =
-                                            sha256.as_deref().filter(|s| !s.is_empty())
-                                        {
-                                            if crate::clipboard_offer::sha256_hex(&entry.2)
-                                                != expected
-                                            {
-                                                fail = Some("clipboard image checksum mismatch".into());
+                                        } else if let Some(expected) = sha256.as_deref() {
+                                            match crate::clipboard_offer::parse_sha256_hex(expected) {
+                                                Ok(expected)
+                                                    if crate::clipboard_offer::sha256_hex(&entry.2)
+                                                        == expected => {}
+                                                _ => {
+                                                    fail = Some(
+                                                        "clipboard image checksum mismatch".into(),
+                                                    );
+                                                }
                                             }
                                         }
                                     }
@@ -4024,7 +4240,12 @@ async fn run_streaming_session(
                         }
                     }
                     ControlMsg::SharedDirListRequest => {
-                        let dirs = shared_dirs.list_for(&viewer_name, &peer_addr);
+                        let sd = shared_dirs.clone();
+                        let vn = viewer_name.clone();
+                        let pa = peer_addr.clone();
+                        let dirs = tokio::task::spawn_blocking(move || sd.list_for(&vn, &pa))
+                            .await
+                            .unwrap_or_default();
                         let _ = channel
                             .ctrl_tx
                             .send(ControlMsg::SharedDirList { dirs })
@@ -4049,64 +4270,46 @@ async fn run_streaming_session(
                                 .await;
                             continue;
                         };
+                        let Some(permit) = shared_dir_downloads.clone().try_acquire_owned().ok()
+                        else {
+                            let _ = channel
+                                .ctrl_tx
+                                .send(ControlMsg::ActionResult {
+                                    action: "shared_dir_download".into(),
+                                    ok: false,
+                                    message: "too many concurrent shared dir downloads".into(),
+                                })
+                                .await;
+                            continue;
+                        };
                         let rel_for_task = rel_path.clone();
-                        let read_res = tokio::task::spawn_blocking(move || {
-                            crate::shared_dirs::read_shared_file(&grant, &rel_for_task)
+                        let open_res = tokio::task::spawn_blocking(move || {
+                            crate::shared_dirs::open_shared_file(&grant, &rel_for_task)
                         })
                         .await
-                        .unwrap_or_else(|e| Err(format!("shared dir read task failed: {e}")));
-                        match read_res {
-                            Ok((bytes, sha)) => {
+                        .unwrap_or_else(|e| Err(format!("shared dir open task failed: {e}")));
+                        match open_res {
+                            Ok((file, total)) => {
                                 let ctrl_tx = channel.ctrl_tx.clone();
                                 let qdelay = channel.queue_delay_ms.clone();
                                 let congested = net_congested.clone();
                                 let stop = session_stop.clone();
                                 let gstop = global_stop.clone();
-                                tokio::spawn(async move {
-                                    use base64::Engine;
-                                    let total = bytes.len() as u64;
-                                    let mut offset = 0usize;
-                                    loop {
-                                        if stop.load(Ordering::Relaxed)
-                                            || gstop.load(Ordering::Relaxed)
-                                        {
-                                            break;
-                                        }
-                                        while (congested.load(Ordering::Relaxed)
-                                            || (qdelay.load(Ordering::Relaxed) != u32::MAX
-                                                && qdelay.load(Ordering::Relaxed) >= 80)
-                                            || ctrl_tx.capacity() < 16)
-                                            && !stop.load(Ordering::Relaxed)
-                                            && !gstop.load(Ordering::Relaxed)
-                                        {
-                                            tokio::time::sleep(Duration::from_millis(40)).await;
-                                        }
-                                        let end = (offset + crate::file_transfer::FILE_CHUNK_BYTES)
-                                            .min(bytes.len());
-                                        let eof = end >= bytes.len();
-                                        if ctrl_tx
-                                            .send(ControlMsg::SharedDirChunk {
-                                                transfer_id: transfer_id.clone(),
-                                                rel_path: rel_path.clone(),
-                                                offset: offset as u64,
-                                                total_bytes: total,
-                                                data_b64:
-                                                    base64::engine::general_purpose::STANDARD
-                                                        .encode(&bytes[offset..end]),
-                                                eof,
-                                                sha256: if eof { Some(sha.clone()) } else { None },
-                                            })
-                                            .await
-                                            .is_err()
-                                        {
-                                            break;
-                                        }
-                                        offset = end;
-                                        if eof {
-                                            break;
-                                        }
-                                    }
-                                });
+                                let control = session_control.clone();
+                                let task = spawn_shared_dir_stream(
+                                    file,
+                                    total,
+                                    permit,
+                                    ctrl_tx,
+                                    qdelay,
+                                    Some(congested),
+                                    stop,
+                                    gstop,
+                                    control,
+                                    transfer_id,
+                                    rel_path,
+                                );
+                                task.await.ok();
                             }
                             Err(e) => {
                                 let _ = channel
@@ -7600,7 +7803,7 @@ mod tests {
                 id: "sd1".into(),
                 name: "main-only".into(),
                 root: share_root_canon.clone(),
-                allowed_devices: vec!["main".into()],
+                allowed_devices: vec!["127.0.0.1".into()],
             }],
             ..Default::default()
         };
@@ -7688,9 +7891,10 @@ mod tests {
                 break dirs;
             }
         };
-        assert!(
-            obs_dirs.is_empty(),
-            "observer must not see main-only shared dirs"
+        assert_eq!(
+            obs_dirs.len(),
+            1,
+            "shared dir authorization follows authenticated peer IP, not viewer_name"
         );
         main.ctrl_tx
             .send(ControlMsg::SharedDirListRequest)

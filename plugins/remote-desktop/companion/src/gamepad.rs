@@ -637,8 +637,8 @@ mod linux {
     pub fn uinput_usable() -> bool {
         std::path::Path::new("/dev/uinput").exists()
             && OpenOptions::new()
+                .read(true)
                 .write(true)
-                .custom_flags(0o2) // O_RDWR
                 .open("/dev/uinput")
                 .is_ok()
     }
@@ -666,8 +666,8 @@ mod linux {
     impl UinputBackend {
         pub fn create() -> Result<Self, String> {
             let dev = OpenOptions::new()
+                .read(true)
                 .write(true)
-                .custom_flags(0o2) // O_RDWR
                 .open("/dev/uinput")
                 .map_err(|e| format!("/dev/uinput open failed: {e}"))?;
             let fd = dev.as_raw_fd();
@@ -683,6 +683,9 @@ mod linux {
                 (ABS_HAT0Y, -1, 1),
             ];
             unsafe {
+                if ioctl(fd, UI_SET_EVBIT, EV_SYN as std::os::raw::c_ulong) < 0 {
+                    return Err("UI_SET_EVBIT(EV_SYN) failed".into());
+                }
                 if ioctl(fd, UI_SET_EVBIT, EV_KEY as std::os::raw::c_ulong) < 0 {
                     return Err("UI_SET_EVBIT(EV_KEY) failed".into());
                 }
