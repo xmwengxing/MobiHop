@@ -1033,7 +1033,7 @@ async fn finish_viewer_handshake(
         ControlMsg::Reject { code, message } => return Err(format!("{code}: {message}")),
         _ => return Err("protocol_error: unexpected handshake message".into()),
     };
-    let negotiated_codec =
+    let mut negotiated_codec =
         crate::video::VideoCodec::parse(&codec).unwrap_or(crate::video::VideoCodec::H264);
 
     // 主控端「初始画质预设」：收到 Welcome 后立刻请求 Host 切到该档位（分辨率/帧率/码率），
@@ -1079,6 +1079,7 @@ async fn finish_viewer_handshake(
     // C2：请求原生窗口模式时优先走 Windows D3D11/DXGI + MF 硬解直通路径，不启动本地 WS（禁止双重控制）。
     // 不可用时记录明确回退原因，再降级到本地 HTTP/WS WebCodecs 查看器。
     let mut fallback_reason: Option<String> = None;
+    let mut browser_downgrade_pending = false;
     if window_mode == WindowLaunchMode::Native {
         match try_start_native_viewer(
             remote_addr,
@@ -1141,6 +1142,20 @@ async fn finish_viewer_handshake(
             }
             Err(reason) => {
                 fallback_reason = Some(reason);
+                // Wave 3：Native→浏览器回退后必须按浏览器能力重新降级协商，禁止把
+                // P010 / HEVC 4:4:4 / AV1 继续推给只能解 H.264 NV12 的浏览器。
+                let browser_caps = build_viewer_caps(WindowLaunchMode::None);
+                if channel
+                    .ctrl_tx
+                    .send(ControlMsg::ViewerCapsDowngrade {
+                        capabilities: browser_caps,
+                    })
+                    .await
+                    .is_ok()
+                {
+                    browser_downgrade_pending = true;
+                }
+                negotiated_codec = crate::video::VideoCodec::H264;
             }
         }
     }
@@ -1189,6 +1204,7 @@ async fn finish_viewer_handshake(
                 stats,
                 preview,
                 watch_only,
+                browser_downgrade_pending,
             )
             .await;
         })
@@ -1283,6 +1299,7 @@ fn try_start_native_viewer(
         audio_state_text: Mutex::new(String::new()),
         mic_state_text: Mutex::new(String::new()),
         download_requests: Mutex::new(Vec::new()),
+        shared_dir_download_requests: Mutex::new(Vec::new()),
         remote_clipboard_offer: Mutex::new(None),
         shared_dirs: Mutex::new(Vec::new()),
         local_clipboard_offer: Mutex::new(None),
@@ -1355,6 +1372,15 @@ struct NativeDownload {
     name: String,
     next_offset: u64,
     total_bytes: u64,
+}
+
+/// P0-A1：原生查看器本地发起的共享目录下载状态（仅接受菜单已请求的 transfer_id）。
+#[cfg(target_os = "windows")]
+struct NativeSharedDownload {
+    rel_path: String,
+    name: String,
+    expected_total: u64,
+    next_offset: u64,
 }
 
 struct NativeClipPullFile {
@@ -1893,6 +1919,161 @@ fn native_download_chunk(
     Ok(Some(final_path))
 }
 
+/// 共享目录下载专用的 .part 文件名（按 transfer_id 隔离，避免并发下载同名文件互覆盖）。
+#[cfg(target_os = "windows")]
+fn native_shared_part_path(
+    root: &std::path::Path,
+    tid: &str,
+    safe_name: &str,
+) -> std::path::PathBuf {
+    let tag: String = tid
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(48)
+        .collect();
+    root.join(format!("{safe_name}.{tag}.part"))
+}
+
+/// 目标文件重名时追加 ` (n)` 序号，绝不覆盖用户已有文件。
+#[cfg(target_os = "windows")]
+fn unique_final_download_path(root: &std::path::Path, safe_name: &str) -> std::path::PathBuf {
+    let candidate = root.join(safe_name);
+    if !candidate.exists() && !path_is_link(&candidate) {
+        return candidate;
+    }
+    let p = std::path::Path::new(safe_name);
+    let stem = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("shared-file");
+    let ext = p.extension().and_then(|s| s.to_str());
+    for i in 1..10_000u32 {
+        let name = match ext {
+            Some(ext) => format!("{stem} ({i}).{ext}"),
+            None => format!("{stem} ({i})"),
+        };
+        let candidate = root.join(&name);
+        if !candidate.exists() && !path_is_link(&candidate) {
+            return candidate;
+        }
+    }
+    root.join(format!("{stem}-{}.bin", std::process::id()))
+}
+
+/// P0-A1：共享目录分块真实落盘。每块按 offset 写入独立 `.part`，EOF 时强制校验总长度与
+/// SHA-256（缺失/格式错误/不匹配一律 fail-closed 并删除 `.part`），成功后原子重命名。
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
+fn native_shared_download_chunk(
+    dir: std::path::PathBuf,
+    tid: &str,
+    name: &str,
+    offset: u64,
+    bytes: Vec<u8>,
+    eof: bool,
+    total_bytes: u64,
+    expected_sha: &str,
+) -> Result<Option<std::path::PathBuf>, String> {
+    use sha2::Digest as _;
+    use std::io::{Read, Write};
+
+    if total_bytes > crate::shared_dirs::MAX_SHARED_FILE_BYTES {
+        return Err("shared file exceeds size limit".into());
+    }
+    if offset
+        .checked_add(bytes.len() as u64)
+        .is_none_or(|end| end > total_bytes)
+    {
+        return Err("shared chunk exceeds declared total size".into());
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create download dir failed: {e}"))?;
+    let mut probe = dir.clone();
+    loop {
+        if path_is_link(&probe) {
+            return Err("download dir is a symlink/reparse point".into());
+        }
+        match probe.parent() {
+            Some(p) if p != probe => probe = p.to_path_buf(),
+            _ => break,
+        }
+    }
+    let root = std::fs::canonicalize(&dir).map_err(|e| format!("canonicalize dir failed: {e}"))?;
+    let safe_name = crate::file_transfer::sanitize_filename(name)?;
+    let part_path = native_shared_part_path(&root, tid, &safe_name);
+    if part_path.parent() != Some(root.as_path()) {
+        return Err("resolved path escapes download dir".into());
+    }
+    if path_is_link(&part_path) {
+        return Err("part file is a symlink/reparse point".into());
+    }
+    let result = (|| -> Result<Option<std::path::PathBuf>, String> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true);
+        if offset == 0 {
+            opts.create(true).truncate(true);
+        } else {
+            opts.create(false);
+        }
+        let mut f = opts
+            .open(&part_path)
+            .map_err(|e| format!("open part file failed: {e}"))?;
+        use std::io::{Seek, SeekFrom};
+        f.seek(SeekFrom::Start(offset))
+            .map_err(|e| format!("seek part failed: {e}"))?;
+        f.write_all(&bytes)
+            .map_err(|e| format!("write part failed: {e}"))?;
+        f.flush().map_err(|e| format!("flush part failed: {e}"))?;
+        drop(f);
+        let on_disk = std::fs::metadata(&part_path)
+            .map_err(|e| format!("stat part failed: {e}"))?
+            .len();
+        if !eof {
+            if on_disk > total_bytes {
+                return Err("shared download exceeds declared total size".into());
+            }
+            return Ok(None);
+        }
+        if on_disk != total_bytes {
+            return Err(format!(
+                "incomplete shared download: got {on_disk} of {total_bytes} bytes"
+            ));
+        }
+        let expected_sha = crate::clipboard_offer::parse_sha256_hex(expected_sha)
+            .map_err(|_| "sha256 missing or malformed".to_string())?;
+        let mut f =
+            crate::file_transfer::open_read_nofollow(&part_path).map_err(|e| e.to_string())?;
+        let mut hasher = sha2::Sha256::new();
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        drop(f);
+        let actual: String = hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if !expected_sha.eq_ignore_ascii_case(&actual) {
+            return Err("sha256 mismatch".into());
+        }
+        let final_path = unique_final_download_path(&root, &safe_name);
+        if final_path.parent() != Some(root.as_path()) {
+            return Err("resolved final path escapes download dir".into());
+        }
+        std::fs::rename(&part_path, &final_path)
+            .map_err(|e| format!("finalize shared download failed: {e}"))?;
+        Ok(Some(final_path))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part_path);
+    }
+    result
+}
+
 #[cfg(windows)]
 async fn run_native_session(
     channel: PeerChannel,
@@ -1946,6 +2127,9 @@ async fn run_native_session(
     // P0-1：仅接收本地原生查看器主动发起的下载任务，逐块校验 offset/total/sha256 后原子落盘。
     let mut active_downloads: std::collections::HashMap<String, NativeDownload> =
         std::collections::HashMap::new();
+    // P0-A1：共享目录下载同样仅接受原生 D2D 菜单已发起的请求，按 transfer_id 归属校验。
+    let mut active_shared_downloads: std::collections::HashMap<String, NativeSharedDownload> =
+        std::collections::HashMap::new();
     let mut clip_pull: Option<NativeClipPull> = None;
     let mut last_pull_seq = 0u64;
     let mut suppress_local_clip_offer_once = false;
@@ -1967,6 +2151,41 @@ async fn run_native_session(
                             name: safe_name,
                             next_offset: 0,
                             total_bytes: 0,
+                        },
+                    );
+                }
+            }
+        }
+        {
+            let mut reqs = metrics.shared_dir_download_requests.lock().unwrap();
+            for (tid, rel_path) in reqs.drain(..) {
+                if active_shared_downloads.len() >= 4 || active_shared_downloads.contains_key(&tid)
+                {
+                    continue;
+                }
+                // 只允许列表里真实存在、当前仍是文件的条目，并记录其声明大小用于逐块校验。
+                let expected_total = {
+                    let dirs = metrics.shared_dirs.lock().unwrap();
+                    dirs.iter()
+                        .flat_map(|d| d.entries.iter())
+                        .find(|e| !e.is_dir && e.rel_path == rel_path)
+                        .map(|e| e.size)
+                };
+                let Some(expected_total) = expected_total else {
+                    continue;
+                };
+                if expected_total > crate::shared_dirs::MAX_SHARED_FILE_BYTES {
+                    continue;
+                }
+                let base = rel_path.rsplit('/').next().unwrap_or(&rel_path);
+                if let Ok(safe_name) = crate::file_transfer::sanitize_filename(base) {
+                    active_shared_downloads.insert(
+                        tid,
+                        NativeSharedDownload {
+                            rel_path,
+                            name: safe_name,
+                            expected_total,
+                            next_offset: 0,
                         },
                     );
                 }
@@ -2408,15 +2627,127 @@ async fn run_native_session(
                             format!("已加载受控共享目录（{count} 项）");
                     }
                     ControlMsg::SharedDirChunk {
+                        transfer_id,
                         rel_path,
+                        offset,
+                        total_bytes,
                         data_b64,
                         eof,
-                        ..
+                        sha256,
                     } => {
-                        if eof {
-                            let _ = data_b64;
-                            *metrics.action_hint.lock().unwrap() =
-                                format!("已接收共享目录文件：{rel_path}");
+                        let reject = match active_shared_downloads.get(&transfer_id) {
+                            Some(dl) => {
+                                dl.rel_path != rel_path
+                                    || total_bytes != dl.expected_total
+                                    || total_bytes > crate::shared_dirs::MAX_SHARED_FILE_BYTES
+                                    || offset != dl.next_offset
+                                    || offset
+                                        .checked_add(
+                                            base64::engine::general_purpose::STANDARD
+                                                .decode(data_b64.as_bytes())
+                                                .map(|b| b.len() as u64)
+                                                .unwrap_or(u64::MAX),
+                                        )
+                                        .is_none_or(|end| end > total_bytes)
+                            }
+                            None => true,
+                        };
+                        if reject {
+                            if let Some(dl) = active_shared_downloads.remove(&transfer_id) {
+                                if let Some(dir) = download_dir() {
+                                    if let Ok(root) = std::fs::canonicalize(&dir) {
+                                        let _ = std::fs::remove_file(native_shared_part_path(
+                                            &root,
+                                            &transfer_id,
+                                            &dl.name,
+                                        ));
+                                    }
+                                }
+                            }
+                            crate::log_diag(&format!(
+                                "[rd-shared] rejected unexpected chunk transfer_id={transfer_id}"
+                            ));
+                            *metrics.action_hint.lock().unwrap() = format!(
+                                "下载共享目录文件失败：{rel_path}（分块状态无效，已丢弃）"
+                            );
+                            continue;
+                        }
+                        let bytes = match base64::engine::general_purpose::STANDARD
+                            .decode(data_b64.as_bytes())
+                        {
+                            Ok(b) => b,
+                            Err(_) => {
+                                active_shared_downloads.remove(&transfer_id);
+                                *metrics.action_hint.lock().unwrap() = format!(
+                                    "下载共享目录文件失败：{rel_path}（数据解码失败）"
+                                );
+                                continue;
+                            }
+                        };
+                        let Some(dir) = download_dir() else {
+                            active_shared_downloads.remove(&transfer_id);
+                            *metrics.action_hint.lock().unwrap() = format!(
+                                "下载共享目录文件失败：{rel_path}（无法定位本地下载目录）"
+                            );
+                            continue;
+                        };
+                        let safe_name = active_shared_downloads
+                            .get(&transfer_id)
+                            .map(|dl| dl.name.clone())
+                            .unwrap_or_default();
+                        let chunk_len = bytes.len() as u64;
+                        let tid = transfer_id.clone();
+                        let expected_sha = sha256.clone().unwrap_or_default();
+                        let write_res = tokio::task::spawn_blocking(move || {
+                            native_shared_download_chunk(
+                                dir,
+                                &tid,
+                                &safe_name,
+                                offset,
+                                bytes,
+                                eof,
+                                total_bytes,
+                                &expected_sha,
+                            )
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("download task join failed".to_string()));
+                        match write_res {
+                            Ok(finalized) => {
+                                if let Some(dl) = active_shared_downloads.get_mut(&transfer_id) {
+                                    dl.next_offset = offset.saturating_add(chunk_len);
+                                }
+                                if eof {
+                                    active_shared_downloads.remove(&transfer_id);
+                                    match finalized {
+                                        Some(path) => {
+                                            suppress_local_clip_offer_once = true;
+                                            if let Err(e) =
+                                                crate::clipboard::write_system_files(std::slice::from_ref(&path))
+                                            {
+                                                crate::log_diag(&format!(
+                                                    "[rd-shared] viewer write_system_files failed: {e}"
+                                                ));
+                                            }
+                                            *metrics.action_hint.lock().unwrap() = format!(
+                                                "共享目录文件已保存至 {}：{rel_path}",
+                                                path.display()
+                                            );
+                                        }
+                                        None => {
+                                            *metrics.action_hint.lock().unwrap() = format!(
+                                                "下载共享目录文件未完成：{rel_path}"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                active_shared_downloads.remove(&transfer_id);
+                                *metrics.action_hint.lock().unwrap() = format!(
+                                    "下载共享目录文件失败：{rel_path}（{e}）"
+                                );
+                            }
                         }
                     }
                     ControlMsg::FileListResponse { dir, entries } => {
@@ -2657,6 +2988,16 @@ async fn run_native_session(
         }
     }
 
+    // 会话结束/中断：清理尚未完成的共享目录下载临时分块文件，避免 .part 残留。
+    if !active_shared_downloads.is_empty() {
+        if let Some(dir) = download_dir() {
+            if let Ok(root) = std::fs::canonicalize(&dir) {
+                for (tid, dl) in active_shared_downloads.drain() {
+                    let _ = std::fs::remove_file(native_shared_part_path(&root, &tid, &dl.name));
+                }
+            }
+        }
+    }
     let _ = release_inputs(&ctrl_tx).await;
     stop.store(true, Ordering::SeqCst);
     stats.connected.store(false, Ordering::SeqCst);
@@ -2697,6 +3038,7 @@ async fn run_local_server(
     stats: Arc<ViewerStats>,
     preview: bool,
     watch_only: bool,
+    browser_downgrade_pending: bool,
 ) {
     let mut local_token = local_token;
     // 后台保持消耗 video_rx 直到浏览器连上，同时定期 Ping 测 RTT。
@@ -2728,6 +3070,7 @@ async fn run_local_server(
         let mut ping_seq = 1u64;
         let mut ping_tick = tokio::time::interval(Duration::from_secs(2));
         let mut last_delivered_id: Option<u32> = None;
+        let mut awaiting_browser_downgrade = browser_downgrade_pending;
         let started = tokio::time::Instant::now();
         let mut last_pong = started;
         loop {
@@ -2737,6 +3080,12 @@ async fn run_local_server(
             tokio::select! {
                 v = video_rx.recv() => {
                     let Some(frame) = v else { break; };
+                    // 回退浏览器后，先丢弃旧编码（HEVC/AV1/P010）的在途帧，直到收到 Host
+                    // 降级后的 H.264/NV12 StreamConfigApplied，避免浏览器解码器吃错码流。
+                    if awaiting_browser_downgrade {
+                        let _ = ctrl_tx_bg.try_send(ControlMsg::RequestKeyframe);
+                        continue;
+                    }
                     // RD21.15：重组宽限窗后帧可乱序到达；过期 P 帧（序号不新于已交付）
                     // 直接丢弃，避免打乱解码器参考链。关键帧例外（解码器靠它复位）。
                     let stale = !frame.keyframe
@@ -2822,6 +3171,15 @@ async fn run_local_server(
                             hdr_active,
                             fallback_reason,
                         } => {
+                            if awaiting_browser_downgrade {
+                                if codec != "h264" {
+                                    // 仍是旧编码配置：暂不转发，等 Host 完成降级重建。
+                                    last_delivered_id = None;
+                                    let _ = ctrl_tx_bg.try_send(ControlMsg::RequestKeyframe);
+                                    continue;
+                                }
+                                awaiting_browser_downgrade = false;
+                            }
                             let _ = ws_stat_tx.try_send(
                                 json!({
                                     "type": "stream_config",
@@ -4659,6 +5017,133 @@ mod tests {
             .any(|p| p.ends_with("Google Chrome.app/Contents/MacOS/Google Chrome")));
         assert!(paths.iter().any(|p| p.starts_with("/Users/alice")));
         assert_eq!(macos_app_browser_candidates(None).len(), 4);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn shared_dir_chunk_writes_verifies_and_cleans_up_part_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "mrd-shared-test-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = b"hello shared directory";
+        let sha = crate::clipboard_offer::sha256_hex(data);
+
+        // 分块不足 EOF 时只写 .part，不返回路径。
+        let p = native_shared_download_chunk(
+            dir.clone(),
+            "sd-1",
+            "a.txt",
+            0,
+            data[..5].to_vec(),
+            false,
+            data.len() as u64,
+            "",
+        )
+        .unwrap();
+        assert!(p.is_none());
+
+        // SHA-256 不匹配：fail-closed 且清理 .part。
+        let err = native_shared_download_chunk(
+            dir.clone(),
+            "sd-1",
+            "a.txt",
+            5,
+            data[5..].to_vec(),
+            true,
+            data.len() as u64,
+            &"0".repeat(64),
+        )
+        .unwrap_err();
+        assert!(err.contains("sha256 mismatch"), "{err}");
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(leftovers.is_empty(), "part file leaked: {leftovers:?}");
+
+        // 缺失 SHA-256：同样拒绝并清理。
+        let err = native_shared_download_chunk(
+            dir.clone(),
+            "sd-2",
+            "a.txt",
+            0,
+            data.to_vec(),
+            true,
+            data.len() as u64,
+            "",
+        )
+        .unwrap_err();
+        assert!(err.contains("sha256"), "{err}");
+
+        // 正常两分块：EOF 校验通过并原子落盘，不残留 .part。
+        native_shared_download_chunk(
+            dir.clone(),
+            "sd-3",
+            "a.txt",
+            0,
+            data[..5].to_vec(),
+            false,
+            data.len() as u64,
+            "",
+        )
+        .unwrap();
+        let final_path = native_shared_download_chunk(
+            dir.clone(),
+            "sd-3",
+            "a.txt",
+            5,
+            data[5..].to_vec(),
+            true,
+            data.len() as u64,
+            &sha,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(std::fs::read(&final_path).unwrap(), data);
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["a.txt".to_string()]);
+
+        // 重名不覆盖已有文件，自动生成带序号的最终文件名。
+        let final_path2 = native_shared_download_chunk(
+            dir.clone(),
+            "sd-4",
+            "a.txt",
+            0,
+            data.to_vec(),
+            true,
+            data.len() as u64,
+            &sha,
+        )
+        .unwrap()
+        .unwrap();
+        assert_ne!(final_path, final_path2);
+        assert!(final_path2
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains("(1)"));
+
+        // 越界分块/总长超限直接拒绝。
+        assert!(native_shared_download_chunk(
+            dir.clone(),
+            "sd-5",
+            "b.bin",
+            0,
+            vec![1, 2, 3],
+            false,
+            2,
+            "",
+        )
+        .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     async fn ws_write_client_text(s: &mut TcpStream, text: &str) {

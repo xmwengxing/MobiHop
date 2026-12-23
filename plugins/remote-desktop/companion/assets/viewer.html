@@ -1365,15 +1365,26 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
     return changed;
   }
   async function decoderSupports444() {
-    try {
-      const sup = await VideoDecoder.isConfigSupported({
-        codec: "avc1.f40033",
-        optimizeForLatency: true,
-      });
-      return !!(sup && sup.supported);
-    } catch (_) {
-      return false;
+    // 按当前实际协商编码探测 4:4:4 解码能力：H.264 High 4:4:4 / HEVC RExt 4:4:4 / AV1 Profile 1。
+    const candidates =
+      activeCodec === "hevc"
+        ? ["hev1.4.4.L153.B0", "hvc1.4.4.L153.B0", "hev1.4.4.L150.90"]
+        : activeCodec === "av1"
+          ? ["av01.1.09M.08", "av01.1.08M.08"]
+          : ["avc1.f40033"];
+    for (const codec of candidates) {
+      for (const hardwareAcceleration of ["prefer-hardware", "no-preference"]) {
+        try {
+          const sup = await VideoDecoder.isConfigSupported({
+            codec,
+            optimizeForLatency: true,
+            hardwareAcceleration,
+          });
+          if (sup && sup.supported) return true;
+        } catch (_) {}
+      }
     }
+    return false;
   }
   // Phase 1：10 位探测改为 HEVC Main10（HQ 只与 HEVC 协商 P010，H.264 High10 已移除）。
   async function decoderSupports10bit() {
@@ -1409,11 +1420,12 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
     elChk444.addEventListener("change", async () => {
       prefer444 = elChk444.checked;
       if (prefer444) {
-        // 本机解码器不支持 High 4:4:4 时不要假装切换：如实提示并保持 4:2:0。
+        // 本机解码器不支持当前协商编码的 4:4:4 时不要假装切换：如实提示并保持 4:2:0。
         if (!(await decoderSupports444())) {
           prefer444 = false;
           elChk444.checked = false;
-          toast("本机浏览器硬解不支持 H.264 High 4:4:4 Predictive，保持 4:2:0");
+          const codecLabel = activeCodec === "hevc" ? "HEVC" : activeCodec === "av1" ? "AV1" : "H.264 High";
+          toast("本机浏览器硬解不支持 " + codecLabel + " 4:4:4，保持 4:2:0");
           return;
         }
         sendJson({
@@ -1856,6 +1868,29 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
     const hash = await crypto.subtle.digest("SHA-256", buf);
     return Array.from(new Uint8Array(hash)).map((b) => b.toString(16).padStart(2, "0")).join("");
   }
+  function normalizeSha256Hex(raw) {
+    const s = String(raw || "").trim().toLowerCase();
+    return /^[0-9a-f]{64}$/.test(s) ? s : "";
+  }
+  // 统一 fail-closed 完整性校验：缺少/格式错误 SHA-256、无 crypto.subtle 或摘要不匹配一律拒绝交付。
+  async function verifySha256Hex(buf, rawExpected) {
+    const expected = normalizeSha256Hex(rawExpected);
+    if (!expected) return { ok: false, reason: "缺少 SHA-256 校验值" };
+    let actual = null;
+    try {
+      actual = await sha256Hex(buf);
+    } catch (_) {
+      actual = null;
+    }
+    const normActual = normalizeSha256Hex(actual);
+    if (!normActual) return { ok: false, reason: "无法计算 SHA-256（需要 HTTPS 或 localhost 安全上下文）" };
+    if (normActual !== expected) return { ok: false, reason: "SHA-256 不匹配" };
+    return { ok: true };
+  }
+  function triggerBlobDownload(url, filename) {
+    triggerDownload(url, filename);
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  }
 
   document.getElementById("btn-clip-pull").addEventListener("click", () => {
     sendJson({ type: "clipboard_request" });
@@ -1894,6 +1929,7 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
     const a = document.createElement("a");
     a.className = "btn"; a.style.padding = "3px 8px"; a.href = url; a.download = relPath.split("/").pop() || "clipboard-file";
     a.textContent = "下载";
+    a.addEventListener("click", () => setTimeout(() => URL.revokeObjectURL(url), 10000));
     row.appendChild(label); row.appendChild(a);
     elClipResults.prepend(row);
   }
@@ -1924,7 +1960,7 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
         } catch (_) {}
       }
       const url = URL.createObjectURL(pngBlob || new Blob([bytes], { type: mime || "image/bmp" }));
-      triggerDownload(url, "clipboard-image." + (pngBlob ? "png" : "bmp"));
+      triggerBlobDownload(url, "clipboard-image." + (pngBlob ? "png" : "bmp"));
     });
     row.appendChild(label); row.appendChild(btn);
     elClipResults.prepend(row);
@@ -1934,41 +1970,79 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
     renderClipOfferHint();
     if (pendingClipOffer) toast("远端剪贴板有新文件/图片，点击“拉取远端剪贴板”按需传输");
   }
-  function handleClipboardFileChunk(msg) {
+  async function handleClipboardFileChunk(msg) {
     if (!pendingClipOffer || msg.offer_id !== clipPullOfferId) return;
     const entry = (pendingClipOffer.files || []).find((f) => f.entry_id === msg.entry_id);
     if (!entry || entry.is_dir || entry.rel_path !== msg.rel_path) return;
+    if (typeof entry.size === "number" && msg.total_bytes !== entry.size) return;
     let job = clipPullFiles.get(msg.entry_id);
-    if (!job) { job = { relPath: msg.rel_path, total: msg.total_bytes, next: 0, chunks: [] }; clipPullFiles.set(msg.entry_id, job); }
-    if (msg.offset !== job.next) { toast("剪贴板文件分块乱序，已忽略"); clipPullFiles.delete(msg.entry_id); return; }
-    const bytes = base64ToBytes(msg.data_b64 || "");
-    job.chunks.push(bytes); job.next += bytes.length;
-    if (msg.eof) {
-      const all = new Uint8Array(job.next);
-      let off = 0; job.chunks.forEach((c) => { all.set(c, off); off += c.length; });
-      if (all.length !== job.total) { toast("剪贴板文件长度校验失败"); return; }
-      if (msg.sha256 && crypto && crypto.subtle) {
-        sha256Hex(all.buffer).then((sha) => { if (sha && sha !== msg.sha256) toast("剪贴板文件 SHA-256 校验失败"); });
-      }
-      addClipDownload(job.relPath, all);
+    if (!job) {
+      if (msg.offset !== 0) return;
+      job = { relPath: msg.rel_path, total: msg.total_bytes, next: 0, chunks: [] };
+      clipPullFiles.set(msg.entry_id, job);
+    }
+    if (msg.total_bytes !== job.total || msg.offset !== job.next) {
       clipPullFiles.delete(msg.entry_id);
+      toast("剪贴板文件分块乱序或总长不一致，已终止");
+      return;
     }
+    let bytes;
+    try {
+      bytes = base64ToBytes(msg.data_b64 || "");
+    } catch (_) {
+      clipPullFiles.delete(msg.entry_id);
+      toast("剪贴板文件分块解码失败，已终止");
+      return;
+    }
+    if (job.next + bytes.length > job.total) {
+      clipPullFiles.delete(msg.entry_id);
+      toast("剪贴板文件分块越界，已终止");
+      return;
+    }
+    job.chunks.push(bytes); job.next += bytes.length;
+    if (!msg.eof) return;
+    clipPullFiles.delete(msg.entry_id);
+    if (job.next !== job.total) { toast("剪贴板文件长度校验失败"); return; }
+    const all = new Uint8Array(job.next);
+    let off = 0; job.chunks.forEach((c) => { all.set(c, off); off += c.length; });
+    const verify = await verifySha256Hex(all.buffer, msg.sha256);
+    if (!verify.ok) { toast("剪贴板文件下载失败：" + verify.reason); return; }
+    addClipDownload(job.relPath, all);
   }
-  function handleClipboardImageChunk(msg) {
+  async function handleClipboardImageChunk(msg) {
     if (!pendingClipOffer || msg.offer_id !== clipPullOfferId) return;
-    if (!clipPullImage) clipPullImage = { total: msg.total_bytes, width: msg.width, height: msg.height, mime: msg.mime, chunks: [], next: 0 };
-    const bytes = base64ToBytes(msg.data_b64 || "");
-    if (msg.offset !== clipPullImage.next) { toast("剪贴板图片分块乱序"); clipPullImage = null; return; }
-    clipPullImage.chunks.push(bytes); clipPullImage.next += bytes.length;
-    if (msg.eof) {
-      const all = new Uint8Array(clipPullImage.next);
-      let off = 0; clipPullImage.chunks.forEach((c) => { all.set(c, off); off += c.length; });
-      if (msg.sha256 && crypto && crypto.subtle) {
-        sha256Hex(all.buffer).then((sha) => { if (sha && sha !== msg.sha256) toast("剪贴板图片 SHA-256 校验失败"); });
-      }
-      addClipImage(all, clipPullImage.mime);
-      clipPullImage = null;
+    if (!clipPullImage) {
+      if (msg.offset !== 0) return;
+      clipPullImage = { total: msg.total_bytes, width: msg.width, height: msg.height, mime: msg.mime, chunks: [], next: 0 };
     }
+    const job = clipPullImage;
+    if (msg.total_bytes !== job.total || msg.offset !== job.next) {
+      clipPullImage = null;
+      toast("剪贴板图片分块乱序或总长不一致，已终止");
+      return;
+    }
+    let bytes;
+    try {
+      bytes = base64ToBytes(msg.data_b64 || "");
+    } catch (_) {
+      clipPullImage = null;
+      toast("剪贴板图片分块解码失败，已终止");
+      return;
+    }
+    if (job.next + bytes.length > job.total) {
+      clipPullImage = null;
+      toast("剪贴板图片分块越界，已终止");
+      return;
+    }
+    job.chunks.push(bytes); job.next += bytes.length;
+    if (!msg.eof) return;
+    clipPullImage = null;
+    if (job.next !== job.total) { toast("剪贴板图片长度校验失败"); return; }
+    const all = new Uint8Array(job.next);
+    let off = 0; job.chunks.forEach((c) => { all.set(c, off); off += c.length; });
+    const verify = await verifySha256Hex(all.buffer, msg.sha256);
+    if (!verify.ok) { toast("剪贴板图片下载失败：" + verify.reason); return; }
+    await addClipImage(all, job.mime);
   }
   function renderSharedDirs(dirs) {
     elSharedDirs.innerHTML = "";
@@ -2012,22 +2086,38 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
     sendJson({ type: "shared_dir_list" });
     toast("正在加载共享目录…");
   });
-  function handleSharedDirChunk(msg) {
+  async function handleSharedDirChunk(msg) {
     const job = activeSharedDownloads.get(msg.transfer_id);
     if (!job || job.relPath !== msg.rel_path) return;
-    if (msg.offset !== job.next) { activeSharedDownloads.delete(msg.transfer_id); toast("共享文件分块乱序"); return; }
-    const bytes = base64ToBytes(msg.data_b64 || "");
-    job.chunks.push(bytes); job.next += bytes.length;
-    if (msg.eof) {
-      const all = new Uint8Array(job.next);
-      let off = 0; job.chunks.forEach((c) => { all.set(c, off); off += c.length; });
-      if (msg.sha256 && crypto && crypto.subtle) {
-        sha256Hex(all.buffer).then((sha) => { if (sha && sha !== msg.sha256) toast("共享文件 SHA-256 校验失败"); });
-      }
-      const url = URL.createObjectURL(new Blob([all]));
-      triggerDownload(url, job.relPath.split("/").pop() || "shared-file");
+    if (msg.total_bytes !== job.total || msg.offset !== job.next) {
       activeSharedDownloads.delete(msg.transfer_id);
+      toast("共享文件分块乱序或总长不一致，已终止");
+      return;
     }
+    let bytes;
+    try {
+      bytes = base64ToBytes(msg.data_b64 || "");
+    } catch (_) {
+      activeSharedDownloads.delete(msg.transfer_id);
+      toast("共享文件分块解码失败，已终止");
+      return;
+    }
+    if (job.next + bytes.length > job.total) {
+      activeSharedDownloads.delete(msg.transfer_id);
+      toast("共享文件分块越界，已终止");
+      return;
+    }
+    job.chunks.push(bytes); job.next += bytes.length;
+    if (!msg.eof) return;
+    activeSharedDownloads.delete(msg.transfer_id);
+    if (job.next !== job.total) { toast("共享文件长度校验失败"); return; }
+    const all = new Uint8Array(job.next);
+    let off = 0; job.chunks.forEach((c) => { all.set(c, off); off += c.length; });
+    const verify = await verifySha256Hex(all.buffer, msg.sha256);
+    if (!verify.ok) { toast("共享文件下载失败：" + verify.reason); return; }
+    const url = URL.createObjectURL(new Blob([all]));
+    triggerBlobDownload(url, job.relPath.split("/").pop() || "shared-file");
+    toast("✓ 已下载共享文件：" + job.relPath);
   }
   document.getElementById("btn-clip-push").addEventListener("click", async () => {
     let text = elClipText.value || "";
@@ -2105,7 +2195,7 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
       btn.textContent = "下载";
       btn.addEventListener("click", () => {
         const tid = "dl-" + (nextTransferId++);
-        activeDownloads.set(tid, { name: e.name, chunks: [] });
+        activeDownloads.set(tid, { name: e.name, chunks: [], next: 0, total: 0 });
         sendJson({ type: "file_download_request", transfer_id: tid, name: e.name });
         toast("开始下载：" + e.name);
       });
@@ -2117,36 +2207,63 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
   async function handleFileDownloadChunk(msg) {
     const job = activeDownloads.get(msg.transfer_id);
     if (!job) return;
-    if (msg.data_b64) job.chunks.push(base64ToBytes(msg.data_b64));
-    const pct = msg.total_bytes ? Math.min(100, Math.round(((msg.offset + (msg.data_b64 ? msg.data_b64.length * 0.75 : 0)) / msg.total_bytes) * 100)) : 100;
+    if (msg.total_bytes && job.total && msg.total_bytes !== job.total) {
+      activeDownloads.delete(msg.transfer_id);
+      elFileProgress.textContent = "";
+      toast("✕ 下载失败：" + job.name + "（总长不一致）");
+      return;
+    }
+    if (msg.total_bytes) job.total = msg.total_bytes;
+    if (msg.offset !== job.next) {
+      activeDownloads.delete(msg.transfer_id);
+      elFileProgress.textContent = "";
+      toast("✕ 下载失败：" + job.name + "（分块乱序）");
+      return;
+    }
+    let chunk = new Uint8Array(0);
+    if (msg.data_b64) {
+      try {
+        chunk = base64ToBytes(msg.data_b64);
+      } catch (_) {
+        activeDownloads.delete(msg.transfer_id);
+        elFileProgress.textContent = "";
+        toast("✕ 下载失败：" + job.name + "（分块解码失败）");
+        return;
+      }
+    }
+    const nextOff = job.next + chunk.length;
+    if (job.total && nextOff > job.total) {
+      activeDownloads.delete(msg.transfer_id);
+      elFileProgress.textContent = "";
+      toast("✕ 下载失败：" + job.name + "（分块越界）");
+      return;
+    }
+    if (chunk.length) job.chunks.push(chunk);
+    job.next = nextOff;
+    const pct = job.total ? Math.min(100, Math.round((job.next / job.total) * 100)) : 100;
     elFileProgress.textContent = "下载 " + job.name + " " + pct + "%";
     if (msg.eof) {
       if (job.finishing) return;
       job.finishing = true;
       elFileProgress.textContent = "";
-      const totalLen = job.chunks.reduce((n, c) => n + c.length, 0);
-      const merged = new Uint8Array(totalLen);
-      let pos = 0;
-      for (const c of job.chunks) { merged.set(c, pos); pos += c.length; }
-      const expected = (msg.sha256 || "").toLowerCase();
-      if (!/^[0-9a-f]{64}$/.test(expected)) {
+      if (job.total && job.next !== job.total) {
         activeDownloads.delete(msg.transfer_id);
-        elFileProgress.textContent = "";
-        toast("✕ 下载失败：" + job.name + "（缺少 SHA-256 校验值）");
+        toast("✕ 下载失败：" + job.name + "（长度校验失败）");
         return;
       }
-      const actual = await sha256Hex(merged.buffer);
-      if (actual.toLowerCase() !== expected) {
+      const merged = new Uint8Array(job.next);
+      let pos = 0;
+      for (const c of job.chunks) { merged.set(c, pos); pos += c.length; }
+      const verify = await verifySha256Hex(merged.buffer, msg.sha256);
+      if (!verify.ok) {
         activeDownloads.delete(msg.transfer_id);
-        elFileProgress.textContent = "";
-        toast("✕ 下载校验失败：" + job.name + "（SHA-256 不匹配）");
+        toast("✕ 下载校验失败：" + job.name + "（" + verify.reason + "）");
         return;
       }
       activeDownloads.delete(msg.transfer_id);
       const blob = new Blob(job.chunks, { type: "application/octet-stream" });
       const url = URL.createObjectURL(blob);
-      triggerDownload(url, job.name);
-      setTimeout(() => URL.revokeObjectURL(url), 10000);
+      triggerBlobDownload(url, job.name);
       toast("✓ 下载完成：" + job.name);
     }
   }

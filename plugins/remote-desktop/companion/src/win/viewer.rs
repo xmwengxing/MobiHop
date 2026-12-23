@@ -350,6 +350,10 @@ const ID_HUD_DETAIL: usize = 9243;
 const ID_MIC_TOGGLE: usize = 9244;
 const ID_RES0: usize = 9245;
 const ID_TOUCH0: usize = 9250;
+/// D2D 工具菜单：刷新受控共享目录 / 下载列表项（避免与 9250..9261 触控键冲突）。
+const ID_SHARED_REFRESH: usize = 9261;
+const ID_SHARED_FILE0: usize = 9262;
+const MAX_SHARED_MENU_FILES: usize = 12;
 /// 画质菜单分辨率档位（与帧率上限 6 档正交组合，覆盖 720p/1080p/2K/4K 全档位）。
 const PANEL_RESOLUTIONS: [(&str, &str, u32, u32); 4] = [
     ("720p", "1280×720", 1280, 720),
@@ -1153,6 +1157,8 @@ pub struct NativeViewerMetrics {
     pub mic_state_text: Mutex<String>,
     /// 原生查看器本地发起的文件下载请求 `(transfer_id, name)`，供会话泵按请求归属校验来包。
     pub download_requests: Mutex<Vec<(String, String)>>,
+    /// 原生查看器本地发起的共享目录下载请求 `(transfer_id, rel_path)`，供会话泵校验归属后落盘。
+    pub shared_dir_download_requests: Mutex<Vec<(String, String)>>,
     /// Phase 3：远端剪贴板清单（延迟拉取）与受控共享目录列表。
     pub remote_clipboard_offer: Mutex<Option<crate::clipboard_offer::ClipboardOffer>>,
     pub shared_dirs: Mutex<Vec<crate::shared_dirs::SharedDirSummary>>,
@@ -3224,8 +3230,46 @@ impl WindowState {
                         disabled: !ctrl,
                     },
                     MenuItem::Separator,
-                    MenuItem::Section("键位映射".into()),
+                    MenuItem::Section("受控共享目录".into()),
+                    MenuItem::Action {
+                        cmd_id: ID_SHARED_REFRESH as u32,
+                        label: "刷新受控共享目录".into(),
+                        hint: String::new(),
+                        checked: false,
+                        danger: false,
+                        disabled: false,
+                    },
                 ];
+                // Phase 3：把被控端下发的共享目录文件直接暴露在 D2D 菜单里（最多 12 项），
+                // 点击后走 SharedDirDownloadRequest → SharedDirChunk 真实落盘 + SHA-256 校验。
+                {
+                    let dirs = self.metrics.shared_dirs.lock().unwrap();
+                    let mut total = 0usize;
+                    for d in dirs.iter() {
+                        for e in d.entries.iter().filter(|e| !e.is_dir) {
+                            if total < MAX_SHARED_MENU_FILES {
+                                items.push(MenuItem::Action {
+                                    cmd_id: (ID_SHARED_FILE0 + total) as u32,
+                                    label: format!("{} / {}", d.name, e.rel_path),
+                                    hint: format!("{} B", e.size),
+                                    checked: false,
+                                    danger: false,
+                                    disabled: false,
+                                });
+                            }
+                            total += 1;
+                        }
+                    }
+                    if total == 0 {
+                        items.push(MenuItem::Info("未加载共享目录（点击刷新）".into()));
+                    } else if total > MAX_SHARED_MENU_FILES {
+                        items.push(MenuItem::Info(format!(
+                            "仅显示前 {MAX_SHARED_MENU_FILES} 项，共 {total} 个文件"
+                        )));
+                    }
+                }
+                items.push(MenuItem::Separator);
+                items.push(MenuItem::Section("键位映射".into()));
                 for (i, label) in ["原样直通", "Mac → Windows", "Windows → Mac"]
                     .iter()
                     .enumerate()
@@ -6311,6 +6355,75 @@ unsafe fn dispatch_viewer_command(
     }
     if cmd == ID_FILE_LIST {
         let _ = state.ctrl_tx.try_send(ControlMsg::FileListRequest);
+        focus_main(hwnd);
+        return;
+    }
+    if cmd == ID_SHARED_REFRESH {
+        match state.ctrl_tx.try_send(ControlMsg::SharedDirListRequest) {
+            Ok(()) => {
+                *state.metrics.action_hint.lock().unwrap() = "正在加载受控共享目录…".into();
+            }
+            Err(e) => {
+                *state.metrics.action_hint.lock().unwrap() = format!("无法请求受控共享目录：{e}");
+            }
+        }
+        focus_main(hwnd);
+        return;
+    }
+    if (ID_SHARED_FILE0..ID_SHARED_FILE0 + MAX_SHARED_MENU_FILES).contains(&cmd) {
+        let idx = cmd - ID_SHARED_FILE0;
+        let target = {
+            let dirs = state.metrics.shared_dirs.lock().unwrap();
+            dirs.iter()
+                .flat_map(|d| {
+                    d.entries
+                        .iter()
+                        .filter(|e| !e.is_dir)
+                        .map(move |e| (d.id.clone(), e.rel_path.clone(), e.size))
+                })
+                .nth(idx)
+        };
+        if let Some((dir_id, rel_path, size)) = target {
+            if size > crate::shared_dirs::MAX_SHARED_FILE_BYTES {
+                *state.metrics.action_hint.lock().unwrap() =
+                    format!("共享目录文件过大，已拒绝：{rel_path}");
+            } else {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let tid = format!("sd-{now_ms}-{idx}");
+                {
+                    let mut pending = state.metrics.shared_dir_download_requests.lock().unwrap();
+                    if pending.len() >= 8 {
+                        pending.remove(0);
+                    }
+                    pending.push((tid.clone(), rel_path.clone()));
+                }
+                match state
+                    .ctrl_tx
+                    .try_send(ControlMsg::SharedDirDownloadRequest {
+                        transfer_id: tid.clone(),
+                        dir_id,
+                        rel_path: rel_path.clone(),
+                    }) {
+                    Ok(()) => {
+                        *state.metrics.action_hint.lock().unwrap() =
+                            format!("开始下载共享目录文件：{rel_path}");
+                    }
+                    Err(e) => {
+                        state
+                            .metrics
+                            .shared_dir_download_requests
+                            .lock()
+                            .unwrap()
+                            .retain(|(t, _)| t != &tid);
+                        *state.metrics.action_hint.lock().unwrap() =
+                            format!("请求下载共享目录文件失败：{e}");
+                    }
+                }
+            }
+        }
         focus_main(hwnd);
         return;
     }

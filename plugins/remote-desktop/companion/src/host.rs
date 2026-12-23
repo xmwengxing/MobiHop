@@ -45,9 +45,11 @@ pub struct HostStatusSnapshot {
     pub allow_control: bool,
     /// RD20：是否允许被控端操作系统账号/密码入网（默认 false）。
     pub allow_device_account_auth: bool,
-    /// RD21：组网互信直控是否开启，以及当前信任集大小（只报计数，不下发名单）。
+    /// RD21：组网互信直控是否开启，以及当前信任集大小与规范化有序名单（供本地面板精确对账）。
     pub allow_mesh_trust: bool,
     pub trusted_peer_count: usize,
+    /// Wave 3：当前真实生效的受信节点虚拟 IP 列表（已排序，与两个本地面板的期望集合同口径比对）。
+    pub trusted_peer_vips: Vec<String>,
     /// RD21：协助码入网是否允许、电源动作（关机/重启）是否允许（均为热更新后的现行值）。
     pub allow_assist: bool,
     pub allow_power_actions: bool,
@@ -429,6 +431,9 @@ struct SharedState {
 
 impl SharedState {
     fn snapshot(&self) -> HostStatusSnapshot {
+        let mut trusted_sort: Vec<String> =
+            self.trusted_vips.lock().unwrap().iter().cloned().collect();
+        trusted_sort.sort();
         HostStatusSnapshot {
             session_id: self.session_id.clone(),
             state: *self.state.lock().unwrap(),
@@ -439,7 +444,8 @@ impl SharedState {
             allow_control: self.control_enabled.load(Ordering::Acquire),
             allow_device_account_auth: self.allow_device_account_auth.load(Ordering::Acquire),
             allow_mesh_trust: self.allow_mesh_trust.load(Ordering::Acquire),
-            trusted_peer_count: self.trusted_vips.lock().unwrap().len(),
+            trusted_peer_count: trusted_sort.len(),
+            trusted_peer_vips: trusted_sort,
             allow_assist: self.allow_assist.load(Ordering::Acquire),
             allow_power_actions: self.allow_power_actions.load(Ordering::Acquire),
             prevent_sleep: self.prevent_sleep.load(Ordering::Acquire),
@@ -2518,6 +2524,16 @@ async fn run_observer_session(
                         }
                     }
                 }
+                // 观摩端回退浏览器不能改写主会话编码；明确结束该观摩会话，避免浏览器黑屏。
+                Some(ControlMsg::ViewerCapsDowngrade { .. }) => {
+                    let _ = channel
+                        .ctrl_tx
+                        .send(ControlMsg::Stop {
+                            reason: "observer_browser_fallback_requires_reconnect".into(),
+                        })
+                        .await;
+                    break;
+                }
                 // 其余消息（输入/配置/隐私/电源/上传/音频控制等）一律丢弃：控制权严格单写者。
                 Some(_) => {}
                 None => break,
@@ -2542,8 +2558,8 @@ async fn run_streaming_session(
     backends: HostBackends,
     pcfg: PipelineConfig,
     client_cursor: bool,
-    hdr_passthrough: bool,
-    viewer_supports_yuv444: bool,
+    mut hdr_passthrough: bool,
+    mut viewer_supports_yuv444: bool,
     viewer_audio_opus: bool,
     viewer_peak_nits: u32,
     session_control: Arc<AtomicBool>,
@@ -3340,6 +3356,160 @@ async fn run_streaming_session(
                                 })
                                 .await;
                         }
+                    }
+                    ControlMsg::ViewerCapsDowngrade { capabilities } => {
+                        // Wave 3：Native→浏览器回退后的安全降级；只降不升，拒绝把
+                        // HEVC/AV1/P010/YUV444 继续推给只能解码 H.264 NV12 的浏览器。
+                        let prev_applied = controls.applied_seq.load(Ordering::Acquire);
+                        let prev_codec = crate::video::VideoCodec::from_code(
+                            controls.codec.load(Ordering::Acquire),
+                        );
+                        let supports_codec = |name: &str| {
+                            capabilities
+                                .codecs
+                                .iter()
+                                .any(|c| c.codec.eq_ignore_ascii_case(name))
+                        };
+                        let new_codec = match prev_codec {
+                            crate::video::VideoCodec::Hevc if !supports_codec("hevc") => {
+                                crate::video::VideoCodec::H264
+                            }
+                            crate::video::VideoCodec::Av1 if !supports_codec("av1") => {
+                                crate::video::VideoCodec::H264
+                            }
+                            other => other,
+                        };
+                        let hdr_supported = capabilities.hdr_output
+                            && capabilities.codecs.iter().any(|c| {
+                                c.codec.eq_ignore_ascii_case(new_codec.as_str())
+                                    && c.pixel_formats
+                                        .iter()
+                                        .any(|f| f.eq_ignore_ascii_case("p010"))
+                            });
+                        hdr_passthrough = hdr_passthrough && hdr_supported;
+                        viewer_supports_yuv444 = viewer_supports_yuv444
+                            && session_supports_yuv444(new_codec, Some(&capabilities));
+                        controls
+                            .allow_hdr_passthrough
+                            .store(hdr_passthrough, Ordering::Release);
+
+                        let mut need_enc_reconfig = false;
+                        if new_codec != prev_codec {
+                            controls
+                                .codec
+                                .store(new_codec.code(), Ordering::Release);
+                            need_enc_reconfig = true;
+                        }
+                        let cur_fmt = crate::video::PixelFormat::from_code(
+                            controls.pixel_format.load(Ordering::Acquire),
+                        );
+                        let safe_fmt = (cur_fmt == crate::video::PixelFormat::P010 && !hdr_passthrough)
+                            || (cur_fmt == crate::video::PixelFormat::Yuv444
+                                && !viewer_supports_yuv444);
+                        if safe_fmt {
+                            controls
+                                .pixel_format
+                                .store(crate::video::PixelFormat::Nv12.code(), Ordering::Release);
+                            need_enc_reconfig = true;
+                        }
+                        if need_enc_reconfig {
+                            controls.encoder_reconfigure_seq.fetch_add(1, Ordering::AcqRel);
+                        }
+                        keyframe_req.store(true, Ordering::Release);
+                        {
+                            let mut profile = shared.main_stream_profile.lock().unwrap();
+                            if let Some(profile) = profile.as_mut() {
+                                profile.codec = new_codec.as_str().to_string();
+                                profile.hdr_active = hdr_passthrough;
+                                if !hdr_passthrough {
+                                    profile.color_space = "bt709-sdr".into();
+                                }
+                                profile.pixel_format = crate::video::PixelFormat::from_code(
+                                    controls.pixel_format.load(Ordering::Acquire),
+                                )
+                                .as_str()
+                                .to_string();
+                            }
+                        }
+                        audit.record(AuditRecord {
+                            ts_ms: 0,
+                            event: "viewer_caps_downgraded".into(),
+                            session_id: shared.session_id.clone(),
+                            peer_addr: Some(peer_addr.clone()),
+                            display: Some(shared.display.load(Ordering::Relaxed)),
+                            permissions: Some(shared.current_permissions()),
+                            frames_sent: None,
+                            bytes_sent: None,
+                            reason: Some(format!(
+                                "codec={} hdr={} yuv444={}",
+                                new_codec.as_str(),
+                                hdr_passthrough,
+                                viewer_supports_yuv444
+                            )),
+                        });
+                        let (codec, color_space, hdr_active, fallback_reason) =
+                            if need_enc_reconfig {
+                                let (c, cs, hdr, reason) = wait_stream_applied(
+                                    &controls,
+                                    prev_applied,
+                                    Duration::from_millis(3000),
+                                )
+                                .await;
+                                if c.is_empty() {
+                                    (
+                                        new_codec.as_str().to_string(),
+                                        "bt709-sdr".to_string(),
+                                        false,
+                                        reason.or_else(|| Some("encoder_not_ready".into())),
+                                    )
+                                } else {
+                                    (c, cs, hdr, reason)
+                                }
+                            } else {
+                                wait_stream_applied(&controls, u64::MAX, Duration::ZERO).await
+                            };
+                        let applied_fmt = if need_enc_reconfig && codec == "h264" {
+                            let fmt = crate::video::PixelFormat::from_code(
+                                controls.applied_pixel_format.load(Ordering::Acquire),
+                            );
+                            if fmt == crate::video::PixelFormat::Yuv444
+                                || fmt == crate::video::PixelFormat::P010
+                            {
+                                "nv12".to_string()
+                            } else {
+                                fmt.as_str().to_string()
+                            }
+                        } else {
+                            crate::video::PixelFormat::from_code(
+                                controls.applied_pixel_format.load(Ordering::Acquire),
+                            )
+                            .as_str()
+                            .to_string()
+                        };
+                        let pref_label = controls
+                            .encoder_preference
+                            .lock()
+                            .unwrap()
+                            .as_str()
+                            .to_string();
+                        let _ = channel
+                            .ctrl_tx
+                            .send(ControlMsg::StreamConfigApplied {
+                                display: shared.display.load(Ordering::Relaxed),
+                                max_width: controls.target_max_width.load(Ordering::Relaxed),
+                                max_height: controls.target_max_height.load(Ordering::Relaxed),
+                                fps: controls.target_fps.load(Ordering::Relaxed),
+                                bitrate_bps: controls.target_bitrate.load(Ordering::Relaxed),
+                                abr_enabled,
+                                encoder_preference: pref_label,
+                                pixel_format: applied_fmt,
+                                transport: shared.transport.clone(),
+                                codec,
+                                color_space,
+                                hdr_active,
+                                fallback_reason,
+                            })
+                            .await;
                     }
                     ControlMsg::UpdateStreamConfig {
                         preset,

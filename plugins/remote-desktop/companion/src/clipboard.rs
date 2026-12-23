@@ -511,6 +511,186 @@ pub fn build_dropfiles_blob(paths: &[std::path::PathBuf]) -> Vec<u8> {
     out
 }
 
+/// 剪贴板子进程（xclip/xsel/wl-copy/pbpaste/osascript/pbcopy）统一输出硬上限。
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+const SUBPROCESS_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
+
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct SubprocessOutput {
+    pub status: std::process::ExitStatus,
+    pub stdout: Vec<u8>,
+    #[allow(dead_code)]
+    pub stderr: Vec<u8>,
+}
+
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+fn spawn_limited_reader<R: std::io::Read + Send + 'static>(
+    mut r: R,
+) -> std::sync::mpsc::Receiver<(Vec<u8>, bool)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut exceeded = false;
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            match r.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if !exceeded {
+                        if out.len() + n > SUBPROCESS_OUTPUT_LIMIT {
+                            exceeded = true;
+                            out.clear();
+                            out.shrink_to_fit();
+                        } else {
+                            out.extend_from_slice(&buf[..n]);
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = tx.send((out, exceeded));
+    });
+    rx
+}
+
+/// P1-23：带硬超时的子进程执行器。stdin 写入与 stdout/stderr 读取都放到独立线程，
+/// 超时后 kill + wait，避免 xclip/wl-copy/pbpaste/osascript 阻塞剪贴板主链路；
+/// 所有管道回收都用 `recv_timeout`，即使子进程派生的守护进程仍持有管道也不会挂死。
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+pub(crate) fn run_process_with_timeout(
+    program: &str,
+    args: &[&str],
+    stdin_data: Option<&[u8]>,
+    timeout: std::time::Duration,
+    capture_output: bool,
+) -> Result<SubprocessOutput, String> {
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::{Duration, Instant};
+
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    if stdin_data.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    if capture_output {
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    } else {
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("{program} unavailable: {e}"))?;
+
+    let stdout_rx = if capture_output {
+        child.stdout.take().map(spawn_limited_reader)
+    } else {
+        None
+    };
+    let stderr_rx = if capture_output {
+        child.stderr.take().map(spawn_limited_reader)
+    } else {
+        None
+    };
+    let stdin_rx = stdin_data.and_then(|data| {
+        let mut stdin = child.stdin.take()?;
+        let data = data.to_vec();
+        let prog = program.to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let res = stdin
+                .write_all(&data)
+                .map_err(|e| format!("write to {prog} failed: {e}"));
+            drop(stdin);
+            let _ = tx.send(res);
+        });
+        Some(rx)
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "{program} timed out after {}ms",
+                        timeout.as_millis()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{program} wait failed: {e}"));
+            }
+        }
+    };
+
+    let pipe_grace = Duration::from_millis(1000);
+    if let Some(rx) = stdin_rx {
+        match rx.recv_timeout(pipe_grace) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                if status.success() {
+                    return Err(e);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if status.success() {
+                    return Err(format!("{program} did not consume stdin"));
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                if status.success() {
+                    return Err(format!("{program} stdin writer stopped unexpectedly"));
+                }
+            }
+        }
+    }
+    let read_pipe = |rx: Option<std::sync::mpsc::Receiver<(Vec<u8>, bool)>>,
+                     prog: &str|
+     -> Result<Vec<u8>, String> {
+        let Some(rx) = rx else {
+            return Ok(Vec::new());
+        };
+        match rx.recv_timeout(pipe_grace) {
+            Ok((buf, exceeded)) => {
+                if exceeded {
+                    Err(format!("{prog} output exceeded limit"))
+                } else {
+                    Ok(buf)
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => Err(format!("{prog} output pipe did not close")),
+            Err(RecvTimeoutError::Disconnected) => Err(format!("{prog} output reader failed")),
+        }
+    };
+    let stdout = match read_pipe(stdout_rx, program) {
+        Ok(v) => v,
+        Err(e) if status.success() => return Err(e),
+        Err(_) => Vec::new(),
+    };
+    let stderr = match read_pipe(stderr_rx, program) {
+        Ok(v) => v,
+        Err(e) if status.success() => return Err(e),
+        Err(_) => Vec::new(),
+    };
+    Ok(SubprocessOutput {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 #[cfg(windows)]
 mod win_clip {
     use std::ffi::c_void;
@@ -881,72 +1061,31 @@ mod win_clip {
 
 #[cfg(target_os = "linux")]
 mod linux_clip {
-    use std::io::Write;
     use std::path::PathBuf;
-    use std::process::{Command, Stdio};
+
+    const CLIP_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(800);
 
     fn is_wayland() -> bool {
         std::env::var_os("WAYLAND_DISPLAY").is_some()
     }
 
     fn run_output(cmd: &str, args: &[&str]) -> Result<Vec<u8>, String> {
-        use std::io::Read;
-        let mut child = Command::new(cmd)
-            .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("{cmd} unavailable: {e}"))?;
-        let mut stdout = child.stdout.take();
-        let reader = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(out) = stdout.as_mut() {
-                let _ = out.read_to_end(&mut buf);
-            }
-            buf
-        });
         // P1-21：xclip/xsel 在剪贴板无所有者时可能永久等待，最多等 800ms 后强制结束。
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Ok(status),
-                Ok(None) => {
-                    if std::time::Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break Err(format!("{cmd} timed out"));
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                Err(e) => break Err(format!("{cmd} wait failed: {e}")),
-            }
-        }?;
-        let out = reader.join().unwrap_or_default();
-        if status.success() {
-            Ok(out)
+        let out = super::run_process_with_timeout(cmd, args, None, CLIP_CMD_TIMEOUT, true)?;
+        if out.status.success() {
+            Ok(out.stdout)
         } else {
-            Err(format!("{cmd} failed with status {status}"))
+            Err(format!("{cmd} failed with status {}", out.status))
         }
     }
 
     fn run_stdin(cmd: &str, args: &[&str], data: &[u8]) -> Result<(), String> {
-        let mut child = Command::new(cmd)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("{cmd} unavailable: {e}"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(data);
-        }
-        let status = child
-            .wait()
-            .map_err(|e| format!("{cmd} wait failed: {e}"))?;
-        if status.success() {
+        // P1-23：写剪贴板的子进程同样必须有硬超时，避免子进程卡死拖住远端剪贴板同步。
+        let out = super::run_process_with_timeout(cmd, args, Some(data), CLIP_CMD_TIMEOUT, false)?;
+        if out.status.success() {
             Ok(())
         } else {
-            Err(format!("{cmd} failed with status {status}"))
+            Err(format!("{cmd} failed with status {}", out.status))
         }
     }
 
@@ -1084,22 +1223,27 @@ mod linux_clip {
 #[cfg(target_os = "macos")]
 mod macos_clip {
     use std::path::PathBuf;
-    use std::process::Command;
+
+    const CLIP_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+
+    fn run_clip(
+        program: &str,
+        args: &[&str],
+        stdin_data: Option<&[u8]>,
+    ) -> Result<super::SubprocessOutput, String> {
+        super::run_process_with_timeout(program, args, stdin_data, CLIP_CMD_TIMEOUT, true)
+    }
 
     pub fn read_text() -> Result<String, String> {
         // 优先 pbpaste（系统自带）；失败回退 osascript 的 NSString 通用剪贴板读取
-        let out = Command::new("pbpaste").output();
-        match out {
-            Ok(o) if o.status.success() => {
+        if let Ok(o) = run_clip("pbpaste", &[], None) {
+            if o.status.success() {
                 return Ok(String::from_utf8_lossy(&o.stdout).into_owned());
             }
-            _ => {}
         }
         // P1-22：不得用 `set the clipboard` 改写用户剪贴板，只读取文本类型。
         let script = "use scripting additions\ntry\n  return (the clipboard as text)\non error\n  return \"\"\nend try";
-        let out = Command::new("osascript")
-            .args(["-e", script])
-            .output()
+        let out = run_clip("osascript", &["-e", script], None)
             .map_err(|e| format!("osascript unavailable: {e}"))?;
         if out.status.success() {
             Ok(String::from_utf8_lossy(&out.stdout)
@@ -1111,26 +1255,12 @@ mod macos_clip {
     }
 
     pub fn write_text(text: &str) -> Result<(), String> {
-        use std::io::Write;
-        use std::process::Stdio;
-        let mut child = Command::new("pbcopy")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("pbcopy unavailable: {e}"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(text.as_bytes())
-                .map_err(|e| format!("write to pbcopy failed: {e}"))?;
-        }
-        let status = child
-            .wait()
-            .map_err(|e| format!("pbcopy wait failed: {e}"))?;
-        if status.success() {
+        let out = run_clip("pbcopy", &[], Some(text.as_bytes()))
+            .map_err(|e| format!("pbcopy failed: {e}"))?;
+        if out.status.success() {
             Ok(())
         } else {
-            Err(format!("pbcopy failed with status {status}"))
+            Err(format!("pbcopy failed with status {}", out.status))
         }
     }
 
@@ -1154,9 +1284,7 @@ try
   end repeat
 end try
 return resultText"#;
-        let out = Command::new("osascript")
-            .args(["-e", script])
-            .output()
+        let out = run_clip("osascript", &["-e", script], None)
             .map_err(|e| format!("osascript unavailable: {e}"))?;
         if !out.status.success() {
             return Ok(Vec::new());
@@ -1201,11 +1329,9 @@ end run"#;
         if valid_paths.is_empty() {
             return Err("no encodable file paths for clipboard".into());
         }
-        let out = Command::new("osascript")
-            .arg("-e")
-            .arg(script)
-            .args(&valid_paths)
-            .output()
+        let mut args: Vec<&str> = vec!["-e", script];
+        args.extend(valid_paths.iter().map(|s| s.as_str()));
+        let out = run_clip("osascript", &args, None)
             .map_err(|e| format!("osascript unavailable: {e}"))?;
         if out.status.success() {
             Ok(())
@@ -1278,5 +1404,42 @@ mod tests {
                 std::path::PathBuf::from("/tmp/中文.txt"),
             ]
         );
+    }
+
+    #[test]
+    fn run_process_with_timeout_kills_hanging_child() {
+        #[cfg(windows)]
+        let (program, args) = ("cmd", vec!["/C", "ping -n 6 127.0.0.1 > nul"]);
+        #[cfg(not(windows))]
+        let (program, args) = ("sh", vec!["-c", "sleep 5"]);
+        let started = std::time::Instant::now();
+        let res = run_process_with_timeout(
+            program,
+            &args,
+            None,
+            std::time::Duration::from_millis(150),
+            true,
+        );
+        let err = res.unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    }
+
+    #[test]
+    fn run_process_with_timeout_captures_stdout_and_status() {
+        #[cfg(windows)]
+        let (program, args) = ("cmd", vec!["/C", "echo hello"]);
+        #[cfg(not(windows))]
+        let (program, args) = ("sh", vec!["-c", "printf hello"]);
+        let out = run_process_with_timeout(
+            program,
+            &args,
+            None,
+            std::time::Duration::from_secs(3),
+            true,
+        )
+        .unwrap();
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("hello"));
     }
 }

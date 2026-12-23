@@ -1654,6 +1654,7 @@ pub(crate) async fn ensure_remote_desktop_host_synced(state: &ApiState, force_st
         } else {
             format!("{local_vip}:{listen_port}")
         };
+        let want_device_auth = restrict_direct && auth_account;
         let start_args = json!({
             "bindAddr": bind_addr,
             "advertiseIp": local_vip,
@@ -1665,7 +1666,7 @@ pub(crate) async fn ensure_remote_desktop_host_synced(state: &ApiState, force_st
             "allowMeshTrust": !restrict_direct,
             "trustedPeerVips": if restrict_direct { Vec::<String>::new() } else { trusted_peers },
             "allowAssist": allow_assist,
-            "allowDeviceAccountAuth": auth_account,
+            "allowDeviceAccountAuth": want_device_auth,
             "allowPowerActions": allow_power,
             "autoGeneratePassword": restrict_direct && auth_password,
             "preventSleep": prevent_sleep,
@@ -1704,7 +1705,8 @@ pub(crate) async fn ensure_remote_desktop_host_synced(state: &ApiState, force_st
             Err(_) => false,
         }
     } else {
-        // 已运行：仅当 trustedPeerCount 与当前组网对端数量不一致时热更新信任集（避免活跃会话守卫报错）。
+        // 已运行：与 app.js 同口径精确对账信任集/认证开关，只在确有差异且无入站会话时热更新，
+        // 避免 8s/15s 两套口径（是否过滤离线、是否含双栈、restrictDirect 门控）互相覆盖。
         let cur_count = status_val
             .pointer("/host/trusted_peer_count")
             .and_then(Value::as_u64)
@@ -1714,14 +1716,42 @@ pub(crate) async fn ensure_remote_desktop_host_synced(state: &ApiState, force_st
             .and_then(Value::as_array)
             .is_some_and(|a| !a.is_empty());
         let want_mesh_trust = !restrict_direct;
+        let want_trusted: Vec<String> = if restrict_direct {
+            Vec::new()
+        } else {
+            trusted_peers.clone()
+        };
+        let cur_trusted: Option<Vec<String>> = status_val
+            .pointer("/host/trusted_peer_vips")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                let mut v: Vec<String> = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| {
+                        s.trim()
+                            .parse::<std::net::IpAddr>()
+                            .map(|ip| ip.to_string())
+                            .unwrap_or_else(|_| s.trim().to_ascii_lowercase())
+                    })
+                    .collect();
+                v.sort();
+                v.dedup();
+                v
+            });
+        let trusted_matches = match &cur_trusted {
+            Some(list) => *list == want_trusted,
+            None => cur_count == want_trusted.len(),
+        };
         let cur_mesh_trust = status_val
             .pointer("/host/allow_mesh_trust")
             .and_then(Value::as_bool)
-            .unwrap_or(!restrict_direct);
+            .unwrap_or(want_mesh_trust);
+        let want_device_auth = restrict_direct && auth_account;
         let cur_device_auth = status_val
             .pointer("/host/allow_device_account_auth")
             .and_then(Value::as_bool)
-            .unwrap_or(auth_account);
+            .unwrap_or(want_device_auth);
         let cur_password = status_val
             .pointer("/host/direct_mode")
             .and_then(Value::as_bool)
@@ -1735,9 +1765,9 @@ pub(crate) async fn ensure_remote_desktop_host_synced(state: &ApiState, force_st
             .pointer("/host/allow_power_actions")
             .and_then(Value::as_bool);
         if !has_inbound
-            && (cur_count != trusted_peers.len()
+            && (!trusted_matches
                 || cur_mesh_trust != want_mesh_trust
-                || cur_device_auth != auth_account
+                || cur_device_auth != want_device_auth
                 || cur_password != want_password
                 || cur_assist != Some(allow_assist)
                 || cur_power != Some(allow_power))
@@ -1748,7 +1778,7 @@ pub(crate) async fn ensure_remote_desktop_host_synced(state: &ApiState, force_st
                 trusted_peers
             });
             upd_args["allowMeshTrust"] = json!(want_mesh_trust);
-            upd_args["allowDeviceAccountAuth"] = json!(auth_account);
+            upd_args["allowDeviceAccountAuth"] = json!(want_device_auth);
             upd_args["authPassword"] = json!(want_password);
             upd_args["allowAssist"] = json!(allow_assist);
             upd_args["allowPowerActions"] = json!(allow_power);

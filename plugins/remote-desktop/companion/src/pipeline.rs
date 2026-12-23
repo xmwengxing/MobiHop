@@ -292,6 +292,9 @@ pub struct DynamicStreamControls {
     /// RD17：目标像素格式（清晰文字模式切 4:4:4）。采集线程据此选择 BGRA→NV12 / BGRA→YUV444，
     /// 编码线程在它变化时重建编码器；编码器不接受 4:4:4 时回落为 NV12 并写回这里。
     pub pixel_format: Arc<AtomicU32>,
+    /// Phase 3：目标视频编码格式（H264/HEVC/AV1）。Viewer 回退浏览器时 Host 可将其降级为 H.264，
+    /// 编码线程检测到变化后重建编码器；采集线程据此禁止向非 HEVC/AV1 会话提供 P010。
+    pub codec: AtomicU32,
     /// RD18：运行期 live 指标，供 Host 的自适应控制器读取（读取方 `swap(0)` 清零）。
     /// 以前 `Stats` 只在流水线**结束时**返回，运行期 CPU 过载对 Host 完全不可见。
     /// RD21.14：窗口内编码耗时总和（微秒）与帧数——ABR 用均值判过载（最大值对偶发尖峰太敏感）。
@@ -340,6 +343,7 @@ impl DynamicStreamControls {
             display_switch_seq: AtomicU32::new(0),
             encoder_reconfigure_seq: AtomicU32::new(0),
             pixel_format: Arc::new(AtomicU32::new(cfg.pixel_format.code())),
+            codec: AtomicU32::new(cfg.codec.code()),
             live_encode_us_sum: AtomicU64::new(0),
             live_fresh_count: AtomicU64::new(0),
             live_encode_count: AtomicU32::new(0),
@@ -425,6 +429,7 @@ pub fn run_adaptive(
         display_switch_seq: AtomicU32::new(0),
         encoder_reconfigure_seq: AtomicU32::new(0),
         pixel_format: Arc::new(AtomicU32::new(cfg.pixel_format.code())),
+        codec: AtomicU32::new(cfg.codec.code()),
         live_encode_us_sum: AtomicU64::new(0),
         live_fresh_count: AtomicU64::new(0),
         live_encode_count: AtomicU32::new(0),
@@ -701,7 +706,7 @@ fn sleep_unless_stopped(stop: &AtomicBool, dur: Duration) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 fn capture_loop(
-    cfg: PipelineConfig,
+    _cfg: PipelineConfig,
     mut source: Box<dyn FrameSource>,
     mut make_source: SourceFactory,
     shared: Arc<Shared>,
@@ -852,7 +857,10 @@ fn capture_loop(
                 if format == PixelFormat::P010
                     && (!controls.allow_hdr_passthrough.load(Ordering::Acquire)
                         || (!source_is_hdr && !frame.gdi_fallback)
-                        || !matches!(cfg.codec, VideoCodec::Hevc | VideoCodec::Av1))
+                        || !matches!(
+                            VideoCodec::from_code(controls.codec.load(Ordering::Acquire)),
+                            VideoCodec::Hevc | VideoCodec::Av1
+                        ))
                 {
                     format = PixelFormat::Nv12;
                     controls
@@ -1056,7 +1064,7 @@ fn accepted_pixel_is_hdr(p: PixelFormat) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 fn encode_loop(
-    cfg: PipelineConfig,
+    _cfg: PipelineConfig,
     mut make_encoder: EncoderFactory,
     mut sink: Sink,
     shared: Arc<Shared>,
@@ -1070,6 +1078,7 @@ fn encode_loop(
     let mut current: (u32, u32) = (0, 0);
     let mut active_fps: u32 = 0;
     let mut active_transfer = HdrTransfer::Sdr;
+    let mut active_codec: Option<VideoCodec> = None;
     let mut applied_bitrate = 0;
     let mut active_generation = None;
     #[cfg(windows)]
@@ -1101,6 +1110,7 @@ fn encode_loop(
             continue;
         }
         let cur_reconfig = controls.encoder_reconfigure_seq.load(Ordering::Acquire);
+        let live_codec = VideoCodec::from_code(controls.codec.load(Ordering::Acquire));
         let cur_fps = controls.target_fps.load(Ordering::Relaxed).clamp(1, 144);
         let want_br = controls
             .target_bitrate
@@ -1114,6 +1124,7 @@ fn encode_loop(
         let need_rebuild = encoder
             .as_ref()
             .is_none_or(|e| e.pixel_format() != frame.format)
+            || active_codec != Some(live_codec)
             || active_transfer != frame.hdr_transfer
             || current != (frame.width, frame.height)
             || active_fps != cur_fps
@@ -1147,7 +1158,7 @@ fn encode_loop(
                 gop: cur_fps.saturating_mul(30).max(1),
                 preference: effective_pref,
                 pixel_format: frame.format,
-                codec: cfg.codec,
+                codec: live_codec,
                 hdr_transfer: frame.hdr_transfer,
                 sdr_white_nits: frame.sdr_white_nits,
                 max_display_nits: frame.max_display_nits,
@@ -1249,12 +1260,11 @@ fn encode_loop(
                     active_transfer = accepted_transfer;
                     if std::env::var_os("MRD_DEBUG_PROBE").is_some() {
                         eprintln!(
-                            "[rd-pipe] applied codec={:?} accepted={:?} transfer={:?} fallback={fallback_reason:?}",
-                            cfg.codec, accepted, accepted_transfer
+                            "[rd-pipe] applied codec={live_codec:?} accepted={accepted:?} transfer={accepted_transfer:?} fallback={fallback_reason:?}"
                         );
                     }
                     controls.set_applied(
-                        cfg.codec,
+                        live_codec,
                         accepted,
                         accepted_transfer,
                         fallback_reason.clone(),
@@ -1279,6 +1289,7 @@ fn encode_loop(
                     encoder = Some(new_encoder);
                     encoder_emitted_any = false;
                     active_generation = Some(frame.generation);
+                    active_codec = Some(live_codec);
                     current = (frame.width, frame.height);
                     applied_bitrate = cur_br;
                 }

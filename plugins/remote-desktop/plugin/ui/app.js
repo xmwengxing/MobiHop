@@ -306,10 +306,36 @@
   function peerPort() {
     return state.config.listenPort || 47900;
   }
-  function trustedVips() {
-    return (state.peers || [])
-      .filter((p) => p && p.online && !p.isSelf && !p.isRelay && (p.virtualIpv4 || p.virtualIpv6))
-      .map((p) => p.virtualIpv4 || p.virtualIpv6);
+  // 与 plugin_ui.rs / Host 的 IpAddr 规范化保持同口径（IPv6 压缩、IPv4 标准形式）。
+  function canonicalIp(raw) {
+    const s = String(raw || "").trim().toLowerCase();
+    if (!s) return "";
+    try {
+      if (s.includes(":")) {
+        const host = new URL("http://[" + s + "]/").hostname;
+        return host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+      }
+      return new URL("http://" + s + "/").hostname;
+    } catch (_) {
+      return s;
+    }
+  }
+  // 与 plugin_ui.rs 完全统一的组网信任集口径：所有非本机/非中继节点，不按 online 过滤，
+  // IPv4/IPv6 双栈都收集，规范化后排序去重。
+  function peerTrustedIps() {
+    const set = new Set();
+    for (const p of state.peers || []) {
+      if (!p || p.isSelf || p.isRelay) continue;
+      for (const raw of [p.virtualIpv4, p.virtualIpv6]) {
+        const ip = canonicalIp(raw);
+        if (ip) set.add(ip);
+      }
+    }
+    return Array.from(set).sort();
+  }
+  function expectedTrustedVips(restrict) {
+    const isRestricted = restrict === undefined ? Boolean(state.config.restrictDirect) : Boolean(restrict);
+    return isRestricted ? [] : peerTrustedIps();
   }
   function peerName(peer) {
     if (!peer) return "未知设备";
@@ -400,9 +426,9 @@
       port: peerPort(),
       allowControl: restrict ? Boolean(c.authPassword || c.authAccount) : true,
       allowPowerActions: Boolean(c.allowPower),
-      allowDeviceAccountAuth: Boolean(c.authAccount),
+      allowDeviceAccountAuth: Boolean(restrict && c.authAccount),
       allowMeshTrust: !restrict,
-      trustedPeerVips: restrict ? [] : trustedVips(),
+      trustedPeerVips: expectedTrustedVips(restrict),
       allowAssist: Boolean(c.allowAssist),
       preventSleep: c.preventSleep !== false,
       dsuEnabled: Boolean(c.dsuEnabled),
@@ -1521,14 +1547,23 @@
         }
       }
 
-      // 信任集跟随组网变化热推送（无活跃会话时；冲突错误忽略，下周期重试）。
-      if (hostRunning() && state.nativeAvailable && !state.config.restrictDirect && !hasActiveSession()) {
-        const sig = trustedVips().slice().sort().join(",");
-        if (sig && sig !== state.lastTrustedSig) {
+      // 信任集跟随组网变化热推送（只在无入站会话时；与 plugin_ui.rs 15s 巡检及 Host 守卫同口径，
+      // 避免 8s/15s 两套不同口径互相覆盖；出站观看/控制会话不阻止本机被控设置热更新）。
+      if (hostRunning() && state.nativeAvailable && inboundSessions().length === 0) {
+        const wantTrusted = expectedTrustedVips();
+        const sig = wantTrusted.join(",");
+        const host = hostSnapshot();
+        let curTrusted = null;
+        if (host && Array.isArray(host.trusted_peer_vips)) {
+          curTrusted = host.trusted_peer_vips.map(canonicalIp).filter(Boolean).sort().join(",");
+        } else if (host && typeof host.trusted_peer_count === "number") {
+          curTrusted = host.trusted_peer_count === wantTrusted.length ? sig : null;
+        }
+        if (curTrusted !== sig && sig !== state.lastTrustedSig) {
           state.lastTrustedSig = sig;
           try {
-            await nativeCall("desktop_host_settings_update", { trustedPeerVips: trustedVips() });
-          } catch (_) { /* active_session_conflict 等：下一周期再试 */ }
+            await nativeCall("desktop_host_settings_update", { trustedPeerVips: wantTrusted });
+          } catch (_) { state.lastTrustedSig = ""; /* active_session_conflict 等：下一周期再试 */ }
         }
       }
 
@@ -1617,7 +1652,7 @@
       $("cfg-saved-note").textContent = "已保存";
       if (hostRunning()) {
         try {
-          const active = hasActiveSession();
+          const active = inboundSessions().length > 0;
           const upd = {
             preventSleep: values.preventSleep,
             preset: values.defaultPreset,
@@ -1625,10 +1660,11 @@
           if (!active) {
             upd.allowAssist = values.allowAssist;
             upd.allowPowerActions = values.allowPower;
-            upd.trustedPeerVips = values.restrictDirect ? [] : trustedVips();
+            upd.trustedPeerVips = expectedTrustedVips(values.restrictDirect);
             upd.allowMeshTrust = !values.restrictDirect;
             upd.allowDeviceAccountAuth = Boolean(values.restrictDirect && values.authAccount);
             upd.authPassword = Boolean(values.restrictDirect && values.authPassword);
+            state.lastTrustedSig = "";
           }
           const updRes = await nativeCall("desktop_host_settings_update", upd);
           if (updRes && updRes.accessPassword) {

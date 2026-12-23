@@ -1701,6 +1701,11 @@ pub enum ControlMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    /// Wave 3：查看器 Native→浏览器回退后按浏览器能力请求重新降级协商（只降不升，
+    /// Host 据此强制切回 H.264/NV12/SDR 并重建编码器，避免浏览器收到 P010/HEVC 4:4:4/AV1）。
+    ViewerCapsDowngrade {
+        capabilities: NegotiationCaps,
+    },
     Stop {
         reason: String,
     },

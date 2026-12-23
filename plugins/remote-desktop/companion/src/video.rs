@@ -481,6 +481,15 @@ impl VideoCodec {
         }
     }
 
+    /// 由原子编码码值还原编码格式（越界值按兼容底线 H.264 处理）。
+    pub fn from_code(code: u32) -> Self {
+        match code {
+            1 => Self::Hevc,
+            2 => Self::Av1,
+            _ => Self::H264,
+        }
+    }
+
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "h264" | "avc" | "avc1" => Some(Self::H264),
