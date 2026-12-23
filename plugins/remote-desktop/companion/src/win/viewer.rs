@@ -78,16 +78,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, SetWindowsHookExW, ShowWindow,
     TranslateMessage, UnhookWindowsHookEx, BS_OWNERDRAW, CW_USEDEFAULT, GWLP_USERDATA, GWL_STYLE,
     HCURSOR, HICON, HMENU, HWND_TOP, HWND_TOPMOST, ICONINFO, IDC_ARROW, KBDLLHOOKSTRUCT, LWA_ALPHA,
-    MB_YESNO, MINMAXINFO, MSG, PM_REMOVE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
-    SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WH_KEYBOARD_LL,
-    WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY,
-    WM_DPICHANGED, WM_DRAWITEM, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HSCROLL,
-    WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
-    WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_CHILD,
-    WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    WS_VISIBLE,
+    MB_YESNO, MINMAXINFO, MSG, PM_NOREMOVE, PM_REMOVE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOOWNERZORDER, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    WH_KEYBOARD_LL, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_DROPFILES, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_HSCROLL, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_MOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::input::{InputEvent, MouseButton};
@@ -102,6 +102,8 @@ use crate::win::viewer_ui::{
 
 /// WM_MOUSELEAVE（0x02A3）在 windows 0.101 的 WindowsAndMessaging 模块未导出常量，手边定义。
 const WM_MOUSELEAVE: u32 = 0x02A3;
+/// Wave 4：RAWMOUSE.usFlags 的 MOUSE_MOVE_ABSOLUTE 位（远程桌面/数位板等绝对坐标设备会置位）。
+const MOUSE_MOVE_ABSOLUTE_BIT: u16 = 0x0001;
 const WM_APP_FRAME: u32 = WM_APP + 1;
 const WM_APP_STOP: u32 = WM_APP + 2;
 const WM_APP_VIDEO_SIZE: u32 = WM_APP + 3;
@@ -207,15 +209,21 @@ impl Drop for KeyboardHookGuard {
 }
 
 fn hook_thread_main(ready: std::sync::mpsc::SyncSender<Result<u32, String>>) {
+    // Wave 4：先创建线程消息队列再安装钩子/上报线程 ID。否则 ready 发出后若立即 Drop
+    // `PostThreadMessageW(WM_QUIT)`，队列尚未建立会失败，消息循环将永远收不到退出消息。
+    let mut msg = MSG::default();
+    unsafe {
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+    }
     let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) };
     match hook {
         Ok(h) => {
             let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
             let _ = ready.send(Ok(tid));
-            let mut msg = MSG::default();
             unsafe {
-                while windows::Win32::UI::WindowsAndMessaging::GetMessageW(&mut msg, None, 0, 0)
-                    .as_bool()
+                // GetMessageW 返回 -1（错误）或 0（WM_QUIT）都必须退出循环并卸载钩子。
+                while windows::Win32::UI::WindowsAndMessaging::GetMessageW(&mut msg, None, 0, 0).0
+                    > 0
                 {}
                 let _ = UnhookWindowsHookEx(h);
             }
@@ -1184,6 +1192,8 @@ pub struct NativeViewerLaunch {
     pub pixel_format: String,
     pub color_space: String,
     pub hdr_active: bool,
+    /// Wave 4：Host 在 Welcome 能力里声明支持 Opus 音频（决定麦克风上行编码方式）。
+    pub host_opus_audio: bool,
 }
 
 /// 原生查看器句柄：供 `viewer.rs` 泵任务直接投递压缩帧与光标形状更新。
@@ -2503,6 +2513,8 @@ fn create_hcursor_from_rgba(
 struct WindowState {
     base_title: String,
     codec: crate::video::VideoCodec,
+    /// Wave 4：对端 Host 支持 Opus 音频（麦克风上行直编 Opus，否则兼容 IMA-ADPCM）。
+    host_opus_audio: bool,
     client_w: u32,
     client_h: u32,
     video_w: u32,
@@ -2603,6 +2615,8 @@ struct WindowState {
     file_ver_seen: u64,
     /// 运行态（不落盘）
     mouse_rel: bool,
+    /// Wave 4：Esc 退出相对鼠标时吞掉配对的 WM_KEYUP，避免把 Esc 抬起泄漏到远端。
+    suppress_escape_up: bool,
     recording_combo: bool,
     privacy_mode: u8,
     lock_input: bool,
@@ -3379,7 +3393,9 @@ impl WindowState {
                 self.mouse_rel = false;
                 let _ = ClipCursor(None);
             } else {
-                let _ = ClipCursor(None);
+                // Wave 4：恢复 RawInput 后重新把光标限制在客户区（原实现调用 ClipCursor(None)
+                // 彻底解除裁剪，光标可被甩出窗口/跨屏）。
+                clip_cursor_to_client(self.hwnd);
             }
         }
     }
@@ -4851,6 +4867,7 @@ fn run_viewer_thread(
     let mut state = Box::new(WindowState {
         base_title: launch.title,
         codec: launch.codec,
+        host_opus_audio: launch.host_opus_audio,
         client_w,
         client_h,
         video_w: launch.width.max(1),
@@ -4935,6 +4952,7 @@ fn run_viewer_thread(
         file_listbox: None,
         file_ver_seen: 0,
         mouse_rel: false,
+        suppress_escape_up: false,
         recording_combo: false,
         privacy_mode: 0,
         lock_input: false,
@@ -5540,6 +5558,27 @@ fn send_privacy(state: &mut WindowState) {
     });
 }
 
+/// Wave 4：把光标限制在查看器窗口客户区，避免相对鼠标移动把光标甩出窗口/跨屏。
+unsafe fn clip_cursor_to_client(hwnd: HWND) {
+    let mut rc = windows::Win32::Foundation::RECT::default();
+    if GetClientRect(hwnd, &mut rc).is_ok() {
+        let mut tl = windows::Win32::Foundation::POINT { x: 0, y: 0 };
+        let mut br = windows::Win32::Foundation::POINT {
+            x: rc.right,
+            y: rc.bottom,
+        };
+        let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut tl);
+        let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut br);
+        let clip = windows::Win32::Foundation::RECT {
+            left: tl.x,
+            top: tl.y,
+            right: br.x,
+            bottom: br.y,
+        };
+        let _ = ClipCursor(Some(&clip));
+    }
+}
+
 /// 相对鼠标开关：开时向查看器窗口注册 RawInput 捕获相对位移（WM_INPUT），关时注销。
 unsafe fn set_relative_mouse(state: &mut WindowState, hwnd: HWND, on: bool) {
     // P1-12：绝不使用 RIDEV_CAPTUREMOUSE（缺 RIDEV_NOLEGACY 时 Win32 直接拒绝注册，
@@ -5565,24 +5604,9 @@ unsafe fn set_relative_mouse(state: &mut WindowState, hwnd: HWND, on: bool) {
     state.mouse_rel = on;
     state.raw_mouse_paused = false;
     if on {
+        state.suppress_escape_up = false;
         // 把光标限制在查看器窗口客户区，避免相对移动把光标甩出窗口/跨屏。
-        let mut rc = windows::Win32::Foundation::RECT::default();
-        if GetClientRect(hwnd, &mut rc).is_ok() {
-            let mut tl = windows::Win32::Foundation::POINT { x: 0, y: 0 };
-            let mut br = windows::Win32::Foundation::POINT {
-                x: rc.right,
-                y: rc.bottom,
-            };
-            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut tl);
-            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut br);
-            let clip = windows::Win32::Foundation::RECT {
-                left: tl.x,
-                top: tl.y,
-                right: br.x,
-                bottom: br.y,
-            };
-            let _ = ClipCursor(Some(&clip));
-        }
+        clip_cursor_to_client(hwnd);
         let _ = SetCursor(None);
     } else {
         let _ = ClipCursor(None);
@@ -6189,7 +6213,9 @@ unsafe fn dispatch_viewer_command(
         });
         if state.mic_en {
             let stop_m = Arc::new(AtomicBool::new(false));
-            let (tx_m, mut rx_m) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+            // Wave 4：麦克风采集直接产出 PCM16，发送线程按 Host 能力直编 Opus 或兼容 IMA-ADPCM。
+            let (tx_m, mut rx_m) = tokio::sync::mpsc::channel::<crate::audio::AudioPacket>(16);
+            let host_opus = state.host_opus_audio;
             match crate::win::audio::spawn_mic_capture(stop_m.clone(), tx_m) {
                 Ok(_) => {
                     state.mic_stop = Some(stop_m.clone());
@@ -6198,32 +6224,41 @@ unsafe fn dispatch_viewer_command(
                     std::thread::spawn(move || {
                         use base64::Engine as _;
                         let mut seq = 1u32;
-                        let mut opus = crate::audio::OpusStreamEncoder::new(
-                            crate::audio::AUDIO_SAMPLE_RATE,
-                            2,
-                            None,
-                        )
-                        .ok();
-                        let mut ima_dec = crate::audio::AudioPlaybackDecoder::new();
+                        let mut opus = if host_opus {
+                            crate::audio::OpusStreamEncoder::new(
+                                crate::audio::AUDIO_SAMPLE_RATE,
+                                2,
+                                None,
+                            )
+                            .ok()
+                        } else {
+                            None
+                        };
                         while !stop_m.load(Ordering::Relaxed)
                             && !session_stop.load(Ordering::Relaxed)
                         {
                             match rx_m.blocking_recv() {
                                 Some(pkt) => {
-                                    let (payload, codec) = match opus.as_mut() {
-                                        Some(enc) => match ima_dec
-                                            .decode(
-                                                &pkt,
-                                                crate::audio::AUDIO_FRAME_SAMPLES,
-                                                2,
-                                                crate::audio::AUDIO_SAMPLE_RATE,
-                                            )
-                                            .and_then(|pcm| enc.encode_pcm16(&pcm))
-                                        {
-                                            Ok(out) => (out, "opus"),
-                                            Err(_) => (pkt, "ima_adpcm"),
-                                        },
-                                        None => (pkt, "ima_adpcm"),
+                                    let (payload, codec): (Vec<u8>, &'static str) = match pkt {
+                                        crate::audio::AudioPacket::Pcm16(pcm) => {
+                                            match opus.as_mut() {
+                                                Some(enc) => match enc.encode_pcm16(&pcm) {
+                                                    Ok(out) => (out, "opus"),
+                                                    Err(_) => (
+                                                        crate::audio::encode_stereo_ima_adpcm(&pcm),
+                                                        "ima_adpcm",
+                                                    ),
+                                                },
+                                                None => (
+                                                    crate::audio::encode_stereo_ima_adpcm(&pcm),
+                                                    "ima_adpcm",
+                                                ),
+                                            }
+                                        }
+                                        crate::audio::AudioPacket::Opus(data) => (data, "opus"),
+                                        crate::audio::AudioPacket::ImaAdpcm(data) => {
+                                            (data, "ima_adpcm")
+                                        }
                                     };
                                     let _ = ctrl_tx_m.try_send(ControlMsg::MicFrame {
                                         seq,
@@ -6653,7 +6688,16 @@ unsafe extern "system" fn viewer_wnd_proc(
             // P1-12：相对鼠标（游戏）模式按 Esc 立即退出并恢复绝对鼠标与本地光标。
             if state.mouse_rel && msg == WM_KEYDOWN && vk == 0x1B {
                 set_relative_mouse(state, hwnd, false);
+                // Wave 4：本次 Esc 按下被本地消费，配对 keyup 也必须吞掉，避免泄漏到远端。
+                state.suppress_escape_up = true;
                 state.refresh_panel(false);
+                return LRESULT(0);
+            }
+            if vk == 0x1B && state.suppress_escape_up {
+                // 吞掉配对的 WM_KEYUP 以及按住 Esc 的自动重复 keydown，避免泄漏到远端。
+                if msg == WM_KEYUP {
+                    state.suppress_escape_up = false;
+                }
                 return LRESULT(0);
             }
             // 自定义组合键录制：吞掉本次按键，合成 修饰键 + 主键 保存（与网页版同语义）。
@@ -6821,6 +6865,11 @@ unsafe extern "system" fn viewer_wnd_proc(
             } else {
                 // WA_ACTIVE / WA_CLICKACTIVE：切回查看器时立即恢复 HUD/浮层。
                 state.sync_overlays();
+                // Wave 4：重新激活时若仍处相对鼠标且未暂停，要重新把光标裁剪回客户区
+                // （切出窗口时已 ClipCursor(None)）。
+                if state.mouse_rel && !state.raw_mouse_paused {
+                    clip_cursor_to_client(hwnd);
+                }
             }
             LRESULT(0)
         }
@@ -6941,13 +6990,18 @@ unsafe extern "system" fn viewer_wnd_proc(
                     )
                 };
                 if got != u32::MAX && raw.header.dwType == RIM_TYPEMOUSE.0 {
-                    let (dx, dy) = unsafe { (raw.data.mouse.lLastX, raw.data.mouse.lLastY) };
-                    if dx != 0 || dy != 0 {
-                        state.send_input(InputEvent::MouseMoveRel { dx, dy });
+                    // Wave 4：过滤绝对坐标鼠标包（远程桌面/数位板注入会带
+                    // MOUSE_MOVE_ABSOLUTE 位），否则 dx/dy 是绝对坐标而非相对位移。
+                    if (raw.data.mouse.usFlags.0 & MOUSE_MOVE_ABSOLUTE_BIT) == 0 {
+                        let (dx, dy) = unsafe { (raw.data.mouse.lLastX, raw.data.mouse.lLastY) };
+                        if dx != 0 || dy != 0 {
+                            state.send_input(InputEvent::MouseMoveRel { dx, dy });
+                        }
                     }
                 }
             }
-            LRESULT(0)
+            // 交给默认处理完成 RawInput 清理，不吞掉 WM_INPUT。
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_COMMAND => {
             let cmd_id = (wparam.0 & 0xFFFF) as u32;

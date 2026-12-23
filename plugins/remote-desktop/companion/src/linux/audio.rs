@@ -8,8 +8,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use crate::audio::{
-    encode_stereo_ima_adpcm, is_silent_pcm16, AudioPlaybackDecoder, AUDIO_FRAME_SAMPLES,
-    AUDIO_SAMPLE_RATE,
+    is_silent_pcm16, AudioPacket, AudioPlaybackDecoder, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE,
 };
 
 /// 读取 `/proc/<pid>/stat` 第 22 字段（进程启动 tick），用于 pidfd 不可用时防 PID 复用误杀。
@@ -20,10 +19,10 @@ fn proc_start_ticks(pid: i32) -> Option<u64> {
     rest.split_whitespace().nth(19)?.parse().ok()
 }
 
-/// 启动 Linux `parec` 后台采集线程，每 20 ms 产出一条 IMA-ADPCM 编码包。
+/// 启动 Linux `parec` 后台采集线程，每 20 ms 产出一条 PCM16 音频包（由 Host 侧决定编码）。
 pub fn spawn_loopback_capture(
     stop: Arc<AtomicBool>,
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: mpsc::Sender<AudioPacket>,
 ) -> Result<std::thread::JoinHandle<()>, String> {
     // 探测默认输出设备的 monitor 源
     let mut child = Command::new("parec")
@@ -84,8 +83,7 @@ pub fn spawn_loopback_capture(
                     *dst = i16::from_le_bytes(*chunk);
                 }
                 if !is_silent_pcm16(&pcm) {
-                    let pkt = encode_stereo_ima_adpcm(&pcm);
-                    let _ = tx.try_send(pkt);
+                    let _ = tx.try_send(AudioPacket::Pcm16(pcm.clone()));
                 }
             }
             let _ = child.kill();
@@ -94,14 +92,14 @@ pub fn spawn_loopback_capture(
         .map_err(|e| format!("spawn linux audio thread failed: {e}"))
 }
 
-/// 启动远程麦克风播放线程（Phase 3，Linux）：接收主控端上行的 20 ms IMA-ADPCM 语音帧，
+/// 启动远程麦克风播放线程（Phase 3，Linux）：接收主控端上行的强类型音频包（Opus / 旧 IMA / PCM），
 /// 解码为 48 kHz 立体声 PCM16 后喂给系统播放管线（`pw-cat` → `pacat` → `aplay` 依次回退）。
 ///
 /// 搭配 PipeWire/PulseAudio 的虚拟 null-sink + loopback，可把远端语音桥接为被控端
 /// 虚拟麦克风输入（无需内核驱动）。`stop` 置位后线程退出并回收子进程。
 pub fn spawn_mic_player(
     stop: Arc<AtomicBool>,
-    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    rx: std::sync::mpsc::Receiver<AudioPacket>,
 ) -> Result<(std::thread::JoinHandle<()>, &'static str), String> {
     // 探测可用的播放命令（只检查可执行文件是否存在，不启动进程）
     let which = |name: &str| -> bool {

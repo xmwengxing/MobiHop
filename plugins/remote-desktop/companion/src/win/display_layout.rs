@@ -8,49 +8,70 @@ use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SavedDisplayMode {
+    /// Wave 4：保存快照所属显示设备名（`\\.\DISPLAYx`）以及方向/坐标，
+    /// 多显示器场景只恢复被切换的那块屏（旧 pending 缺字段时按默认值兼容）。
+    #[serde(default)]
+    pub device_name: String,
     pub width: i32,
     pub height: i32,
     pub bits_per_pel: u32,
     pub display_frequency: u32,
+    #[serde(default)]
+    pub orientation: u32,
+    #[serde(default)]
+    pub position_x: i32,
+    #[serde(default)]
+    pub position_y: i32,
 }
 
-fn pending_path() -> Option<PathBuf> {
+fn app_data_dir() -> Option<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
         .or_else(|| std::env::var_os("TMPDIR").map(PathBuf::from))?;
-    Some(
-        base.join("MobiHop")
-            .join("remote-desktop")
-            .join("display_layout_pending.json"),
-    )
+    Some(base.join("MobiHop").join("remote-desktop"))
 }
 
-fn save_pending(mode: &SavedDisplayMode) -> Result<(), String> {
-    let Some(path) = pending_path() else {
-        return Err("no writable app data directory for display layout snapshot".into());
+/// Wave 4：供其它显示模式守卫（ZakoDisplay）复用同一套原子 pending 快照读写。
+pub(crate) fn save_pending_json<T: serde::Serialize>(
+    file_name: &str,
+    value: &T,
+) -> Result<(), String> {
+    let Some(dir) = app_data_dir() else {
+        return Err("no writable app data directory for display snapshot".into());
     };
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create display layout dir failed: {e}"))?;
-    }
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("create display snapshot dir failed: {e}"))?;
+    let path = dir.join(file_name);
     let tmp = path.with_extension("json.tmp");
-    let json = serde_json::to_vec_pretty(mode)
-        .map_err(|e| format!("serialize display layout snapshot failed: {e}"))?;
-    std::fs::write(&tmp, json).map_err(|e| format!("write display layout tmp failed: {e}"))?;
-    std::fs::rename(&tmp, &path).map_err(|e| format!("commit display layout snapshot failed: {e}"))
+    let json = serde_json::to_vec_pretty(value)
+        .map_err(|e| format!("serialize display snapshot failed: {e}"))?;
+    std::fs::write(&tmp, json).map_err(|e| format!("write display snapshot tmp failed: {e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("commit display snapshot failed: {e}"))
 }
 
-fn load_pending() -> Option<SavedDisplayMode> {
-    let path = pending_path()?;
+pub(crate) fn load_pending_json<T: serde::de::DeserializeOwned>(file_name: &str) -> Option<T> {
+    let path = app_data_dir()?.join(file_name);
     let bytes = std::fs::read(path).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
-fn clear_pending() {
-    if let Some(path) = pending_path() {
-        let _ = std::fs::remove_file(path);
+pub(crate) fn clear_pending_json(file_name: &str) {
+    if let Some(dir) = app_data_dir() {
+        let _ = std::fs::remove_file(dir.join(file_name));
     }
+}
+
+fn save_pending(mode: &SavedDisplayMode) -> Result<(), String> {
+    save_pending_json("display_layout_pending.json", mode)
+}
+
+fn load_pending() -> Option<SavedDisplayMode> {
+    load_pending_json("display_layout_pending.json")
+}
+
+fn clear_pending() {
+    clear_pending_json("display_layout_pending.json");
 }
 
 #[cfg(windows)]
@@ -58,9 +79,25 @@ mod win {
     use super::*;
     use windows::core::PCWSTR;
     use windows::Win32::Graphics::Gdi::{
-        ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_TYPE, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
-        DM_BITSPERPEL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_CURRENT_SETTINGS,
+        ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_TYPE, DEVMODEW,
+        DEVMODE_DISPLAY_ORIENTATION, DISP_CHANGE_SUCCESSFUL, DM_BITSPERPEL, DM_DISPLAYFREQUENCY,
+        DM_DISPLAYORIENTATION, DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION, ENUM_CURRENT_SETTINGS,
     };
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// 以设备名为准构造 PCWSTR；空设备名时回退主显示器（`PCWSTR::null()`，兼容旧 pending）。
+    fn device_ptr(device_name: &str) -> (Vec<u16>, PCWSTR) {
+        let w = wide(device_name);
+        if device_name.is_empty() {
+            (Vec::new(), PCWSTR::null())
+        } else {
+            let ptr = PCWSTR(w.as_ptr());
+            (w, ptr)
+        }
+    }
 
     fn current_mode() -> Option<SavedDisplayMode> {
         let mut dm = DEVMODEW {
@@ -71,20 +108,40 @@ mod win {
         if !ok.as_bool() {
             return None;
         }
+        let end = dm
+            .dmDeviceName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(dm.dmDeviceName.len());
+        let device_name = String::from_utf16_lossy(&dm.dmDeviceName[..end])
+            .trim()
+            .to_string();
+        let (orientation, position_x, position_y) = unsafe {
+            (
+                dm.Anonymous1.Anonymous2.dmDisplayOrientation.0,
+                dm.Anonymous1.Anonymous2.dmPosition.x,
+                dm.Anonymous1.Anonymous2.dmPosition.y,
+            )
+        };
         Some(SavedDisplayMode {
+            device_name,
             width: dm.dmPelsWidth as i32,
             height: dm.dmPelsHeight as i32,
             bits_per_pel: dm.dmBitsPerPel,
             display_frequency: dm.dmDisplayFrequency,
+            orientation,
+            position_x,
+            position_y,
         })
     }
 
     fn apply_saved(mode: &SavedDisplayMode) -> Result<(), String> {
+        let (_w, dev) = device_ptr(&mode.device_name);
         let mut dm = DEVMODEW {
             dmSize: std::mem::size_of::<DEVMODEW>() as u16,
             ..Default::default()
         };
-        let ok = unsafe { EnumDisplaySettingsW(PCWSTR::null(), ENUM_CURRENT_SETTINGS, &mut dm) };
+        let ok = unsafe { EnumDisplaySettingsW(dev, ENUM_CURRENT_SETTINGS, &mut dm) };
         if !ok.as_bool() {
             return Err("EnumDisplaySettingsW(current) failed".into());
         }
@@ -92,16 +149,21 @@ mod win {
         dm.dmPelsHeight = mode.height as u32;
         dm.dmBitsPerPel = mode.bits_per_pel;
         dm.dmDisplayFrequency = mode.display_frequency;
+        dm.Anonymous1.Anonymous2.dmDisplayOrientation =
+            DEVMODE_DISPLAY_ORIENTATION(mode.orientation);
+        dm.Anonymous1.Anonymous2.dmPosition.x = mode.position_x;
+        dm.Anonymous1.Anonymous2.dmPosition.y = mode.position_y;
         dm.dmFields = DM_PELSWIDTH
             | DM_PELSHEIGHT
             | DM_BITSPERPEL
+            | DM_DISPLAYORIENTATION
+            | DM_POSITION
             | if mode.display_frequency > 1 {
                 DM_DISPLAYFREQUENCY
             } else {
                 Default::default()
             };
-        let res =
-            unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), Some(&dm), None, CDS_TYPE(0), None) };
+        let res = unsafe { ChangeDisplaySettingsExW(dev, Some(&dm), None, CDS_TYPE(0), None) };
         if res == DISP_CHANGE_SUCCESSFUL {
             Ok(())
         } else {
@@ -112,7 +174,14 @@ mod win {
         }
     }
 
-    fn find_mode(width: u32, height: u32, bpp: u32, prefer_hz: u32) -> Option<DEVMODEW> {
+    fn find_mode(
+        device_name: &str,
+        width: u32,
+        height: u32,
+        bpp: u32,
+        prefer_hz: u32,
+    ) -> Option<DEVMODEW> {
+        let (_w, dev) = device_ptr(device_name);
         let mut fallback: Option<DEVMODEW> = None;
         for idx in 0u32..512 {
             let mut dm = DEVMODEW {
@@ -121,7 +190,7 @@ mod win {
             };
             let ok = unsafe {
                 EnumDisplaySettingsW(
-                    PCWSTR::null(),
+                    dev,
                     windows::Win32::Graphics::Gdi::ENUM_DISPLAY_SETTINGS_MODE(idx),
                     &mut dm,
                 )
@@ -201,6 +270,7 @@ mod win {
                 return false;
             }
             let Some(mode) = find_mode(
+                &saved.device_name,
                 width,
                 height,
                 saved.bits_per_pel.max(32),
@@ -215,13 +285,15 @@ mod win {
                 ));
                 return false;
             }
-            let res = unsafe {
-                ChangeDisplaySettingsExW(PCWSTR::null(), Some(&mode), None, CDS_TYPE(0), None)
-            };
+            let (_w, dev) = device_ptr(&saved.device_name);
+            let res =
+                unsafe { ChangeDisplaySettingsExW(dev, Some(&mode), None, CDS_TYPE(0), None) };
             if res == DISP_CHANGE_SUCCESSFUL {
                 self.switched = true;
                 true
             } else {
+                // Wave 4：切换失败时当前模式未变，清理 pending 避免下次启动做无意义恢复。
+                clear_pending();
                 crate::log_diag(&format!(
                     "[rd-display] ChangeDisplaySettingsExW({width}x{height}) failed: code {}",
                     res.0
@@ -234,13 +306,14 @@ mod win {
             if !self.switched {
                 return;
             }
-            self.switched = false;
             if let Some(saved) = &self.saved {
                 if let Err(e) = apply_saved(saved) {
+                    // Wave 4：恢复失败保留 switched 与 pending 快照，便于后续重试/下次启动恢复。
                     crate::log_diag(&format!("[rd-display] restore original layout failed: {e}"));
                     return;
                 }
             }
+            self.switched = false;
             clear_pending();
         }
     }
@@ -281,13 +354,24 @@ mod tests {
     #[test]
     fn saved_display_mode_json_roundtrip() {
         let m = SavedDisplayMode {
+            device_name: r"\\.\DISPLAY2".into(),
             width: 2560,
             height: 1440,
             bits_per_pel: 32,
             display_frequency: 60,
+            orientation: 1,
+            position_x: 1920,
+            position_y: 0,
         };
         let json = serde_json::to_string(&m).unwrap();
         let back: SavedDisplayMode = serde_json::from_str(&json).unwrap();
         assert_eq!(back, m);
+
+        // Wave 4：兼容旧版 pending（无设备名/方向/坐标字段）。
+        let legacy = r#"{"width":1920,"height":1080,"bits_per_pel":32,"display_frequency":60}"#;
+        let old: SavedDisplayMode = serde_json::from_str(legacy).unwrap();
+        assert!(old.device_name.is_empty());
+        assert_eq!(old.orientation, 0);
+        assert_eq!((old.position_x, old.position_y), (0, 0));
     }
 }

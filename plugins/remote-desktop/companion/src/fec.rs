@@ -223,10 +223,11 @@ impl DynamicFecController {
         }
         let desired = choose_parity(self.worst_loss());
         if desired > self.parity {
-            // 链路恶化：立即加冗余，重新开始退避计数。
+            // 链路恶化：立即加冗余，重新开始无丢失计时。
+            // 注意：不得在这里清零 backoff_level——一次抖动就把 40s/80s/160s 退避打回 10s，
+            // 会让退避在真实抖动链路上永远无法升级。
             self.parity = desired;
             self.clean_since_ms = None;
-            self.backoff_level = 0;
         } else if desired < self.parity {
             // 仅在最近 10 秒完全无丢失并经过退避期后逐级降档。
             let release_ms = self.release_interval_ms();
@@ -240,6 +241,18 @@ impl DynamicFecController {
                         self.backoff_level = (self.backoff_level + 1).min(4);
                         self.clean_since_ms = Some(now_ms);
                     }
+                }
+            }
+        } else if self.parity == 0 && desired == 0 && self.worst_loss() == 0.0 {
+            // 退避等级只在 parity 已经回落到 0 且持续稳定无丢失满当前释放期后才重置。
+            if self.clean_since_ms.is_none() {
+                self.clean_since_ms = Some(now_ms);
+            }
+            if let Some(clean_since) = self.clean_since_ms {
+                let release_ms = self.release_interval_ms();
+                if now_ms.saturating_sub(clean_since) >= release_ms {
+                    self.backoff_level = 0;
+                    self.clean_since_ms = Some(now_ms);
                 }
             }
         }
@@ -360,6 +373,55 @@ mod tests {
         let d = c.tick(clean_at + BASE_RELEASE_MS + 20_000);
         assert_eq!(d.parity_per_block, 0);
         assert_eq!(d.media_bitrate_bps, 4_000_000);
+    }
+
+    #[test]
+    fn backoff_only_resets_after_stable_clean_parity_zero_and_reaches_40_80_160s() {
+        let mut c = DynamicFecController::new(8_000_000, true);
+        // 首次高丢包：立即 2 级冗余。
+        c.on_summary(summary(1, 1000, 200, 100), 0);
+        assert_eq!(c.parity(), 2);
+        // 10 个无丢失窗口清空丢包窗口。
+        for i in 0..10 {
+            c.on_summary(summary(2 + i, 1000, 0, 0), 1_000 + i as u64 * 1_000);
+        }
+        let clean_at = c.clean_since_ms.unwrap();
+        let t1 = clean_at + BASE_RELEASE_MS;
+        assert_eq!(c.tick(t1).parity_per_block, 1);
+        assert_eq!(c.backoff_level, 1);
+        let t2 = t1 + BASE_RELEASE_MS * 2;
+        assert_eq!(c.tick(t2).parity_per_block, 0);
+        assert_eq!(c.backoff_level, 2);
+
+        // parity==0 稳定期未满就再次抖动：backoff 不得被清零。
+        let _ = c.on_summary(summary(20, 1000, 200, 100), t2 + 5_000);
+        assert_eq!(c.parity(), 2);
+        assert_eq!(c.backoff_level, 2, "抖动不得重置退避等级");
+        // 重新清空 10 个窗口，下一次降档必须等待 40s（level 2）。
+        let base = t2 + 6_000;
+        for i in 0..10 {
+            c.on_summary(summary(21 + i, 1000, 0, 0), base + i as u64 * 1_000);
+        }
+        assert_eq!(c.parity(), 2);
+        let clean2 = c.clean_since_ms.unwrap();
+        assert_eq!(
+            c.tick(clean2 + 39_999).parity_per_block,
+            2,
+            "level 2 释放期为 40s"
+        );
+        let t3 = clean2 + 40_000;
+        assert_eq!(c.tick(t3).parity_per_block, 1);
+        assert_eq!(c.backoff_level, 3);
+        // level 3 → 80s
+        assert_eq!(c.tick(t3 + 79_999).parity_per_block, 1);
+        let t4 = t3 + 80_000;
+        assert_eq!(c.tick(t4).parity_per_block, 0);
+        assert_eq!(c.backoff_level, 4);
+        // level 4 → 160s 稳定后才重置退避等级
+        assert_eq!(c.tick(t4 + 159_999).parity_per_block, 0);
+        assert_eq!(c.backoff_level, 4, "160s 未满不得重置");
+        let _ = c.tick(t4 + 160_000);
+        assert_eq!(c.backoff_level, 0);
     }
 
     #[test]

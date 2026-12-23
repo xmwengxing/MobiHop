@@ -212,6 +212,9 @@ pub struct PeerChannel {
     /// datagram 发送任务按 2.5× 目标码率令牌桶限速，避免整帧分片瞬间齐发冲垮
     /// QUIC/TUN 队列造成丢片马赛克。
     pub video_bitrate_bps: Arc<AtomicU32>,
+    /// Wave 4：传输整形使用的「总预算码率」（含 FEC 冗余）。
+    /// 与 `video_bitrate_bps`（扣除 FEC 后的编码器净媒体码率）分离，避免对已扣减的净码率再次扣减。
+    pub transport_bitrate_bps: Arc<AtomicU32>,
     /// Phase 2：动态 RS FEC 每 8 分片块校验片数（0/1/2），由 Host FEC 控制器更新。
     pub fec_parity: Arc<AtomicU32>,
     /// RD21.15：诊断计数——成功发出的数据报数（TCP 模式计视频帧）。
@@ -602,8 +605,10 @@ fn spawn_quic_pumps(
     // 写超时/出错 → 关流重开并丢弃本帧（接收端按 frame_id 跳号触发关键帧恢复）。
     let conn_send = conn.clone();
     let send_errors = video_send_errors.clone();
+    let qmode = QuicVideoMode::from_env();
     let video_bitrate_bps = Arc::new(AtomicU32::new(0));
-    let video_bitrate_task = video_bitrate_bps.clone();
+    let transport_bitrate_bps = Arc::new(AtomicU32::new(0));
+    let transport_bitrate_task = transport_bitrate_bps.clone();
     let datagrams_sent = Arc::new(AtomicU64::new(0));
     let datagrams_sent_task = datagrams_sent.clone();
     let datagrams_received = Arc::new(AtomicU64::new(0));
@@ -612,11 +617,8 @@ fn spawn_quic_pumps(
     tokio::spawn(async move {
         let mut uni: Option<quinn::SendStream> = None;
         let budget_ms = video_latency_budget_ms();
-        let qmode = QuicVideoMode::from_env();
         let mut awaiting_keyframe = false;
         let mut next_pace_at = tokio::time::Instant::now();
-        let mut sent_window: u64 = 0;
-        let mut err_window: u64 = 0;
         while let Some(first) = video_out_rx.recv().await {
             let mut batch: Vec<WireVideoFrame> = vec![first];
             while batch.len() <= 16 {
@@ -659,9 +661,9 @@ fn spawn_quic_pumps(
                     let wait = now_epoch_ms().saturating_sub(frame.enqueued_ms) as u32;
                     update_queue_delay_ema(&queue_delay_task, wait);
                 }
-                // Phase 4：大帧微突发平滑 Pacing（按 2.2× 目标码率，仅对 >24 KiB 大关键帧/大运动帧生效，
+                // Phase 4：大帧微突发平滑 Pacing（按 2.2× 总预算码率，仅对 >24 KiB 大关键帧/大运动帧生效，
                 // 上限 35ms，防止单帧突发打爆 TUN/Wi-Fi 发送队列；普通小 P 帧零等待直发）。
-                let rate_bps = video_bitrate_task.load(Ordering::Relaxed);
+                let rate_bps = transport_bitrate_task.load(Ordering::Relaxed);
                 if rate_bps > 0 && frame.data.len() > 24 * 1024 {
                     let now_t = tokio::time::Instant::now();
                     if next_pace_at > now_t {
@@ -716,53 +718,38 @@ fn spawn_quic_pumps(
                             .unwrap_or(crate::frag::MAX_DATAGRAM);
                         let qd = queue_delay_task.load(Ordering::Relaxed);
                         let congested = qd != QUEUE_DELAY_UNSET && qd >= 80;
-                        // Phase 4：接入自适应 RS GF(256) FEC 策略（非拥塞且存在丢包时同步保护 I/P 帧，拥塞期关闭防排队雪崩）。
-                        let loss_pct = if sent_window + err_window >= 20 {
-                            (err_window as f32 * 100.0) / ((sent_window + err_window) as f32)
-                        } else {
-                            0.0
-                        };
-                        if sent_window + err_window >= 100 {
-                            sent_window /= 2;
-                            err_window /= 2;
-                        }
-                        let fec_dec =
-                            crate::frag::decide_fec(loss_pct, congested, rate_bps.max(1_000_000));
+                        // Wave 4：FEC 单一真源 = Host 侧 DynamicFecController（`fec_parity`）。
+                        // 这里只做拥塞期闸门（拥塞时关闭冗余防排队雪崩），不再维护另一套本地
+                        // loss 统计/decide_fec 启发式与控制器互相打架。
                         let configured_parity = fec_parity_send
                             .load(Ordering::Relaxed)
                             .min(crate::frag::FEC_PARITY as u32)
                             as usize;
-                        let parity = if congested {
-                            0
-                        } else if configured_parity > 0 {
-                            configured_parity
-                        } else if fec_dec.enabled {
-                            1
-                        } else {
-                            0
-                        };
-                        if let Ok(parts) = crate::frag::fragment_with_fec_parity(
-                            frame.frame_id,
-                            frame.keyframe,
-                            &frame.data,
-                            mtu,
-                            parity,
-                        ) {
-                            let mut all_ok = true;
-                            for p in parts {
-                                if conn_send.send_datagram(p.into()).is_err() {
-                                    all_ok = false;
-                                    err_window = err_window.saturating_add(1);
-                                    break;
+                        let parity = if congested { 0 } else { configured_parity };
+                        // 发送前先检查 MTU 帧预算：超出可靠流可承载上限的大帧直接走单向流，
+                        // 避免先发一半 datagram 失败后再回退造成残留分片/重复。
+                        if frame.data.len() <= crate::frag::max_frame_bytes_for(mtu) {
+                            if let Ok(parts) = crate::frag::fragment_with_fec_parity(
+                                frame.frame_id,
+                                frame.keyframe,
+                                &frame.data,
+                                mtu,
+                                parity,
+                            ) {
+                                let mut all_ok = true;
+                                for p in parts {
+                                    if conn_send.send_datagram(p.into()).is_err() {
+                                        all_ok = false;
+                                        break;
+                                    }
+                                    datagrams_sent_task.fetch_add(1, Ordering::Relaxed);
                                 }
-                                sent_window = sent_window.saturating_add(1);
-                                datagrams_sent_task.fetch_add(1, Ordering::Relaxed);
-                            }
-                            if all_ok {
-                                continue;
+                                if all_ok {
+                                    continue;
+                                }
                             }
                         }
-                        // 超限或发送失败回落单向流
+                        // 超限或发送失败回落单向流（接收端经共享 Reassembler::push_external 同步水位）
                         if let Ok(Ok(mut stream)) =
                             tokio::time::timeout(Duration::from_secs(2), conn_send.open_uni()).await
                         {
@@ -823,7 +810,15 @@ fn spawn_quic_pumps(
         }
     });
 
-    // 视频接收（datagram 重组）
+    // 视频接收（datagram 重组）。Reassembler 在 datagram 接收任务与 uni-stream 回退读取任务之间共享，
+    // 使 datagram 失败回退到可靠流的帧也能同步推进 next_deliver 并排空 ready。
+    let reassembler = Arc::new(std::sync::Mutex::new(Reassembler::new(16)));
+    let dgram_reassembler = reassembler.clone();
+    let uni_reassembler = if qmode == QuicVideoMode::Datagram {
+        Some(reassembler.clone())
+    } else {
+        None
+    };
     let conn_dgram = conn.clone();
     let vtx_dgram = video_in_tx.clone();
     let datagrams_received_task = datagrams_received.clone();
@@ -832,7 +827,6 @@ fn spawn_quic_pumps(
     let fec_report_tx = ctrl_tx.clone();
     tokio::spawn(async move {
         // RD18：重组窗口 4 → 16 帧。120fps 下 4 帧只有 33ms，抖动/乱序会误丢整帧。
-        let mut reassembler = Reassembler::new(16);
         let mut last_dropped = 0u64;
         let mut fec_seq = 0u32;
         let mut fec_tick = tokio::time::interval(Duration::from_secs(1));
@@ -842,7 +836,12 @@ fn spawn_quic_pumps(
             let dgram = tokio::select! {
                 _ = vtx_dgram.closed() => return,
                 _ = fec_tick.tick() => {
-                    let w = reassembler.take_fec_window();
+                    let w = {
+                        let mut guard = dgram_reassembler
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.take_fec_window()
+                    };
                     // 空闲会话不发送全零摘要，避免污染控制面与测试中的响应顺序。
                     if w.data_shards > 0 || w.missing_shards > 0 || w.recovered_shards > 0 {
                         let _ = fec_report_tx.try_send(ControlMsg::FecSummary {
@@ -859,7 +858,15 @@ fn spawn_quic_pumps(
             };
             let Ok(dgram) = dgram else { break };
             datagrams_received_task.fetch_add(1, Ordering::Relaxed);
-            if let Ok(Some(done)) = reassembler.push_at(&dgram, now_epoch_ms()) {
+            let (delivered, dropped_frames) = {
+                let mut guard = dgram_reassembler
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let delivered = guard.push_at(&dgram, now_epoch_ms()).unwrap_or_default();
+                (delivered, guard.dropped_frames)
+            };
+            let mut closed = false;
+            for done in delivered {
                 let frame = WireVideoFrame {
                     frame_id: done.frame_id,
                     keyframe: done.keyframe,
@@ -873,11 +880,17 @@ fn spawn_quic_pumps(
                         last_dropped += 1;
                         let _ = lost_tx.try_send(last_dropped);
                     }
-                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        closed = true;
+                        break;
+                    }
                 }
             }
-            if reassembler.dropped_frames > last_dropped {
-                last_dropped = reassembler.dropped_frames;
+            if closed {
+                break;
+            }
+            if dropped_frames > last_dropped {
+                last_dropped = dropped_frames;
                 let _ = lost_tx.try_send(last_dropped);
             }
         }
@@ -904,6 +917,7 @@ fn spawn_quic_pumps(
                 let tx = video_in_tx.clone();
                 let lost = lost_tx.clone();
                 let received = datagrams_received_task.clone();
+                let fallback_reassembler = uni_reassembler.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
                     let mut uni = uni;
@@ -941,19 +955,48 @@ fn spawn_quic_pumps(
                             break;
                         }
                         received.fetch_add(1, Ordering::Relaxed);
-                        match tx.try_send(WireVideoFrame {
-                            frame_id,
-                            keyframe,
-                            pts_us,
-                            enqueued_ms: 0,
-                            data,
-                        }) {
-                            Ok(()) => {}
-                            Err(mpsc::error::TrySendError::Full(_)) => {
-                                last_dropped += 1;
-                                let _ = lost.try_send(last_dropped);
+                        // Datagram 模式下 uni-stream 是回退路径：用共享重组器同步交付水位，
+                        // 并带回此前滞留 ready 的后续连续就绪帧；其余模式按原有顺序直发。
+                        let delivered: Vec<WireVideoFrame> = match fallback_reassembler.as_ref() {
+                            Some(shared) => {
+                                let delivered = {
+                                    let mut guard = shared
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                    guard.push_external(crate::frag::Reassembled {
+                                        frame_id,
+                                        keyframe,
+                                        data,
+                                    })
+                                };
+                                delivered
+                                    .into_iter()
+                                    .map(|done| WireVideoFrame {
+                                        frame_id: done.frame_id,
+                                        keyframe: done.keyframe,
+                                        pts_us: if done.frame_id == frame_id { pts_us } else { 0 },
+                                        enqueued_ms: 0,
+                                        data: done.data,
+                                    })
+                                    .collect()
                             }
-                            Err(mpsc::error::TrySendError::Closed(_)) => return,
+                            None => vec![WireVideoFrame {
+                                frame_id,
+                                keyframe,
+                                pts_us,
+                                enqueued_ms: 0,
+                                data,
+                            }],
+                        };
+                        for frame in delivered {
+                            match tx.try_send(frame) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                    last_dropped += 1;
+                                    let _ = lost.try_send(last_dropped);
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => return,
+                            }
                         }
                     }
                 });
@@ -969,6 +1012,7 @@ fn spawn_quic_pumps(
         lost_rx,
         video_send_errors,
         video_bitrate_bps,
+        transport_bitrate_bps,
         fec_parity,
         datagrams_sent,
         datagrams_received,
@@ -1083,7 +1127,8 @@ where
     let (lost_tx, lost_rx) = mpsc::channel::<u64>(4);
     let video_send_errors = Arc::new(AtomicU64::new(0));
     let video_bitrate_bps = Arc::new(AtomicU32::new(0));
-    let video_bitrate_task = video_bitrate_bps.clone();
+    let transport_bitrate_bps = Arc::new(AtomicU32::new(0));
+    let transport_bitrate_task = transport_bitrate_bps.clone();
     let datagrams_sent = Arc::new(AtomicU64::new(0));
     let datagrams_sent_task = datagrams_sent.clone();
     let datagrams_received = Arc::new(AtomicU64::new(0));
@@ -1148,8 +1193,8 @@ where
                         awaiting_keyframe = true;
                         continue;
                     }
-                    // RD21.13：TCP 按帧整形（RATE>0 时按帧长/码率先睡再写，把突发摊进帧间隔）。
-                    let rate_bps = video_bitrate_task.load(Ordering::Relaxed) as f64;
+                    // RD21.13：TCP 按帧整形（RATE>0 时按帧长/码率先睡再写，把突发摊进帧间隔）；使用含 FEC 的总预算码率。
+                    let rate_bps = transport_bitrate_task.load(Ordering::Relaxed) as f64;
                     deadline = tokio::time::Instant::now();
                     if rate_bps > 0.0 {
                         let wait_secs =
@@ -1241,6 +1286,7 @@ where
         lost_rx,
         video_send_errors,
         video_bitrate_bps,
+        transport_bitrate_bps,
         fec_parity: Arc::new(AtomicU32::new(0)),
         datagrams_sent,
         datagrams_received,
@@ -1282,6 +1328,7 @@ mod tests {
     async fn tcp_control_overtakes_pacing_not_payload() {
         let (stream, mut wire) = tokio::io::duplex(4096);
         let ch = spawn_tcp_pumps(stream, "127.0.0.1:1".parse().unwrap());
+        ch.transport_bitrate_bps.store(1, Ordering::Relaxed);
         ch.video_bitrate_bps.store(1, Ordering::Relaxed);
         ch.video_tx.send(test_frame(1, true)).await.unwrap();
         tokio::task::yield_now().await;

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::audio::{AudioPlaybackDecoder, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE};
+use crate::audio::{AudioPacket, AudioPlaybackDecoder, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE};
 
 type OSStatus = c_int;
 type AudioQueueRef = *mut c_void;
@@ -152,11 +152,11 @@ unsafe extern "C" fn audio_queue_callback(
     let _ = AudioQueueEnqueueBuffer(state.queue, buffer, 0, ptr::null());
 }
 
-/// 启动远程麦克风音频播放线程（macOS）：接收主控端上行的 20 ms IMA-ADPCM 语音帧
+/// 启动远程麦克风音频播放线程（macOS）：接收主控端上行的强类型音频包（Opus / 旧 IMA / PCM）
 /// 并在被控端经 AudioQueue 实时输出。返回 `(播放线程句柄, 模式标签)`。
 pub fn spawn_mic_player(
     stop: Arc<AtomicBool>,
-    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    rx: std::sync::mpsc::Receiver<AudioPacket>,
 ) -> Result<(std::thread::JoinHandle<()>, &'static str), String> {
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
     let stop_thread = stop.clone();
@@ -184,7 +184,7 @@ pub fn spawn_mic_player(
 
 fn run_mic_playback(
     stop: Arc<AtomicBool>,
-    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    rx: std::sync::mpsc::Receiver<AudioPacket>,
     ready: std::sync::mpsc::SyncSender<Result<(), String>>,
 ) -> Result<(), String> {
     unsafe {

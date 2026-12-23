@@ -1006,6 +1006,7 @@ async fn finish_viewer_handshake(
         welcome_fmt,
         welcome_color,
         welcome_hdr,
+        host_opus_audio,
     ) = match reply {
         ControlMsg::Welcome {
             session_id,
@@ -1017,18 +1018,31 @@ async fn finish_viewer_handshake(
             pixel_format,
             color_space,
             hdr_active,
+            capabilities,
             ..
-        } => (
-            session_id,
-            codec,
-            width,
-            height,
-            fps,
-            permissions,
-            pixel_format,
-            color_space,
-            hdr_active,
-        ),
+        } => {
+            // Wave 4：按 Welcome 声明的能力决定原生查看器麦克风上行编码（Opus 或兼容 IMA）。
+            let host_opus_audio = capabilities
+                .as_ref()
+                .map(|c| {
+                    c.audio_codecs
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case("opus"))
+                })
+                .unwrap_or(false);
+            (
+                session_id,
+                codec,
+                width,
+                height,
+                fps,
+                permissions,
+                pixel_format,
+                color_space,
+                hdr_active,
+                host_opus_audio,
+            )
+        }
         ControlMsg::Reject { code, message } => return Err(format!("{code}: {message}")),
         _ => return Err("protocol_error: unexpected handshake message".into()),
     };
@@ -1093,6 +1107,7 @@ async fn finish_viewer_handshake(
             &welcome_fmt,
             &welcome_color,
             welcome_hdr,
+            host_opus_audio,
         ) {
             Ok(started) => {
                 let handle_ctrl_tx = channel.ctrl_tx.clone();
@@ -1251,6 +1266,7 @@ fn try_start_native_viewer(
     welcome_fmt: &str,
     welcome_color: &str,
     welcome_hdr: bool,
+    host_opus_audio: bool,
 ) -> Result<
     (
         Arc<crate::win::viewer::NativeViewerHandle>,
@@ -1319,6 +1335,7 @@ fn try_start_native_viewer(
             pixel_format: welcome_fmt.to_string(),
             color_space: welcome_color.to_string(),
             hdr_active: welcome_hdr,
+            host_opus_audio,
         })?;
     let _ = stats;
     Ok((Arc::new(handle), metrics))
@@ -1339,6 +1356,7 @@ fn try_start_native_viewer(
     _welcome_fmt: &str,
     _welcome_color: &str,
     _welcome_hdr: bool,
+    _host_opus_audio: bool,
 ) -> Result<(), String> {
     Err("unsupported_platform_non_windows".into())
 }
@@ -2092,7 +2110,7 @@ async fn run_native_session(
     let mut video_rx = channel.video_rx;
     let mut lost_rx = channel.lost_rx;
 
-    let mut audio_tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>> = None;
+    let mut audio_tx: Option<std::sync::mpsc::SyncSender<crate::audio::AudioPacket>> = None;
     let mut ping_seq = 1u64;
     let mut ping_tick = tokio::time::interval(Duration::from_secs(2));
     let mut stop_poll = tokio::time::interval(Duration::from_millis(100));
@@ -2912,9 +2930,11 @@ async fn run_native_session(
                         if let Ok(bytes) = base64::engine::general_purpose::STANDARD
                             .decode(data_b64.as_bytes())
                         {
-                            let packet = crate::audio::player_packet(&codec, &bytes);
+                            // Wave 4：强类型音频包（去掉自描述前缀嗅探），播放线程按 codec 分派解码。
+                            let packet = crate::audio::AudioPacket::from_wire(&codec, bytes);
                             if audio_tx.is_none() {
-                                let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(16);
+                                let (tx, rx) =
+                                    std::sync::mpsc::sync_channel::<crate::audio::AudioPacket>(16);
                                 if crate::win::audio::spawn_audio_player_with_control(
                                     stop.clone(),
                                     rx,

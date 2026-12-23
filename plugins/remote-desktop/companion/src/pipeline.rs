@@ -727,6 +727,8 @@ fn capture_loop(
     let mut last_emitted_at: Option<Instant> = None;
     let mut last_dims: (u32, u32) = (0, 0);
     let mut consecutive_unchanged: u32 = 0;
+    // Wave 4：空闲跳帧后的等待属于「低频探测」，直接整段睡眠，不做尾段自旋占用 CPU。
+    let mut idle_poll = false;
 
     while !stop.load(Ordering::Relaxed) {
         let cur_seq = controls.display_switch_seq.load(Ordering::Acquire);
@@ -751,16 +753,23 @@ fn capture_loop(
         //    现在先睡到拍点（尾段自旋补齐），再用 `next_frame(0)` 非阻塞取最新画面：
         //    既严格限制帧率上限，也不做多余的全画面拷贝。
         let now = Instant::now();
-        if next_tick > now + interval * 2 {
-            // 异常漂移保护：拍点不可能比现在晚两帧以上。
+        if !idle_poll && next_tick > now + interval * 2 {
+            // 异常漂移保护：拍点不可能比现在晚两帧以上（空闲探测拍点允许更远，见 idle_poll）。
             next_tick = now;
         }
         let wait = next_tick.saturating_duration_since(now);
-        if wait > TICK_SPIN_TAIL {
-            std::thread::sleep(wait - TICK_SPIN_TAIL);
-        }
-        while Instant::now() < next_tick {
-            std::hint::spin_loop();
+        if idle_poll {
+            if !wait.is_zero() {
+                std::thread::sleep(wait);
+            }
+            idle_poll = false;
+        } else {
+            if wait > TICK_SPIN_TAIL {
+                std::thread::sleep(wait - TICK_SPIN_TAIL);
+            }
+            while Instant::now() < next_tick {
+                std::hint::spin_loop();
+            }
         }
         let capture_start = Instant::now();
         source.set_hide_video_cursor(controls.hide_video_cursor.load(Ordering::Relaxed));
@@ -832,7 +841,10 @@ fn capture_loop(
                     consecutive_unchanged = consecutive_unchanged.saturating_add(1);
                     if !urgent {
                         shared.stats.lock().unwrap().skipped_idle += 1;
-                        next_tick = now + VRR_IDLE_POLL.min(interval);
+                        // Wave 4：空闲探测间隔取 VRR_IDLE_POLL 与正常拍点间隔的较大值，避免高帧率下
+                        // 以拍点频率空转唤醒；并标记整段睡眠不做尾段自旋。
+                        next_tick = now + VRR_IDLE_POLL.max(interval);
+                        idle_poll = true;
                         continue;
                     }
                 } else {

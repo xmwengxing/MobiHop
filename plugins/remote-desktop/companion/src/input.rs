@@ -32,6 +32,10 @@ pub enum PointerPhase {
     Move,
     Up,
     Cancel,
+    /// Wave 4：笔悬停（未接触）移动，`pressure == 0 && buttons == 0`。
+    Hover,
+    /// Wave 4：笔离开感应范围（未接触 pointerleave）。
+    HoverEnd,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

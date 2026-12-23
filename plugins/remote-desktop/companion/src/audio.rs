@@ -222,8 +222,6 @@ impl<B: MuteBackend> Drop for HostMuteGuard<B> {
     }
 }
 
-/// Phase 2：内部音频播放管道的 Opus 帧自描述前缀（协议侧仍为纯 Opus 包 + codec 字段）。
-pub const OPUS_PIPE_MAGIC: [u8; 2] = *b"Op";
 /// Phase 2：静音保活间隔（毫秒）。
 pub const SILENCE_KEEPALIVE_MS: u64 = 100;
 /// Phase 2：Opus 每 20ms 默认目标码率（立体声 64 kbps，单声道 32 kbps）。
@@ -370,21 +368,48 @@ impl OpusStreamDecoder {
     }
 }
 
-/// 把协议音频数据转换为内部播放器管道格式：Opus 加自描述前缀，旧 IMA 原样透传。
-pub fn player_packet(codec: &str, data: &[u8]) -> Vec<u8> {
-    if codec.eq_ignore_ascii_case("opus") {
-        let mut out = Vec::with_capacity(data.len() + OPUS_PIPE_MAGIC.len());
-        out.extend_from_slice(&OPUS_PIPE_MAGIC);
-        out.extend_from_slice(data);
-        out
-    } else {
-        data.to_vec()
+/// Wave 4：强类型音频包（采集/播放/传输统一载体）。
+///
+/// 以前内部管道把 PCM 先编成 IMA-ADPCM，再在 Host 侧解回 PCM 重编 Opus，造成二次有损；
+/// 现在采集端直接产出 `Pcm16`，由 Host 视对端能力直编 Opus（或兼容旧端编 IMA），
+/// 协议层收到的包用 `from_wire` 还原为强类型，不再依赖魔术前缀嗅探。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioPacket {
+    /// 交错 PCM16（立体声 `[L0, R0, L1, R1, ...]`）。
+    Pcm16(Vec<i16>),
+    /// 裸 Opus 包（无内部前缀，可直接上线协议 `codec: "opus"`）。
+    Opus(Vec<u8>),
+    /// 旧版 IMA-ADPCM 包（自包含 8 字节头 + nibble 本帧）。
+    ImaAdpcm(Vec<u8>),
+}
+
+impl AudioPacket {
+    /// 按协议 `codec` 字段构造音频包：`opus`（忽略大小写）→ Opus，其余/空 → 旧版 IMA 兼容。
+    pub fn from_wire(codec: &str, data: Vec<u8>) -> Self {
+        if codec.eq_ignore_ascii_case("opus") {
+            Self::Opus(data)
+        } else {
+            Self::ImaAdpcm(data)
+        }
+    }
+
+    /// 协议上线时使用的 codec 名称。
+    pub fn codec_name(&self) -> &'static str {
+        match self {
+            Self::Pcm16(_) => "pcm16",
+            Self::Opus(_) => "opus",
+            Self::ImaAdpcm(_) => "ima_adpcm",
+        }
     }
 }
 
-/// 播放线程内有状态音频解码器：按前缀自动区分 Opus 与旧 IMA-ADPCM。
+/// 播放线程内有状态音频解码器：按强类型包分派 Opus / IMA-ADPCM / 直通 PCM。
 pub enum AudioPlaybackDecoder {
-    Opus(Box<OpusStreamDecoder>),
+    Opus {
+        decoder: Box<OpusStreamDecoder>,
+        channels: u8,
+        sample_rate: u32,
+    },
     Ima,
 }
 
@@ -395,23 +420,33 @@ impl AudioPlaybackDecoder {
 
     pub fn decode(
         &mut self,
-        packet: &[u8],
+        packet: &AudioPacket,
         frame_samples: usize,
         channels: u8,
         sample_rate: u32,
     ) -> Result<Vec<i16>, String> {
-        if packet.starts_with(&OPUS_PIPE_MAGIC) {
-            let channels = if channels == 0 { 2 } else { channels };
-            if !matches!(self, Self::Opus(d) if d.channels == channels as usize && d.sample_rate == sample_rate)
-            {
-                *self = Self::Opus(Box::new(OpusStreamDecoder::new(sample_rate, channels)?));
+        match packet {
+            AudioPacket::Pcm16(pcm) => Ok(pcm.clone()),
+            AudioPacket::Opus(data) => {
+                let channels = if channels == 0 { 2 } else { channels };
+                let need_rebuild = !matches!(
+                    self,
+                    Self::Opus { decoder, .. }
+                        if decoder.channels == channels as usize && decoder.sample_rate == sample_rate
+                );
+                if need_rebuild {
+                    *self = Self::Opus {
+                        decoder: Box::new(OpusStreamDecoder::new(sample_rate, channels)?),
+                        channels,
+                        sample_rate,
+                    };
+                }
+                match self {
+                    Self::Opus { decoder, .. } => decoder.decode_pcm16(data, frame_samples),
+                    Self::Ima => unreachable!(),
+                }
             }
-            match self {
-                Self::Opus(d) => d.decode_pcm16(&packet[OPUS_PIPE_MAGIC.len()..], frame_samples),
-                Self::Ima => unreachable!(),
-            }
-        } else {
-            decode_stereo_ima_adpcm(packet)
+            AudioPacket::ImaAdpcm(data) => decode_stereo_ima_adpcm(data),
         }
     }
 }
@@ -429,6 +464,11 @@ pub struct SilenceKeepalive {
 }
 
 impl SilenceKeepalive {
+    /// 记录一次真实音频发送时间，静音保活从该时刻重新计时。
+    pub fn mark(&mut self, now_ms: u64) {
+        self.last_emit_ms = now_ms;
+    }
+
     pub fn due(&mut self, now_ms: u64) -> bool {
         if self.last_emit_ms == 0 {
             self.last_emit_ms = now_ms;
@@ -567,24 +607,39 @@ mod tests {
     }
 
     #[test]
-    fn playback_decoder_auto_detects_opus_prefix_and_legacy_ima() {
+    fn playback_decoder_handles_opus_ima_and_pcm_packets() {
         let mut enc = OpusStreamEncoder::new(AUDIO_SAMPLE_RATE, 2, None).unwrap();
         let pcm = vec![0i16; AUDIO_FRAME_SAMPLES * 2];
         let silence = enc.encode_silence(AUDIO_FRAME_SAMPLES).unwrap();
-        let framed = player_packet("opus", &silence);
-        assert!(framed.starts_with(&OPUS_PIPE_MAGIC));
+        let opus_pkt = AudioPacket::from_wire("Opus", silence);
+        assert_eq!(opus_pkt.codec_name(), "opus");
         let mut decoder = AudioPlaybackDecoder::new();
         let out = decoder
-            .decode(&framed, AUDIO_FRAME_SAMPLES, 2, AUDIO_SAMPLE_RATE)
+            .decode(&opus_pkt, AUDIO_FRAME_SAMPLES, 2, AUDIO_SAMPLE_RATE)
             .unwrap();
         assert_eq!(out.len(), pcm.len());
-        // 无前缀仍按旧 IMA 解码，保持后向兼容。
+        // 旧 IMA 包仍按 IMA 解码，保持后向兼容。
         let ima = encode_stereo_ima_adpcm(&pcm);
+        let ima_pkt = AudioPacket::from_wire("ima_adpcm", ima);
+        assert_eq!(ima_pkt.codec_name(), "ima_adpcm");
         let mut decoder2 = AudioPlaybackDecoder::new();
         let out2 = decoder2
-            .decode(&ima, AUDIO_FRAME_SAMPLES, 2, AUDIO_SAMPLE_RATE)
+            .decode(&ima_pkt, AUDIO_FRAME_SAMPLES, 2, AUDIO_SAMPLE_RATE)
             .unwrap();
         assert_eq!(out2.len(), pcm.len());
+        // 未知/空 codec 回落旧 IMA（兼容老版本 Host）。
+        assert!(matches!(
+            AudioPacket::from_wire("", vec![1, 2, 3]),
+            AudioPacket::ImaAdpcm(v) if v == vec![1, 2, 3]
+        ));
+        // PCM 包直通，不经过有损编解码。
+        let pcm_pkt = AudioPacket::Pcm16(vec![123, -456, 0, 7]);
+        assert_eq!(
+            decoder2
+                .decode(&pcm_pkt, AUDIO_FRAME_SAMPLES, 2, AUDIO_SAMPLE_RATE)
+                .unwrap(),
+            vec![123, -456, 0, 7]
+        );
     }
 
     #[test]

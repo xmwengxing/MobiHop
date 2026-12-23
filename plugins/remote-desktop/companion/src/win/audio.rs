@@ -30,8 +30,8 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Variant::VT_BLOB;
 
 use crate::audio::{
-    encode_stereo_ima_adpcm, is_silent_pcm16, resample_f32_to_stereo_i16, AudioPlaybackDecoder,
-    HostMuteGuard, MuteBackend, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE,
+    is_silent_pcm16, resample_f32_to_stereo_i16, AudioPacket, AudioPlaybackDecoder, HostMuteGuard,
+    MuteBackend, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE,
 };
 
 /// 主控端播放音量百分比（0–100，由原生查看器声音页滑杆/静音按钮驱动）。
@@ -329,13 +329,13 @@ unsafe fn init_endpoint_loopback_capture() -> Result<InitializedCapture, String>
     })
 }
 
-/// 启动 Windows WASAPI Loopback 后台采集线程，每 20 ms 产出一条 IMA-ADPCM 编码包。
+/// 启动 Windows WASAPI Loopback 后台采集线程，每 20 ms 产出一条 PCM16 音频包（由 Host 侧决定编码）。
 ///
 /// 优先使用 Windows 10 2004+ Process Loopback（被控端扬声器静音时仍可完整采集系统音频）；
 /// 仅在旧版系统或激活失败时回退传统端点 Loopback。
 pub fn spawn_loopback_capture(
     stop: Arc<AtomicBool>,
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: mpsc::Sender<AudioPacket>,
 ) -> Result<(std::thread::JoinHandle<()>, LoopbackCaptureMode), String> {
     let (ready_tx, ready_rx) =
         std::sync::mpsc::sync_channel::<Result<LoopbackCaptureMode, String>>(1);
@@ -362,7 +362,7 @@ pub fn spawn_loopback_capture(
 
 fn run_loopback_loop(
     stop: Arc<AtomicBool>,
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: mpsc::Sender<AudioPacket>,
     ready_tx: std::sync::mpsc::SyncSender<Result<LoopbackCaptureMode, String>>,
 ) -> Result<(), String> {
     let _com = ComInitGuard::init();
@@ -475,8 +475,8 @@ fn run_loopback_loop(
                     while pcm_accum.len() >= frame_i16_len {
                         let chunk: Vec<i16> = pcm_accum.drain(..frame_i16_len).collect();
                         if !is_silent_pcm16(&chunk) {
-                            let pkt = encode_stereo_ima_adpcm(&chunk);
-                            let _ = tx.try_send(pkt);
+                            // Wave 4：采集端不再预编码 IMA，直接送 PCM16 由 Host 直编 Opus 或兼容 IMA。
+                            let _ = tx.try_send(AudioPacket::Pcm16(chunk));
                         }
                     }
                     packet_len = match cap.capture.GetNextPacketSize() {
@@ -574,13 +574,13 @@ pub fn engage_host_mute() -> Result<HostMuteGuard<WinEndpointMute>, String> {
     HostMuteGuard::engage(WinEndpointMute)
 }
 
-/// 启动远程麦克风音频播放线程（Phase 3）：接收主控端上行的 20 ms IMA-ADPCM 语音帧并在被控端输出。
+/// 启动远程麦克风音频播放线程（Phase 3）：接收主控端上行的强类型音频包（Opus / 旧 IMA / PCM）并在被控端输出。
 ///
 /// 复用共享模式 WASAPI 播放链路（自动重采样至系统混音格式）；若被控端安装了虚拟音频线（如 VB-Cable）
 /// 并设为默认播放设备，远端语音即可直接桥接为被控端虚拟麦克风输入，无需捆绑内核驱动。
 pub fn spawn_mic_player(
     stop: Arc<AtomicBool>,
-    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    rx: std::sync::mpsc::Receiver<AudioPacket>,
 ) -> Result<(std::thread::JoinHandle<()>, &'static str), String> {
     spawn_mic_player_on_device(stop, rx, None)
 }
@@ -588,7 +588,7 @@ pub fn spawn_mic_player(
 /// Phase 2：把远程麦克风显式输出到指定 WASAPI render 设备（设备 ID 为空=默认设备）。
 pub fn spawn_mic_player_on_device(
     stop: Arc<AtomicBool>,
-    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    rx: std::sync::mpsc::Receiver<AudioPacket>,
     output_device_id: Option<String>,
 ) -> Result<(std::thread::JoinHandle<()>, &'static str), String> {
     let handle = spawn_audio_player_on_device(stop, rx, None, output_device_id)?;
@@ -597,7 +597,7 @@ pub fn spawn_mic_player_on_device(
 
 pub fn spawn_audio_player_on_device(
     stop: Arc<AtomicBool>,
-    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    rx: std::sync::mpsc::Receiver<AudioPacket>,
     control: Option<Arc<PlayerControl>>,
     output_device_id: Option<String>,
 ) -> Result<std::thread::JoinHandle<()>, String> {
@@ -609,13 +609,13 @@ pub fn spawn_audio_player_on_device(
         .map_err(|e| format!("spawn audio player thread failed: {e}"))
 }
 
-/// 启动 Windows WASAPI 共享模式音频播放线程：接收 Host 传来的 IMA-ADPCM 压缩包并解码播放。
+/// 启动 Windows WASAPI 共享模式音频播放线程：接收强类型音频包（Opus / IMA-ADPCM / PCM）并解码播放。
 ///
 /// 采用 `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM`，由系统音频引擎自动重采样到当前输出设备混音格式；
-/// 当默认音频端点不可用时静默退出，不影响视频与控制通道。
+/// 输出设备失效（热插拔/默认设备切换）时自动重连，不因一次 WASAPI 错误永久退出。
 pub fn spawn_audio_player(
     stop: Arc<AtomicBool>,
-    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    rx: std::sync::mpsc::Receiver<AudioPacket>,
 ) -> Result<std::thread::JoinHandle<()>, String> {
     // 兼容旧调用方（Host 麦克风播放）走全局控制量。
     spawn_audio_player_with_control(stop, rx, None)
@@ -623,79 +623,91 @@ pub fn spawn_audio_player(
 
 pub fn spawn_audio_player_with_control(
     stop: Arc<AtomicBool>,
-    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    rx: std::sync::mpsc::Receiver<AudioPacket>,
     control: Option<Arc<PlayerControl>>,
 ) -> Result<std::thread::JoinHandle<()>, String> {
     spawn_audio_player_on_device(stop, rx, control, None)
 }
 
+/// Wave 4：初始化一次 WASAPI 共享模式渲染客户端（默认设备或指定设备 ID）。
+unsafe fn init_audio_render_client(
+    output_device_id: Option<&str>,
+) -> Result<(IAudioClient, IAudioRenderClient, u32), String> {
+    let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        .map_err(|e| format!("MMDeviceEnumerator: {e}"))?;
+    let device = match output_device_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => {
+            let wide = windows::core::HSTRING::from(id);
+            enumerator
+                .GetDevice(windows::core::PCWSTR(wide.as_ptr()))
+                .map_err(|e| format!("GetDevice({id}): {e}"))?
+        }
+        None => enumerator
+            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .map_err(|e| format!("GetDefaultAudioEndpoint: {e}"))?,
+    };
+    let client: IAudioClient = device
+        .Activate(CLSCTX_ALL, None)
+        .map_err(|e| format!("Activate IAudioClient: {e}"))?;
+    let fmt = WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_PCM,
+        nChannels: 2,
+        nSamplesPerSec: AUDIO_SAMPLE_RATE,
+        nAvgBytesPerSec: AUDIO_SAMPLE_RATE * 4,
+        nBlockAlign: 4,
+        wBitsPerSample: 16,
+        cbSize: 0,
+    };
+    // 80 ms 播放环形缓冲，兼顾低延迟与抗网络抖动
+    let hns_buffer: i64 = 800_000;
+    client
+        .Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+            hns_buffer,
+            0,
+            &fmt,
+            None,
+        )
+        .map_err(|e| format!("IAudioClient::Initialize(render): {e}"))?;
+    let buffer_frames = client
+        .GetBufferSize()
+        .map_err(|e| format!("GetBufferSize: {e}"))?;
+    let render: IAudioRenderClient = client
+        .GetService()
+        .map_err(|e| format!("GetService IAudioRenderClient: {e}"))?;
+    client
+        .Start()
+        .map_err(|e| format!("IAudioClient::Start(render): {e}"))?;
+    Ok((client, render, buffer_frames))
+}
+
 fn run_audio_playback(
     stop: Arc<AtomicBool>,
-    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    rx: std::sync::mpsc::Receiver<AudioPacket>,
     control: Option<Arc<PlayerControl>>,
     output_device_id: Option<String>,
 ) -> Result<(), String> {
     let _com = ComInitGuard::init();
-    unsafe {
-        let enumerator: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-                .map_err(|e| format!("MMDeviceEnumerator: {e}"))?;
-        let device = match output_device_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(id) => {
-                let wide = windows::core::HSTRING::from(id);
-                enumerator
-                    .GetDevice(windows::core::PCWSTR(wide.as_ptr()))
-                    .map_err(|e| format!("GetDevice({id}): {e}"))?
+    // Wave 4：解码器与待播 PCM 队列跨「输出设备重建」保留，设备失效后自动重连不丢队列。
+    let mut decoder = AudioPlaybackDecoder::new();
+    // P1-14：已解码 PCM 用 VecDeque 排队，按设备真实可用帧数分段写入，
+    // 不贪婪丢包、不截断半帧（截断立体声半帧会产生持续咔哒声）。
+    let mut pcm_queue: std::collections::VecDeque<i16> = std::collections::VecDeque::new();
+    'reconnect: while !stop.load(Ordering::Relaxed) {
+        let init = unsafe { init_audio_render_client(output_device_id.as_deref()) };
+        let (client, render, buffer_frames) = match init {
+            Ok(ready) => ready,
+            Err(e) => {
+                crate::log_diag(&format!("[rd-audio] render init failed, retrying: {e}"));
+                std::thread::sleep(Duration::from_millis(300));
+                continue;
             }
-            None => enumerator
-                .GetDefaultAudioEndpoint(eRender, eConsole)
-                .map_err(|e| format!("GetDefaultAudioEndpoint: {e}"))?,
         };
-        let client: IAudioClient = device
-            .Activate(CLSCTX_ALL, None)
-            .map_err(|e| format!("Activate IAudioClient: {e}"))?;
-
-        let fmt = WAVEFORMATEX {
-            wFormatTag: WAVE_FORMAT_PCM,
-            nChannels: 2,
-            nSamplesPerSec: AUDIO_SAMPLE_RATE,
-            nAvgBytesPerSec: AUDIO_SAMPLE_RATE * 4,
-            nBlockAlign: 4,
-            wBitsPerSample: 16,
-            cbSize: 0,
-        };
-        // 80 ms 播放环形缓冲，兼顾低延迟与抗网络抖动
-        let hns_buffer: i64 = 800_000;
-        client
-            .Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                hns_buffer,
-                0,
-                &fmt,
-                None,
-            )
-            .map_err(|e| format!("IAudioClient::Initialize(render): {e}"))?;
-
-        let buffer_frames = client
-            .GetBufferSize()
-            .map_err(|e| format!("GetBufferSize: {e}"))?;
-        let render: IAudioRenderClient = client
-            .GetService()
-            .map_err(|e| format!("GetService IAudioRenderClient: {e}"))?;
-        client
-            .Start()
-            .map_err(|e| format!("IAudioClient::Start(render): {e}"))?;
-
-        // P1-14：已解码 PCM 用 VecDeque 排队，按设备真实可用帧数分段写入，
-        // 不贪婪丢包、不截断半帧（截断立体声半帧会产生持续咔哒声）。
-        let mut pcm_queue: std::collections::VecDeque<i16> = std::collections::VecDeque::new();
-        let mut decoder = AudioPlaybackDecoder::new();
-        while !stop.load(Ordering::Relaxed) {
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
             match rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(p) => {
                     if let Ok(samples) =
@@ -718,9 +730,20 @@ fn run_audio_playback(
                     }
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break 'reconnect,
             }
-            let padding = client.GetCurrentPadding().unwrap_or(0);
+            // 队列超过 2 秒（192k 采样）时丢弃最旧数据防延迟累积。
+            // Wave 4：上限检查放在每轮解码之后（GetBuffer 成败/avail=0 都要执行），避免失败路径队列无限增长。
+            while pcm_queue.len() > AUDIO_SAMPLE_RATE as usize * 2 * 2 {
+                pcm_queue.pop_front();
+            }
+            let padding = match unsafe { client.GetCurrentPadding() } {
+                Ok(p) => p,
+                Err(_) => {
+                    // 输出设备失效：停止并重建渲染客户端。
+                    break;
+                }
+            };
             let avail = buffer_frames.saturating_sub(padding);
             let queued_frames = (pcm_queue.len() / 2) as u32;
             let to_write = queued_frames.min(avail);
@@ -731,7 +754,8 @@ fn run_audio_playback(
                 std::thread::sleep(Duration::from_millis(4));
                 continue;
             }
-            if let Ok(dst) = render.GetBuffer(to_write) {
+            let buffer_res = unsafe { render.GetBuffer(to_write) };
+            if let Ok(dst) = buffer_res {
                 let (muted, vol) = match &control {
                     Some(c) => (c.is_muted(), c.volume() as i32),
                     None => (
@@ -741,13 +765,16 @@ fn run_audio_playback(
                 };
                 if muted {
                     // 静音：写静音帧保持时钟推进（不写包会让环形缓冲欠载爆音恢复慢）。
-                    std::ptr::write_bytes(dst.cast::<u8>(), 0, (to_write as usize) * 4);
+                    unsafe {
+                        std::ptr::write_bytes(dst.cast::<u8>(), 0, (to_write as usize) * 4);
+                    }
                     for _ in 0..(to_write as usize * 2) {
                         pcm_queue.pop_front();
                     }
                 } else {
-                    let dst_slice =
-                        std::slice::from_raw_parts_mut(dst.cast::<i16>(), (to_write as usize) * 2);
+                    let dst_slice = unsafe {
+                        std::slice::from_raw_parts_mut(dst.cast::<i16>(), (to_write as usize) * 2)
+                    };
                     for out in dst_slice.iter_mut() {
                         let s = pcm_queue.pop_front().unwrap_or(0);
                         *out = if vol == 100 {
@@ -757,23 +784,33 @@ fn run_audio_playback(
                         };
                     }
                 }
-                // 队列超过 2 秒（192k 采样）时丢弃最旧数据防延迟累积。
-                while pcm_queue.len() > AUDIO_SAMPLE_RATE as usize * 2 * 2 {
-                    pcm_queue.pop_front();
+                if unsafe { render.ReleaseBuffer(to_write, 0) }.is_err() {
+                    break;
                 }
-                let _ = render.ReleaseBuffer(to_write, 0);
+            } else {
+                // GetBuffer 失败同样代表设备失效，跳出内层重建渲染客户端。
+                break;
             }
         }
-        let _ = client.Stop();
+        unsafe {
+            let _ = client.Stop();
+        }
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        // 设备失效后稍作退避再重建，避免热插拔瞬间忙等。
+        std::thread::sleep(Duration::from_millis(300));
     }
     Ok(())
 }
 
-/// Phase 4：启动 Windows WASAPI 默认麦克风采集线程（eCapture + AUTOCONVERTPCM），
-/// 每 20ms 产出一条 48kHz 立体声 IMA-ADPCM 编码包，供原生查看器远程麦克风上行使用。
+/// Phase 4 + Wave 4：启动 Windows WASAPI 默认麦克风采集线程（eCapture + AUTOCONVERTPCM），
+/// 每 20ms 产出一条 48kHz 立体声 PCM16 音频包（由发送侧按对端能力直编 Opus 或兼容 IMA）。
+///
+/// 设备失效（热插拔/默认输入设备切换导致 `GetBuffer`/`GetNextPacketSize` 报错）时自动重建采集客户端。
 pub fn spawn_mic_capture(
     stop: Arc<AtomicBool>,
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: mpsc::Sender<AudioPacket>,
 ) -> Result<std::thread::JoinHandle<()>, String> {
     let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
     let stop_thread = stop.clone();
@@ -781,60 +818,97 @@ pub fn spawn_mic_capture(
         .name("mrd-win-mic-cap".into())
         .spawn(move || {
             let _com = ComInitGuard::init();
-            let init = unsafe { init_mic_capture_client() };
-            let (client, capture) = match init {
-                Ok(pair) => {
-                    let _ = init_tx.send(Ok(()));
-                    pair
-                }
-                Err(e) => {
-                    let _ = init_tx.send(Err(e));
-                    return;
-                }
-            };
             let stop = stop_thread;
-            let mut pcm_buf: Vec<i16> = Vec::with_capacity(AUDIO_FRAME_SAMPLES * 4);
-            let frame_i16s = AUDIO_FRAME_SAMPLES * 2;
+            let mut first_init = true;
             while !stop.load(Ordering::Relaxed) {
-                unsafe {
-                    let mut packet_len = capture.GetNextPacketSize().unwrap_or(0);
-                    if packet_len == 0 {
-                        std::thread::sleep(Duration::from_millis(5));
+                let init = unsafe { init_mic_capture_client() };
+                let (client, capture) = match init {
+                    Ok(pair) => {
+                        if first_init {
+                            let _ = init_tx.send(Ok(()));
+                            first_init = false;
+                        }
+                        pair
+                    }
+                    Err(e) => {
+                        if first_init {
+                            let _ = init_tx.send(Err(e));
+                            return;
+                        }
+                        // 重建失败（设备暂时不可用）：短暂退避后重试，直到停止。
+                        std::thread::sleep(Duration::from_millis(300));
                         continue;
                     }
-                    while packet_len > 0 && !stop.load(Ordering::Relaxed) {
-                        let mut data_ptr = std::ptr::null_mut();
-                        let mut num_frames = 0u32;
-                        let mut flags = 0u32;
-                        if capture
-                            .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
-                            .is_err()
-                        {
-                            break;
-                        }
-                        // P1-14：AUDCLNT_BUFFERFLAGS_SILENT(0x2) 表示缓冲区已静音，
-                        // 底层数据未定义，不能当作真实采样编码发送噪声。
-                        if num_frames > 0 && !data_ptr.is_null() && (flags & 0x2) == 0 {
-                            let samples = std::slice::from_raw_parts(
-                                data_ptr.cast::<i16>(),
-                                num_frames as usize * 2,
-                            );
-                            pcm_buf.extend_from_slice(samples);
-                        }
-                        let _ = capture.ReleaseBuffer(num_frames);
-                        while pcm_buf.len() >= frame_i16s {
-                            let chunk: Vec<i16> = pcm_buf.drain(..frame_i16s).collect();
-                            if !is_silent_pcm16(&chunk) {
-                                let encoded = encode_stereo_ima_adpcm(&chunk);
-                                let _ = tx.try_send(encoded);
+                };
+                let mut pcm_buf: Vec<i16> = Vec::with_capacity(AUDIO_FRAME_SAMPLES * 4);
+                let frame_i16s = AUDIO_FRAME_SAMPLES * 2;
+                let mut device_lost = false;
+                'session: while !stop.load(Ordering::Relaxed) {
+                    unsafe {
+                        let mut packet_len = match capture.GetNextPacketSize() {
+                            Ok(n) => n,
+                            Err(_) => {
+                                device_lost = true;
+                                break 'session;
                             }
+                        };
+                        if packet_len == 0 {
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
                         }
-                        packet_len = capture.GetNextPacketSize().unwrap_or(0);
+                        while packet_len > 0 && !stop.load(Ordering::Relaxed) {
+                            let mut data_ptr = std::ptr::null_mut();
+                            let mut num_frames = 0u32;
+                            let mut flags = 0u32;
+                            if capture
+                                .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
+                                .is_err()
+                            {
+                                device_lost = true;
+                                break;
+                            }
+                            // P1-14：AUDCLNT_BUFFERFLAGS_SILENT(0x2) 表示缓冲区已静音，
+                            // 底层数据未定义，不能当作真实采样编码发送噪声。
+                            if num_frames > 0 && !data_ptr.is_null() && (flags & 0x2) == 0 {
+                                let samples = std::slice::from_raw_parts(
+                                    data_ptr.cast::<i16>(),
+                                    num_frames as usize * 2,
+                                );
+                                pcm_buf.extend_from_slice(samples);
+                            }
+                            if capture.ReleaseBuffer(num_frames).is_err() {
+                                device_lost = true;
+                                break;
+                            }
+                            while pcm_buf.len() >= frame_i16s {
+                                let chunk: Vec<i16> = pcm_buf.drain(..frame_i16s).collect();
+                                if !is_silent_pcm16(&chunk) {
+                                    let _ = tx.try_send(AudioPacket::Pcm16(chunk));
+                                }
+                            }
+                            packet_len = match capture.GetNextPacketSize() {
+                                Ok(n) => n,
+                                Err(_) => {
+                                    device_lost = true;
+                                    break;
+                                }
+                            };
+                        }
+                    }
+                    if device_lost {
+                        break 'session;
                     }
                 }
-            }
-            unsafe {
-                let _ = client.Stop();
+                unsafe {
+                    let _ = client.Stop();
+                }
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if device_lost {
+                    // 设备失效：稍作退避后回到外层重建采集客户端（原实现只 break 内层导致永久空转）。
+                    std::thread::sleep(Duration::from_millis(300));
+                }
             }
         })
         .map_err(|e| format!("spawn_mic_capture: {e}"))?;
@@ -927,7 +1001,7 @@ mod tests {
             tone.push(s);
             tone.push(s);
         }
-        let pkt = encode_stereo_ima_adpcm(&tone);
+        let pkt = AudioPacket::Pcm16(tone);
         for _ in 0..12 {
             let _ = play_tx.send(pkt.clone());
             std::thread::sleep(Duration::from_millis(15));

@@ -25,6 +25,29 @@ pub struct ZakoDisplayProbe {
     pub driver_file: Option<String>,
 }
 
+/// Wave 4：显示适配器条目（`EnumDisplayDevicesW` 同一结构体内配对出的设备名与适配器描述）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayAdapterEntry {
+    pub device_name: String,
+    pub description: String,
+}
+
+/// ZakoDisplay 待恢复快照（崩溃恢复用）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZakoSavedDisplayMode {
+    pub device_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub bits_per_pel: u32,
+    pub display_frequency: u32,
+    #[serde(default)]
+    pub orientation: u32,
+    #[serde(default)]
+    pub position_x: i32,
+    #[serde(default)]
+    pub position_y: i32,
+}
+
 /// usbip-win2 与虚拟 USB 麦克风端点探测结果。
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct UsbipProbe {
@@ -118,30 +141,29 @@ pub fn is_usbip_mic_endpoint_name(name: &str) -> bool {
             || n.contains("cable"))
 }
 
-/// 纯逻辑探测：合并显示器名、适配器友好名与驱动文件名。
+/// Wave 4：判断枚举到的显示模式尺寸是否与 Zako 目标模式匹配。
+/// 竖屏模式下 Windows 往往以“横屏物理尺寸 + DMDO_90 方向”上报（宽高互换），
+/// 因此竖屏请求同时接受原始尺寸与宽/高互换后的尺寸（修复旧实现复制粘贴导致的写反）。
+pub fn zako_dims_match(mode: ZakoDisplayMode, dm_w: u32, dm_h: u32) -> bool {
+    (dm_w == mode.width && dm_h == mode.height)
+        || (mode.is_portrait() && dm_w == mode.height && dm_h == mode.width)
+}
+
+/// 纯逻辑探测：按同一显示适配器条目的设备名/描述精确匹配 ZakoDisplay，禁止盲退主屏。
 pub fn probe_zako_display_from(
-    display_names: &[String],
-    adapter_descriptions: &[String],
+    adapters: &[DisplayAdapterEntry],
     driver_files: &[String],
 ) -> ZakoDisplayProbe {
     let driver_file = driver_files
         .iter()
         .find(|f| is_zako_driver_file(f))
         .cloned();
-    let adapter_match = adapter_descriptions.iter().any(|d| is_zako_name(d));
-    let device_name = display_names
-        .iter()
-        .find(|d| is_zako_name(d))
-        .cloned()
-        .or_else(|| {
-            if adapter_match {
-                display_names.first().cloned()
-            } else {
-                None
-            }
-        });
+    let matched_entry = adapters.iter().find(|e| {
+        !e.device_name.is_empty() && (is_zako_name(&e.device_name) || is_zako_name(&e.description))
+    });
+    let device_name = matched_entry.map(|e| e.device_name.clone());
     ZakoDisplayProbe {
-        detected: adapter_match || driver_file.is_some() || device_name.is_some(),
+        detected: matched_entry.is_some() || driver_file.is_some(),
         device_name,
         driver_file,
     }
@@ -212,23 +234,25 @@ pub fn select_remote_mic_output(requested: Option<&str>, usbip: &UsbipProbe) -> 
 
 /// 合并探测结果并接入远程麦克风选择。
 pub fn probe_interop() -> InteropProbe {
-    let display_names: Vec<String> = probe_display_descriptors_names();
-    let adapters = crate::peripherals::probe_system_display_adapters();
-    let zako_display =
-        probe_zako_display_from(&display_names, &adapters, &list_windows_driver_files());
-    let usbip = probe_usbip_from(&list_windows_driver_files(), &enumerate_render_endpoints());
+    let adapters = enumerate_display_adapters();
+    let driver_files = list_windows_driver_files();
+    let zako_display = probe_zako_display_from(&adapters, &driver_files);
+    let usbip = probe_usbip_from(&driver_files, &enumerate_render_endpoints());
     InteropProbe {
         zako_display,
         usbip,
     }
 }
 
-fn probe_display_descriptors_names() -> Vec<String> {
-    crate::host::live_display_descriptors_pub()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|d| d.name)
-        .collect()
+fn enumerate_display_adapters() -> Vec<DisplayAdapterEntry> {
+    #[cfg(windows)]
+    {
+        win::enumerate_display_adapters()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
 }
 
 fn list_windows_driver_files() -> Vec<String> {
@@ -332,15 +356,29 @@ pub fn select_remote_mic_output_auto(requested: Option<&str>) -> MicOutputChoice
     select_remote_mic_output(requested, &usbip)
 }
 
+/// Wave 4：Host 启动时恢复上次异常退出遗留的 ZakoDisplay 显示模式快照。
+pub fn recover_zako_display_pending() -> Option<ZakoSavedDisplayMode> {
+    #[cfg(windows)]
+    {
+        win::recover_pending()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 #[cfg(windows)]
 mod win {
     use super::*;
+    use crate::win::display_layout::{clear_pending_json, load_pending_json, save_pending_json};
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::Graphics::Gdi::{
-        ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_TYPE, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
-        DMDO_90, DMDO_DEFAULT, DM_BITSPERPEL, DM_DISPLAYFREQUENCY, DM_DISPLAYORIENTATION,
-        DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_CURRENT_SETTINGS,
+        ChangeDisplaySettingsExW, EnumDisplayDevicesW, EnumDisplaySettingsW, CDS_TYPE, DEVMODEW,
+        DEVMODE_DISPLAY_ORIENTATION, DISPLAY_DEVICEW, DISP_CHANGE_SUCCESSFUL, DMDO_90,
+        DMDO_DEFAULT, DM_BITSPERPEL, DM_DISPLAYFREQUENCY, DM_DISPLAYORIENTATION, DM_PELSHEIGHT,
+        DM_PELSWIDTH, DM_POSITION, ENUM_CURRENT_SETTINGS,
     };
     use windows::Win32::Media::Audio::{
         eRender, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
@@ -433,20 +471,136 @@ mod win {
         out
     }
 
+    const ZAKO_PENDING_FILE: &str = "zako_display_pending.json";
+
+    fn utf16z_to_string(buf: &[u16]) -> String {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..end]).trim().to_string()
+    }
+
+    /// Wave 4：用 `EnumDisplayDevicesW` 枚举显示适配器，把同一条目的设备名与描述精确配对。
+    pub fn enumerate_display_adapters() -> Vec<DisplayAdapterEntry> {
+        let mut out = Vec::new();
+        for index in 0u32..64 {
+            let mut dev = DISPLAY_DEVICEW {
+                cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+                ..Default::default()
+            };
+            let ok = unsafe { EnumDisplayDevicesW(None, index, &mut dev, 0).as_bool() };
+            if !ok {
+                break;
+            }
+            let device_name = utf16z_to_string(&dev.DeviceName);
+            let description = utf16z_to_string(&dev.DeviceString);
+            if !device_name.is_empty() || !description.is_empty() {
+                out.push(DisplayAdapterEntry {
+                    device_name,
+                    description,
+                });
+            }
+        }
+        out
+    }
+
+    unsafe fn dm_orientation(dm: &DEVMODEW) -> u32 {
+        dm.Anonymous1.Anonymous2.dmDisplayOrientation.0
+    }
+
+    unsafe fn dm_position(dm: &DEVMODEW) -> (i32, i32) {
+        (
+            dm.Anonymous1.Anonymous2.dmPosition.x,
+            dm.Anonymous1.Anonymous2.dmPosition.y,
+        )
+    }
+
+    fn snapshot_from(device_name: &str, dm: &DEVMODEW) -> ZakoSavedDisplayMode {
+        let (orientation, (position_x, position_y)) =
+            unsafe { (dm_orientation(dm), dm_position(dm)) };
+        ZakoSavedDisplayMode {
+            device_name: device_name.to_string(),
+            width: dm.dmPelsWidth,
+            height: dm.dmPelsHeight,
+            bits_per_pel: dm.dmBitsPerPel,
+            display_frequency: dm.dmDisplayFrequency,
+            orientation,
+            position_x,
+            position_y,
+        }
+    }
+
+    fn apply_saved_snapshot(saved: &ZakoSavedDisplayMode) -> Result<(), String> {
+        let w = wide(&saved.device_name);
+        let dev = PCWSTR(w.as_ptr());
+        let mut dm = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        let ok = unsafe { EnumDisplaySettingsW(dev, ENUM_CURRENT_SETTINGS, &mut dm) };
+        if !ok.as_bool() {
+            return Err(format!(
+                "EnumDisplaySettingsW(current) failed for {}",
+                saved.device_name
+            ));
+        }
+        dm.dmPelsWidth = saved.width;
+        dm.dmPelsHeight = saved.height;
+        dm.dmBitsPerPel = saved.bits_per_pel;
+        dm.dmDisplayFrequency = saved.display_frequency;
+        dm.Anonymous1.Anonymous2.dmDisplayOrientation =
+            DEVMODE_DISPLAY_ORIENTATION(saved.orientation);
+        dm.Anonymous1.Anonymous2.dmPosition.x = saved.position_x;
+        dm.Anonymous1.Anonymous2.dmPosition.y = saved.position_y;
+        dm.dmFields = DM_PELSWIDTH
+            | DM_PELSHEIGHT
+            | DM_BITSPERPEL
+            | DM_DISPLAYORIENTATION
+            | DM_POSITION
+            | if saved.display_frequency > 1 {
+                DM_DISPLAYFREQUENCY
+            } else {
+                Default::default()
+            };
+        let res = unsafe { ChangeDisplaySettingsExW(dev, Some(&dm), None, CDS_TYPE(0), None) };
+        if res == DISP_CHANGE_SUCCESSFUL {
+            Ok(())
+        } else {
+            Err(format!(
+                "ChangeDisplaySettingsExW restore failed for {}: code {}",
+                saved.device_name, res.0
+            ))
+        }
+    }
+
+    /// Wave 4：Host 启动时恢复上次异常退出遗留的 ZakoDisplay 模式快照。
+    pub fn recover_pending() -> Option<ZakoSavedDisplayMode> {
+        let saved: ZakoSavedDisplayMode = load_pending_json(ZAKO_PENDING_FILE)?;
+        match apply_saved_snapshot(&saved) {
+            Ok(()) => {
+                clear_pending_json(ZAKO_PENDING_FILE);
+                Some(saved)
+            }
+            Err(e) => {
+                crate::log_diag(&format!(
+                    "[rd-zako] recover pending display mode failed: {e}"
+                ));
+                None
+            }
+        }
+    }
+
     pub struct ZakoModeGuard {
         pub device_name: String,
         saved: DEVMODEW,
         applied: bool,
     }
 
-    fn render_width_height_saved(dm: &DEVMODEW) -> (u32, u32) {
-        (dm.dmPelsWidth, dm.dmPelsHeight)
-    }
-
     pub fn apply_zako_mode(
         device_name: &str,
         mode: ZakoDisplayMode,
     ) -> Result<ZakoModeGuard, String> {
+        if device_name.trim().is_empty() {
+            return Err("zako display device name is empty".into());
+        }
         let w = wide(device_name);
         let dev = PCWSTR(w.as_ptr());
         let mut saved = DEVMODEW {
@@ -459,7 +613,6 @@ mod win {
                 "EnumDisplaySettingsW(current) failed for {device_name}"
             ));
         }
-        let _ = render_width_height_saved(&saved);
 
         let mut chosen: Option<DEVMODEW> = None;
         for idx in 0u32..512 {
@@ -477,15 +630,12 @@ mod win {
             if !ok.as_bool() {
                 break;
             }
-            let dims_match = dm.dmPelsWidth == mode.width && dm.dmPelsHeight == mode.height;
-            let rotated_match = mode.is_portrait()
-                && dm.dmPelsWidth == mode.width
-                && dm.dmPelsHeight == mode.height;
-            if (dims_match || rotated_match)
+            // Wave 4：竖屏允许宽/高互换后匹配（Windows 以物理横屏尺寸 + 旋转方向上报）。
+            if zako_dims_match(mode, dm.dmPelsWidth, dm.dmPelsHeight)
                 && (dm.dmDisplayFrequency == mode.refresh_hz || mode.refresh_hz == 0)
             {
                 chosen = Some(dm);
-                if dm.dmDisplayFrequency == mode.refresh_hz {
+                if mode.refresh_hz != 0 && dm.dmDisplayFrequency == mode.refresh_hz {
                     break;
                 }
             }
@@ -496,19 +646,33 @@ mod win {
                 mode.width, mode.height, mode.refresh_hz
             )
         })?;
-        target.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
+        target.dmFields = DM_PELSWIDTH
+            | DM_PELSHEIGHT
+            | DM_BITSPERPEL
+            | DM_DISPLAYFREQUENCY
+            | DM_DISPLAYORIENTATION
+            | DM_POSITION;
         if mode.refresh_hz > 1 {
             target.dmDisplayFrequency = mode.refresh_hz;
         }
         target.dmBitsPerPel = saved.dmBitsPerPel.max(32);
-        target.dmFields |= DM_DISPLAYORIENTATION;
-        target.Anonymous1.Anonymous2.dmDisplayOrientation = if mode.is_portrait() {
-            DMDO_90
-        } else {
-            DMDO_DEFAULT
-        };
+        unsafe {
+            target.Anonymous1.Anonymous2.dmDisplayOrientation = if mode.is_portrait() {
+                DMDO_90
+            } else {
+                DMDO_DEFAULT
+            };
+            // 保留虚拟屏当前桌面坐标，避免切换模式时被挪到 (0,0) 与主屏重叠。
+            target.Anonymous1.Anonymous2.dmPosition = saved.Anonymous1.Anonymous2.dmPosition;
+        }
+        // Wave 4：先原子写 pending 快照再切换，崩溃后下次 Host 启动可恢复。
+        let snapshot = snapshot_from(device_name, &saved);
+        if let Err(e) = save_pending_json(ZAKO_PENDING_FILE, &snapshot) {
+            return Err(format!("refuse zako display switch without snapshot: {e}"));
+        }
         let res = unsafe { ChangeDisplaySettingsExW(dev, Some(&target), None, CDS_TYPE(0), None) };
         if res != DISP_CHANGE_SUCCESSFUL {
+            clear_pending_json(ZAKO_PENDING_FILE);
             return Err(format!(
                 "ChangeDisplaySettingsExW({device_name}, {}x{}@{}) failed: code {}",
                 mode.width, mode.height, mode.refresh_hz, res.0
@@ -526,21 +690,25 @@ mod win {
             if !self.applied {
                 return;
             }
-            self.applied = false;
             let w = wide(&self.device_name);
             let dev = PCWSTR(w.as_ptr());
             let mut dm = self.saved;
             dm.dmFields = DM_PELSWIDTH
                 | DM_PELSHEIGHT
                 | DM_BITSPERPEL
+                | DM_DISPLAYORIENTATION
+                | DM_POSITION
                 | if dm.dmDisplayFrequency > 1 {
                     DM_DISPLAYFREQUENCY
                 } else {
                     Default::default()
-                }
-                | DM_DISPLAYORIENTATION;
+                };
             let res = unsafe { ChangeDisplaySettingsExW(dev, Some(&dm), None, CDS_TYPE(0), None) };
-            if res != DISP_CHANGE_SUCCESSFUL {
+            if res == DISP_CHANGE_SUCCESSFUL {
+                clear_pending_json(ZAKO_PENDING_FILE);
+                self.applied = false;
+            } else {
+                // 恢复失败保留 pending 与 applied，便于重试或下次启动恢复。
                 crate::log_diag(&format!(
                     "[rd-zako] restore display mode failed for {}: code {}",
                     self.device_name, res.0
@@ -589,24 +757,57 @@ mod tests {
 
     #[test]
     fn zako_probe_detects_adapter_driver_or_display_name() {
+        // 精确配对：命中的条目自己的 DeviceName 被返回，绝不盲退主屏。
         let probe = probe_zako_display_from(
-            &[r"\\.\DISPLAY2".into()],
-            &["ZakoDisplay Virtual Adapter".into()],
+            &[
+                DisplayAdapterEntry {
+                    device_name: r"\\.\DISPLAY1".into(),
+                    description: "NVIDIA GeForce RTX".into(),
+                },
+                DisplayAdapterEntry {
+                    device_name: r"\\.\DISPLAY3".into(),
+                    description: "ZakoDisplay Virtual Adapter".into(),
+                },
+            ],
             &[],
         );
         assert!(probe.detected);
-        assert_eq!(probe.device_name.as_deref(), Some(r"\\.\DISPLAY2"));
+        assert_eq!(probe.device_name.as_deref(), Some(r"\\.\DISPLAY3"));
 
-        let driver = probe_zako_display_from(&[], &[], &["ZakoVDD.sys".into()]);
+        // 只有驱动文件命中时不误报物理主屏为 ZakoDisplay 设备。
+        let driver = probe_zako_display_from(
+            &[DisplayAdapterEntry {
+                device_name: r"\\.\DISPLAY1".into(),
+                description: "NVIDIA GeForce RTX".into(),
+            }],
+            &["ZakoVDD.sys".into()],
+        );
         assert!(driver.detected);
         assert_eq!(driver.driver_file.as_deref(), Some("ZakoVDD.sys"));
+        assert_eq!(driver.device_name, None);
 
         let none = probe_zako_display_from(
-            &[r"\\.\DISPLAY1".into()],
-            &["NVIDIA GeForce RTX".into()],
+            &[DisplayAdapterEntry {
+                device_name: r"\\.\DISPLAY1".into(),
+                description: "NVIDIA GeForce RTX".into(),
+            }],
             &["nvlddmkm.sys".into()],
         );
         assert!(!none.detected);
+        assert_eq!(none.device_name, None);
+    }
+
+    #[test]
+    fn zako_dims_match_handles_landscape_and_swapped_portrait() {
+        let landscape = parse_zako_display_mode("1920x1080@60").unwrap();
+        assert!(zako_dims_match(landscape, 1920, 1080));
+        assert!(!zako_dims_match(landscape, 1080, 1920));
+
+        let portrait = parse_zako_display_mode("1080x1920@60").unwrap();
+        // 竖屏既接受原始尺寸，也接受 Windows 上报的“横屏物理尺寸 + 旋转”。
+        assert!(zako_dims_match(portrait, 1080, 1920));
+        assert!(zako_dims_match(portrait, 1920, 1080));
+        assert!(!zako_dims_match(portrait, 2560, 1440));
     }
 
     #[test]

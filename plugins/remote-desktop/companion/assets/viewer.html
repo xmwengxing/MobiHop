@@ -2767,17 +2767,31 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
       tilt_y: isPen ? (ev.tiltY || 0) : 0,
     }]});
   }
-  for (const [domType, phase] of [["pointerdown", "down"], ["pointermove", "move"], ["pointerup", "up"], ["pointercancel", "cancel"]]) {
+  for (const [domType, phase] of [["pointerdown", "down"], ["pointermove", "move"], ["pointerup", "up"], ["pointercancel", "cancel"], ["pointerleave", "leave"]]) {
     canvas.addEventListener(domType, (ev) => {
       if (!allowControl) return;
-      if (ev.pointerType !== "pen" && ev.pointerType !== "touch") return;
+      const isPen = ev.pointerType === "pen";
+      if (!isPen && ev.pointerType !== "touch") return;
+      if (domType === "pointerleave") {
+        // Wave 4：笔离开感应范围且未接触 → 通知 Host 更新悬停态；触控无悬停概念。
+        if (!isPen) return;
+        if (ev.buttons === 0 && ev.pressure === 0) {
+          sendNativePointer(ev, "hover_end");
+        }
+        return;
+      }
       nativePointerSeen = true;
       ev.preventDefault();
       ev.stopImmediatePropagation();
       if (domType === "pointerdown") {
         try { canvas.setPointerCapture(ev.pointerId); } catch (_) {}
       }
-      sendNativePointer(ev, phase);
+      // Wave 4：笔在未接触（无按键、无压力）时移动属于悬停，不能当接触移动下发。
+      let effectivePhase = phase;
+      if (domType === "pointermove" && isPen && ev.buttons === 0 && ev.pressure === 0) {
+        effectivePhase = "hover";
+      }
+      sendNativePointer(ev, effectivePhase);
       if (domType === "pointerup" || domType === "pointercancel") {
         try { canvas.releasePointerCapture(ev.pointerId); } catch (_) {}
       }

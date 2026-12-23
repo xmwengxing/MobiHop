@@ -38,6 +38,16 @@ pub const DSU_PORT_PACKET_LEN: usize = 32;
 pub const DSU_DATA_PACKET_LEN: usize = 100;
 const SUBSCRIBER_TIMEOUT: Duration = Duration::from_secs(10);
 const SEND_INTERVAL: Duration = Duration::from_millis(10);
+/// Wave 4：限制同时订阅的模拟器客户端数量，防止回环上伪造大量源地址耗尽内存/带宽。
+const MAX_SUBSCRIBERS: usize = 16;
+/// 标准重力加速度（m/s²）：DSU 加速度字段以 g 为单位。
+const STANDARD_GRAVITY: f32 = 9.80665;
+/// 稳定的 locally-administered 虚拟设备 MAC（DSU SharedResponse mac 字段）。
+const DSU_DEVICE_MAC: [u8; 6] = [0x02, 0x4D, 0x48, 0x00, 0x00, 0x01];
+/// 电量字节（5/5 满电）。
+const DSU_BATTERY_FULL: u8 = 0x05;
+/// WSAECONNRESET：Windows 对端端口关闭后回环 UDP recv 会返回该错误，应忽略继续收包。
+const WSAECONNRESET: i32 = 10054;
 
 fn crc32_ieee(parts: &[&[u8]]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
@@ -101,6 +111,19 @@ fn parse_client_header(packet: &[u8]) -> Option<(u32, u32)> {
     if version != DSU_PROTOCOL_VERSION {
         return None;
     }
+    // Wave 4：按 Cemuhook 规范先校验头部 length 与整包 CRC32，再解析会话 id / 事件类型。
+    // length 表示前 16 字节之后的剩余长度（至少包含 4 字节事件类型）。
+    let length = u16::from_le_bytes([packet[6], packet[7]]) as usize;
+    if length < 4 {
+        return None;
+    }
+    let effective = 16usize.checked_add(length)?;
+    if effective > packet.len() {
+        return None;
+    }
+    if !packet_crc_valid(&packet[..effective]) {
+        return None;
+    }
     let client_id = read_u32(packet, 12)?;
     let event_type = read_u32(packet, 16)?;
     Some((client_id, event_type))
@@ -109,7 +132,8 @@ fn parse_client_header(packet: &[u8]) -> Option<(u32, u32)> {
 /// 构建 `0x100000` 版本应答（24 字节，含 2 字节对齐填充，CRC 覆盖整包）。
 pub fn build_version_response(client_id: u32) -> Vec<u8> {
     let mut packet = vec![0u8; DSU_VERSION_PACKET_LEN];
-    write_header(&mut packet, b"DSUS", 6, client_id, DSU_EVENT_VERSION);
+    // 16 字节基础头之后的长度：4 字节事件类型 + 2 字节版本 + 2 字节对齐填充 = 8。
+    write_header(&mut packet, b"DSUS", 8, client_id, DSU_EVENT_VERSION);
     packet[20..22].copy_from_slice(&DSU_PROTOCOL_VERSION.to_le_bytes());
     seal_crc(packet)
 }
@@ -170,77 +194,97 @@ pub fn build_data_packet(
 ) -> Vec<u8> {
     let mut packet = vec![0u8; DSU_DATA_PACKET_LEN];
     write_header(&mut packet, b"DSUS", 84, client_id, DSU_EVENT_DATA);
-    // SharedResponse（offset 20..32）：槽位 0，已连接 DS4。
+    // SharedResponse（offset 20..32）：槽位 0，已连接 DS4；Wave 4 补齐稳定 MAC、电量与 connected。
     packet[20] = 0;
     packet[21] = 2;
     packet[22] = 2;
     packet[23] = 1;
+    packet[24..30].copy_from_slice(&DSU_DEVICE_MAC);
+    packet[30] = DSU_BATTERY_FULL;
     packet[31] = 1; // connected = 1（数据包）
     packet[32..36].copy_from_slice(&packet_number.to_le_bytes());
     let b = gamepad.buttons;
     let pressed = |idx: u32| (b & (1 << idx)) != 0;
+    // 按 Cemuhook 规范修正 Buttons1/Buttons2 位映射（原实现整体错位）。
     let mut buttons1 = 0u8;
-    for (src, dst) in [
-        (12, 0),
-        (13, 1),
-        (14, 2),
-        (15, 3),
-        (2, 4),
-        (0, 5),
-        (1, 6),
-        (3, 7),
+    for (src, mask) in [
+        (14, 0x80u8), // D-Pad Left
+        (13, 0x40),   // D-Pad Down
+        (15, 0x20),   // D-Pad Right
+        (12, 0x10),   // D-Pad Up
+        (9, 0x08),    // Start / Options
+        (11, 0x04),   // R3
+        (10, 0x02),   // L3
+        (8, 0x01),    // Back / Share
     ] {
         if pressed(src) {
-            buttons1 |= 1 << dst;
+            buttons1 |= mask;
         }
     }
     let mut buttons2 = 0u8;
-    for (src, dst) in [(4, 0), (5, 1), (8, 4), (9, 5), (10, 6), (11, 7)] {
+    for (src, mask) in [
+        (3, 0x80u8), // Y / Triangle
+        (1, 0x40),   // B / Circle
+        (0, 0x20),   // A / Cross
+        (2, 0x10),   // X / Square
+        (5, 0x08),   // R1
+        (4, 0x04),   // L1
+    ] {
         if pressed(src) {
-            buttons2 |= 1 << dst;
+            buttons2 |= mask;
         }
     }
-    if pressed(6) || gamepad.lt > 0 {
-        buttons2 |= 1 << 2;
-    }
     if pressed(7) || gamepad.rt > 0 {
-        buttons2 |= 1 << 3;
+        buttons2 |= 0x02; // R2
+    }
+    if pressed(6) || gamepad.lt > 0 {
+        buttons2 |= 0x01; // L2
     }
     packet[36] = buttons1;
     packet[37] = buttons2;
-    packet[38] = u8::from(pressed(16));
-    packet[39] = 0;
+    packet[38] = u8::from(pressed(16)); // PS / Guide
+    packet[39] = 0; // touch button
     let axis = |v: i16| -> u8 { (((v as i32) + 32768).clamp(0, 65535) >> 8) as u8 };
     packet[40] = axis(gamepad.lx);
-    packet[41] = axis(gamepad.ly);
+    // Cemuhook 规范：左右摇杆 Y 轴向下为 0、向上为 255，需对常规 +Y 向上值取反。
+    packet[41] = 255 - axis(gamepad.ly);
     packet[42] = axis(gamepad.rx);
-    packet[43] = axis(gamepad.ry);
-    // 独立方向/面键/肩键字节保持与位掩码一致，兼容只读其中一种表示的客户端。
-    packet[44] = if pressed(15) { 255 } else { 0 };
-    packet[45] = if pressed(14) { 255 } else { 0 };
-    packet[46] = if pressed(13) { 255 } else { 0 };
-    packet[47] = if pressed(12) { 255 } else { 0 };
-    packet[48] = if pressed(3) { 255 } else { 0 };
-    packet[49] = if pressed(1) { 255 } else { 0 };
-    packet[50] = if pressed(0) { 255 } else { 0 };
-    packet[51] = if pressed(2) { 255 } else { 0 };
-    packet[52] = if pressed(5) { 255 } else { 0 };
-    packet[53] = if pressed(4) { 255 } else { 0 };
-    packet[54] = gamepad.rt;
-    packet[55] = gamepad.lt;
-    // touch[3]（offset 56..68）保持 0。
+    packet[43] = 255 - axis(gamepad.ry);
+    // 模拟键字节（offset 44..56）：方向/面键/肩键为 0 或 255，L2/R2 透传模拟量。
+    packet[44] = if pressed(14) { 255 } else { 0 }; // Dpad Left
+    packet[45] = if pressed(13) { 255 } else { 0 }; // Dpad Down
+    packet[46] = if pressed(15) { 255 } else { 0 }; // Dpad Right
+    packet[47] = if pressed(12) { 255 } else { 0 }; // Dpad Up
+    packet[48] = if pressed(3) { 255 } else { 0 }; // Y
+    packet[49] = if pressed(1) { 255 } else { 0 }; // B
+    packet[50] = if pressed(0) { 255 } else { 0 }; // A
+    packet[51] = if pressed(2) { 255 } else { 0 }; // X
+    packet[52] = if pressed(4) { 255 } else { 0 }; // L1
+    packet[53] = if pressed(5) { 255 } else { 0 }; // R1
+    packet[54] = gamepad.lt; // L2
+    packet[55] = gamepad.rt; // R2
+                             // touch[3]（offset 56..68）保持 0。
     let ts = elapsed_us;
     packet[68..72].copy_from_slice(&(ts as u32).to_le_bytes());
     packet[72..76].copy_from_slice(&((ts >> 32) as u32).to_le_bytes());
-    let accel = motion.accel;
-    let gyro = motion.gyro;
+    // Wave 4：加速度单位为 g、角速度单位为 deg/s（原实现直接写 m/s² 与 rad/s）。
+    let accel_g = [
+        motion.accel[0] / STANDARD_GRAVITY,
+        motion.accel[1] / STANDARD_GRAVITY,
+        motion.accel[2] / STANDARD_GRAVITY,
+    ];
+    let gyro_deg = [
+        motion.gyro[0].to_degrees(),
+        motion.gyro[1].to_degrees(),
+        motion.gyro[2].to_degrees(),
+    ];
     for (offset, value) in [
-        (76, accel[0]),
-        (80, accel[1]),
-        (84, accel[2]),
-        (88, gyro[0]),
-        (92, gyro[1]),
-        (96, gyro[2]),
+        (76, accel_g[0]),
+        (80, accel_g[1]),
+        (84, accel_g[2]),
+        (88, gyro_deg[0]),
+        (92, gyro_deg[1]),
+        (96, gyro_deg[2]),
     ] {
         packet[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     }
@@ -281,6 +325,12 @@ impl DsuState {
             Ok(guard) => (guard.motion, guard.gamepad),
             Err(_) => (MotionSample::neutral(), GamepadState::default()),
         }
+    }
+
+    /// Wave 4：撤权 / ReleaseAll / 会话结束时复位快照，避免 DSU 继续推送残留输入。
+    pub fn reset(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = DsuSnapshot::default();
     }
 }
 
@@ -354,7 +404,13 @@ pub async fn start_dsu_server(
                     }
                 }
                 received = socket.recv_from(&mut buf) => {
-                    let Ok((len, peer)) = received else { break };
+                    let (len, peer) = match received {
+                        Ok(v) => v,
+                        // Windows 上对端端口关闭会触发 WSAECONNRESET（ICMP port unreachable），
+                        // 忽略该瞬时错误继续服务其它模拟器，而不是让整个 DSU 任务退出。
+                        Err(e) if e.raw_os_error() == Some(WSAECONNRESET) => continue,
+                        Err(_) => break,
+                    };
                     let packet = &buf[..len];
                     let Some((client_id, event_type)) = parse_client_header(packet) else { continue };
                     match event_type {
@@ -371,7 +427,24 @@ pub async fn start_dsu_server(
                         }
                         DSU_EVENT_DATA => {
                             let now = Instant::now();
-                            subscribers.insert(peer, Subscriber { id: client_id, last_seen: now });
+                            if let Some(existing) = subscribers.get_mut(&peer) {
+                                existing.id = client_id;
+                                existing.last_seen = now;
+                            } else {
+                                // 先清理超时订阅者，再在未达上限时接纳新订阅者。
+                                subscribers.retain(|_, sub| {
+                                    now.duration_since(sub.last_seen) <= SUBSCRIBER_TIMEOUT
+                                });
+                                if subscribers.len() < MAX_SUBSCRIBERS {
+                                    subscribers.insert(
+                                        peer,
+                                        Subscriber {
+                                            id: client_id,
+                                            last_seen: now,
+                                        },
+                                    );
+                                }
+                            }
                         }
                         _ => {}
                     }
@@ -399,26 +472,31 @@ pub fn apply_capabilities(
 mod tests {
     use super::*;
 
+    // Wave 4：请求样本必须符合 Cemuhook 头部规范（length 为前 16 字节后的剩余长度）并带有效 CRC32。
     fn sample_data_request(client_id: u32) -> Vec<u8> {
         let mut p = vec![0u8; 28];
-        write_header(&mut p, b"DSUC", 8, client_id, DSU_EVENT_DATA);
+        write_header(&mut p, b"DSUC", 12, client_id, DSU_EVENT_DATA);
         p[20] = 0; // all controllers
         p[21] = 0;
-        p
+        seal_crc(p)
     }
 
     fn sample_version_request(client_id: u32) -> Vec<u8> {
         let mut p = vec![0u8; 20];
-        write_header(&mut p, b"DSUC", 0, client_id, DSU_EVENT_VERSION);
-        p
+        write_header(&mut p, b"DSUC", 4, client_id, DSU_EVENT_VERSION);
+        seal_crc(p)
     }
 
     fn sample_ports_request(client_id: u32) -> Vec<u8> {
         let mut p = vec![0u8; 28];
-        write_header(&mut p, b"DSUC", 8, client_id, DSU_EVENT_PORTS);
+        write_header(&mut p, b"DSUC", 12, client_id, DSU_EVENT_PORTS);
         p[20..24].copy_from_slice(&4i32.to_le_bytes());
         p[24..28].copy_from_slice(&[0, 1, 2, 3]);
-        p
+        seal_crc(p)
+    }
+
+    fn approx(a: f32, b: f32) -> bool {
+        (a - b).abs() <= 1e-3 * b.abs().max(1.0)
     }
 
     #[test]
@@ -429,13 +507,38 @@ mod tests {
         assert!(packet_crc_valid(&v));
         assert_eq!(read_u32(&v, 12), Some(0x1122_3344));
         assert_eq!(u16::from_le_bytes([v[4], v[5]]), DSU_PROTOCOL_VERSION);
-        assert_eq!(u16::from_le_bytes([v[6], v[7]]), 6);
+        assert_eq!(u16::from_le_bytes([v[6], v[7]]), 8);
         assert_eq!(read_u32(&v, 16), Some(DSU_EVENT_VERSION));
         assert_eq!(u16::from_le_bytes([v[20], v[21]]), DSU_PROTOCOL_VERSION);
 
         let mut bad = v.clone();
         bad[20] ^= 0xFF;
         assert!(!packet_crc_valid(&bad));
+    }
+
+    #[test]
+    fn client_requests_require_valid_length_and_crc() {
+        let data = sample_data_request(1);
+        assert_eq!(parse_data_subscription(&data), Some(1));
+
+        // 坏 CRC 必须被忽略。
+        let mut bad_crc = data.clone();
+        bad_crc[20] ^= 0x55;
+        assert_eq!(parse_data_subscription(&bad_crc), None);
+
+        // length 小于事件类型长度（4）或超出实际包长都必须拒绝。
+        let mut too_short = data.clone();
+        too_short[6..8].copy_from_slice(&3u16.to_le_bytes());
+        let too_short = seal_crc(too_short);
+        assert_eq!(parse_data_subscription(&too_short), None);
+
+        let mut truncated = data.clone();
+        truncated[6..8].copy_from_slice(&13u16.to_le_bytes());
+        assert_eq!(parse_data_subscription(&truncated), None);
+
+        // 版本/端口请求也必须带正确 length 与 CRC 才能被解析。
+        assert!(parse_client_header(&sample_version_request(2)).is_some());
+        assert!(parse_client_header(&sample_ports_request(3)).is_some());
     }
 
     #[test]
@@ -489,22 +592,59 @@ mod tests {
         assert_eq!(u16::from_le_bytes([packet[6], packet[7]]), 84);
         assert_eq!(read_u32(&packet, 12), Some(9));
         assert_eq!(read_u32(&packet, 16), Some(DSU_EVENT_DATA));
+        // SharedResponse：稳定 MAC、满电、connected。
+        assert_eq!(&packet[24..30], &DSU_DEVICE_MAC);
+        assert_eq!(packet[30], DSU_BATTERY_FULL);
+        assert_eq!(packet[31], 1);
         assert_eq!(read_u32(&packet, 32), Some(42));
-        assert_eq!(packet[36] & 0x0F, 0x0F, "dpad bits");
-        assert_eq!(packet[36] & 0xF0, 0xF0, "square/cross/circle/triangle bits");
-        assert_eq!(packet[37] & 0x03, 0x03, "L1/R1 bits");
-        assert_eq!(packet[37] & 0x0C, 0x0C, "L2/R2 bits");
+        // Buttons1：D-Pad Left/Down/Right/Up 位于高 4 位。
+        assert_eq!(packet[36], 0xF0, "dpad bits");
+        // Buttons2：Y/B/A/X + R1/L1 + R2/L2（lt/rt > 0 时置位）。
+        assert_eq!(packet[37], 0xFF, "face/shoulder/trigger bits");
+        assert_eq!(packet[38], 0, "PS not pressed");
+        // 摇杆：lx=-32768→0；ly=32767 反转为 0；rx=0→128；ry=0 反转为 127。
         assert_eq!(packet[40], 0);
-        assert_eq!(packet[41], 255);
+        assert_eq!(packet[41], 0);
+        assert_eq!(packet[42], 128);
+        assert_eq!(packet[43], 127);
+        // 模拟键字节：Dpad L/D/R/U、Y/B/A/X、L1、R1，再是 L2/R2 模拟量。
+        for (off, byte) in packet[44..54].iter().enumerate() {
+            assert_eq!(*byte, 255, "analog button byte {}", 44 + off);
+        }
+        assert_eq!(packet[54], 64, "L2 analog");
+        assert_eq!(packet[55], 200, "R2 analog");
         let f = |off: usize| f32::from_le_bytes(packet[off..off + 4].try_into().unwrap());
-        assert_eq!(f(76), motion.accel[0]);
-        assert_eq!(f(80), motion.accel[1]);
-        assert_eq!(f(84), motion.accel[2]);
-        assert_eq!(f(88), motion.gyro[0]);
-        assert_eq!(f(92), motion.gyro[1]);
-        assert_eq!(f(96), motion.gyro[2]);
+        // 运动单位：加速度 g、角速度 deg/s。
+        assert!(approx(f(76), motion.accel[0] / STANDARD_GRAVITY));
+        assert!(approx(f(80), motion.accel[1] / STANDARD_GRAVITY));
+        assert!(approx(f(84), motion.accel[2] / STANDARD_GRAVITY));
+        assert!(approx(f(88), motion.gyro[0].to_degrees()));
+        assert!(approx(f(92), motion.gyro[1].to_degrees()));
+        assert!(approx(f(96), motion.gyro[2].to_degrees()));
         assert_eq!(read_u32(&packet, 68), Some(0x22));
         assert_eq!(read_u32(&packet, 72), Some(1));
+    }
+
+    #[test]
+    fn state_reset_clears_gamepad_and_motion() {
+        let state = DsuState::new();
+        state.set_motion(MotionSample {
+            gyro: [1.0, 2.0, 3.0],
+            accel: [4.0, 5.0, 6.0],
+        });
+        state.set_gamepad(GamepadState {
+            index: 0,
+            buttons: 1 << 0,
+            lx: 1234,
+            ..Default::default()
+        });
+        state.reset();
+        let (motion, gamepad) = state.snapshot();
+        assert_eq!(motion.gyro, [0.0, 0.0, 0.0]);
+        assert_eq!(motion.accel, [0.0, 0.0, 0.0]);
+        assert_eq!(gamepad.buttons, 0);
+        assert_eq!(gamepad.lx, 0);
+        assert_eq!(gamepad.index, 0);
     }
 
     #[test]
@@ -589,11 +729,12 @@ mod tests {
                 assert!(packet_crc_valid(&buf[..n]));
                 assert_eq!(read_u32(&buf[..n], 12), Some(0x5566_7788));
                 let f = |off: usize| f32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
-                assert_eq!(f(88), 1.0);
-                assert_eq!(f(92), 2.0);
-                assert_eq!(f(96), 3.0);
-                assert_eq!(f(76), 4.0);
-                assert_eq!(buf[36] & 0x20, 0x20, "cross button bit");
+                assert!(approx(f(88), 1.0f32.to_degrees()));
+                assert!(approx(f(92), 2.0f32.to_degrees()));
+                assert!(approx(f(96), 3.0f32.to_degrees()));
+                assert!(approx(f(76), 4.0 / STANDARD_GRAVITY));
+                // Buttons2 的 A/Cross 位（bit5）。
+                assert_eq!(buf[37] & 0x20, 0x20, "cross button bit");
                 got_data = true;
                 break;
             }
