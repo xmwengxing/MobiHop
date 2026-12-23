@@ -1532,6 +1532,19 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                 // 即便 Viewer 声明了能力也不能接收 4:4:4，避免 H.264 444 黑屏。
                 let viewer_supports_yuv444 =
                     session_supports_yuv444(negotiated_codec, viewer_caps.as_ref());
+                if std::env::var_os("MRD_DEBUG_PROBE").is_some() {
+                    let viewer_hevc = viewer_caps
+                        .as_ref()
+                        .and_then(|c| c.codecs.iter().find(|c| c.codec == "hevc"))
+                        .map(|c| c.pixel_formats.clone())
+                        .unwrap_or_default();
+                    crate::log_diag(&format!(
+                        "[rd-host] negotiate codec={} viewer_hevc_fmts={:?} yuv444={}",
+                        negotiated_codec.as_str(),
+                        viewer_hevc,
+                        viewer_supports_yuv444
+                    ));
+                }
                 let hdr_negotiated = negotiated.hdr_passthrough && display_is_hdr;
                 let welcome = ControlMsg::Welcome {
                     session_id: session_id.clone(),

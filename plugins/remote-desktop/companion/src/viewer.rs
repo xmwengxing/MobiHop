@@ -536,6 +536,19 @@ fn build_viewer_caps(window_mode: WindowLaunchMode) -> crate::session::Negotiati
                 hdr_ok = true;
             }
         }
+        if std::env::var_os("MRD_DEBUG_PROBE").is_some() {
+            let hevc = caps
+                .codecs
+                .iter()
+                .find(|c| c.codec == "hevc")
+                .map(|c| c.pixel_formats.clone())
+                .unwrap_or_default();
+            crate::log_diag(&format!(
+                "[rd-viewer] caps hevc_fmts={:?} yuv444={}",
+                hevc,
+                crate::win::mf_dec::supports_yuv444_decode()
+            ));
+        }
         if hdr_ok {
             return caps.with_hdr_output();
         }

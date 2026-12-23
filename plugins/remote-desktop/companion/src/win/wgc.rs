@@ -224,6 +224,7 @@ pub struct WgcSource {
     height: u32,
     has_frame: bool,
     hide_video_cursor: bool,
+    gpu_enabled: bool,
 }
 
 // SAFETY: WGC 捕获对象与 D3D11 设备仅在采集线程内串行使用。
@@ -324,6 +325,7 @@ impl WgcSource {
             height,
             has_frame: false,
             hide_video_cursor: false,
+            gpu_enabled: true,
         })
     }
 
@@ -364,12 +366,13 @@ impl WgcSource {
 }
 
 impl crate::video::FrameSource for WgcSource {
-    fn gpu_mode(&mut self, _enabled: bool) -> Result<(), crate::video::CaptureError> {
+    fn gpu_mode(&mut self, enabled: bool) -> Result<(), crate::video::CaptureError> {
+        self.gpu_enabled = enabled;
         Ok(())
     }
 
     fn texture(&self) -> Option<Arc<ID3D11Texture2D>> {
-        if self.has_frame {
+        if self.has_frame && self.gpu_enabled {
             Some(self.target.clone())
         } else {
             None

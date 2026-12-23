@@ -1406,7 +1406,8 @@ mod windows_main {
         };
         let seconds: u64 = args.num("--seconds", 300)?;
         let allow_control = args.0.iter().any(|a| a == "--allow-control");
-        let (_info, backends) = host::windows_backends(display)?;
+        let window = args.value("--window").map(str::to_string);
+        let (_info, backends) = host::windows_backends_with_window(display, window)?;
         let opts = HostOptions {
             bind_addr,
             advertise_ip: args.value("--advertise-ip").map(str::to_string),

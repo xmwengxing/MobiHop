@@ -879,12 +879,12 @@ fn capture_loop(
                     None
                 };
                 #[cfg(windows)]
-                let texture = source.texture();
-                #[cfg(windows)]
                 // GPU 转换器支持 BGRA/scRGB → NV12/P010；YUV444 仍走 CPU 路径。
-                if texture.is_some() && format == PixelFormat::Yuv444 {
-                    continue;
-                }
+                let texture = if format == PixelFormat::Yuv444 {
+                    None
+                } else {
+                    source.texture()
+                };
                 #[cfg(windows)]
                 let gpu =
                     texture.is_some() && matches!(format, PixelFormat::Nv12 | PixelFormat::P010);
