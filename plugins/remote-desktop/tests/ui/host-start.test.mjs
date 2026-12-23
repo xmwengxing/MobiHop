@@ -94,7 +94,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const appJsPath = join(here, "..", "..", "plugin", "ui", "app.js");
 
 /** 从 app.js 里原样抽取纯逻辑块并执行，返回其中的函数。 */
-function loadPureBlock() {
+function loadPureContext() {
   const source = readFileSync(appJsPath, "utf8");
   const begin = source.indexOf("MHOP_RD_HOST_START_PURE_BEGIN");
   const end = source.indexOf("MHOP_RD_HOST_START_PURE_END");
@@ -106,14 +106,24 @@ function loadPureBlock() {
   );
   const context = vm.createContext({});
   vm.runInContext(
-    body + "\nglobalThis.__describeHostStartOutcome = describeHostStartOutcome;",
+    body +
+      "\nglobalThis.__describeHostStartOutcome = describeHostStartOutcome;" +
+      "\nglobalThis.__parseShareDirLines = parseShareDirLines;" +
+      "\nglobalThis.__validateShareDirLine = validateShareDirLine;" +
+      "\nglobalThis.__shareDirNamesFromLines = shareDirNamesFromLines;" +
+      "\nglobalThis.__parseZakoDisplayMode = parseZakoDisplayMode;",
     context,
     { filename: appJsPath },
   );
-  return context.__describeHostStartOutcome;
+  return context;
 }
 
-const describeHostStartOutcome = loadPureBlock();
+const pureContext = loadPureContext();
+const describeHostStartOutcome = pureContext.__describeHostStartOutcome;
+const parseShareDirLines = pureContext.__parseShareDirLines;
+const validateShareDirLine = pureContext.__validateShareDirLine;
+const shareDirNamesFromLines = pureContext.__shareDirNamesFromLines;
+const parseZakoDisplayMode = pureContext.__parseZakoDisplayMode;
 
 test("宿主返回 ok=false 时判为失败，并带上错误码", () => {
   const outcome = describeHostStartOutcome(
@@ -283,6 +293,70 @@ test("设备页去端口、卡片式分栏并适配窄面板；桌面墙修复�
   // 连接看门狗与原生加载/错误窗：不再永久停在「正在连接」。
   assert.ok(appJs.includes("CONNECT_UI_TIMEOUT_MS"), "缺少面板侧连接超时看门狗");
   assert.ok(appJs.includes("nativeViewerConnect"), "缺少带超时兜底的连接调用");
+});
+
+test("设置页补齐 Phase 2~4 启动项入口：多端观摩、分辨率跟随、Away Mode、隐私背景、共享目录与 ZakoDisplay", () => {
+  const html = readFileSync(new URL("../../plugin/ui/index.html", import.meta.url), "utf8");
+  const appJs = readFileSync(appJsPath, "utf8");
+  const manifest = readFileSync(new URL("../../plugin/mhop-plugin.toml", import.meta.url), "utf8");
+  // 新页面源码仍是合法 JS。
+  new vm.Script(appJs);
+  for (const id of [
+    "cfg-multi-view",
+    "cfg-follow-res",
+    "cfg-away-mode",
+    "cfg-privacy-image",
+    "cfg-share-dirs",
+    "cfg-zako-mode",
+  ]) {
+    assert.ok(html.includes(`id="${id}"`), `设置页缺少 ${id}`);
+  }
+  for (const [camel, wire] of [
+    ["allowMultiView", "allow_multi_view"],
+    ["followViewerResolution", "follow_viewer_resolution"],
+    ["awayMode", "away_mode"],
+    ["privacyImage", "privacy_image"],
+    ["shareDirs", "share_dirs"],
+    ["zakoDisplayMode", "zako_display_mode"],
+  ]) {
+    assert.ok(appJs.includes(`${camel}: "${wire}"`), `配置键映射缺少 ${wire}`);
+    assert.ok(manifest.includes(`key = "${wire}"`), `插件清单缺少配置项 ${wire}`);
+  }
+  assert.ok(appJs.includes("allowMultiView: Boolean(c.allowMultiView)"), "被控启动参数缺少 allowMultiView");
+  assert.ok(appJs.includes("followViewerResolution: Boolean(c.followViewerResolution)"), "被控启动参数缺少 followViewerResolution");
+  assert.ok(appJs.includes("awayMode: Boolean(c.awayMode)"), "被控启动参数缺少 awayMode");
+  assert.ok(appJs.includes("shareDirs: parseShareDirLines(c.shareDirs)"), "被控启动参数缺少 shareDirs");
+  assert.ok(appJs.includes("args.privacyImage = String(c.privacyImage).trim()"), "被控启动参数缺少 privacyImage");
+  assert.ok(appJs.includes("args.zakoDisplayMode = zako.value"), "被控启动参数缺少 zakoDisplayMode");
+  assert.ok(appJs.includes("liveHost.shared_dir_names"), "设置页未对比运行中共享目录");
+  assert.ok(appJs.includes("liveHost.zako_display_mode"), "设置页未对比运行中 ZakoDisplay 模式");
+  assert.ok(manifest.includes('version = "0.11.70"'), "插件版本应统一为 0.11.70");
+  assert.ok(html.includes("v0.11.70") && !html.includes("0.11.69"), "UI 版本号未刷新");
+});
+
+test("共享目录与 ZakoDisplay 设置校验逻辑", () => {
+  assert.deepEqual(
+    Array.from(parseShareDirLines(" 资料=C:\\\\Share@192.168.10.2, 192.168.10.3\r\n\r\n影片=D:\\\\Media@*\n")),
+    ["资料=C:\\\\Share@192.168.10.2, 192.168.10.3", "影片=D:\\\\Media@*"],
+  );
+  assert.deepEqual(Array.from(shareDirNamesFromLines("a=C:\\\\x@1.2.3.4\nb=D:\\\\y=z@*")), ["a", "b"]);
+  assert.equal(validateShareDirLine("资料=C:\\\\Share@192.168.10.2,192.168.10.3"), "");
+  assert.equal(validateShareDirLine("资料=C:\\\\Share@*"), "");
+  assert.ok(validateShareDirLine("没有等号@1.2.3.4").length > 0);
+  assert.ok(validateShareDirLine("资料=C:\\\\Share@").length > 0);
+  assert.ok(validateShareDirLine("资料=@1.2.3.4").length > 0);
+
+  const zakoEmpty = parseZakoDisplayMode("");
+  assert.equal(zakoEmpty.ok, true);
+  assert.equal(zakoEmpty.value, "");
+  assert.equal(zakoEmpty.error, "");
+  const zakoOk = parseZakoDisplayMode(" 1080X1920@60 ");
+  assert.equal(zakoOk.ok, true);
+  assert.equal(zakoOk.value, "1080x1920@60");
+  assert.equal(zakoOk.error, "");
+  assert.equal(parseZakoDisplayMode("1920x1080").ok, false);
+  assert.equal(parseZakoDisplayMode("100x100@60").ok, false);
+  assert.equal(parseZakoDisplayMode("1920x1080@500").ok, false);
 });
 
 test("初始画质预设接入主控连接/协助码连接/被控热更新，跟随分辨率按钮保持互斥勾选", () => {

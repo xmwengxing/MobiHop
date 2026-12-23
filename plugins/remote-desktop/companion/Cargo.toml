@@ -1,9 +1,9 @@
 [package]
 name = "mobihop-rd-companion"
-version = "0.11.69"
+version = "0.11.70"
 edition = "2021"
 license = "AGPL-3.0-only"
-description = "MobiHop 远程桌面 native companion (v0.11.69 / RD21: mesh-trusted direct control, watch-only sessions, inbound registry, host power actions, settings hot-update guard, on top of RD18 adaptive ladder / YUV444 / gamepad injection)"
+description = "MobiHop 远程桌面 native companion (v0.11.70: HDR/AV1/4:4:4 streaming, multi-view collaboration, controlled shared folders, native viewer, DSU gamepad/motion, ZakoDisplay and Session 0 service support)"
 publish = false
 
 [lib]
@@ -33,7 +33,8 @@ rusty-opus = "1.2.1"
 
 [target."cfg(windows)".dependencies]
 rusty_nvenc = "0.7.0"
-amffi = { version = "0.1.0", default-features = false }
+# Vendored local patch of amffi 0.1.0 without the duplicate `windows` 0.62 dependency.
+amffi = { path = "third_party/amffi", default-features = false }
 windows-core = "0.101.0"
 windows-numerics = "0.101.0"
 windows = { version = "0.101.0", features = [

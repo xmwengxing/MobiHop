@@ -58,7 +58,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// 单行 JSON 上限（与宿主 `native.rs` 的 1 MiB 上限一致）。
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 /// 当前交付阶段。
-pub const PHASE: &str = "RD18";
+pub const PHASE: &str = "RD21";
 /// 同时允许的 Viewer 会话上限。Stage A 解耦 Host/Viewer 互斥后，本机可被控同时控多台；
 /// Stage C 的桌面墙直接复用这个上限。
 pub const MAX_VIEWER_SESSIONS: usize = 16;
@@ -2778,7 +2778,7 @@ mod tests {
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}),
         );
         assert_eq!(out["result"]["protocolVersion"], 1);
-        assert_eq!(out["result"]["phase"], "RD18");
+        assert_eq!(out["result"]["phase"], "RD21");
         assert_eq!(
             out["result"]["capabilities"]["capture"],
             cfg!(any(windows, target_os = "linux", target_os = "macos"))

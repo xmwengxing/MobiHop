@@ -330,10 +330,11 @@ impl HistogramAnalyzer {
     fn new(d: &ID3D11Device) -> Result<Self> {
         unsafe {
             let context = d.GetImmediateContext()?;
-            let code = compile_hlsl(HISTOGRAM_SHADER, "main", "cs_5_0")
+            static HISTOGRAM_CACHE: ShaderCache = OnceLock::new();
+            let code = compile_hlsl_cached(&HISTOGRAM_CACHE, HISTOGRAM_SHADER, "main", "cs_5_0")
                 .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e))?;
             let mut shader = None;
-            d.CreateComputeShader(&code, None, Some(&mut shader))?;
+            d.CreateComputeShader(code, None, Some(&mut shader))?;
             let shader = shader.ok_or_else(|| {
                 windows::core::Error::new(
                     windows::Win32::Foundation::E_FAIL,
@@ -557,6 +558,21 @@ fn d3d_compiler() -> Result<&'static D3dCompiler> {
     }
 }
 
+/// Wave 5：进程内 DXBC 缓存。HLSL 源全部是静态常量，编译一次后在会话/设备重建时复用。
+pub(crate) type ShaderCache = OnceLock<std::result::Result<Vec<u8>, String>>;
+
+pub(crate) fn compile_hlsl_cached(
+    cache: &'static ShaderCache,
+    source: &str,
+    entry: &str,
+    profile: &str,
+) -> std::result::Result<&'static [u8], String> {
+    match cache.get_or_init(|| compile_hlsl(source, entry, profile)) {
+        Ok(bytes) => Ok(bytes.as_slice()),
+        Err(e) => Err(e.clone()),
+    }
+}
+
 pub(crate) fn compile_hlsl(
     source: &str,
     entry: &str,
@@ -609,13 +625,15 @@ pub(crate) fn compile_hlsl(
     Ok(bytes)
 }
 
-fn compile_compute_shader() -> Result<Vec<u8>> {
-    compile_hlsl(COMPUTE_SHADER, "main", "cs_5_0")
+fn compile_compute_shader() -> Result<&'static [u8]> {
+    static CACHE: ShaderCache = OnceLock::new();
+    compile_hlsl_cached(&CACHE, COMPUTE_SHADER, "main", "cs_5_0")
         .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e))
 }
 
-fn compile_yuv444_shader() -> Result<Vec<u8>> {
-    compile_hlsl(YUV444_SHADER, "main", "cs_5_0")
+fn compile_yuv444_shader() -> Result<&'static [u8]> {
+    static CACHE: ShaderCache = OnceLock::new();
+    compile_hlsl_cached(&CACHE, YUV444_SHADER, "main", "cs_5_0")
         .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e))
 }
 
@@ -731,11 +749,12 @@ impl ChangeDetector {
         let total_tiles = (tiles_x * tiles_y) as usize;
         let context = unsafe { device.GetImmediateContext() }
             .map_err(|e| format!("change detector: GetImmediateContext: {e}"))?;
-        let code = compile_hlsl(CHANGE_SHADER, "main", "cs_5_0")?;
+        static CHANGE_CACHE: ShaderCache = OnceLock::new();
+        let code = compile_hlsl_cached(&CHANGE_CACHE, CHANGE_SHADER, "main", "cs_5_0")?;
         let shader = unsafe {
             let mut shader = None;
             device
-                .CreateComputeShader(&code, None, Some(&mut shader))
+                .CreateComputeShader(code, None, Some(&mut shader))
                 .map_err(|e| format!("change detector: CreateComputeShader: {e}"))?;
             shader.ok_or_else(|| "change detector: null compute shader".to_string())?
         };
@@ -1034,7 +1053,7 @@ impl Converter {
         let context = d.GetImmediateContext()?;
         let code = compile_compute_shader()?;
         let mut shader = None;
-        d.CreateComputeShader(&code, None, Some(&mut shader))?;
+        d.CreateComputeShader(code, None, Some(&mut shader))?;
         let shader = shader.ok_or_else(|| {
             windows::core::Error::new(
                 windows::Win32::Foundation::E_FAIL,
@@ -1233,7 +1252,7 @@ impl Converter {
         let context = d.GetImmediateContext()?;
         let code = compile_yuv444_shader()?;
         let mut shader = None;
-        d.CreateComputeShader(&code, None, Some(&mut shader))?;
+        d.CreateComputeShader(code, None, Some(&mut shader))?;
         let shader = shader.ok_or_else(|| {
             windows::core::Error::new(
                 windows::Win32::Foundation::E_FAIL,

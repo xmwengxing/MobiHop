@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Once};
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::Sender;
@@ -81,13 +81,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MB_YESNO, MINMAXINFO, MSG, PM_NOREMOVE, PM_REMOVE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOOWNERZORDER, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
     WH_KEYBOARD_LL, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_DROPFILES, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_HSCROLL, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_MOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP,
-    WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DRAWITEM, WM_DROPFILES,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HSCROLL, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN,
+    WM_XBUTTONUP, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::input::{InputEvent, MouseButton};
@@ -247,8 +247,9 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             if fg == viewer_hwnd || IsChild(viewer_hwnd, fg).as_bool() {
                 matched = Some((i, viewer_hwnd));
                 break;
-            } else if HOOK_SLOT_WIN_HELD[i].swap(false, Ordering::Relaxed) {
-                continue;
+            } else if HOOK_SLOT_WIN_HELD[i].load(Ordering::Relaxed) {
+                // Wave 5：先无锁读取再按需 swap，避免每个按键对全部槽位无条件写入。
+                HOOK_SLOT_WIN_HELD[i].swap(false, Ordering::Relaxed);
             }
         }
         if let Some((slot, viewer_hwnd)) = matched {
@@ -270,7 +271,9 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                     if !local_reserved {
                         let is_win_key = vk == 0x5B || vk == 0x5C;
                         let win_held = if is_win_key {
-                            HOOK_SLOT_WIN_HELD[slot].store(down, Ordering::Relaxed);
+                            if HOOK_SLOT_WIN_HELD[slot].load(Ordering::Relaxed) != down {
+                                HOOK_SLOT_WIN_HELD[slot].store(down, Ordering::Relaxed);
+                            }
                             true
                         } else {
                             HOOK_SLOT_WIN_HELD[slot].load(Ordering::Relaxed)
@@ -1085,6 +1088,9 @@ struct RenderShared {
     decoded_total: AtomicU64,
     keyframes_total: AtomicU64,
     ui_hwnd_raw: AtomicU64,
+    /// Wave 5：仅在启动、WM_MOVE、WM_DISPLAYCHANGE 由后台线程刷新；
+    /// 渲染线程/呈现器只读快照，不再每次呈现或每秒枚举 DXGI。
+    local_hdr: Mutex<crate::video::HdrDisplayInfo>,
 }
 
 /// 固定容量耗时滑动窗口（用于计算 decode / Present 等待 P95）。
@@ -1347,14 +1353,26 @@ struct P010Blitter {
 impl P010Blitter {
     fn new(device: &ID3D11Device) -> Result<Self, String> {
         use windows::Win32::Graphics::Direct3D11::*;
-        let vs_bytes = crate::win::gpu::compile_hlsl(P010_PRESENT_SHADER, "vs_main", "vs_5_0")?;
-        let ps_bytes = crate::win::gpu::compile_hlsl(P010_PRESENT_SHADER, "ps_main", "ps_5_0")?;
+        static VS_CACHE: crate::win::gpu::ShaderCache = OnceLock::new();
+        static PS_CACHE: crate::win::gpu::ShaderCache = OnceLock::new();
+        let vs_bytes = crate::win::gpu::compile_hlsl_cached(
+            &VS_CACHE,
+            P010_PRESENT_SHADER,
+            "vs_main",
+            "vs_5_0",
+        )?;
+        let ps_bytes = crate::win::gpu::compile_hlsl_cached(
+            &PS_CACHE,
+            P010_PRESENT_SHADER,
+            "ps_main",
+            "ps_5_0",
+        )?;
         let mut vs = None;
-        unsafe { device.CreateVertexShader(&vs_bytes, None, Some(&mut vs)) }
+        unsafe { device.CreateVertexShader(vs_bytes, None, Some(&mut vs)) }
             .map_err(|e| format!("CreateVertexShader(present): {e}"))?;
         let vs = vs.ok_or_else(|| "CreateVertexShader returned null".to_string())?;
         let mut ps = None;
-        unsafe { device.CreatePixelShader(&ps_bytes, None, Some(&mut ps)) }
+        unsafe { device.CreatePixelShader(ps_bytes, None, Some(&mut ps)) }
             .map_err(|e| format!("CreatePixelShader(present): {e}"))?;
         let ps = ps.ok_or_else(|| "CreatePixelShader returned null".to_string())?;
         let mut cb = None;
@@ -1508,6 +1526,8 @@ struct D3dPresenter {
     p010_copy: Option<(u32, u32, ID3D11Texture2D)>,
     /// 当前 P010 码流是否为 HLG（由 Host StreamConfigApplied 提供，而不是由本地交换链模式推断）。
     source_hlg: bool,
+    /// 后台线程最近一次探测到的本地显示器 HDR 能力。
+    local_hdr: crate::video::HdrDisplayInfo,
 }
 
 impl D3dPresenter {
@@ -1681,6 +1701,7 @@ impl D3dPresenter {
             blitter: None,
             p010_copy: None,
             source_hlg: false,
+            local_hdr: crate::video::HdrDisplayInfo::sdr(),
         })
     }
 
@@ -2122,7 +2143,7 @@ impl D3dPresenter {
             Some(HdrOutputMode::Hlg) => (true, self.source_hlg),
             None => (false, self.source_hlg),
         };
-        let local_hdr = crate::win::dxgi::hdr_info_for_window(HWND::default());
+        let local_hdr = self.local_hdr;
         self.blitter.as_ref().unwrap().draw(
             &self._context,
             &ysrv,
@@ -2633,6 +2654,8 @@ struct WindowState {
     touchbar_hwnd: Option<HWND>,
     touch_latched: Vec<String>,
     render_shared: Arc<RenderShared>,
+    /// Wave 5：HDR 探测后台线程的合并请求通道（仅 WM_MOVE / WM_DISPLAYCHANGE 触发）。
+    hdr_probe_tx: Option<std::sync::mpsc::SyncSender<()>>,
     hook_guard: Option<KeyboardHookGuard>,
     cursor_cache: LocalCursorCache,
     /// Phase 3：Direct2D/DirectWrite 现代 UI 引擎与渲染表面（替代旧 GDI 标题栏与 7 页签表单）。
@@ -4321,6 +4344,7 @@ fn run_viewer_thread(
         decoded_total: AtomicU64::new(0),
         keyframes_total: AtomicU64::new(0),
         ui_hwnd_raw: AtomicU64::new(hwnd.0 as usize as u64),
+        local_hdr: Mutex::new(crate::video::HdrDisplayInfo::sdr()),
     });
 
     // 独立解码+呈现线程：D3D11/MF COM 对象在渲染线程就地创建与销毁，彻底解除对 Win32 UI 泵的阻塞。
@@ -4346,6 +4370,7 @@ fn run_viewer_thread(
             let _timer_guard = crate::win::HighResTimerGuard::acquire(1);
             let vhwnd = HWND(render_video_hwnd_raw as *mut std::ffi::c_void);
             let mut local_hdr = crate::win::dxgi::hdr_info_for_window(vhwnd);
+            *render_shared_t.local_hdr.lock().unwrap() = local_hdr;
             let mut presenter_hdr_mode: Option<HdrOutputMode> = None;
             let open_pair = |hdr_mode: Option<HdrOutputMode>,
                              fmt: crate::video::PixelFormat,
@@ -4419,7 +4444,6 @@ fn run_viewer_thread(
                     presenter_hdr_mode.is_some()
                 ));
             }
-            let mut last_hdr_probe = Instant::now();
             let mut last_stream_state = (render_init_fmt, render_init_hdr, render_init_color.clone());
             // 某一流状态组合下 HDR 交换链/解码打开失败后停止反复重试，直到配置再次变化。
             let mut hdr_failed_state: Option<(crate::video::PixelFormat, bool, String)> = None;
@@ -4439,9 +4463,9 @@ fn run_viewer_thread(
                 if render_stop.load(Ordering::Relaxed) || render_host_dead.load(Ordering::Relaxed) {
                     break;
                 }
-                if last_hdr_probe.elapsed() >= Duration::from_secs(1) {
-                    last_hdr_probe = Instant::now();
-                    local_hdr = crate::win::dxgi::hdr_info_for_window(vhwnd);
+                let shared_hdr = *render_shared_t.local_hdr.lock().unwrap();
+                if shared_hdr != local_hdr {
+                    local_hdr = shared_hdr;
                 }
                 // Phase 1：跟随 Host 真实 StreamConfigApplied 切换解码输出（NV12/P010）与
                 // 呈现交换链（HDR10 R10G10B10A2 或 SDR BGRA8）。本地非 HDR 显示器严禁透传。
@@ -4658,6 +4682,7 @@ fn run_viewer_thread(
                     }
                     let plan = *render_shared_t.plan.lock().unwrap();
                     let presenter_pre = presenter_opt.as_mut().expect("presenter");
+                    presenter_pre.local_hdr = local_hdr;
                     presenter_pre.source_hlg = render_metrics
                         .stream_color_space
                         .lock()
@@ -4969,6 +4994,7 @@ fn run_viewer_thread(
         touchbar_hwnd: None,
         touch_latched: Vec::new(),
         render_shared: render_shared.clone(),
+        hdr_probe_tx: None,
         hook_guard: None,
         cursor_cache: LocalCursorCache::new(),
         d2d: d2d_engine,
@@ -5027,6 +5053,38 @@ fn run_viewer_thread(
     // 进程级单键盘钩子：窗口只登记自己的槽位，RAII 守卫在窗口退出/展开时自动注销。
     state.hook_guard =
         KeyboardHookGuard::register(hwnd, state.settings.capture_hotkeys && state.can_control());
+
+    // Wave 5：HDR 仅由后台线程在启动（渲染线程一次）及 WM_MOVE / WM_DISPLAYCHANGE 时查询；
+    // 连续拖动时合并请求并等待 80ms 停顿，避免每帧/每秒枚举 DXGI 与 DisplayConfig。
+    let (hdr_probe_tx, hdr_probe_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let hdr_probe_shared = render_shared.clone();
+    let hdr_probe_video_hwnd_raw = video_hwnd.0 as usize;
+    let mut hdr_probe_join = match std::thread::Builder::new()
+        .name("mrd-hdr-probe".into())
+        .spawn(move || {
+            let video_hwnd = HWND(hdr_probe_video_hwnd_raw as *mut std::ffi::c_void);
+            while hdr_probe_rx.recv().is_ok() {
+                loop {
+                    std::thread::sleep(Duration::from_millis(80));
+                    match hdr_probe_rx.try_recv() {
+                        Ok(()) => continue,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                    }
+                }
+                let info = crate::win::dxgi::hdr_info_for_window(video_hwnd);
+                *hdr_probe_shared.local_hdr.lock().unwrap() = info;
+            }
+        }) {
+        Ok(handle) => {
+            state.hdr_probe_tx = Some(hdr_probe_tx);
+            Some(handle)
+        }
+        Err(e) => {
+            crate::log_diag(&format!("[rd-viewer] hdr probe thread spawn failed: {e}"));
+            None
+        }
+    };
 
     let mut ui_refresh_start = Instant::now();
     let mut msg = MSG::default();
@@ -5171,6 +5229,10 @@ fn run_viewer_thread(
 
     // 退出前显式注销本窗口的键盘钩子槽位（守卫 Drop 也会兜底）。
     state.hook_guard = None;
+    state.hdr_probe_tx.take();
+    if let Some(handle) = hdr_probe_join.take() {
+        let _ = handle.join();
+    }
 
     // 先停止并回收独立渲染线程，确保 SwapChain / D3D11 在 DestroyWindow 前安全释放（限时 2s 防驱动楔死）。
     state.stop.store(true, Ordering::SeqCst);
@@ -6595,6 +6657,17 @@ unsafe extern "system" fn viewer_wnd_proc(
             // 拖动窗口时同步弹出窗位置（HUD/浮钮/面板跟随查看器，不得溢出窗外——
             // 真机反馈 HUD 滞留在原屏幕位置）。sync_overlays 只在位置变化时
             // SetWindowPos 已显示的窗体，拖动期成本可忽略。
+            // 跨显示器拖动可能切换 HDR 状态，只排队后台探测，不在 UI/渲染热路径枚举 DXGI。
+            if let Some(tx) = &state.hdr_probe_tx {
+                let _ = tx.try_send(());
+            }
+            state.sync_overlays();
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            if let Some(tx) = &state.hdr_probe_tx {
+                let _ = tx.try_send(());
+            }
             state.sync_overlays();
             LRESULT(0)
         }

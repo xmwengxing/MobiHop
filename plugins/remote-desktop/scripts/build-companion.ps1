@@ -1,5 +1,5 @@
 # Build the native companion and stage it at the exact path declared in mhop-plugin.toml.
-# Does NOT touch E:/Projects/MobiHop; the external workspace has its own target/.
+# Uses this plugin's dedicated workspace; does not touch the main repository target/.
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot

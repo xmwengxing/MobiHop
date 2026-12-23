@@ -8,6 +8,7 @@
 //!   优先选择该虚拟麦克风端点，未安装/未找到时回退 Phase 2 的默认或显式端点。
 
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 
 /// 系统音频端点（只读探测结果）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,8 +237,8 @@ pub fn select_remote_mic_output(requested: Option<&str>, usbip: &UsbipProbe) -> 
 pub fn probe_interop() -> InteropProbe {
     let adapters = enumerate_display_adapters();
     let driver_files = list_windows_driver_files();
-    let zako_display = probe_zako_display_from(&adapters, &driver_files);
-    let usbip = probe_usbip_from(&driver_files, &enumerate_render_endpoints());
+    let zako_display = probe_zako_display_from(&adapters, driver_files);
+    let usbip = probe_usbip_from(driver_files, &enumerate_render_endpoints());
     InteropProbe {
         zako_display,
         usbip,
@@ -255,20 +256,26 @@ fn enumerate_display_adapters() -> Vec<DisplayAdapterEntry> {
     }
 }
 
-fn list_windows_driver_files() -> Vec<String> {
-    let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-    let dir = std::path::PathBuf::from(sysroot)
-        .join("System32")
-        .join("drivers");
-    let mut out = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for entry in rd.flatten() {
-            if let Some(name) = entry.file_name().to_str() {
-                out.push(name.to_string());
+fn list_windows_driver_files() -> &'static [String] {
+    // Wave 5：目录扫描结果进程内缓存一次；驱动安装/升级后重启 Companion 即可刷新。
+    static CACHE: OnceLock<Vec<String>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+            let dir = std::path::PathBuf::from(sysroot)
+                .join("System32")
+                .join("drivers");
+            let mut out = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for entry in rd.flatten() {
+                    if let Some(name) = entry.file_name().to_str() {
+                        out.push(name.to_string());
+                    }
+                }
             }
-        }
-    }
-    out
+            out
+        })
+        .as_slice()
 }
 
 fn enumerate_render_endpoints() -> Vec<AudioEndpoint> {
@@ -352,7 +359,7 @@ pub fn prepare_zako_mode_if_requested(
 
 /// 供 Host 远程麦克风路径使用的探测/选择快捷入口。
 pub fn select_remote_mic_output_auto(requested: Option<&str>) -> MicOutputChoice {
-    let usbip = probe_usbip_from(&list_windows_driver_files(), &enumerate_render_endpoints());
+    let usbip = probe_usbip_from(list_windows_driver_files(), &enumerate_render_endpoints());
     select_remote_mic_output(requested, &usbip)
 }
 

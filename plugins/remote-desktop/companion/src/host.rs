@@ -55,6 +55,18 @@ pub struct HostStatusSnapshot {
     pub allow_power_actions: bool,
     /// 被控运行期间是否阻止本机进入睡眠 / 息屏 / 空闲锁屏（默认 true）。
     pub prevent_sleep: bool,
+    /// Phase 4：当前运行的被控是否开启了 DSU 服务与监听端口（供设置页判断是否需要重启）。
+    pub dsu_enabled: bool,
+    pub dsu_port: u16,
+    /// Phase 3：启动时生效的多端观摩/跟随查看器分辨率/Away Mode/隐私背景/共享目录名称。
+    /// 不暴露共享目录与隐私图片的本机绝对路径。
+    pub allow_multi_view: bool,
+    pub follow_viewer_resolution: bool,
+    pub away_mode: bool,
+    pub privacy_image_configured: bool,
+    pub shared_dir_names: Vec<String>,
+    /// Phase 4：启动时生效的 ZakoDisplay 模式（`WIDTHxHEIGHT@HZ`）。
+    pub zako_display_mode: Option<String>,
     /// RD21：当前正在看/控本机的入站会话（单会话互斥下至多 1 条，按列表结构下发）。
     pub inbound: Vec<InboundSnapshot>,
     /// RD21.6：输入注入可观测性（累计收到/失败数与最近一次失败原因；定位 SendInput 被拒）。
@@ -123,6 +135,11 @@ mod layout_guard {
         }
         pub fn restore(&mut self) {}
     }
+}
+
+/// Phase 3：启动时的共享目录名称（只保留名称，不把本机绝对路径暴露到状态快照）。
+fn shared_dir_names(grants: &[crate::shared_dirs::SharedDirGrant]) -> Vec<String> {
+    grants.iter().map(|g| g.name.clone()).collect()
 }
 
 pub struct HostOptions {
@@ -389,6 +406,13 @@ struct SharedState {
     allow_power_actions: AtomicBool,
     /// 被控运行期间是否阻止本机睡眠 / 息屏 / 空闲锁屏（热更新即时生效）。
     prevent_sleep: AtomicBool,
+    /// Phase 3/4 启动时冻结的选项（部分只能重启生效，状态快照供设置页提示重启）。
+    allow_multi_view: bool,
+    follow_viewer_resolution: bool,
+    away_mode: bool,
+    privacy_image_configured: bool,
+    shared_dir_names: Vec<String>,
+    zako_display_mode: Option<String>,
     /// RD21：活跃入站会话登记（key = 入站登记 id）。
     inbound: Mutex<HashMap<String, InboundEntry>>,
     /// RD21.6：输入注入计数与最近错误（SendInput 被系统拒绝时留痕，不再静默吞）。
@@ -426,7 +450,10 @@ struct SharedState {
     main_stream_profile: Mutex<Option<MainStreamProfile>>,
     /// Phase 4：DSU/Cemuhook 共享状态与监听端口（未开启时为 None）。
     dsu_state: Option<Arc<crate::dsu::DsuState>>,
+    /// 已绑定的 DSU 端口（开启时实际端口）；关闭时为 None。
     dsu_port: Option<u16>,
+    /// 启动参数里的 DSU 端口（即使服务未开启也保留，供设置页对比重启）。
+    dsu_configured_port: u16,
 }
 
 impl SharedState {
@@ -449,6 +476,14 @@ impl SharedState {
             allow_assist: self.allow_assist.load(Ordering::Acquire),
             allow_power_actions: self.allow_power_actions.load(Ordering::Acquire),
             prevent_sleep: self.prevent_sleep.load(Ordering::Acquire),
+            dsu_enabled: self.dsu_state.is_some(),
+            dsu_port: self.dsu_port.unwrap_or(self.dsu_configured_port),
+            allow_multi_view: self.allow_multi_view,
+            follow_viewer_resolution: self.follow_viewer_resolution,
+            away_mode: self.away_mode,
+            privacy_image_configured: self.privacy_image_configured,
+            shared_dir_names: self.shared_dir_names.clone(),
+            zako_display_mode: self.zako_display_mode.clone(),
             inbound: self
                 .inbound
                 .lock()
@@ -952,14 +987,21 @@ fn verify_device_account(
 pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<HostHandle, String> {
     // Phase 3：若上次临时修改过被控端分辨率但进程异常退出，启动时先恢复原始显示模式并清理快照。
     #[cfg(windows)]
-    if let Some(saved) = crate::win::display_layout::DisplayLayoutGuard::recover_pending() {
+    if let Some(saved) =
+        tokio::task::spawn_blocking(crate::win::display_layout::DisplayLayoutGuard::recover_pending)
+            .await
+            .unwrap_or(None)
+    {
         crate::log_diag(&format!(
             "[rd-display] recovered pending display layout ({}x{}@{})",
             saved.width, saved.height, saved.display_frequency
         ));
     }
     // Wave 4：ZakoDisplay 模式切换也持久化 pending 快照，异常退出后启动时恢复。
-    if let Some(saved) = crate::interop::recover_zako_display_pending() {
+    if let Some(saved) = tokio::task::spawn_blocking(crate::interop::recover_zako_display_pending)
+        .await
+        .unwrap_or(None)
+    {
         crate::log_diag(&format!(
             "[rd-zako] recovered pending display mode for {} ({}x{}@{})",
             saved.device_name, saved.width, saved.height, saved.display_frequency
@@ -985,13 +1027,22 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
     let persistent = opts.persistent || direct_mode;
     let allow_multi_view = opts.allow_multi_view;
     let follow_viewer_resolution = opts.follow_viewer_resolution;
+    let shared_dir_names = shared_dir_names(&opts.shared_dirs);
+    let privacy_image_configured = opts.privacy_image.is_some();
     // Phase 4：仅在显式请求且检测到 ZakoDisplay 时切换其显示模式；失败直接阻止启动并回滚。
-    let zako_display_guard =
-        crate::interop::prepare_zako_mode_if_requested(opts.zako_display_mode.as_deref())?;
+    let zako_spec = opts.zako_display_mode.clone();
+    let zako_display_guard = tokio::task::spawn_blocking(move || {
+        crate::interop::prepare_zako_mode_if_requested(zako_spec.as_deref())
+    })
+    .await
+    .map_err(|e| format!("zako display mode task failed: {e}"))??;
 
     // P1-2：常驻直连 Host 使用持久化身份证书（SPKI 指纹跨重启稳定），
     // Viewer 端据此做 known-hosts TOFU 固定，防止主动 MITM 窃取访问密码/系统口令。
-    let cert = EphemeralCert::load_or_generate(&crate::session::default_identity_path())?;
+    let identity_path = crate::session::default_identity_path();
+    let cert = tokio::task::spawn_blocking(move || EphemeralCert::load_or_generate(&identity_path))
+        .await
+        .map_err(|e| format!("identity load task failed: {e}"))??;
     let spki_fp = cert.fp.clone();
     let listener = Listener::bind(opts.transport, opts.bind_addr, &cert).await?;
     let listen_addr = listener.local_addr();
@@ -1069,6 +1120,12 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
         allow_assist: AtomicBool::new(opts.allow_assist),
         allow_power_actions: AtomicBool::new(opts.allow_power_actions),
         prevent_sleep: AtomicBool::new(opts.prevent_sleep),
+        allow_multi_view,
+        follow_viewer_resolution,
+        away_mode: opts.away_mode,
+        privacy_image_configured,
+        shared_dir_names,
+        zako_display_mode: opts.zako_display_mode.clone(),
         inbound: Mutex::new(HashMap::new()),
         input_received: AtomicU64::new(0),
         input_failed: AtomicU64::new(0),
@@ -1109,6 +1166,7 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
         main_stream_profile: Mutex::new(None),
         dsu_state,
         dsu_port,
+        dsu_configured_port: opts.dsu_port,
     });
     let invite_slot = Arc::new(Mutex::new(Some(invite_string.clone())));
 
@@ -2175,7 +2233,9 @@ async fn stream_clipboard_file(
     use base64::Engine;
     use sha2::Digest;
     use std::io::Read;
-    let Ok(mut file) = std::fs::File::open(&path) else {
+    let path = path.clone();
+    let opened = tokio::task::spawn_blocking(move || std::fs::File::open(&path)).await;
+    let Ok(Ok(mut file)) = opened else {
         let _ = ctrl_tx
             .send(ControlMsg::ClipboardTransferDone {
                 transfer_id: entry_id,
@@ -2207,10 +2267,16 @@ async fn stream_clipboard_file(
         {
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
-        let n = match file.read(&mut buf) {
-            Ok(n) => n,
-            Err(_) => break,
+        let read_res = tokio::task::spawn_blocking(move || {
+            let n = file.read(&mut buf);
+            (file, buf, n)
+        })
+        .await;
+        let Ok((next_file, next_buf, Ok(n))) = read_res else {
+            break;
         };
+        file = next_file;
+        buf = next_buf;
         if n > 0 {
             hasher.update(&buf[..n]);
         }
@@ -2987,20 +3053,32 @@ async fn run_streaming_session(
     let mut clipboard_upload_image: Option<(String, u64, Vec<u8>)> = None; // (offer_id, total, bytes)
     let mut suppress_clipboard_offer_once = false;
     // 会话启动时以当前本机剪贴板做初始基线，避免一连上就把旧剪贴板覆盖到查看器。
-    if let Ok(initial) = crate::clipboard::read_system_text() {
+    // Wave 5：Win32 剪贴板读取与共享路径元数据扫描全部放到 blocking 线程池。
+    let (initial_text, initial_paths, initial_image, initial_fp) =
+        tokio::task::spawn_blocking(|| {
+            let text = crate::clipboard::read_system_text().ok();
+            let mut paths = None;
+            let mut image = None;
+            let mut fp = None;
+            if let Ok(p) = crate::clipboard::read_system_clipboard_paths() {
+                image = crate::clipboard::read_system_image().ok().flatten();
+                fp = Some(clipboard_fingerprint(&p, image.as_ref()));
+                paths = Some(p);
+            }
+            (text, paths, image, fp)
+        })
+        .await
+        .unwrap_or((None, None, None, None));
+    if let Some(initial) = initial_text {
         if !initial.is_empty() {
             let _ = clip_deduper.check_and_mark(&initial);
         }
     }
-    if let Ok(initial_paths) = crate::clipboard::read_system_clipboard_paths() {
-        let initial_image = crate::clipboard::read_system_image().ok().flatten();
+    if initial_paths.is_some() {
         if let Some(img) = &initial_image {
             let _ = image_clip_deduper.check_and_mark(&img.data);
         }
-        last_clip_fp = Some(clipboard_fingerprint(
-            &initial_paths,
-            initial_image.as_ref(),
-        ));
+        last_clip_fp = initial_fp;
     }
     let file_mgr = std::sync::Arc::new(std::sync::Mutex::new(
         crate::file_transfer::FileTransferManager::new(transfer_dir.clone()),
@@ -3174,13 +3252,18 @@ async fn run_streaming_session(
                     // 收回控制权限时立刻释放所有按住的键鼠、恢复静音、关闭隐私屏并解除本地键鼠锁定！
                     tracker.release_all();
                     // 取消所有进行中的上传并清理 .part（撤权后不得继续落盘或改写剪贴板）。
-                    file_mgr.lock().unwrap_or_else(|e| e.into_inner()).cancel_all_uploads();
+                    let fm = file_mgr.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        fm.lock().unwrap_or_else(|e| e.into_inner()).cancel_all_uploads();
+                    })
+                    .await;
                     clipboard_uploads.clear();
                     clipboard_batch_paths.clear();
                     clipboard_upload_image = None;
                     outgoing_clip_offer = None;
                     if let Some(dir) = clipboard_batch_dir.take() {
-                        let _ = std::fs::remove_dir_all(dir);
+                        let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir))
+                            .await;
                     }
                     // 虚拟手柄同样复位到「全部松开」，否则远端游戏会卡在一个按住的方向上。
                     if let Some(pad) = gamepad.as_mut() {
@@ -4117,7 +4200,10 @@ async fn run_streaming_session(
                             clipboard_batch_paths.clear();
                             clipboard_upload_image = None;
                             if let Some(dir) = clipboard_batch_dir.take() {
-                                let _ = std::fs::remove_dir_all(dir);
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    std::fs::remove_dir_all(dir)
+                                })
+                                .await;
                             }
                             fail = Some("control permission required to write host clipboard".into());
                         } else if total_bytes > crate::file_transfer::MAX_FILE_BYTES {
@@ -4141,43 +4227,55 @@ async fn run_streaming_session(
                                 fail = Some("clipboard upload does not match a known offer".into());
                             }
                         }
+                        let mut new_batch: Option<PathBuf> = None;
                         if fail.is_none() && clipboard_batch_dir.is_none() {
-                            let batch = transfer_dir
-                                .join("clipboard")
-                                .join(format!(
-                                    "batch-{}-{}",
-                                    now_epoch_ms(),
-                                    &random_token_128()[..6]
-                                ));
-                            if let Err(e) = std::fs::create_dir_all(&batch) {
-                                fail = Some(format!("create clipboard batch dir failed: {e}"));
-                            } else {
-                                clipboard_batch_dir = Some(batch);
-                            }
+                            let batch = transfer_dir.join("clipboard").join(format!(
+                                "batch-{}-{}",
+                                now_epoch_ms(),
+                                &random_token_128()[..6]
+                            ));
+                            new_batch = Some(batch);
                         }
                         if fail.is_none() {
-                            let batch = clipboard_batch_dir.as_ref().unwrap();
+                            let batch = clipboard_batch_dir
+                                .clone()
+                                .or_else(|| new_batch.clone())
+                                .unwrap();
                             let dest = batch.join(norm_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-                            if let Some(parent) = dest.parent() {
-                                if let Err(e) = std::fs::create_dir_all(parent) {
-                                    fail = Some(format!("create clipboard dir failed: {e}"));
+                            let create_batch = clipboard_batch_dir.is_none();
+                            let batch_io = batch.clone();
+                            let dest_io = dest.clone();
+                            let created = tokio::task::spawn_blocking(move || {
+                                if create_batch {
+                                    std::fs::create_dir_all(&batch_io).map_err(|e| {
+                                        format!("create clipboard batch dir failed: {e}")
+                                    })?;
                                 }
-                            }
-                            if fail.is_none() {
-                                match std::fs::File::create(&dest) {
-                                    Ok(file) => {
-                                        clipboard_uploads.insert(
-                                            transfer_id.clone(),
-                                            HostClipUpload {
-                                                rel_path: norm_rel,
-                                                file,
-                                                total_bytes,
-                                                written: 0,
-                                            },
-                                        );
+                                if let Some(parent) = dest_io.parent() {
+                                    std::fs::create_dir_all(parent)
+                                        .map_err(|e| format!("create clipboard dir failed: {e}"))?;
+                                }
+                                std::fs::File::create(&dest_io)
+                                    .map_err(|e| format!("create clipboard file failed: {e}"))
+                            })
+                            .await;
+                            match created {
+                                Ok(Ok(file)) => {
+                                    if create_batch {
+                                        clipboard_batch_dir = Some(batch);
                                     }
-                                    Err(e) => fail = Some(format!("create clipboard file failed: {e}")),
+                                    clipboard_uploads.insert(
+                                        transfer_id.clone(),
+                                        HostClipUpload {
+                                            rel_path: norm_rel,
+                                            file,
+                                            total_bytes,
+                                            written: 0,
+                                        },
+                                    );
                                 }
+                                Ok(Err(e)) => fail = Some(e),
+                                Err(e) => fail = Some(format!("clipboard upload task failed: {e}")),
                             }
                         }
                         if let Some(message) = fail {
@@ -4199,7 +4297,6 @@ async fn run_streaming_session(
                         data_b64,
                     } => {
                         use base64::Engine;
-                        use std::io::Write;
                         if !session_control.load(Ordering::Acquire) {
                             let had = clipboard_uploads.remove(&transfer_id).is_some();
                             if had {
@@ -4221,25 +4318,28 @@ async fn run_streaming_session(
                             }
                             continue;
                         }
-                        let mut fail: Option<String> = None;
                         let data = base64::engine::general_purpose::STANDARD
                             .decode(data_b64.as_bytes())
                             .unwrap_or_default();
-                        if let Some(up) = clipboard_uploads.get_mut(&transfer_id) {
-                            if offset != up.written {
-                                fail = Some("out-of-order clipboard upload chunk".into());
-                            } else if up.written.saturating_add(data.len() as u64) > up.total_bytes {
-                                fail = Some("clipboard upload exceeds declared size".into());
-                            } else if let Err(e) = up.file.write_all(&data) {
-                                fail = Some(format!("write clipboard file failed: {e}"));
-                            } else {
-                                up.written += data.len() as u64;
+                        if let Some(mut up) = clipboard_uploads.remove(&transfer_id) {
+                            // 乱序/超限块直接丢弃该上传（up 在此离开作用域并关闭文件）。
+                            if offset == up.written
+                                && up.written.saturating_add(data.len() as u64) <= up.total_bytes
+                            {
+                                let chunk_len = data.len() as u64;
+                                let written = tokio::task::spawn_blocking(move || {
+                                    use std::io::Write as _;
+                                    let res = up.file.write_all(&data);
+                                    if res.is_ok() {
+                                        up.written += chunk_len;
+                                    }
+                                    (up, res)
+                                })
+                                .await;
+                                if let Ok((up, Ok(()))) = written {
+                                    clipboard_uploads.insert(transfer_id.clone(), up);
+                                }
                             }
-                        } else {
-                            fail = Some("unknown clipboard upload transfer".into());
-                        }
-                        if fail.is_some() {
-                            clipboard_uploads.remove(&transfer_id);
                         }
                     }
                     ControlMsg::ClipboardUploadFinish {
@@ -4252,7 +4352,10 @@ async fn run_streaming_session(
                             clipboard_batch_paths.clear();
                             clipboard_upload_image = None;
                             if let Some(dir) = clipboard_batch_dir.take() {
-                                let _ = std::fs::remove_dir_all(dir);
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    std::fs::remove_dir_all(dir)
+                                })
+                                .await;
                             }
                             let _ = channel
                                 .ctrl_tx
@@ -4266,7 +4369,7 @@ async fn run_streaming_session(
                                 .await;
                             continue;
                         }
-                        let Some(mut up) = clipboard_uploads.remove(&transfer_id) else {
+                        let Some(up) = clipboard_uploads.remove(&transfer_id) else {
                             let _ = channel
                                 .ctrl_tx
                                 .send(ControlMsg::ClipboardTransferDone {
@@ -4279,29 +4382,61 @@ async fn run_streaming_session(
                                 .await;
                             continue;
                         };
-                        let mut ok = up.written == up.total_bytes;
+                        let HostClipUpload {
+                            rel_path,
+                            mut file,
+                            total_bytes,
+                            written,
+                        } = up;
+                        let batch = clipboard_batch_dir
+                            .clone()
+                            .unwrap_or_else(|| transfer_dir.clone());
+                        let saved = batch.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+                        let written_ok = written == total_bytes;
+                        let saved_for_check = saved.clone();
+                        let expected = sha256.clone();
+                        let file_check = tokio::task::spawn_blocking(move || {
+                            use std::io::Write as _;
+                            let _ = file.flush();
+                            drop(file);
+                            if !written_ok {
+                                return Ok(false);
+                            }
+                            if let Some(expected) = expected.as_deref() {
+                                let expected = crate::clipboard_offer::parse_sha256_hex(expected)
+                                    .map_err(|_| {
+                                        "clipboard file checksum mismatch".to_string()
+                                    })?;
+                                let bytes =
+                                    std::fs::read(&saved_for_check).map_err(|_| {
+                                        "clipboard file checksum mismatch".to_string()
+                                    })?;
+                                if crate::clipboard_offer::sha256_hex(&bytes) != expected {
+                                    return Err("clipboard file checksum mismatch".into());
+                                }
+                            }
+                            Ok(true)
+                        })
+                        .await;
+                        let mut ok = written_ok;
                         let mut message = if ok {
                             "clipboard file received".to_string()
                         } else {
                             "clipboard upload incomplete".to_string()
                         };
-                        use std::io::Write as _;
-                        let _ = up.file.flush();
-                        drop(up.file);
-                        let batch = clipboard_batch_dir.clone().unwrap_or_else(|| transfer_dir.clone());
-                        let saved = batch.join(up.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
-                        if ok {
-                            if let Some(expected) = sha256.as_deref() {
-                                match crate::clipboard_offer::parse_sha256_hex(expected) {
-                                    Ok(expected)
-                                        if std::fs::read(&saved).is_ok_and(|bytes| {
-                                            crate::clipboard_offer::sha256_hex(&bytes) == expected
-                                        }) => {}
-                                    _ => {
-                                        ok = false;
-                                        message = "clipboard file checksum mismatch".into();
-                                    }
-                                }
+                        match file_check {
+                            Ok(Ok(true)) => {}
+                            Ok(Ok(false)) => {
+                                ok = false;
+                                message = "clipboard upload incomplete".into();
+                            }
+                            Ok(Err(e)) => {
+                                ok = false;
+                                message = e;
+                            }
+                            Err(e) => {
+                                ok = false;
+                                message = format!("clipboard file task failed: {e}");
                             }
                         }
                         if ok {
@@ -4313,13 +4448,15 @@ async fn run_streaming_session(
                             .unwrap_or_default();
                         if ok && clipboard_last {
                             let mut roots: Vec<PathBuf> = Vec::new();
+                            let mut dirs_to_create: Vec<PathBuf> = Vec::new();
                             if let (Some(batch), Some(offer)) =
                                 (clipboard_batch_dir.as_ref(), viewer_clip_offer.as_ref())
                             {
                                 for e in &offer.files {
-                                    let p = batch.join(e.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+                                    let p = batch
+                                        .join(e.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
                                     if e.is_dir {
-                                        let _ = std::fs::create_dir_all(&p);
+                                        dirs_to_create.push(p);
                                         if let Some(top) = e.rel_path.split('/').next() {
                                             let root = batch.join(top);
                                             if !roots.contains(&root) {
@@ -4345,6 +4482,9 @@ async fn run_streaming_session(
                             if !roots.is_empty() {
                                 let roots_w = roots.clone();
                                 let write_res = tokio::task::spawn_blocking(move || {
+                                    for p in dirs_to_create {
+                                        let _ = std::fs::create_dir_all(p);
+                                    }
                                     crate::clipboard::write_system_files(&roots_w)
                                 })
                                 .await

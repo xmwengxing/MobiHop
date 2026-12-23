@@ -819,7 +819,13 @@ pub async fn open_viewer_direct(
             .await
             .map_err(|e| format!("connect_failed: {e}"))?;
         // 先校验已知主机指纹，再发送任何凭据（密码/账号口令）。
-        verify_or_pin_host_key(&remote_addr, &peer_fp)?;
+        let remote_addr_copy = remote_addr;
+        let peer_fp_copy = peer_fp.clone();
+        tokio::task::spawn_blocking(move || {
+            verify_or_pin_host_key(&remote_addr_copy, &peer_fp_copy)
+        })
+        .await
+        .map_err(|e| format!("host_key_store: task failed: {e}"))??;
 
         // 认证模式只在**非 Legacy** 时显式声明；Legacy 与旧 Viewer 完全一致（不带新字段）。
         let auth_mode = match auth.mode {
@@ -1748,7 +1754,10 @@ async fn upload_local_clipboard_offer(
         let Some(path) = local.path_for(&entry.entry_id) else {
             continue;
         };
-        let file = std::fs::File::open(path)
+        let path_owned = path.to_path_buf();
+        let file = tokio::task::spawn_blocking(move || std::fs::File::open(path_owned))
+            .await
+            .map_err(|e| format!("open clipboard source task failed: {e}"))?
             .map_err(|e| format!("open clipboard source {}: {e}", entry.rel_path))?;
         let total = entry.size;
         let tid = format!(
@@ -1777,9 +1786,16 @@ async fn upload_local_clipboard_offer(
             if stop.load(Ordering::Relaxed) {
                 return Err("stopped".into());
             }
-            let n = file
-                .read(&mut buf)
-                .map_err(|e| format!("read clipboard source: {e}"))?;
+            let read_res = tokio::task::spawn_blocking(move || {
+                let n = file.read(&mut buf);
+                (file, buf, n)
+            })
+            .await
+            .map_err(|e| format!("read clipboard source task failed: {e}"))?;
+            let (next_file, next_buf, n) = read_res;
+            file = next_file;
+            buf = next_buf;
+            let n = n.map_err(|e| format!("read clipboard source: {e}"))?;
             if n == 0 {
                 break;
             }
@@ -2096,6 +2112,43 @@ fn native_shared_download_chunk(
     result
 }
 
+/// Wave 5：把同步 Win32 剪贴板读取、路径指纹与文件元数据扫描统一放到 blocking 线程池。
+#[cfg(windows)]
+async fn read_local_clipboard_snapshot() -> (
+    Option<String>,
+    Vec<std::path::PathBuf>,
+    Option<crate::clipboard_offer::ClipboardImageData>,
+    String,
+) {
+    tokio::task::spawn_blocking(|| {
+        let text = crate::clipboard::read_system_text().ok();
+        let paths = crate::clipboard::read_system_clipboard_paths().unwrap_or_default();
+        let image = crate::clipboard::read_system_image().ok().flatten();
+        let files = crate::clipboard::files_fingerprint(&paths);
+        let img = image
+            .as_ref()
+            .map(|i| crate::clipboard_offer::sha256_hex(&i.data))
+            .unwrap_or_default();
+        (text, paths, image, format!("{files}|{img}"))
+    })
+    .await
+    .unwrap_or_else(|e| {
+        crate::log_diag(&format!("[rd-viewer] clipboard snapshot task failed: {e}"));
+        (None, Vec::new(), None, String::new())
+    })
+}
+
+#[cfg(windows)]
+async fn finalize_native_clip_pull(pull: NativeClipPull) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let want_files = pull.want_files;
+        let want_image = pull.want_image;
+        pull.finalize_to_clipboard(want_files, want_image)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("clipboard finalize task failed: {e}")))
+}
+
 #[cfg(windows)]
 async fn run_native_session(
     channel: PeerChannel,
@@ -2118,25 +2171,18 @@ async fn run_native_session(
     clip_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut clip_deduper = crate::clipboard::ClipboardDeduper::new();
     let mut image_clip_deduper = crate::clipboard::ImageClipboardDeduper::new();
-    let mut last_clip_fp: Option<String> = None;
     let mut last_paste_seq = 0u64;
-    if let Ok(initial) = crate::clipboard::read_system_text() {
+    let (initial_text, _initial_paths, initial_image, initial_fp) =
+        read_local_clipboard_snapshot().await;
+    if let Some(initial) = initial_text {
         if !initial.is_empty() {
             let _ = clip_deduper.check_and_mark(&initial);
         }
     }
-    if let Ok(initial_paths) = crate::clipboard::read_system_clipboard_paths() {
-        let initial_image = crate::clipboard::read_system_image().ok().flatten();
-        if let Some(img) = &initial_image {
-            let _ = image_clip_deduper.check_and_mark(&img.data);
-        }
-        let files = crate::clipboard::files_fingerprint(&initial_paths);
-        let img = initial_image
-            .as_ref()
-            .map(|i| crate::clipboard_offer::sha256_hex(&i.data))
-            .unwrap_or_default();
-        last_clip_fp = Some(format!("{files}|{img}"));
+    if let Some(img) = &initial_image {
+        let _ = image_clip_deduper.check_and_mark(&img.data);
     }
+    let mut last_clip_fp: Option<String> = Some(initial_fp);
     // 原生查看器建连后默认自动开启远端音频下行（与浏览器查看器一致，修复原生无声）。
     let _ = ctrl_tx.try_send(ControlMsg::AudioControl {
         enabled: true,
@@ -2221,14 +2267,8 @@ async fn run_native_session(
                 // 如果远端内容刚刚写入本机剪贴板，下一次轮询只刷新基线，不回推清单。
                 if suppress_local_clip_offer_once {
                     suppress_local_clip_offer_once = false;
-                    let paths = crate::clipboard::read_system_clipboard_paths().unwrap_or_default();
-                    let image = crate::clipboard::read_system_image().ok().flatten();
-                    let files = crate::clipboard::files_fingerprint(&paths);
-                    let img = image
-                        .as_ref()
-                        .map(|i| crate::clipboard_offer::sha256_hex(&i.data))
-                        .unwrap_or_default();
-                    last_clip_fp = Some(format!("{files}|{img}"));
+                    let (_, _paths, _image, fp) = read_local_clipboard_snapshot().await;
+                    last_clip_fp = Some(fp);
                 }
                 let pull_seq = metrics.clipboard_pull_seq.load(Ordering::Acquire);
                 if pull_seq != last_pull_seq {
@@ -2237,7 +2277,13 @@ async fn run_native_session(
                     if let Some(offer) = offer {
                         let want_files = offer.files.iter().any(|e| !e.is_dir);
                         let want_image = offer.image.is_some();
-                        match NativeClipPull::new(offer.clone(), want_files, want_image) {
+                        let new_pull_offer = offer.clone();
+                        let created = tokio::task::spawn_blocking(move || {
+                            NativeClipPull::new(new_pull_offer, want_files, want_image)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("clipboard pull task failed: {e}")));
+                        match created {
                             Ok(pull) => {
                                 clip_pull = Some(pull);
                                 let _ = ctrl_tx.try_send(ControlMsg::ClipboardPull {
@@ -2308,21 +2354,15 @@ async fn run_native_session(
             _ = clip_poll.tick() => {
                 // P0-2 / P1-13：仅观看会话绝不自动外泄本机剪贴板文本与文件；具备控制权才同步。
                 if metrics.allow_control.load(Ordering::Relaxed) {
-                    if let Ok(text) = crate::clipboard::read_system_text() {
+                    let (text, clip_paths, clip_image, fp) =
+                        read_local_clipboard_snapshot().await;
+                    if let Some(text) = text {
                         if !text.is_empty() {
                             if let Ok(Some(sha256)) = clip_deduper.check_and_mark(&text) {
                                 let _ = ctrl_tx.try_send(ControlMsg::ClipboardSync { text, sha256 });
                             }
                         }
                     }
-                    let clip_paths = crate::clipboard::read_system_clipboard_paths().unwrap_or_default();
-                    let clip_image = crate::clipboard::read_system_image().ok().flatten();
-                    let files_fp = crate::clipboard::files_fingerprint(&clip_paths);
-                    let img_fp = clip_image
-                        .as_ref()
-                        .map(|i| crate::clipboard_offer::sha256_hex(&i.data))
-                        .unwrap_or_default();
-                    let fp = format!("{files_fp}|{img_fp}");
                     if last_clip_fp.as_deref() != Some(fp.as_str()) {
                         last_clip_fp = Some(fp);
                         if !clip_paths.is_empty() || clip_image.is_some() {
@@ -2336,9 +2376,14 @@ async fn run_native_session(
                                     .map(|d| d.as_millis())
                                     .unwrap_or(0)
                             );
-                            match crate::clipboard_offer::build_local_offer(
-                                offer_id, &clip_paths, clip_image,
-                            ) {
+                            let built = tokio::task::spawn_blocking(move || {
+                                crate::clipboard_offer::build_local_offer(
+                                    offer_id, &clip_paths, clip_image,
+                                )
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("clipboard offer task failed: {e}")));
+                            match built {
                                 Ok(local) => {
                                     let offer = local.offer.clone();
                                     *metrics.local_clipboard_offer.lock().unwrap() =
@@ -2504,7 +2549,11 @@ async fn run_native_session(
                                 sha256
                             };
                             clip_deduper.mark_remote(h);
-                            let _ = crate::clipboard::write_system_text(&text);
+                            let text_for_clipboard = text.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                crate::clipboard::write_system_text(&text_for_clipboard)
+                            })
+                            .await;
                         }
                         let mut slot = metrics.clipboard.lock().unwrap();
                         slot.0 = text;
@@ -2534,9 +2583,14 @@ async fn run_native_session(
                         let bytes = base64::engine::general_purpose::STANDARD
                             .decode(data_b64.as_bytes())
                             .unwrap_or_default();
-                        let mut failed: Option<String> = None;
-                        let mut completed = false;
-                        if let Some(pull) = clip_pull.as_mut() {
+                        let pull_opt = clip_pull.take();
+                        let step = tokio::task::spawn_blocking(move || {
+                            let Some(mut pull) = pull_opt else {
+                                return (
+                                    None,
+                                    Err("unexpected clipboard file chunk".to_string()),
+                                );
+                            };
                             match pull.accept_file_chunk(
                                 &offer_id,
                                 &entry_id,
@@ -2548,19 +2602,26 @@ async fn run_native_session(
                                 sha256.as_deref(),
                             ) {
                                 Ok(()) => {
-                                    completed = pull.is_complete(pull.want_files, pull.want_image);
+                                    let done =
+                                        pull.is_complete(pull.want_files, pull.want_image);
+                                    (Some(pull), Ok(done))
                                 }
-                                Err(e) => failed = Some(e),
+                                Err(e) => (None, Err(e)),
                             }
-                        } else {
-                            failed = Some("unexpected clipboard file chunk".into());
-                        }
-                        if let Some(e) = failed {
-                            clip_pull = None;
-                            *metrics.action_hint.lock().unwrap() = format!("拉取远端剪贴板失败：{e}");
-                        } else if completed {
-                            if let Some(pull) = clip_pull.take() {
-                                match pull.finalize_to_clipboard(pull.want_files, pull.want_image) {
+                        })
+                        .await
+                        .unwrap_or_else(|e| {
+                            (
+                                None,
+                                Err(format!("clipboard file chunk task failed: {e}")),
+                            )
+                        });
+                        match step {
+                            (Some(pull), Ok(false)) => {
+                                clip_pull = Some(pull);
+                            }
+                            (Some(pull), Ok(true)) => {
+                                match finalize_native_clip_pull(pull).await {
                                     Ok(()) => {
                                         suppress_local_clip_offer_once = true;
                                         *metrics.action_hint.lock().unwrap() =
@@ -2571,6 +2632,14 @@ async fn run_native_session(
                                             format!("写入本机剪贴板失败：{e}");
                                     }
                                 }
+                            }
+                            (None, Ok(_)) => {
+                                clip_pull = None;
+                            }
+                            (_, Err(e)) => {
+                                clip_pull = None;
+                                *metrics.action_hint.lock().unwrap() =
+                                    format!("拉取远端剪贴板失败：{e}");
                             }
                         }
                     }
@@ -2588,9 +2657,14 @@ async fn run_native_session(
                         let bytes = base64::engine::general_purpose::STANDARD
                             .decode(data_b64.as_bytes())
                             .unwrap_or_default();
-                        let mut failed: Option<String> = None;
-                        let mut completed = false;
-                        if let Some(pull) = clip_pull.as_mut() {
+                        let pull_opt = clip_pull.take();
+                        let step = tokio::task::spawn_blocking(move || {
+                            let Some(mut pull) = pull_opt else {
+                                return (
+                                    None,
+                                    Err("unexpected clipboard image chunk".to_string()),
+                                );
+                            };
                             match pull.accept_image_chunk(
                                 &offer_id,
                                 offset,
@@ -2603,19 +2677,26 @@ async fn run_native_session(
                                 sha256.as_deref(),
                             ) {
                                 Ok(()) => {
-                                    completed = pull.is_complete(pull.want_files, pull.want_image);
+                                    let done =
+                                        pull.is_complete(pull.want_files, pull.want_image);
+                                    (Some(pull), Ok(done))
                                 }
-                                Err(e) => failed = Some(e),
+                                Err(e) => (None, Err(e)),
                             }
-                        } else {
-                            failed = Some("unexpected clipboard image chunk".into());
-                        }
-                        if let Some(e) = failed {
-                            clip_pull = None;
-                            *metrics.action_hint.lock().unwrap() = format!("拉取远端剪贴板图片失败：{e}");
-                        } else if completed {
-                            if let Some(pull) = clip_pull.take() {
-                                match pull.finalize_to_clipboard(pull.want_files, pull.want_image) {
+                        })
+                        .await
+                        .unwrap_or_else(|e| {
+                            (
+                                None,
+                                Err(format!("clipboard image chunk task failed: {e}")),
+                            )
+                        });
+                        match step {
+                            (Some(pull), Ok(false)) => {
+                                clip_pull = Some(pull);
+                            }
+                            (Some(pull), Ok(true)) => {
+                                match finalize_native_clip_pull(pull).await {
                                     Ok(()) => {
                                         suppress_local_clip_offer_once = true;
                                         *metrics.action_hint.lock().unwrap() =
@@ -2626,6 +2707,14 @@ async fn run_native_session(
                                             format!("写入本机剪贴板失败：{e}");
                                     }
                                 }
+                            }
+                            (None, Ok(_)) => {
+                                clip_pull = None;
+                            }
+                            (_, Err(e)) => {
+                                clip_pull = None;
+                                *metrics.action_hint.lock().unwrap() =
+                                    format!("拉取远端剪贴板图片失败：{e}");
                             }
                         }
                     }
@@ -2677,13 +2766,19 @@ async fn run_native_session(
                         if reject {
                             if let Some(dl) = active_shared_downloads.remove(&transfer_id) {
                                 if let Some(dir) = download_dir() {
-                                    if let Ok(root) = std::fs::canonicalize(&dir) {
-                                        let _ = std::fs::remove_file(native_shared_part_path(
-                                            &root,
-                                            &transfer_id,
-                                            &dl.name,
-                                        ));
-                                    }
+                                    let tid_for_cleanup = transfer_id.clone();
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        if let Ok(root) = std::fs::canonicalize(&dir) {
+                                            let _ = std::fs::remove_file(
+                                                native_shared_part_path(
+                                                    &root,
+                                                    &tid_for_cleanup,
+                                                    &dl.name,
+                                                ),
+                                            );
+                                        }
+                                    })
+                                    .await;
                                 }
                             }
                             crate::log_diag(&format!(
@@ -2744,9 +2839,17 @@ async fn run_native_session(
                                     match finalized {
                                         Some(path) => {
                                             suppress_local_clip_offer_once = true;
-                                            if let Err(e) =
-                                                crate::clipboard::write_system_files(std::slice::from_ref(&path))
-                                            {
+                                            let path_for_clipboard = path.clone();
+                                            let write_res = tokio::task::spawn_blocking(move || {
+                                                crate::clipboard::write_system_files(
+                                                    std::slice::from_ref(&path_for_clipboard),
+                                                )
+                                            })
+                                            .await
+                                            .unwrap_or_else(|e| {
+                                                Err(format!("clipboard task failed: {e}"))
+                                            });
+                                            if let Err(e) = write_res {
                                                 crate::log_diag(&format!(
                                                     "[rd-shared] viewer write_system_files failed: {e}"
                                                 ));
@@ -2875,9 +2978,16 @@ async fn run_native_session(
                                     active_downloads.remove(&transfer_id);
                                     if let Some(path) = finalized {
                                         suppress_local_clip_offer_once = true;
-                                        if let Err(e) =
-                                            crate::clipboard::write_system_files(&[path])
-                                        {
+                                        let write_res = tokio::task::spawn_blocking(move || {
+                                            crate::clipboard::write_system_files(
+                                                std::slice::from_ref(&path),
+                                            )
+                                        })
+                                        .await
+                                        .unwrap_or_else(|e| {
+                                            Err(format!("clipboard task failed: {e}"))
+                                        });
+                                        if let Err(e) = write_res {
                                             crate::log_diag(&format!(
                                                 "[rd-clip-file] viewer write_system_files failed: {e}"
                                             ));
@@ -3015,11 +3125,17 @@ async fn run_native_session(
     // 会话结束/中断：清理尚未完成的共享目录下载临时分块文件，避免 .part 残留。
     if !active_shared_downloads.is_empty() {
         if let Some(dir) = download_dir() {
-            if let Ok(root) = std::fs::canonicalize(&dir) {
-                for (tid, dl) in active_shared_downloads.drain() {
-                    let _ = std::fs::remove_file(native_shared_part_path(&root, &tid, &dl.name));
+            let pending: Vec<(String, NativeSharedDownload)> =
+                active_shared_downloads.drain().collect();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(root) = std::fs::canonicalize(&dir) {
+                    for (tid, dl) in pending {
+                        let _ =
+                            std::fs::remove_file(native_shared_part_path(&root, &tid, &dl.name));
+                    }
                 }
-            }
+            })
+            .await;
         }
     }
     let _ = release_inputs(&ctrl_tx).await;

@@ -678,7 +678,7 @@ impl AmfEncoder {
             .map_err(|e| EncodeError::NoEncoder(format!("AMF factory: {e:?}")))?;
         let context = factory.create_context().map_err(|e| err("context", e))?;
         // AMD 硬件编码上下文要求先初始化 DX11；无显式设备时由 AMF 自行创建。
-        let _ = context.init_dx11(None, amffi::core::data::AMFDXVersion::DX11_1);
+        let _ = context.init_dx11_default(amffi::core::data::AMFDXVersion::DX11_1);
         let is_hevc = config.codec == VideoCodec::Hevc;
         let component = factory
             .create_component(

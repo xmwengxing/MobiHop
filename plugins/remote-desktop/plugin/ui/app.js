@@ -1,4 +1,4 @@
-/* 远程桌面插件 UI — RD21 (v0.11.0)，独立窗左导航四页重写。
+/* 远程桌面插件 UI — RD21 (v0.11.70)，独立窗左导航四页重写。
  *
  * 1. 回应宿主 plugin.hello / plugin.ping 握手；host.ready 后读配置并自动按设置启被控（D6）；
  * 2. 左导航四页：桌面墙（收藏巡检，单击观看 / 双击控制）、设备（组网列表直控 + 入站会话卡片）、
@@ -44,6 +44,51 @@
     }
     return { ok: true, code: "", message: "", reset: false, result: result };
   }
+
+  // 受控只读共享目录：每行 `名称=绝对路径@设备IP[,设备IP]`（纯展示/校验，不触碰文件系统）。
+  function parseShareDirLines(text) {
+    return String(text == null ? "" : text)
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+  }
+
+  function validateShareDirLine(line) {
+    const spec = String(line || "").trim();
+    const at = spec.lastIndexOf("@");
+    if (at <= 0) return "共享目录格式应为 名称=绝对路径@设备IP[,设备IP]";
+    const left = spec.slice(0, at);
+    const devices = spec.slice(at + 1).split(",").map((s) => s.trim()).filter(Boolean);
+    const eq = left.indexOf("=");
+    if (eq <= 0 || !left.slice(eq + 1).trim()) {
+      return "共享目录格式应为 名称=绝对路径@设备IP[,设备IP]";
+    }
+    if (devices.length === 0) return "共享目录至少需要授权一个设备 IP 或 *";
+    return "";
+  }
+
+  function shareDirNamesFromLines(text) {
+    return parseShareDirLines(text).map((line) => {
+      const at = line.lastIndexOf("@");
+      const left = at > 0 ? line.slice(0, at) : line;
+      const eq = left.indexOf("=");
+      return eq > 0 ? left.slice(0, eq).trim() : "";
+    }).filter(Boolean);
+  }
+
+  function parseZakoDisplayMode(text) {
+    const raw = String(text == null ? "" : text).trim();
+    if (!raw) return { ok: true, value: "", error: "" };
+    const m = /^(\d{2,5})x(\d{2,5})@(\d{2,3})$/i.exec(raw);
+    if (!m) return { ok: false, value: raw, error: "ZakoDisplay 模式格式应为 WIDTHxHEIGHT@HZ（例如 1080x1920@60）" };
+    const width = Number(m[1]);
+    const height = Number(m[2]);
+    const hz = Number(m[3]);
+    if (width < 320 || width > 7680 || height < 320 || height > 7680 || hz < 24 || hz > 240) {
+      return { ok: false, value: raw, error: "ZakoDisplay 宽高须为 320–7680、刷新率须为 24–240Hz" };
+    }
+    return { ok: true, value: `${width}x${height}@${hz}`, error: "" };
+  }
   // ==== MHOP_RD_HOST_START_PURE_END ====
 
   const parent = window.parent;
@@ -59,6 +104,12 @@
     allowAssist: true,
     allowPower: false,
     preventSleep: true,
+    allowMultiView: false,
+    followViewerResolution: false,
+    awayMode: false,
+    privacyImage: "",
+    shareDirs: "",
+    zakoDisplayMode: "",
     dsuEnabled: false,
     dsuPort: 26760,
   };
@@ -72,6 +123,12 @@
     allowAssist: "allow_assist",
     allowPower: "allow_power",
     preventSleep: "prevent_sleep",
+    allowMultiView: "allow_multi_view",
+    followViewerResolution: "follow_viewer_resolution",
+    awayMode: "away_mode",
+    privacyImage: "privacy_image",
+    shareDirs: "share_dirs",
+    zakoDisplayMode: "zako_display_mode",
     dsuEnabled: "dsu_enabled",
     dsuPort: "dsu_port",
   };
@@ -110,6 +167,7 @@
     autoStartTried: false,
     hostManualStop: false,
     settingsDirty: false,
+    startupDirty: false,
     lastTrustedSig: "",
   };
   let nextId = 1;
@@ -391,6 +449,12 @@
       ) {
         state.config.dsuPort = DEFAULT_CONFIG.dsuPort;
       }
+      for (const key of ["privacyImage", "shareDirs", "zakoDisplayMode"]) {
+        if (typeof state.config[key] !== "string") state.config[key] = DEFAULT_CONFIG[key];
+      }
+      for (const key of ["allowMultiView", "followViewerResolution", "awayMode"]) {
+        if (typeof state.config[key] !== "boolean") state.config[key] = DEFAULT_CONFIG[key];
+      }
       state.favorites = parseFavorites(values.wall_favorites);
       state.configLoaded = true;
     } catch (err) {
@@ -431,12 +495,19 @@
       trustedPeerVips: expectedTrustedVips(restrict),
       allowAssist: Boolean(c.allowAssist),
       preventSleep: c.preventSleep !== false,
+      allowMultiView: Boolean(c.allowMultiView),
+      followViewerResolution: Boolean(c.followViewerResolution),
+      awayMode: Boolean(c.awayMode),
+      shareDirs: parseShareDirLines(c.shareDirs),
       dsuEnabled: Boolean(c.dsuEnabled),
       dsuPort: Number.isFinite(c.dsuPort) && c.dsuPort >= 1024 && c.dsuPort <= 65535 ? Math.round(c.dsuPort) : 26760,
       persistent: true,
       autoGeneratePassword: Boolean(restrict && c.authPassword),
       inviteTtlSeconds: 600,
     };
+    if (String(c.privacyImage || "").trim()) args.privacyImage = String(c.privacyImage).trim();
+    const zako = parseZakoDisplayMode(c.zakoDisplayMode);
+    if (zako.value) args.zakoDisplayMode = zako.value;
     if (state.virtualIp) args.advertiseIp = state.virtualIp;
     // 组网互信必须显式绑虚拟 IP（companion 也会自动绑，这里显式传避免任一侧旧版本不帮绑）。
     if (!restrict && state.virtualIp) {
@@ -469,6 +540,7 @@
       state.ephemeralHostPassword = String(res.accessPassword);
       state.hostPasswordVisible = true;
     }
+    state.startupDirty = false;
     return true;
   }
 
@@ -640,7 +712,7 @@
       ? "宿主已连接 · 协议 v" + (state.protocol || "?") + (state.nodeRunning ? " · 节点运行中" : " · 节点未运行")
       : "等待宿主握手…";
     $("plugin-version").textContent =
-      "v" + ((state.plugin && state.plugin.version) || "0.11.0") +
+      "v" + ((state.plugin && state.plugin.version) || "0.11.70") +
       (state.plugin ? " · " + (state.plugin.state === "enabled" ? "已启用" : String(state.plugin.state || "")) : "");
     $("local-vip").textContent = state.virtualIp || "—";
     $("inbound-count").textContent = String(inboundSessions().length);
@@ -1332,6 +1404,12 @@
     $("cfg-assist").checked = Boolean(c.allowAssist);
     $("cfg-power").checked = Boolean(c.allowPower);
     $("cfg-prevent-sleep").checked = c.preventSleep !== false;
+    $("cfg-multi-view").checked = Boolean(c.allowMultiView);
+    $("cfg-follow-res").checked = Boolean(c.followViewerResolution);
+    $("cfg-away-mode").checked = Boolean(c.awayMode);
+    $("cfg-privacy-image").value = c.privacyImage || "";
+    $("cfg-share-dirs").value = c.shareDirs || "";
+    $("cfg-zako-mode").value = c.zakoDisplayMode || "";
     $("cfg-dsu-enabled").checked = Boolean(c.dsuEnabled);
     $("cfg-dsu-port").value = String(c.dsuPort || 26760);
     syncAuthBox();
@@ -1356,6 +1434,12 @@
       allowAssist: $("cfg-assist").checked,
       allowPower: $("cfg-power").checked,
       preventSleep: $("cfg-prevent-sleep").checked,
+      allowMultiView: $("cfg-multi-view").checked,
+      followViewerResolution: $("cfg-follow-res").checked,
+      awayMode: $("cfg-away-mode").checked,
+      privacyImage: $("cfg-privacy-image").value.trim(),
+      shareDirs: parseShareDirLines($("cfg-share-dirs").value).join("\n"),
+      zakoDisplayMode: parseZakoDisplayMode($("cfg-zako-mode").value).value,
       dsuEnabled: $("cfg-dsu-enabled").checked,
       dsuPort: Number.isFinite(dsuPort) ? Math.round(dsuPort) : DEFAULT_CONFIG.dsuPort,
     };
@@ -1368,7 +1452,7 @@
     $("guard-banner").classList.toggle("hidden", !active);
     // 会话守卫：活跃会话期间锁定鉴权类、协助/电源开关与端口（companion 侧同步拒绝，
     // 见执行方案 §2 需求 7 状态机）；画质预设与防止休眠可改并立即生效。
-    for (const id of ["cfg-restrict", "cfg-authpw", "cfg-authacct", "cfg-assist", "cfg-power", "cfg-port", "cfg-dsu-enabled", "cfg-dsu-port"]) {
+    for (const id of ["cfg-restrict", "cfg-authpw", "cfg-authacct", "cfg-assist", "cfg-power", "cfg-port", "cfg-multi-view", "cfg-follow-res", "cfg-away-mode", "cfg-privacy-image", "cfg-share-dirs", "cfg-zako-mode", "cfg-dsu-enabled", "cfg-dsu-port"]) {
       $(id).disabled = active;
     }
     $("btn-save-settings").disabled = false;
@@ -1393,10 +1477,25 @@
         ($("cfg-dsu-enabled").checked !== Boolean(liveHost.dsu_enabled ?? state.config.dsuEnabled) ||
           Number($("cfg-dsu-port").value || 26760) !== Number(liveHost.dsu_port ?? state.config.dsuPort ?? 26760)) &&
         !active;
-      $("port-restart-row").classList.toggle("hidden", !(portChanged || dsuChanged));
+      const zakoNow = parseZakoDisplayMode($("cfg-zako-mode").value).value;
+      const liveZako = parseZakoDisplayMode(liveHost.zako_display_mode || "").value;
+      const shareNames = shareDirNamesFromLines($("cfg-share-dirs").value);
+      const liveShareNames = Array.isArray(liveHost.shared_dir_names) ? liveHost.shared_dir_names : [];
+      const startupChanged =
+        (($("cfg-multi-view").checked !== Boolean(liveHost.allow_multi_view ?? state.config.allowMultiView)) ||
+          ($("cfg-follow-res").checked !== Boolean(liveHost.follow_viewer_resolution ?? state.config.followViewerResolution)) ||
+          ($("cfg-away-mode").checked !== Boolean(liveHost.away_mode ?? state.config.awayMode)) ||
+          (Boolean($("cfg-privacy-image").value.trim()) !== Boolean(liveHost.privacy_image_configured)) ||
+          (shareNames.join("\u0001") !== liveShareNames.join("\u0001")) ||
+          (zakoNow !== liveZako) ||
+          Boolean(state.startupDirty)) &&
+        !active;
+      $("port-restart-row").classList.toggle("hidden", !(portChanged || dsuChanged || startupChanged));
       $("port-restart-text").textContent = dsuChanged
         ? "DSU/Cemuhook 或监听端口已变更，当前被控仍使用旧配置。"
-        : "监听端口已变更，当前被控仍在监听旧端口。";
+        : startupChanged
+          ? "多端观摩 / 跟随分辨率 / Away Mode / 隐私背景 / 共享目录 / ZakoDisplay 等启动项已变更，需重启被控后生效。"
+          : "监听端口已变更，当前被控仍在监听旧端口。";
     } else {
       $("host-state-text").textContent = blocker && blocker.code
         ? "无法开启（" + blocker.code + "）"
@@ -1626,13 +1725,28 @@
     selection.addRange(range);
   });
 
-  for (const id of ["cfg-preset", "cfg-port", "cfg-restrict", "cfg-authpw", "cfg-authacct", "cfg-assist", "cfg-power", "cfg-prevent-sleep", "cfg-dsu-enabled", "cfg-dsu-port"]) {
+  for (const id of ["cfg-preset", "cfg-port", "cfg-restrict", "cfg-authpw", "cfg-authacct", "cfg-assist", "cfg-power", "cfg-prevent-sleep", "cfg-multi-view", "cfg-follow-res", "cfg-away-mode", "cfg-privacy-image", "cfg-share-dirs", "cfg-zako-mode", "cfg-dsu-enabled", "cfg-dsu-port"]) {
     $(id).addEventListener("input", () => { state.settingsDirty = true; $("cfg-saved-note").textContent = ""; });
     $(id).addEventListener("change", () => { state.settingsDirty = true; });
   }
   $("cfg-restrict").addEventListener("change", syncAuthBox);
 
+  function validateSettingsInput() {
+    for (const line of parseShareDirLines($("cfg-share-dirs").value)) {
+      const err = validateShareDirLine(line);
+      if (err) return err;
+    }
+    const zako = parseZakoDisplayMode($("cfg-zako-mode").value);
+    if (!zako.ok) return zako.error;
+    return "";
+  }
+
   $("btn-save-settings").addEventListener("click", async () => {
+    const inputErr = validateSettingsInput();
+    if (inputErr) {
+      showActionMsg("", inputErr);
+      return;
+    }
     const values = readSettingsForm();
     if (!(values.listenPort >= 1024 && values.listenPort <= 65535)) {
       showActionMsg("", "监听端口必须在 1024–65535 之间。");
@@ -1645,10 +1759,18 @@
     const dsuChanged =
       values.dsuEnabled !== Boolean(state.config.dsuEnabled) ||
       values.dsuPort !== Number(state.config.dsuPort || 26760);
+    const startupChanged =
+      values.allowMultiView !== Boolean(state.config.allowMultiView) ||
+      values.followViewerResolution !== Boolean(state.config.followViewerResolution) ||
+      values.awayMode !== Boolean(state.config.awayMode) ||
+      values.privacyImage !== String(state.config.privacyImage || "") ||
+      values.shareDirs !== String(state.config.shareDirs || "") ||
+      values.zakoDisplayMode !== String(state.config.zakoDisplayMode || "");
     state.busyKey = "save-settings";
     try {
       await saveConfig(values);
       state.settingsDirty = false;
+      if (hostRunning() && startupChanged) state.startupDirty = true;
       $("cfg-saved-note").textContent = "已保存";
       if (hostRunning()) {
         try {
@@ -1677,7 +1799,7 @@
           return;
         }
       }
-      showActionMsg("设置已保存" + (values.restrictDirect && !values.authPassword && !values.authAccount ? "。注意：限制直控已开且未勾选任何认证方式，直接连接将被完全禁止。" : "。") + (dsuChanged ? "DSU/Cemuhook 变更需重启被控后生效。" : ""), "");
+      showActionMsg("设置已保存" + (values.restrictDirect && !values.authPassword && !values.authAccount ? "。注意：限制直控已开且未勾选任何认证方式，直接连接将被完全禁止。" : "。") + (dsuChanged ? "DSU/Cemuhook 变更需重启被控后生效。" : "") + (startupChanged && hostRunning() ? "多端观摩等启动项变更需重启被控后生效。" : ""), "");
     } catch (e) {
       showActionMsg("", errorText(e));
     } finally {
@@ -1687,6 +1809,11 @@
   });
 
   $("btn-host-start").addEventListener("click", async () => {
+    const inputErr = validateSettingsInput();
+    if (inputErr) {
+      showActionMsg("", inputErr);
+      return;
+    }
     const values = readSettingsForm();
     state.busyKey = "host-start";
     try {
@@ -1731,12 +1858,17 @@
     }
     state.busyKey = "host-restart";
     try {
+      const inputErr = validateSettingsInput();
+      if (inputErr) {
+        showActionMsg("", inputErr);
+        return;
+      }
       await saveConfig(readSettingsForm());
       await stopHost();
       state.autoStartTried = false;
       state.hostManualStop = false;
       const ok = await ensureHostStarted(true);
-      if (ok) showActionMsg("被控已按新端口重启。", "");
+      if (ok) showActionMsg("被控已按新配置重启。", "");
     } catch (e) {
       showActionMsg("", errorText(e));
     } finally {

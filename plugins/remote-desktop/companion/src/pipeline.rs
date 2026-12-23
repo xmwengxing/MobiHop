@@ -895,6 +895,7 @@ fn capture_loop(
                     cached_nv12
                         .as_ref()
                         .filter(|(cw, ch, _, cf)| *cw == w && *ch == h && *cf == format)
+                        .map(|(cw, ch, buf, cf)| (*cw, *ch, Arc::clone(buf), *cf))
                 } else {
                     None
                 };
@@ -910,10 +911,15 @@ fn capture_loop(
                         if rect.is_empty() {
                             return None;
                         }
-                        cached_nv12
+                        let cache_matches = cached_nv12
                             .as_ref()
-                            .filter(|(cw, ch, _, cf)| *cw == w && *ch == h && *cf == format)
-                            .map(|(_, _, buf, _)| (rect, Arc::clone(buf)))
+                            .is_some_and(|(cw, ch, _, cf)| *cw == w && *ch == h && *cf == format);
+                        if !cache_matches {
+                            return None;
+                        }
+                        // Wave 5：把缓存所有权直接交给增量转换，避免持有额外 Arc 引用导致
+                        // `Arc::make_mut` 在每次脏区更新时复制整帧 NV12。
+                        cached_nv12.take().map(|(_, _, buf, _)| (rect, buf))
                     })
                 } else {
                     None
@@ -935,7 +941,7 @@ fn capture_loop(
                 } else {
                     match cached {
                         // 静止画面且复用有效：只加引用计数，不拷贝像素。
-                        Some((_, _, buf, _)) => Arc::clone(buf),
+                        Some((_, _, buf, _)) => buf,
                         None => {
                             let conversion_start = Instant::now();
                             if let Some((rect, base)) = partial_base {
