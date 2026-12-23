@@ -1286,7 +1286,11 @@ mod windows_main {
             match mrd_companion::win::mf_dec::MfH264Decoder::open_with_codec_and_format(
                 &device,
                 codec,
-                mrd_companion::video::PixelFormat::Nv12,
+                if yuv444 {
+                    mrd_companion::video::PixelFormat::Yuv444
+                } else {
+                    mrd_companion::video::PixelFormat::Nv12
+                },
                 w,
                 h,
             ) {

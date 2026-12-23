@@ -1526,9 +1526,12 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                     .as_ref()
                     .map(|c| c.preferred_peak_nits)
                     .unwrap_or(0);
-                let viewer_supports_yuv444 = viewer_caps_support_yuv444(viewer_caps.as_ref());
                 let negotiated_codec = crate::video::VideoCodec::parse(&negotiated.codec)
                     .unwrap_or(crate::video::VideoCodec::H264);
+                // Windows 4:4:4 呈现依赖 HEVC RExt/AYUV 解码链路；若本次会话没协商到 HEVC，
+                // 即便 Viewer 声明了能力也不能接收 4:4:4，避免 H.264 444 黑屏。
+                let viewer_supports_yuv444 =
+                    session_supports_yuv444(negotiated_codec, viewer_caps.as_ref());
                 let hdr_negotiated = negotiated.hdr_passthrough && display_is_hdr;
                 let welcome = ControlMsg::Welcome {
                     session_id: session_id.clone(),
@@ -1695,11 +1698,19 @@ async fn wait_stream_applied(
 }
 
 fn viewer_caps_support_yuv444(caps: Option<&crate::session::NegotiationCaps>) -> bool {
-    caps.is_some_and(|c| {
-        c.codecs
+    caps.is_some_and(|caps| {
+        caps.codecs
             .iter()
+            .filter(|codec| codec.codec == "hevc")
             .any(|codec| codec.pixel_formats.iter().any(|f| f == "yuv444"))
     })
+}
+
+fn session_supports_yuv444(
+    codec: crate::video::VideoCodec,
+    caps: Option<&crate::session::NegotiationCaps>,
+) -> bool {
+    codec == crate::video::VideoCodec::Hevc && viewer_caps_support_yuv444(caps)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4599,8 +4610,25 @@ mod tests {
         assert!(!viewer_caps_support_yuv444(None));
         let mut caps = crate::session::NegotiationCaps::h264_baseline(1920, 1080, 60, 1);
         assert!(!viewer_caps_support_yuv444(Some(&caps)));
+        // 仅声明在 H.264 上不足以接收 4:4:4：Windows AYUV 解码链路只属于 HEVC。
         caps.codecs[0].pixel_formats.push("yuv444".into());
+        assert!(!viewer_caps_support_yuv444(Some(&caps)));
+        assert!(!session_supports_yuv444(
+            crate::video::VideoCodec::H264,
+            Some(&caps)
+        ));
+        caps = caps.with_verified_hevc(1920, 1080, 60);
+        let hevc = caps.codecs.iter_mut().find(|c| c.codec == "hevc").unwrap();
+        hevc.pixel_formats.push("yuv444".into());
         assert!(viewer_caps_support_yuv444(Some(&caps)));
+        assert!(session_supports_yuv444(
+            crate::video::VideoCodec::Hevc,
+            Some(&caps)
+        ));
+        assert!(!session_supports_yuv444(
+            crate::video::VideoCodec::Av1,
+            Some(&caps)
+        ));
     }
 
     #[tokio::test]

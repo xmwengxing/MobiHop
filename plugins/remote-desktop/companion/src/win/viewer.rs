@@ -2123,21 +2123,39 @@ impl D3dPresenter {
             let pitch = mapped.RowPitch as usize;
             let base = mapped.pData as *const u8;
             let mut rgb = vec![0u8; w * h * 3];
-            // BT.601 limited-range NV12→RGB（与网页版 VideoFrame 显示近似一致即可）。
-            for y in 0..h {
-                let yrow = std::slice::from_raw_parts(base.add(y * pitch), pitch);
-                let uv_row = std::slice::from_raw_parts(
-                    base.add(pitch * desc.Height as usize + (y / 2) * pitch),
-                    pitch,
-                );
-                for x in 0..w {
-                    let yv = (yrow[x] as i32 - 16).max(0) as f64 * 1.164;
-                    let u = uv_row[(x / 2) * 2] as f64 - 128.0;
-                    let v = uv_row[(x / 2) * 2 + 1] as f64 - 128.0;
-                    let o = (y * w + x) * 3;
-                    rgb[o] = (yv + 1.596 * v).round().clamp(0.0, 255.0) as u8;
-                    rgb[o + 1] = (yv - 0.813 * v - 0.391 * u).round().clamp(0.0, 255.0) as u8;
-                    rgb[o + 2] = (yv + 2.018 * u).round().clamp(0.0, 255.0) as u8;
+            if surface.pixel_format == crate::video::PixelFormat::Yuv444 {
+                // D3D11 AYUV 内存布局为 V/U/Y/A；按 BT.709 limited 转 RGB，与编码端一致。
+                for y in 0..h {
+                    let row = std::slice::from_raw_parts(base.add(y * pitch), pitch);
+                    for x in 0..w {
+                        let o = x * 4;
+                        let v = row[o] as f64 - 128.0;
+                        let u = row[o + 1] as f64 - 128.0;
+                        let yy = (row[o + 2] as f64 - 16.0).max(0.0) * 1.164;
+                        let rgb_o = (y * w + x) * 3;
+                        rgb[rgb_o] = (yy + 1.793 * v).round().clamp(0.0, 255.0) as u8;
+                        rgb[rgb_o + 1] =
+                            (yy - 0.213 * u - 0.533 * v).round().clamp(0.0, 255.0) as u8;
+                        rgb[rgb_o + 2] = (yy + 2.112 * u).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            } else {
+                // BT.601 limited-range NV12→RGB（与网页版 VideoFrame 显示近似一致即可）。
+                for y in 0..h {
+                    let yrow = std::slice::from_raw_parts(base.add(y * pitch), pitch);
+                    let uv_row = std::slice::from_raw_parts(
+                        base.add(pitch * desc.Height as usize + (y / 2) * pitch),
+                        pitch,
+                    );
+                    for x in 0..w {
+                        let yv = (yrow[x] as i32 - 16).max(0) as f64 * 1.164;
+                        let u = uv_row[(x / 2) * 2] as f64 - 128.0;
+                        let v = uv_row[(x / 2) * 2 + 1] as f64 - 128.0;
+                        let o = (y * w + x) * 3;
+                        rgb[o] = (yv + 1.596 * v).round().clamp(0.0, 255.0) as u8;
+                        rgb[o + 1] = (yv - 0.813 * v - 0.391 * u).round().clamp(0.0, 255.0) as u8;
+                        rgb[o + 2] = (yv + 2.018 * u).round().clamp(0.0, 255.0) as u8;
+                    }
                 }
             }
             self._context.Unmap(&staging, 0);
@@ -2909,7 +2927,8 @@ impl WindowState {
                     cmd_id: ID_CHROMA444 as u32,
                     label: "清晰文字 4:4:4".into(),
                     on: self.chroma444,
-                    disabled: !crate::win::mf_dec::supports_yuv444_decode(),
+                    disabled: !crate::win::mf_dec::supports_yuv444_decode()
+                        || self.codec != crate::video::VideoCodec::Hevc,
                 });
                 items.push(MenuItem::Toggle {
                     cmd_id: ID_HDR10 as u32,
@@ -4242,6 +4261,7 @@ fn run_viewer_thread(
             let mut fps_window_start = Instant::now();
             let mut device_recoveries = 0u32;
             let mut consecutive_present_errs = 0u32;
+            let mut last_presented_fmt: Option<crate::video::PixelFormat> = None;
             let mut seen_reset_seq = render_queue.reset_seq();
 
             loop {
@@ -4467,6 +4487,18 @@ fn run_viewer_thread(
                     match presenter.present_surface(&surface, aw, ah, plan) {
                         Ok(present_ms) => {
                             consecutive_present_errs = 0;
+                            if last_presented_fmt != Some(surface.pixel_format)
+                                && std::env::var_os("MRD_DEBUG_PROBE").is_some()
+                            {
+                                crate::log_diag(&format!(
+                                    "[rd-viewer] presented fmt={} codec={} {}x{}",
+                                    surface.pixel_format.as_str(),
+                                    render_codec.as_str(),
+                                    surface.width,
+                                    surface.height
+                                ));
+                            }
+                            last_presented_fmt = Some(surface.pixel_format);
                             present_win.record_ms(present_ms);
                             fps_frames += 1;
                             if render_shared_t
@@ -5785,7 +5817,9 @@ unsafe fn dispatch_viewer_command(
         return;
     }
     if cmd == ID_CHROMA444 {
-        if !crate::win::mf_dec::supports_yuv444_decode() {
+        if !crate::win::mf_dec::supports_yuv444_decode()
+            || state.codec != crate::video::VideoCodec::Hevc
+        {
             return;
         }
         state.chroma444 = !state.chroma444;
