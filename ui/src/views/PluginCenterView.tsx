@@ -3285,7 +3285,9 @@ export function PluginCenterView() {
                         </button>
                       )}
 
-                      {plugin.hasConfig && plugin.state !== 'revoked' ? (
+                      {plugin.hasConfig &&
+                      plugin.state !== 'revoked' &&
+                      plugin.id !== 'com.mobihop.remote-desktop' ? (
                         <button
                           type="button"
                           onClick={() => setConfigTarget(plugin)}

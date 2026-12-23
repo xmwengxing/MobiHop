@@ -11,8 +11,10 @@ pub mod annexb;
 pub mod audio;
 pub mod audit;
 pub mod clipboard;
+pub mod clipboard_offer;
 pub mod consent;
 pub mod device_account;
+pub mod display_follow;
 pub mod fec;
 pub mod file_transfer;
 pub mod frag;
@@ -28,7 +30,9 @@ pub mod peripherals;
 pub mod pipeline;
 pub mod power;
 pub mod privacy;
+pub mod privacy_image;
 pub mod session;
+pub mod shared_dirs;
 pub mod transport;
 pub mod video;
 pub mod viewer;
@@ -744,6 +748,58 @@ impl Companion {
                 None => return tool_error("invalid_arguments", "accessPassword must be a string"),
             },
         };
+        // Phase 3：受控只读共享目录（`name=path@device[,device]` 列表）。
+        let shared_dirs = match args.get("shareDirs") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(v) => {
+                let Some(arr) = v.as_array() else {
+                    return tool_error(
+                        "invalid_arguments",
+                        "shareDirs must be an array of strings",
+                    );
+                };
+                let mut out = Vec::with_capacity(arr.len());
+                for (idx, item) in arr.iter().enumerate() {
+                    let Some(s) = item.as_str() else {
+                        return tool_error(
+                            "invalid_arguments",
+                            "shareDirs entries must be strings",
+                        );
+                    };
+                    match crate::shared_dirs::parse_share_dir_spec(idx, s) {
+                        Ok(g) => out.push(g),
+                        Err(e) => return tool_error("invalid_arguments", &e),
+                    }
+                }
+                out
+            }
+        };
+        let parse_bool_arg = |name: &str, default: bool| -> Result<bool, String> {
+            match args.get(name) {
+                None | Some(Value::Null) => Ok(default),
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| format!("{name} must be a boolean")),
+            }
+        };
+        let allow_multi_view = match parse_bool_arg("allowMultiView", false) {
+            Ok(b) => b,
+            Err(e) => return tool_error("invalid_arguments", &e),
+        };
+        let away_mode = match parse_bool_arg("awayMode", false) {
+            Ok(b) => b,
+            Err(e) => return tool_error("invalid_arguments", &e),
+        };
+        let privacy_image = args
+            .get("privacyImage")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from);
+        let follow_viewer_resolution = match parse_bool_arg("followViewerResolution", false) {
+            Ok(b) => b,
+            Err(e) => return tool_error("invalid_arguments", &e),
+        };
         let persistent = match args.get("persistent") {
             // RD21.21：缺省常驻——监听器在查看器断开后继续存在（一次性语义由邀请 TTL 到期停机负责），
             // 旧缺省「无口令即非持久」让 mesh_trusted 被控在首个会话结束就整体停机、后续永远连不上。
@@ -834,6 +890,11 @@ impl Companion {
                 transport,
                 ttl_ms: invite_ttl_ms,
                 access_password: access_password.clone(),
+                shared_dirs,
+                allow_multi_view,
+                away_mode,
+                privacy_image,
+                follow_viewer_resolution,
                 persistent,
                 ..Default::default()
             };

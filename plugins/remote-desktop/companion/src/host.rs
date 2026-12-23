@@ -102,6 +102,27 @@ pub struct StreamSnapshot {
     pub source_height: u32,
 }
 
+/// Phase 3：显示布局恢复守卫（Windows 下调用 ChangeDisplaySettingsExW + pending 快照；
+/// 其它平台编译为空操作，避免为 Linux/macOS 引入额外显示服务依赖）。
+mod layout_guard {
+    #[cfg(windows)]
+    pub use crate::win::display_layout::DisplayLayoutGuard;
+
+    #[cfg(not(windows))]
+    pub struct DisplayLayoutGuard;
+
+    #[cfg(not(windows))]
+    impl DisplayLayoutGuard {
+        pub fn capture() -> Self {
+            Self
+        }
+        pub fn apply_resolution(&mut self, _width: u32, _height: u32) -> bool {
+            false
+        }
+        pub fn restore(&mut self) {}
+    }
+}
+
 pub struct HostOptions {
     pub bind_addr: SocketAddr,
     /// 写入邀请串的对外虚拟 IP（未指定时回落到监听地址 IP）。
@@ -155,6 +176,16 @@ pub struct HostOptions {
     pub device_account_verifier: Option<Arc<dyn DeviceAccountVerifier>>,
     /// RD14：是否持续等待下一次连接（开启后单次 Viewer 断开回到 Waiting，而不是直接退出 Host；仍严格单活跃会话）。
     pub persistent: bool,
+    /// Phase 3：按设备授权的只读共享目录（默认空 = 不共享任何目录）。
+    pub shared_dirs: Vec<crate::shared_dirs::SharedDirGrant>,
+    /// Phase 3：允许 1 个主控 + 多个只读观摩端共享同一路编码流（默认关闭，保持单会话行为）。
+    pub allow_multi_view: bool,
+    /// Phase 3：Away Mode（熄屏待命、会话期间保持系统运行）。
+    pub away_mode: bool,
+    /// Phase 3：隐私屏保自定义背景图片（BMP/PNG；None = 默认深色卡片）。
+    pub privacy_image: Option<PathBuf>,
+    /// Phase 3：允许主控端通过推流配置请求临时切换被控端显示器分辨率（会话结束/崩溃恢复原布局）。
+    pub follow_viewer_resolution: bool,
 }
 
 impl Default for HostOptions {
@@ -185,6 +216,11 @@ impl Default for HostOptions {
             prevent_sleep: true,
             device_account_verifier: None,
             persistent: false,
+            shared_dirs: Vec::new(),
+            allow_multi_view: false,
+            away_mode: false,
+            privacy_image: None,
+            follow_viewer_resolution: false,
         }
     }
 }
@@ -291,6 +327,31 @@ fn session_permissions(control: bool) -> Vec<String> {
     }
 }
 
+/// Phase 3：多客户端共享（1 控 + N 只读观摩）帧/控制消息广播中枢。
+/// 主会话独占采集与编码，编码帧与控制响应经此分发给观摩端；观摩端的请求经 `request_tx`
+/// 回到主会话统一处理，确保控制权与剪贴板/共享目录逻辑只有单一实现。
+struct ViewHub {
+    frames: tokio::sync::broadcast::Sender<Arc<WireVideoFrame>>,
+    ctrl: tokio::sync::broadcast::Sender<ControlMsg>,
+    request_tx: tokio::sync::mpsc::Sender<ControlMsg>,
+    request_rx: tokio::sync::Mutex<Option<tokio::sync::mpsc::Receiver<ControlMsg>>>,
+}
+
+/// 主会话实际协商出的码流档案。观摩端 Welcome 必须复用它，而不是按观摩端自身能力
+/// 重新协商出另一套编解码/像素格式（否则广播码流与 Welcome 不一致会黑屏）。
+#[derive(Clone)]
+struct MainStreamProfile {
+    codec: String,
+    pixel_format: String,
+    color_space: String,
+    hdr_active: bool,
+    fallback_reason: Option<String>,
+    width: u32,
+    height: u32,
+    fps: u32,
+    host_caps: crate::session::NegotiationCaps,
+}
+
 struct SharedState {
     session_id: String,
     listen_addr: String,
@@ -342,6 +403,12 @@ struct SharedState {
     /// 被控默认流参数（初始画质预设）：可在设置里热更新，新连接协商 Welcome 与
     /// 推流初始 PipelineConfig 都读这里，而不是启动时固定死的 opts。
     default_stream: Mutex<StreamSnapshot>,
+    /// Phase 3：多客户端共享中枢（仅主会话存在期间为 Some）。
+    view_hub: Mutex<Option<ViewHub>>,
+    /// 观摩端因广播滞后丢帧时置位，由主会话流水线 sink 转成关键帧请求。
+    observer_keyframe_req: AtomicBool,
+    /// 当前主会话协商档案（供新接入观摩端 Welcome 复用）。
+    main_stream_profile: Mutex<Option<MainStreamProfile>>,
 }
 
 impl SharedState {
@@ -838,6 +905,14 @@ fn verify_device_account(
 
 /// 启动 Host 监听并生成每会话自签证书、SPKI Pin、一次性邀请串、可选访问密码闸门与本机同意面板。
 pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<HostHandle, String> {
+    // Phase 3：若上次临时修改过被控端分辨率但进程异常退出，启动时先恢复原始显示模式并清理快照。
+    #[cfg(windows)]
+    if let Some(saved) = crate::win::display_layout::DisplayLayoutGuard::recover_pending() {
+        crate::log_diag(&format!(
+            "[rd-display] recovered pending display layout ({}x{}@{})",
+            saved.width, saved.height, saved.display_frequency
+        ));
+    }
     let password_gate = match opts.access_password.as_deref() {
         Some(pw) => Some(Arc::new(Mutex::new(PasswordGate::new(pw)?))),
         None => None,
@@ -856,6 +931,8 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
     };
     let direct_mode = password_gate.is_some();
     let persistent = opts.persistent || direct_mode;
+    let allow_multi_view = opts.allow_multi_view;
+    let follow_viewer_resolution = opts.follow_viewer_resolution;
 
     // P1-2：常驻直连 Host 使用持久化身份证书（SPKI 指纹跨重启稳定），
     // Viewer 端据此做 known-hosts TOFU 固定，防止主动 MITM 窃取访问密码/系统口令。
@@ -960,6 +1037,9 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
             source_width: 0,
             source_height: 0,
         }),
+        view_hub: Mutex::new(None),
+        observer_keyframe_req: AtomicBool::new(false),
+        main_stream_profile: Mutex::new(None),
     });
     let invite_slot = Arc::new(Mutex::new(Some(invite_string.clone())));
 
@@ -1078,7 +1158,7 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                     });
                     let allow_same_ip_auth =
                         persistent && !channel.peer_addr.ip().is_loopback() && same_ip;
-                    if !allow_same_ip_auth {
+                    if !allow_same_ip_auth && !allow_multi_view {
                         shared.rejected_connections.fetch_add(1, Ordering::Relaxed);
                         audit.record(AuditRecord {
                             ts_ms: 0,
@@ -1115,7 +1195,8 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                     password,
                     username,
                     auth_mode,
-                    watch_only,
+                    watch_only: requested_watch_only,
+                    viewer_name,
                     capabilities: viewer_caps,
                     ..
                 }) = hello
@@ -1171,7 +1252,7 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                 };
                 let gate_now = shared.device_account_gate.lock().unwrap().clone();
                 let password_gate_now = shared.password_gate.lock().unwrap().clone();
-                let verdict = match mode {
+                let mut verdict = match mode {
                     AuthMode::DeviceAccount => {
                         let allow_now = shared.allow_device_account_auth.load(Ordering::Acquire);
                         let peer_key = channel.peer_addr.ip().to_string();
@@ -1305,6 +1386,19 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                     u.zeroize();
                 }
 
+                // Phase 3：开启多客户端共享且主会话仍活跃时，允许只读观摩端复用同一邀请链接。
+                // TokenGate 已校验候选令牌摘要与主会话一致（错误候选仍返回 invalid_token），
+                // 这里把「正确令牌的重放」放行；随后 observer_role 分支强制只读、不可抢占控制权。
+                if allow_multi_view
+                    && mode == AuthMode::Legacy
+                    && used_token
+                    && verdict.decision == AuthDecision::AlreadyUsed
+                    && shared.active_viewer.load(Ordering::Acquire)
+                {
+                    verdict.decision = AuthDecision::Accepted;
+                    verdict.audit = true;
+                }
+
                 if verdict.decision != AuthDecision::Accepted {
                     let code = verdict
                         .code_override
@@ -1373,9 +1467,15 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                     }
                 }
 
+                // Phase 3：显式开启多客户端共享时，已存在主会话期间的新连接作为只读观摩端接入，
+                // 不得抢占/踢掉主会话，也不改变主会话的控制权。
+                let observer_role =
+                    allow_multi_view && shared.active_viewer.load(Ordering::Acquire);
+                let watch_only = requested_watch_only || observer_role;
                 // P1-3 认证通过后的单会话保护：同源 IP 重连先优雅通知旧会话退出并短等释放；
                 // 其它来源在已有活跃会话时明确拒绝 session_busy。
                 if shared.active_viewer.load(Ordering::Acquire)
+                    && !observer_role
                     && persistent
                     && !channel.peer_addr.ip().is_loopback()
                 {
@@ -1411,10 +1511,11 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                         }
                     }
                 }
-                if shared
-                    .active_viewer
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_err()
+                if !observer_role
+                    && shared
+                        .active_viewer
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
                 {
                     shared.rejected_connections.fetch_add(1, Ordering::Relaxed);
                     audit.record(AuditRecord {
@@ -1438,7 +1539,18 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                     continue;
                 }
                 fail_streak = 0;
-                if used_token || !persistent {
+                if !observer_role && allow_multi_view {
+                    let (frames, _) = tokio::sync::broadcast::channel(256);
+                    let (ctrl, _) = tokio::sync::broadcast::channel(256);
+                    let (request_tx, request_rx) = tokio::sync::mpsc::channel(64);
+                    *shared.view_hub.lock().unwrap() = Some(ViewHub {
+                        frames,
+                        ctrl,
+                        request_tx,
+                        request_rx: tokio::sync::Mutex::new(Some(request_rx)),
+                    });
+                }
+                if (used_token || !persistent) && !allow_multi_view {
                     wipe_invite_slot(&invite_slot);
                 }
 
@@ -1546,24 +1658,68 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                     ));
                 }
                 let hdr_negotiated = negotiated.hdr_passthrough && display_is_hdr;
+                let main_color_space = if hdr_negotiated {
+                    "bt2020-pq".to_string()
+                } else {
+                    "bt709-sdr".to_string()
+                };
+                if !observer_role {
+                    *shared.main_stream_profile.lock().unwrap() = Some(MainStreamProfile {
+                        codec: negotiated_codec.as_str().to_string(),
+                        pixel_format: negotiated.pixel_format.clone(),
+                        color_space: main_color_space.clone(),
+                        hdr_active: hdr_negotiated,
+                        fallback_reason: negotiated.fallback_reason.clone(),
+                        width: def.max_width,
+                        height: def.max_height,
+                        fps: def.fps,
+                        host_caps: host_caps.clone(),
+                    });
+                }
+                let main_profile = if observer_role {
+                    shared.main_stream_profile.lock().unwrap().clone()
+                } else {
+                    None
+                };
+                let welcome_caps = main_profile
+                    .as_ref()
+                    .map(|p| p.host_caps.clone())
+                    .unwrap_or_else(|| host_caps.clone());
                 let welcome = ControlMsg::Welcome {
                     session_id: session_id.clone(),
                     display: opts.display,
-                    codec: negotiated_codec.as_str().to_string(),
-                    width: def.max_width,
-                    height: def.max_height,
-                    fps: def.fps,
+                    codec: main_profile
+                        .as_ref()
+                        .map(|p| p.codec.clone())
+                        .unwrap_or_else(|| negotiated_codec.as_str().to_string()),
+                    width: main_profile
+                        .as_ref()
+                        .map(|p| p.width)
+                        .unwrap_or(def.max_width),
+                    height: main_profile
+                        .as_ref()
+                        .map(|p| p.height)
+                        .unwrap_or(def.max_height),
+                    fps: main_profile.as_ref().map(|p| p.fps).unwrap_or(def.fps),
                     permissions: perms_now.clone(),
                     // 仅对携带扩展能力的新端回传 capabilities，对旧端保持原样零破坏。
-                    capabilities: viewer_caps.map(|_| host_caps.clone()),
-                    pixel_format: negotiated.pixel_format.clone(),
-                    color_space: if hdr_negotiated {
-                        "bt2020-pq".into()
-                    } else {
-                        "bt709-sdr".into()
-                    },
-                    hdr_active: hdr_negotiated,
-                    fallback_reason: negotiated.fallback_reason.clone(),
+                    capabilities: viewer_caps.map(|_| welcome_caps),
+                    pixel_format: main_profile
+                        .as_ref()
+                        .map(|p| p.pixel_format.clone())
+                        .unwrap_or_else(|| negotiated.pixel_format.clone()),
+                    color_space: main_profile
+                        .as_ref()
+                        .map(|p| p.color_space.clone())
+                        .unwrap_or_else(|| main_color_space.clone()),
+                    hdr_active: main_profile
+                        .as_ref()
+                        .map(|p| p.hdr_active)
+                        .unwrap_or(hdr_negotiated),
+                    fallback_reason: main_profile
+                        .as_ref()
+                        .and_then(|p| p.fallback_reason.clone())
+                        .or_else(|| negotiated.fallback_reason.clone()),
                 };
                 if channel.ctrl_tx.send(welcome).await.is_err() {
                     shared.inbound.lock().unwrap().remove(&inbound_id);
@@ -1574,11 +1730,13 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                     continue;
                 }
 
-                *shared.state.lock().unwrap() = if session_control.load(Ordering::Acquire) {
-                    HostState::StreamingControl
-                } else {
-                    HostState::StreamingView
-                };
+                if !observer_role {
+                    *shared.state.lock().unwrap() = if session_control.load(Ordering::Acquire) {
+                        HostState::StreamingControl
+                    } else {
+                        HostState::StreamingView
+                    };
+                }
                 audit.record(AuditRecord {
                     ts_ms: 0,
                     event: "viewer_connected".into(),
@@ -1595,6 +1753,17 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                         _ => Some(if used_token { "invite" } else { "password" }.into()),
                     },
                 });
+
+                // Phase 3：观摩端只接收主会话广播的帧与控制消息，不采集、不编码、不注入输入。
+                if observer_role {
+                    let shared_o = shared.clone();
+                    let stop_o = session_stop.clone();
+                    let inbound_o = inbound_id.clone();
+                    tokio::spawn(async move {
+                        run_observer_session(channel, shared_o, inbound_o, stop_o).await;
+                    });
+                    continue;
+                }
 
                 // 在后台运行本次推流 + 输入循环，同时主循环继续拒绝第 2 个连接。
                 let shared_s = shared.clone();
@@ -1622,6 +1791,10 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                     .unwrap_or_else(crate::file_transfer::default_inbox_dir);
                 let client_cursor = negotiated.client_cursor;
                 let hdr_passthrough = negotiated.hdr_passthrough;
+                let shared_dirs_session = Arc::new(crate::shared_dirs::SharedDirSet::new(
+                    opts.shared_dirs.clone(),
+                ));
+                let privacy_image_session = opts.privacy_image.clone();
                 tokio::spawn(async move {
                     run_streaming_session(
                         channel,
@@ -1637,11 +1810,15 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                         session_notify,
                         session_stop,
                         inbound_id,
+                        viewer_name,
+                        shared_dirs_session,
                         transfer_dir,
                         persistent,
                         shared_s,
                         stop_s,
                         audit_s,
+                        privacy_image_session,
+                        follow_viewer_resolution,
                     )
                     .await;
                 });
@@ -1652,7 +1829,8 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
 
     // 被控运行期间保持本机唤醒（防止闲置/最小化查看器期间被控端息屏、锁屏导致
     // 采集停帧且 SendInput 被安全桌面拒绝）；宿主停止或 Drop 时由守护自动释放。
-    let sleep_inhibitor = crate::power::SleepInhibitor::new(opts.prevent_sleep);
+    let sleep_inhibitor =
+        crate::power::SleepInhibitor::new_with_away(opts.prevent_sleep, opts.away_mode);
 
     Ok(HostHandle {
         session_id,
@@ -1726,6 +1904,267 @@ fn session_supports_yuv444(
     codec == crate::video::VideoCodec::Hevc && viewer_caps_support_yuv444(caps)
 }
 
+struct HostClipUpload {
+    rel_path: String,
+    file: std::fs::File,
+    total_bytes: u64,
+    written: u64,
+}
+
+fn clipboard_fingerprint(
+    paths: &[PathBuf],
+    image: Option<&crate::clipboard_offer::ClipboardImageData>,
+) -> String {
+    let files = crate::clipboard::files_fingerprint(paths);
+    let img = image
+        .map(|i| crate::clipboard_offer::sha256_hex(&i.data))
+        .unwrap_or_default();
+    format!("{files}|{img}")
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_clipboard_file(
+    ctrl_tx: tokio::sync::mpsc::Sender<ControlMsg>,
+    queue_delay_ms: Arc<AtomicU32>,
+    congested: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    global_stop: Arc<AtomicBool>,
+    offer_id: String,
+    entry_id: String,
+    rel_path: String,
+    path: PathBuf,
+    total_bytes: u64,
+) {
+    use base64::Engine;
+    use sha2::Digest;
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(&path) else {
+        let _ = ctrl_tx
+            .send(ControlMsg::ClipboardTransferDone {
+                transfer_id: entry_id,
+                offer_id,
+                ok: false,
+                saved_path: None,
+                message: "failed to open clipboard source".into(),
+            })
+            .await;
+        return;
+    };
+    let mut hasher = sha2::Sha256::new();
+    let mut offset = 0u64;
+    let mut buf = vec![0u8; crate::file_transfer::FILE_CHUNK_BYTES];
+    loop {
+        if stop.load(Ordering::Relaxed) || global_stop.load(Ordering::Relaxed) {
+            break;
+        }
+        while (congested.load(Ordering::Relaxed)
+            || (queue_delay_ms.load(Ordering::Relaxed) != u32::MAX
+                && queue_delay_ms.load(Ordering::Relaxed) >= 80)
+            || ctrl_tx.capacity() < 16)
+            && !stop.load(Ordering::Relaxed)
+            && !global_stop.load(Ordering::Relaxed)
+        {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let n = match file.read(&mut buf) {
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        if n > 0 {
+            hasher.update(&buf[..n]);
+        }
+        let eof = n == 0 || offset + n as u64 >= total_bytes;
+        let sha = if eof {
+            use sha2::Digest;
+            Some(
+                hasher
+                    .clone()
+                    .finalize()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let chunk = if n == 0 { &buf[..0] } else { &buf[..n] };
+        if ctrl_tx
+            .send(ControlMsg::ClipboardFileChunk {
+                offer_id: offer_id.clone(),
+                entry_id: entry_id.clone(),
+                rel_path: rel_path.clone(),
+                offset,
+                total_bytes,
+                data_b64: base64::engine::general_purpose::STANDARD.encode(chunk),
+                eof,
+                sha256: sha,
+            })
+            .await
+            .is_err()
+        {
+            break;
+        }
+        offset += n as u64;
+        if eof {
+            break;
+        }
+    }
+}
+
+async fn stream_clipboard_image(
+    ctrl_tx: tokio::sync::mpsc::Sender<ControlMsg>,
+    queue_delay_ms: Arc<AtomicU32>,
+    congested: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    global_stop: Arc<AtomicBool>,
+    offer_id: String,
+    image: crate::clipboard_offer::ClipboardImageData,
+) {
+    use base64::Engine;
+    let total_bytes = image.data.len() as u64;
+    let sha = crate::clipboard_offer::sha256_hex(&image.data);
+    let mut offset = 0usize;
+    loop {
+        if stop.load(Ordering::Relaxed) || global_stop.load(Ordering::Relaxed) {
+            break;
+        }
+        while (congested.load(Ordering::Relaxed)
+            || (queue_delay_ms.load(Ordering::Relaxed) != u32::MAX
+                && queue_delay_ms.load(Ordering::Relaxed) >= 80)
+            || ctrl_tx.capacity() < 16)
+            && !stop.load(Ordering::Relaxed)
+            && !global_stop.load(Ordering::Relaxed)
+        {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let end = (offset + crate::file_transfer::FILE_CHUNK_BYTES).min(image.data.len());
+        let eof = end >= image.data.len();
+        let data = &image.data[offset..end];
+        if ctrl_tx
+            .send(ControlMsg::ClipboardImageChunk {
+                offer_id: offer_id.clone(),
+                offset: offset as u64,
+                total_bytes,
+                width: image.width,
+                height: image.height,
+                mime: image.mime.clone(),
+                data_b64: base64::engine::general_purpose::STANDARD.encode(data),
+                eof,
+                sha256: if eof { Some(sha.clone()) } else { None },
+            })
+            .await
+            .is_err()
+        {
+            break;
+        }
+        offset = end;
+        if eof {
+            break;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Phase 3：只读观摩会话循环。
+///
+/// 观摩端不运行采集/编码，只订阅主会话的广播帧与控制消息；自身允许的只读请求
+/// （文本/文件/图片剪贴板、共享目录、关键帧）转发给主会话统一处理。
+async fn run_observer_session(
+    mut channel: PeerChannel,
+    shared: Arc<SharedState>,
+    inbound_id: String,
+    session_stop: Arc<AtomicBool>,
+) {
+    let hub_subs = {
+        let hub = shared.view_hub.lock().unwrap();
+        hub.as_ref()
+            .map(|h| (h.frames.subscribe(), h.ctrl.subscribe()))
+    };
+    let Some((mut frame_rx, mut ctrl_sub)) = hub_subs else {
+        let _ = channel
+            .ctrl_tx
+            .send(ControlMsg::Stop {
+                reason: "shared_session_ended".into(),
+            })
+            .await;
+        shared.inbound.lock().unwrap().remove(&inbound_id);
+        return;
+    };
+    loop {
+        let request_tx = {
+            shared
+                .view_hub
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|h| h.request_tx.clone())
+        };
+        tokio::select! {
+            biased;
+            frame = frame_rx.recv() => match frame {
+                Ok(frame) => {
+                    if channel.video_tx.try_send((*frame).clone()).is_err() {
+                        // 观摩端队列满：通知主会话尽快补关键帧，避免断参考链花屏。
+                        shared.observer_keyframe_req.store(true, Ordering::Relaxed);
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    shared.observer_keyframe_req.store(true, Ordering::Relaxed);
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            },
+            msg = ctrl_sub.recv() => match msg {
+                Ok(m) => {
+                    if channel.ctrl_tx.try_send(m).is_err() {
+                        // 控制面队列满时丢弃非关键消息（下次状态同步会补齐）。
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            },
+            incoming = channel.ctrl_rx.recv() => match incoming {
+                Some(ControlMsg::Ping { seq, sent_ms }) => {
+                    if channel
+                        .ctrl_tx
+                        .send(ControlMsg::Pong { seq, sent_ms })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Some(ControlMsg::Stop { .. }) => break,
+                // 只读观摩端严格白名单转发：剪贴板按需拉取、共享目录只读列举/下载、关键帧与能力探测。
+                Some(
+                    msg @ (ControlMsg::ClipboardPull { .. }
+                    | ControlMsg::SharedDirListRequest
+                    | ControlMsg::SharedDirDownloadRequest { .. }
+                    | ControlMsg::RequestKeyframe
+                    | ControlMsg::ProbeCapabilities),
+                ) => {
+                    if let Some(tx) = &request_tx {
+                        if tx.send(msg).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                // 其余消息（输入/配置/隐私/电源/上传/音频控制等）一律丢弃：控制权严格单写者。
+                Some(_) => {}
+                None => break,
+            },
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                if session_stop.load(Ordering::Acquire)
+                    || shared.view_hub.lock().unwrap().is_none()
+                {
+                    break;
+                }
+            }
+        }
+    }
+    shared.inbound.lock().unwrap().remove(&inbound_id);
+    session_stop.store(true, Ordering::Release);
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_streaming_session(
     mut channel: PeerChannel,
@@ -1741,14 +2180,77 @@ async fn run_streaming_session(
     session_notify: Arc<Notify>,
     session_stop: Arc<AtomicBool>,
     inbound_id: String,
+    viewer_name: String,
+    shared_dirs: Arc<crate::shared_dirs::SharedDirSet>,
     transfer_dir: PathBuf,
     persistent: bool,
     shared: Arc<SharedState>,
     global_stop: Arc<AtomicBool>,
     audit: Arc<AuditLog>,
+    privacy_image: Option<PathBuf>,
+    follow_viewer_resolution: bool,
 ) {
     let keyframe_req = Arc::new(AtomicBool::new(true));
+    let mut display_guard = layout_guard::DisplayLayoutGuard::capture();
     let frame_id = Arc::new(AtomicU32::new(1));
+    // Phase 3：多客户端共享开启时，主会话的编码帧与控制响应通过中枢广播给观摩端，
+    // 观摩端的只读请求经合并通道回到本会话处理（单一控制权/单一编码器）。
+    let mut observer_req_rx: Option<tokio::sync::mpsc::Receiver<ControlMsg>> = None;
+    let hub_pair = {
+        let hub = shared.view_hub.lock().unwrap();
+        hub.as_ref().map(|h| {
+            let req_rx = h
+                .request_rx
+                .try_lock()
+                .ok()
+                .and_then(|mut guard| guard.take());
+            (h.ctrl.clone(), h.frames.clone(), req_rx)
+        })
+    };
+    if let Some((hub_ctrl, hub_frames, req_rx)) = hub_pair {
+        if let Some(rx) = req_rx {
+            observer_req_rx = Some(rx);
+        }
+        let (tap_tx, mut tap_rx) = tokio::sync::mpsc::channel::<ControlMsg>(256);
+        let real_ctrl = std::mem::replace(&mut channel.ctrl_tx, tap_tx);
+        tokio::spawn(async move {
+            while let Some(msg) = tap_rx.recv().await {
+                let _ = hub_ctrl.send(msg.clone());
+                if real_ctrl.send(msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let (tap_vtx, mut tap_vrx) = tokio::sync::mpsc::channel::<WireVideoFrame>(4);
+        let real_video = std::mem::replace(&mut channel.video_tx, tap_vtx);
+        tokio::spawn(async move {
+            while let Some(frame) = tap_vrx.recv().await {
+                let arc = Arc::new(frame);
+                let _ = hub_frames.send(arc.clone());
+                if real_video.send((*arc).clone()).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    if let Some(mut orx) = observer_req_rx {
+        let (merged_tx, merged_rx) = tokio::sync::mpsc::channel::<ControlMsg>(64);
+        let mut original = std::mem::replace(&mut channel.ctrl_rx, merged_rx);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    m = original.recv() => match m {
+                        Some(msg) => if merged_tx.send(msg).await.is_err() { break },
+                        None => break,
+                    },
+                    m = orx.recv() => match m {
+                        Some(msg) => if merged_tx.send(msg).await.is_err() { break },
+                        None => break,
+                    },
+                }
+            }
+        });
+    }
     // RD21.13：码率 Arc 与通道发送整形共享，ABR 改码率即时反映到 pacing 速率。
     let mut controls = DynamicStreamControls::from_config(&pcfg);
     controls.target_bitrate = channel.video_bitrate_bps.clone();
@@ -1782,6 +2284,32 @@ async fn run_streaming_session(
     };
     let switch_display = backends.switch_display;
     let active_hdr = backends.active_hdr;
+    // 仅在真实后端支持实时枚举时轮询；测试用假后端不探测本机显示器。
+    let live_displays_poll = backends.live_displays;
+    // Phase 3：动态分辨率跟随。DXGI 枚举放到 blocking 线程池，避免同步 COM 枚举
+    // 阻塞主会话心跳/音频 select（沿用 Phase 1 的后台刷新约束）。
+    let (resolution_tx, mut resolution_rx) =
+        tokio::sync::mpsc::channel::<Option<Vec<DisplayDescriptor>>>(2);
+    if live_displays_poll {
+        let stop_poll = session_stop.clone();
+        let gstop_poll = global_stop.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(2000));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                if stop_poll.load(Ordering::Relaxed) || gstop_poll.load(Ordering::Relaxed) {
+                    break;
+                }
+                let descs = tokio::task::spawn_blocking(live_display_descriptors)
+                    .await
+                    .unwrap_or(None);
+                if resolution_tx.send(descs).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
     // RD18：阶梯必须钳制到**源显示器**分辨率：源只有 1440p 时，4K 档位达不到，
     // 降档落到 4K30 只会白丢帧率（真机实测）。
     let source_dims = |idx: u32| -> (u32, u32) {
@@ -1791,7 +2319,8 @@ async fn run_streaming_session(
             .map(|d| (d.width, d.height))
             .unwrap_or((u32::MAX, u32::MAX))
     };
-    let (src_w, src_h) = source_dims(shared.display.load(Ordering::Relaxed));
+    let mut source_size = source_dims(shared.display.load(Ordering::Relaxed));
+    let (src_w, src_h) = source_size;
     *shared.stream.lock().unwrap() = Some(StreamSnapshot {
         max_width: pcfg.max_width,
         max_height: pcfg.max_height,
@@ -1855,6 +2384,9 @@ async fn run_streaming_session(
                     backends.make_source,
                     backends.make_encoder,
                     Box::new(move |enc_frame| {
+                        if shared_sink.observer_keyframe_req.swap(false, Ordering::AcqRel) {
+                            kf_sink.store(true, Ordering::Release);
+                        }
                         if sink_awaiting_kf {
                             if !enc_frame.keyframe {
                                 drops.fetch_add(1, Ordering::Relaxed);
@@ -2036,18 +2568,35 @@ async fn run_streaming_session(
     // RD21.6：本会话首个注入失败只审计一次（防洪水），计数始终累计在快照里。
     let mut input_failure_audited = false;
     let mut clip_deduper = crate::clipboard::ClipboardDeduper::new();
-    let mut file_clip_deduper = crate::clipboard::FileClipboardDeduper::new();
+    let mut image_clip_deduper = crate::clipboard::ImageClipboardDeduper::new();
+    let mut last_clip_fp: Option<String> = None;
+    // Phase 3：延迟拉取式剪贴板——复制只发清单，拉取时再按块传输。
+    let mut outgoing_clip_offer: Option<Arc<crate::clipboard_offer::LocalClipboardOffer>> = None;
+    let mut viewer_clip_offer: Option<crate::clipboard_offer::ClipboardOffer> = None;
+    let mut clipboard_uploads: std::collections::HashMap<String, HostClipUpload> =
+        std::collections::HashMap::new();
+    let mut clipboard_batch_dir: Option<PathBuf> = None;
+    let mut clipboard_batch_paths: Vec<PathBuf> = Vec::new();
+    let mut clipboard_upload_image: Option<(String, u64, Vec<u8>)> = None; // (offer_id, total, bytes)
+    let mut suppress_clipboard_offer_once = false;
     // 会话启动时以当前本机剪贴板做初始基线，避免一连上就把旧剪贴板覆盖到查看器。
     if let Ok(initial) = crate::clipboard::read_system_text() {
         if !initial.is_empty() {
             let _ = clip_deduper.check_and_mark(&initial);
         }
     }
-    if let Ok(initial_files) = crate::clipboard::read_system_files() {
-        let _ = file_clip_deduper.check_and_mark(&initial_files);
+    if let Ok(initial_paths) = crate::clipboard::read_system_clipboard_paths() {
+        let initial_image = crate::clipboard::read_system_image().ok().flatten();
+        if let Some(img) = &initial_image {
+            let _ = image_clip_deduper.check_and_mark(&img.data);
+        }
+        last_clip_fp = Some(clipboard_fingerprint(
+            &initial_paths,
+            initial_image.as_ref(),
+        ));
     }
     let file_mgr = std::sync::Arc::new(std::sync::Mutex::new(
-        crate::file_transfer::FileTransferManager::new(transfer_dir),
+        crate::file_transfer::FileTransferManager::new(transfer_dir.clone()),
     ));
     let mut audio_stop: Option<Arc<AtomicBool>> = None;
     let mut audio_rx: Option<tokio::sync::mpsc::Receiver<Vec<u8>>> = None;
@@ -2150,104 +2699,56 @@ async fn run_streaming_session(
                         }
                     }
                 }
-                if let Ok(clip_files) = tokio::task::spawn_blocking(crate::clipboard::read_system_files)
-                    .await
-                    .unwrap_or_else(|e| Err(format!("clipboard files task failed: {e}")))
-                {
-                    if let Some(eligible) = file_clip_deduper.check_and_mark(&clip_files) {
-                        let eligible_files = eligible.clone();
-                        let fm_stage = file_mgr.clone();
-                        match tokio::task::spawn_blocking(move || {
-                            fm_stage
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .stage_clipboard_files(&eligible_files)
+                let offer_task = tokio::task::spawn_blocking(|| {
+                    let paths = crate::clipboard::read_system_clipboard_paths().unwrap_or_default();
+                    let image = crate::clipboard::read_system_image().ok().flatten();
+                    let fp = clipboard_fingerprint(&paths, image.as_ref());
+                    (paths, image, fp)
+                })
+                .await
+                .unwrap_or_else(|_| (Vec::new(), None, String::new()));
+                let (clip_paths, clip_image, clip_fp) = offer_task;
+                if last_clip_fp.as_deref() == Some(clip_fp.as_str()) {
+                    // 内容未变化：不重复推送清单。
+                } else if suppress_clipboard_offer_once {
+                    last_clip_fp = Some(clip_fp);
+                    suppress_clipboard_offer_once = false;
+                } else {
+                    last_clip_fp = Some(clip_fp);
+                    if let Some(img) = &clip_image {
+                        let _ = image_clip_deduper.check_and_mark(&img.data);
+                    }
+                    if !clip_paths.is_empty() || clip_image.is_some() {
+                        let seq = now_epoch_ms();
+                        let offer_id = format!("host-clip-{seq}");
+                        let paths_for_offer = clip_paths.clone();
+                        let image_for_offer = clip_image.clone();
+                        let built = tokio::task::spawn_blocking(move || {
+                            crate::clipboard_offer::build_local_offer(
+                                offer_id,
+                                &paths_for_offer,
+                                image_for_offer,
+                            )
                         })
                         .await
-                        .unwrap_or_else(|e| Err(format!("stage clipboard files task failed: {e}")))
-                        {
-                            Ok(staged) => {
+                        .unwrap_or_else(|e| Err(format!("clipboard offer task failed: {e}")));
+                        match built {
+                            Ok(local) => {
+                                let offer = local.offer.clone();
+                                outgoing_clip_offer = Some(Arc::new(local));
                                 crate::log_diag(&format!(
-                                    "[rd-clip-file] host pushing {} clipboard file(s) to viewer",
-                                    staged.len()
+                                    "[rd-clip-offer] host sent offer files={} image={} total={}",
+                                    offer.file_count(),
+                                    offer.image.is_some(),
+                                    offer.total_bytes
                                 ));
-                                for name in staged {
-                                    let fm_open = file_mgr.clone();
-                                    let name_for_open = name.clone();
-                                    let opened = tokio::task::spawn_blocking(move || {
-                                        fm_open
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner())
-                                            .open_download(&name_for_open)
-                                    })
-                                    .await
-                                    .unwrap_or_else(|e| Err(format!("open download task failed: {e}")));
-                                    if let Ok((file, total_bytes, sha)) = opened {
-                                        let ctrl_dl = channel.ctrl_tx.clone();
-                                        let qdelay_dl = channel.queue_delay_ms.clone();
-                                        let congested_dl = net_congested.clone();
-                                        let stop_dl = session_stop.clone();
-                                        let gstop_dl = global_stop.clone();
-                                        let tid = format!("clipdl-{}-{}", now_epoch_ms(), name.len());
-                                        tokio::spawn(async move {
-                                            use base64::Engine;
-                                            use tokio::io::AsyncReadExt;
-                                            let mut file = tokio::fs::File::from_std(file);
-                                            let mut offset = 0u64;
-                                            let mut buf =
-                                                vec![0u8; crate::file_transfer::FILE_CHUNK_BYTES];
-                                            loop {
-                                                if stop_dl.load(Ordering::Relaxed)
-                                                    || gstop_dl.load(Ordering::Relaxed)
-                                                {
-                                                    break;
-                                                }
-                                                while (congested_dl.load(Ordering::Relaxed)
-                                                    || (qdelay_dl.load(Ordering::Relaxed) != u32::MAX
-                                                        && qdelay_dl.load(Ordering::Relaxed) >= 80)
-                                                    || ctrl_dl.capacity() < 16)
-                                                    && !stop_dl.load(Ordering::Relaxed)
-                                                    && !gstop_dl.load(Ordering::Relaxed)
-                                                {
-                                                    tokio::time::sleep(Duration::from_millis(40))
-                                                        .await;
-                                                }
-                                                let n = file.read(&mut buf).await.unwrap_or(0);
-                                                let eof =
-                                                    n == 0 || offset + n as u64 >= total_bytes;
-                                                let b64 = base64::engine::general_purpose::STANDARD
-                                                    .encode(&buf[..n]);
-                                                if ctrl_dl
-                                                    .send(ControlMsg::FileDownloadChunk {
-                                                        transfer_id: tid.clone(),
-                                                        name: name.clone(),
-                                                        offset,
-                                                        total_bytes,
-                                                        data_b64: b64,
-                                                        eof,
-                                                        sha256: if eof {
-                                                            Some(sha.clone())
-                                                        } else {
-                                                            None
-                                                        },
-                                                    })
-                                                    .await
-                                                    .is_err()
-                                                {
-                                                    break;
-                                                }
-                                                offset += n as u64;
-                                                if eof {
-                                                    break;
-                                                }
-                                            }
-                                        });
-                                    }
-                                }
+                                let _ = channel
+                                    .ctrl_tx
+                                    .try_send(ControlMsg::ClipboardOffer { offer });
                             }
                             Err(e) => {
                                 crate::log_diag(&format!(
-                                    "[rd-clip-file] host stage_clipboard_files failed: {e}"
+                                    "[rd-clip-offer] host build clipboard offer failed: {e}"
                                 ));
                             }
                         }
@@ -2529,6 +3030,17 @@ async fn run_streaming_session(
                             }
                         }
 
+                        // Phase 3：仅在显式开启 follow_viewer_resolution 且仍持有控制权时，
+                        // 才临时把被控端显示器切到主控端请求的分辨率（Drop/pending 快照负责恢复）。
+                        if follow_viewer_resolution
+                            && session_control.load(Ordering::Acquire)
+                            && display_guard.apply_resolution(cur_w, cur_h)
+                        {
+                            source_size = (cur_w, cur_h);
+                            crate::log_diag(&format!(
+                                "[rd-display] switched display resolution to {cur_w}x{cur_h}"
+                            ));
+                        }
                         controls.target_max_width.store(cur_w, Ordering::Relaxed);
                         controls.target_max_height.store(cur_h, Ordering::Relaxed);
                         controls.target_fps.store(cur_fps, Ordering::Relaxed);
@@ -2538,7 +3050,7 @@ async fn run_streaming_session(
                             .target_bitrate
                             .store(fec_ctrl.decision().media_bitrate_bps, Ordering::Relaxed);
                         // RD18：手动改档后，自适应控制器的上限跟着回到用户请求的档位。
-                        let (sw, sh) = source_dims(shared.display.load(Ordering::Relaxed));
+                        let (sw, sh) = source_size;
                         adaptive = crate::abr::AdaptiveController::for_target_with_source(
                             cur_w,
                             cur_h,
@@ -2645,8 +3157,9 @@ async fn run_streaming_session(
                                         active_mode = requested_mode;
                                         messages.push(privacy_curtain_active_msg(requested_mode));
                                     } else {
-                                        match crate::win::privacy::WinPrivacyCurtain::start_with_mode(
+                                        match crate::win::privacy::WinPrivacyCurtain::start_with_options(
                                             requested_mode,
+                                            privacy_image.as_deref(),
                                         ) {
                                             Ok(c) => {
                                                 privacy_curtain = Some(c);
@@ -2913,6 +3426,543 @@ async fn run_streaming_session(
                         }
                         }
                     }
+                    ControlMsg::ClipboardOffer { offer } => {
+                        if session_control.load(Ordering::Acquire) {
+                            if let Err(e) = crate::clipboard_offer::validate_offer(&offer) {
+                                let _ = channel
+                                    .ctrl_tx
+                                    .send(ControlMsg::ActionResult {
+                                        action: "clipboard_offer".into(),
+                                        ok: false,
+                                        message: e,
+                                    })
+                                    .await;
+                            } else {
+                                viewer_clip_offer = Some(offer);
+                            }
+                        }
+                    }
+                    ControlMsg::ClipboardPull {
+                        offer_id,
+                        want_files,
+                        want_image,
+                    } => {
+                        let Some(local) = outgoing_clip_offer.as_ref().cloned() else {
+                            continue;
+                        };
+                        if local.offer.offer_id != offer_id {
+                            continue;
+                        }
+                        if want_files {
+                            for entry in local.offer.files.iter().filter(|e| !e.is_dir) {
+                                let Some(path) = local.path_for(&entry.entry_id).map(PathBuf::from)
+                                else {
+                                    continue;
+                                };
+                                let ctrl_tx = channel.ctrl_tx.clone();
+                                let qdelay = channel.queue_delay_ms.clone();
+                                let congested = net_congested.clone();
+                                let stop = session_stop.clone();
+                                let gstop = global_stop.clone();
+                                let offer_id = offer_id.clone();
+                                let entry_id = entry.entry_id.clone();
+                                let rel_path = entry.rel_path.clone();
+                                let total = entry.size;
+                                tokio::spawn(async move {
+                                    stream_clipboard_file(
+                                        ctrl_tx,
+                                        qdelay,
+                                        congested,
+                                        stop,
+                                        gstop,
+                                        offer_id,
+                                        entry_id,
+                                        rel_path,
+                                        path,
+                                        total,
+                                    )
+                                    .await;
+                                });
+                            }
+                        }
+                        if want_image {
+                            if let Some(image) = local.image().cloned() {
+                                let ctrl_tx = channel.ctrl_tx.clone();
+                                let qdelay = channel.queue_delay_ms.clone();
+                                let congested = net_congested.clone();
+                                let stop = session_stop.clone();
+                                let gstop = global_stop.clone();
+                                let offer_id = offer_id.clone();
+                                tokio::spawn(async move {
+                                    stream_clipboard_image(
+                                        ctrl_tx,
+                                        qdelay,
+                                        congested,
+                                        stop,
+                                        gstop,
+                                        offer_id,
+                                        image,
+                                    )
+                                    .await;
+                                });
+                            }
+                        }
+                    }
+                    ControlMsg::ClipboardUploadBegin {
+                        transfer_id,
+                        offer_id,
+                        rel_path,
+                        total_bytes,
+                    } => {
+                        let mut fail: Option<String> = None;
+                        if !session_control.load(Ordering::Acquire) {
+                            // 撤权后立即丢弃未完成的剪贴板批次，避免残留半成品或继续占盘。
+                            clipboard_uploads.clear();
+                            clipboard_batch_paths.clear();
+                            clipboard_upload_image = None;
+                            if let Some(dir) = clipboard_batch_dir.take() {
+                                let _ = std::fs::remove_dir_all(dir);
+                            }
+                            fail = Some("control permission required to write host clipboard".into());
+                        } else if total_bytes > crate::file_transfer::MAX_FILE_BYTES {
+                            fail = Some("clipboard upload exceeds per-file limit".into());
+                        }
+                        let norm_rel = match crate::clipboard_offer::sanitize_rel_path(&rel_path) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                fail = Some(e);
+                                String::new()
+                            }
+                        };
+                        if fail.is_none() {
+                            let known = viewer_clip_offer.as_ref().is_some_and(|o| {
+                                o.offer_id == offer_id
+                                    && o.files.iter().any(|e| {
+                                        !e.is_dir && e.rel_path == norm_rel && e.size == total_bytes
+                                    })
+                            });
+                            if !known {
+                                fail = Some("clipboard upload does not match a known offer".into());
+                            }
+                        }
+                        if fail.is_none() && clipboard_batch_dir.is_none() {
+                            let batch = transfer_dir
+                                .join("clipboard")
+                                .join(format!(
+                                    "batch-{}-{}",
+                                    now_epoch_ms(),
+                                    &random_token_128()[..6]
+                                ));
+                            if let Err(e) = std::fs::create_dir_all(&batch) {
+                                fail = Some(format!("create clipboard batch dir failed: {e}"));
+                            } else {
+                                clipboard_batch_dir = Some(batch);
+                            }
+                        }
+                        if fail.is_none() {
+                            let batch = clipboard_batch_dir.as_ref().unwrap();
+                            let dest = batch.join(norm_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+                            if let Some(parent) = dest.parent() {
+                                if let Err(e) = std::fs::create_dir_all(parent) {
+                                    fail = Some(format!("create clipboard dir failed: {e}"));
+                                }
+                            }
+                            if fail.is_none() {
+                                match std::fs::File::create(&dest) {
+                                    Ok(file) => {
+                                        clipboard_uploads.insert(
+                                            transfer_id.clone(),
+                                            HostClipUpload {
+                                                rel_path: norm_rel,
+                                                file,
+                                                total_bytes,
+                                                written: 0,
+                                            },
+                                        );
+                                    }
+                                    Err(e) => fail = Some(format!("create clipboard file failed: {e}")),
+                                }
+                            }
+                        }
+                        if let Some(message) = fail {
+                            let _ = channel
+                                .ctrl_tx
+                                .send(ControlMsg::ClipboardTransferDone {
+                                    transfer_id,
+                                    offer_id,
+                                    ok: false,
+                                    saved_path: None,
+                                    message,
+                                })
+                                .await;
+                        }
+                    }
+                    ControlMsg::ClipboardUploadChunk {
+                        transfer_id,
+                        offset,
+                        data_b64,
+                    } => {
+                        use base64::Engine;
+                        use std::io::Write;
+                        if !session_control.load(Ordering::Acquire) {
+                            let had = clipboard_uploads.remove(&transfer_id).is_some();
+                            if had {
+                                let offer_id = viewer_clip_offer
+                                    .as_ref()
+                                    .map(|o| o.offer_id.clone())
+                                    .unwrap_or_default();
+                                let _ = channel
+                                    .ctrl_tx
+                                    .send(ControlMsg::ClipboardTransferDone {
+                                        transfer_id,
+                                        offer_id,
+                                        ok: false,
+                                        saved_path: None,
+                                        message: "control permission revoked during clipboard upload"
+                                            .into(),
+                                    })
+                                    .await;
+                            }
+                            continue;
+                        }
+                        let mut fail: Option<String> = None;
+                        let data = base64::engine::general_purpose::STANDARD
+                            .decode(data_b64.as_bytes())
+                            .unwrap_or_default();
+                        if let Some(up) = clipboard_uploads.get_mut(&transfer_id) {
+                            if offset != up.written {
+                                fail = Some("out-of-order clipboard upload chunk".into());
+                            } else if up.written.saturating_add(data.len() as u64) > up.total_bytes {
+                                fail = Some("clipboard upload exceeds declared size".into());
+                            } else if let Err(e) = up.file.write_all(&data) {
+                                fail = Some(format!("write clipboard file failed: {e}"));
+                            } else {
+                                up.written += data.len() as u64;
+                            }
+                        } else {
+                            fail = Some("unknown clipboard upload transfer".into());
+                        }
+                        if fail.is_some() {
+                            clipboard_uploads.remove(&transfer_id);
+                        }
+                    }
+                    ControlMsg::ClipboardUploadFinish {
+                        transfer_id,
+                        sha256,
+                        clipboard_last,
+                    } => {
+                        let Some(mut up) = clipboard_uploads.remove(&transfer_id) else {
+                            let _ = channel
+                                .ctrl_tx
+                                .send(ControlMsg::ClipboardTransferDone {
+                                    transfer_id,
+                                    offer_id: String::new(),
+                                    ok: false,
+                                    saved_path: None,
+                                    message: "unknown clipboard upload transfer".into(),
+                                })
+                                .await;
+                            continue;
+                        };
+                        let mut ok = up.written == up.total_bytes;
+                        let mut message = if ok {
+                            "clipboard file received".to_string()
+                        } else {
+                            "clipboard upload incomplete".to_string()
+                        };
+                        use std::io::Write as _;
+                        let _ = up.file.flush();
+                        drop(up.file);
+                        let batch = clipboard_batch_dir.clone().unwrap_or_else(|| transfer_dir.clone());
+                        let saved = batch.join(up.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+                        if ok {
+                            if let Some(expected) = sha256.as_deref().filter(|s| !s.is_empty()) {
+                                match std::fs::read(&saved) {
+                                    Ok(bytes) if crate::clipboard_offer::sha256_hex(&bytes) == expected => {}
+                                    _ => {
+                                        ok = false;
+                                        message = "clipboard file checksum mismatch".into();
+                                    }
+                                }
+                            }
+                        }
+                        if ok {
+                            clipboard_batch_paths.push(saved.clone());
+                        }
+                        let offer_id = viewer_clip_offer
+                            .as_ref()
+                            .map(|o| o.offer_id.clone())
+                            .unwrap_or_default();
+                        if ok && clipboard_last {
+                            let mut roots: Vec<PathBuf> = Vec::new();
+                            if let (Some(batch), Some(offer)) =
+                                (clipboard_batch_dir.as_ref(), viewer_clip_offer.as_ref())
+                            {
+                                for e in &offer.files {
+                                    let p = batch.join(e.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+                                    if e.is_dir {
+                                        let _ = std::fs::create_dir_all(&p);
+                                        if let Some(top) = e.rel_path.split('/').next() {
+                                            let root = batch.join(top);
+                                            if !roots.contains(&root) {
+                                                roots.push(root);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            for p in &clipboard_batch_paths {
+                                if let Ok(rel) = p.strip_prefix(&batch) {
+                                    if let Some(top) = rel.components().next() {
+                                        let root = batch.join(top.as_os_str());
+                                        if !roots.contains(&root) {
+                                            roots.push(root);
+                                        }
+                                    }
+                                }
+                            }
+                            if roots.is_empty() {
+                                roots.extend(clipboard_batch_paths.iter().cloned());
+                            }
+                            if !roots.is_empty() {
+                                let roots_w = roots.clone();
+                                let write_res = tokio::task::spawn_blocking(move || {
+                                    crate::clipboard::write_system_files(&roots_w)
+                                })
+                                .await
+                                .unwrap_or_else(|e| Err(format!("write clipboard task failed: {e}")));
+                                if let Err(e) = write_res {
+                                    ok = false;
+                                    message = e;
+                                } else {
+                                    suppress_clipboard_offer_once = true;
+                                }
+                            }
+                            clipboard_batch_paths.clear();
+                            let _ = clipboard_batch_dir.take();
+                        }
+                        let _ = channel
+                            .ctrl_tx
+                            .send(ControlMsg::ClipboardTransferDone {
+                                transfer_id,
+                                offer_id,
+                                ok,
+                                saved_path: ok.then(|| saved.to_string_lossy().into_owned()),
+                                message,
+                            })
+                            .await;
+                    }
+                    ControlMsg::ClipboardImageChunk {
+                        offer_id,
+                        offset,
+                        total_bytes,
+                        width,
+                        height,
+                        mime,
+                        data_b64,
+                        eof,
+                        sha256,
+                    } => {
+                        use base64::Engine;
+                        let mut fail: Option<String> = None;
+                        if !session_control.load(Ordering::Acquire) {
+                            fail = Some("control permission required to write host clipboard".into());
+                        }
+                        let meta_match = viewer_clip_offer.as_ref().and_then(|o| {
+                            o.image.as_ref().filter(|m| {
+                                o.offer_id == offer_id
+                                    && m.width == width
+                                    && m.height == height
+                                    && m.mime == mime
+                                    && m.size == total_bytes
+                            })
+                        });
+                        if fail.is_none() && meta_match.is_none() {
+                            fail = Some("clipboard image does not match a known offer".into());
+                        }
+                        if fail.is_none() {
+                            let bytes = match base64::engine::general_purpose::STANDARD
+                                .decode(data_b64.as_bytes())
+                            {
+                                Ok(b) => b,
+                                Err(_) => {
+                                    fail = Some("invalid clipboard image chunk encoding".into());
+                                    Vec::new()
+                                }
+                            };
+                            if fail.is_none() {
+                                let entry = clipboard_upload_image.get_or_insert_with(|| {
+                                    (offer_id.clone(), total_bytes, Vec::new())
+                                });
+                                if entry.0 != offer_id || entry.1 != total_bytes {
+                                    fail = Some("clipboard image transfer mismatch".into());
+                                } else if offset != entry.2.len() as u64 {
+                                    fail = Some("out-of-order clipboard image chunk".into());
+                                } else if entry.2.len() + bytes.len() > total_bytes as usize
+                                    || entry.2.len() + bytes.len()
+                                        > crate::clipboard_offer::MAX_CLIPBOARD_IMAGE_BYTES
+                                {
+                                    fail = Some("clipboard image exceeds declared size".into());
+                                } else {
+                                    entry.2.extend_from_slice(&bytes);
+                                    if eof {
+                                        if entry.2.len() as u64 != total_bytes {
+                                            fail = Some("clipboard image incomplete at eof".into());
+                                        } else if let Some(expected) =
+                                            sha256.as_deref().filter(|s| !s.is_empty())
+                                        {
+                                            if crate::clipboard_offer::sha256_hex(&entry.2)
+                                                != expected
+                                            {
+                                                fail = Some("clipboard image checksum mismatch".into());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(err) = fail {
+                            clipboard_upload_image = None;
+                            let _ = channel
+                                .ctrl_tx
+                                .send(ControlMsg::ClipboardTransferDone {
+                                    transfer_id: "clipboard-image".into(),
+                                    offer_id,
+                                    ok: false,
+                                    saved_path: None,
+                                    message: err,
+                                })
+                                .await;
+                        } else if eof {
+                            if let Some((offer_id_done, _, data)) = clipboard_upload_image.take() {
+                                let img = crate::clipboard_offer::ClipboardImageData {
+                                    mime: mime.clone(),
+                                    width,
+                                    height,
+                                    data,
+                                };
+                                let write_res = tokio::task::spawn_blocking(move || {
+                                    crate::clipboard::write_system_image(&img)
+                                })
+                                .await
+                                .unwrap_or_else(|e| Err(format!("write image task failed: {e}")));
+                                let (ok, message) = match write_res {
+                                    Ok(()) => {
+                                        suppress_clipboard_offer_once = true;
+                                        (true, "host clipboard image updated".to_string())
+                                    }
+                                    Err(e) => (false, e),
+                                };
+                                let _ = channel
+                                    .ctrl_tx
+                                    .send(ControlMsg::ClipboardTransferDone {
+                                        transfer_id: "clipboard-image".into(),
+                                        offer_id: offer_id_done,
+                                        ok,
+                                        saved_path: None,
+                                        message,
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                    ControlMsg::SharedDirListRequest => {
+                        let dirs = shared_dirs.list_for(&viewer_name, &peer_addr);
+                        let _ = channel
+                            .ctrl_tx
+                            .send(ControlMsg::SharedDirList { dirs })
+                            .await;
+                    }
+                    ControlMsg::SharedDirDownloadRequest {
+                        transfer_id,
+                        dir_id,
+                        rel_path,
+                    } => {
+                        let Some(grant) = shared_dirs
+                            .find_authorized(&dir_id, &viewer_name, &peer_addr)
+                            .cloned()
+                        else {
+                            let _ = channel
+                                .ctrl_tx
+                                .send(ControlMsg::ActionResult {
+                                    action: "shared_dir_download".into(),
+                                    ok: false,
+                                    message: "shared directory not authorized for this viewer".into(),
+                                })
+                                .await;
+                            continue;
+                        };
+                        let rel_for_task = rel_path.clone();
+                        let read_res = tokio::task::spawn_blocking(move || {
+                            crate::shared_dirs::read_shared_file(&grant, &rel_for_task)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("shared dir read task failed: {e}")));
+                        match read_res {
+                            Ok((bytes, sha)) => {
+                                let ctrl_tx = channel.ctrl_tx.clone();
+                                let qdelay = channel.queue_delay_ms.clone();
+                                let congested = net_congested.clone();
+                                let stop = session_stop.clone();
+                                let gstop = global_stop.clone();
+                                tokio::spawn(async move {
+                                    use base64::Engine;
+                                    let total = bytes.len() as u64;
+                                    let mut offset = 0usize;
+                                    loop {
+                                        if stop.load(Ordering::Relaxed)
+                                            || gstop.load(Ordering::Relaxed)
+                                        {
+                                            break;
+                                        }
+                                        while (congested.load(Ordering::Relaxed)
+                                            || (qdelay.load(Ordering::Relaxed) != u32::MAX
+                                                && qdelay.load(Ordering::Relaxed) >= 80)
+                                            || ctrl_tx.capacity() < 16)
+                                            && !stop.load(Ordering::Relaxed)
+                                            && !gstop.load(Ordering::Relaxed)
+                                        {
+                                            tokio::time::sleep(Duration::from_millis(40)).await;
+                                        }
+                                        let end = (offset + crate::file_transfer::FILE_CHUNK_BYTES)
+                                            .min(bytes.len());
+                                        let eof = end >= bytes.len();
+                                        if ctrl_tx
+                                            .send(ControlMsg::SharedDirChunk {
+                                                transfer_id: transfer_id.clone(),
+                                                rel_path: rel_path.clone(),
+                                                offset: offset as u64,
+                                                total_bytes: total,
+                                                data_b64:
+                                                    base64::engine::general_purpose::STANDARD
+                                                        .encode(&bytes[offset..end]),
+                                                eof,
+                                                sha256: if eof { Some(sha.clone()) } else { None },
+                                            })
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                        offset = end;
+                                        if eof {
+                                            break;
+                                        }
+                                    }
+                                });
+                            }
+                            Err(e) => {
+                                let _ = channel
+                                    .ctrl_tx
+                                    .send(ControlMsg::ActionResult {
+                                        action: "shared_dir_download".into(),
+                                        ok: false,
+                                        message: e,
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
                     ControlMsg::ClipboardSync { text, sha256 } => {
                         if !session_control.load(Ordering::Acquire) {
                             let _ = channel
@@ -3133,7 +4183,6 @@ async fn run_streaming_session(
                                     .unwrap_or_else(|e| e.into_inner())
                                     .root()
                                     .join(&saved_name);
-                                file_clip_deduper.mark_remote(std::slice::from_ref(&saved_path));
                                 let saved_for_clip = saved_path.clone();
                                 let clip_write = tokio::task::spawn_blocking(move || {
                                     crate::clipboard::write_system_files(&[saved_for_clip])
@@ -3146,6 +4195,7 @@ async fn run_streaming_session(
                                         "[rd-clip-file] host write_system_files failed: {e}"
                                     ));
                                 } else {
+                                    suppress_clipboard_offer_once = true;
                                     crate::log_diag(&format!(
                                         "[rd-clip-file] host staged to clipboard: {saved_name} ({size} bytes)"
                                     ));
@@ -3587,6 +4637,87 @@ async fn run_streaming_session(
                     _ => {}
                 }
             }
+            Some(descs) = resolution_rx.recv() => {
+                // Phase 3：动态分辨率跟随 —— 被控端源显示器尺寸变化（旋转/手动改分辨率/
+                // 主控端请求切换）时，更新目标尺寸、自适应阶梯上限与源尺寸快照并通知 Viewer。
+                if let Some(descs) = descs {
+                    let idx = shared.display.load(Ordering::Relaxed);
+                    if let Some(d) = descs.iter().find(|d| d.index == idx) {
+                        let new_size = (d.width, d.height);
+                        if new_size != source_size && new_size.0 >= 320 && new_size.1 >= 240 {
+                            let old_source = source_size;
+                            source_size = new_size;
+                            let cur_w = controls.target_max_width.load(Ordering::Relaxed);
+                            let cur_h = controls.target_max_height.load(Ordering::Relaxed);
+                            let cur_fps = controls.target_fps.load(Ordering::Relaxed);
+                            let cur_br = controls.target_bitrate.load(Ordering::Relaxed);
+                            let (fw, fh) = crate::display_follow::follow_target_on_source_change(
+                                (cur_w, cur_h),
+                                old_source,
+                                new_size,
+                            )
+                            .unwrap_or((cur_w, cur_h));
+                            if (fw, fh) != (cur_w, cur_h) {
+                                controls.target_max_width.store(fw, Ordering::Relaxed);
+                                controls.target_max_height.store(fh, Ordering::Relaxed);
+                                keyframe_req.store(true, Ordering::Release);
+                            }
+                            adaptive = crate::abr::AdaptiveController::for_target_with_source(
+                                fw,
+                                fh,
+                                cur_fps,
+                                new_size.0,
+                                new_size.1,
+                                crate::abr::AdaptiveConfig::from_env(),
+                            );
+                            *shared.stream.lock().unwrap() = Some(StreamSnapshot {
+                                max_width: fw,
+                                max_height: fh,
+                                fps: cur_fps,
+                                bitrate_bps: cur_br,
+                                abr_enabled,
+                                source_width: new_size.0,
+                                source_height: new_size.1,
+                            });
+                            let (applied_codec, _, applied_transfer, fallback_reason, _) =
+                                controls.applied_snapshot();
+                            let _ = channel.ctrl_tx.try_send(ControlMsg::StreamConfigApplied {
+                                display: idx,
+                                max_width: fw,
+                                max_height: fh,
+                                fps: cur_fps,
+                                bitrate_bps: cur_br,
+                                abr_enabled,
+                                encoder_preference: controls
+                                    .encoder_preference
+                                    .lock()
+                                    .unwrap()
+                                    .as_str()
+                                    .to_string(),
+                                pixel_format: crate::video::PixelFormat::from_code(
+                                    controls.applied_pixel_format.load(Ordering::Acquire),
+                                )
+                                .as_str()
+                                .to_string(),
+                                transport: shared.transport.clone(),
+                                codec: applied_codec.as_str().to_string(),
+                                color_space: applied_transfer.color_space_label().to_string(),
+                                hdr_active: applied_transfer != crate::video::HdrTransfer::Sdr,
+                                fallback_reason,
+                            });
+                            crate::log_diag(&format!(
+                                "[rd-display] source {}x{} -> {}x{}, target {}x{}",
+                                old_source.0,
+                                old_source.1,
+                                new_size.0,
+                                new_size.1,
+                                fw,
+                                fh
+                            ));
+                        }
+                    }
+                }
+            }
             _ = abr_tick.tick() => {
                 let errs_now = video_send_errors.load(Ordering::Relaxed);
                 let send_failed = errs_now > last_send_errors;
@@ -3829,6 +4960,8 @@ async fn run_streaming_session(
         drop(local_input_lock.take());
     }
     session_stop.store(true, Ordering::SeqCst);
+    // Phase 3：会话结束恢复正常显示布局（Drop 另有兜底）。
+    display_guard.restore();
     if !persistent {
         global_stop.store(true, Ordering::SeqCst);
     }
@@ -3843,6 +4976,8 @@ async fn run_streaming_session(
         .await;
     }
     shared.inbound.lock().unwrap().remove(&inbound_id);
+    *shared.view_hub.lock().unwrap() = None;
+    *shared.main_stream_profile.lock().unwrap() = None;
     shared.active_viewer.store(false, Ordering::Release);
     *shared.state.lock().unwrap() = if persistent && !global_stop.load(Ordering::Relaxed) {
         HostState::Waiting
@@ -6211,6 +7346,129 @@ mod tests {
             other => panic!("expected Welcome for v2 viewer: {other:?}"),
         }
         drop(v2);
+        host.stop();
+    }
+
+    #[tokio::test]
+    async fn host_multi_view_broadcasts_frames_and_blocks_observer_input() {
+        use crate::session::Invite;
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let opts = HostOptions {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            width: 320,
+            height: 180,
+            fps: 30,
+            allow_control: true,
+            allow_multi_view: true,
+            transport: TransportMode::Quic,
+            audit_path: None,
+            enable_consent_panel: false,
+            ..Default::default()
+        };
+        let mut host = start_host(opts, dummy_backends(log.clone())).await.unwrap();
+        let inv = Invite::decode(&host.invite_string).unwrap();
+        let pin = parse_spki_pin(&inv.fp).unwrap();
+        let addr: SocketAddr = format!("{}:{}", inv.vip, inv.port).parse().unwrap();
+
+        let make_hello = |name: &str| ControlMsg::Hello {
+            protocol: 1,
+            token: inv.token.clone(),
+            password: None,
+            username: None,
+            auth_mode: None,
+            watch_only: false,
+            viewer_name: name.into(),
+            capabilities: Some(crate::session::NegotiationCaps::h264_baseline(
+                1920, 1080, 60, 2,
+            )),
+        };
+
+        // 主会话：拥有控制权
+        let mut main = connect(TransportMode::Quic, addr, pin).await.unwrap();
+        main.ctrl_tx.send(make_hello("main")).await.unwrap();
+        let main_welcome = tokio::time::timeout(Duration::from_secs(5), main.ctrl_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let (main_codec, main_width, main_height) = match main_welcome {
+            ControlMsg::Welcome {
+                codec,
+                width,
+                height,
+                permissions,
+                ..
+            } => {
+                assert!(permissions.contains(&"control".to_string()));
+                (codec, width, height)
+            }
+            other => panic!("expected main Welcome, got {other:?}"),
+        };
+
+        // 观摩端：即使 Hello 声明可控制，也只读、收主会话广播帧且复用主会话 Welcome 档案
+        let mut observer = connect(TransportMode::Quic, addr, pin).await.unwrap();
+        observer.ctrl_tx.send(make_hello("observer")).await.unwrap();
+        let obs_welcome = tokio::time::timeout(Duration::from_secs(5), observer.ctrl_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match obs_welcome {
+            ControlMsg::Welcome {
+                codec,
+                width,
+                height,
+                permissions,
+                ..
+            } => {
+                assert_eq!(codec, main_codec);
+                assert_eq!((width, height), (main_width, main_height));
+                assert!(
+                    !permissions.contains(&"control".to_string()),
+                    "observer must stay read-only"
+                );
+            }
+            other => panic!("expected observer Welcome, got {other:?}"),
+        }
+        let obs_frame = tokio::time::timeout(Duration::from_secs(5), observer.video_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!obs_frame.data.is_empty());
+
+        // 观摩端注入输入必须被丢弃，不触达输入后端
+        observer
+            .ctrl_tx
+            .send(ControlMsg::Input {
+                events: vec![InputEvent::MouseMove { x: 0.25, y: 0.25 }],
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert!(
+            log.lock().unwrap().is_empty(),
+            "observer input must not be injected"
+        );
+
+        // 主会话输入仍然正常生效
+        main.ctrl_tx
+            .send(ControlMsg::Input {
+                events: vec![InputEvent::MouseMove { x: 0.5, y: 0.5 }],
+            })
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while log.lock().unwrap().is_empty() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, InputEvent::MouseMove { x, y } if *x > 0.4 && *y > 0.4)),
+            "main session input should still be injected"
+        );
+
+        drop(observer);
+        drop(main);
         host.stop();
     }
 }

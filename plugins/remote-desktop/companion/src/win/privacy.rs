@@ -10,9 +10,10 @@
 //! 保持 Session 0 / 非交互会话安全。
 
 use std::ffi::c_void;
+use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use windows::core::{s, w, PCSTR, PCWSTR};
@@ -64,6 +65,15 @@ static SCREENSAVER_TICK: AtomicU64 = AtomicU64::new(0);
 static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 /// 本地紧急逃生热键 `Ctrl+Alt+Shift+P` 是否注册成功（失败时 UI 不得宣称可按热键退出）。
 static HOTKEY_REGISTERED: AtomicBool = AtomicBool::new(false);
+/// 隐私屏保自定义海报（解码后的 BGRA 位图）；仅在启动遮罩时由配置路径解码一次。
+static CURTAIN_IMAGE: OnceLock<Mutex<Option<Arc<crate::privacy_image::DecodedImage>>>> =
+    OnceLock::new();
+const SRCCOPY: u32 = 0x00CC_0020;
+const BI_RGB: u32 = 0;
+
+fn curtain_image_slot() -> &'static Mutex<Option<Arc<crate::privacy_image::DecodedImage>>> {
+    CURTAIN_IMAGE.get_or_init(|| Mutex::new(None))
+}
 
 /// 当前会话是否已成功注册隐私屏紧急逃生热键。
 pub fn emergency_hotkey_registered() -> bool {
@@ -72,6 +82,22 @@ pub fn emergency_hotkey_registered() -> bool {
 
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct BitmapInfoHeader {
+    size: u32,
+    width: i32,
+    height: i32,
+    planes: u16,
+    bit_count: u16,
+    compression: u32,
+    size_image: u32,
+    x_pels_per_meter: i32,
+    y_pels_per_meter: i32,
+    clr_used: u32,
+    clr_important: u32,
 }
 
 #[repr(C)]
@@ -157,6 +183,21 @@ type DrawTextWFn = unsafe extern "system" fn(*mut c_void, *const u16, i32, *mut 
 
 type CreateSolidBrushFn = unsafe extern "system" fn(u32) -> *mut c_void;
 type DeleteObjectFn = unsafe extern "system" fn(*mut c_void) -> i32;
+type StretchDIBitsFn = unsafe extern "system" fn(
+    *mut c_void,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    *const c_void,
+    *const c_void,
+    u32,
+    u32,
+) -> i32;
 type SelectObjectFn = unsafe extern "system" fn(*mut c_void, *mut c_void) -> *mut c_void;
 type SetBkModeFn = unsafe extern "system" fn(*mut c_void, i32) -> i32;
 type SetTextColorFn = unsafe extern "system" fn(*mut c_void, u32) -> u32;
@@ -206,6 +247,7 @@ struct PrivacyUser32Api {
     set_bk_mode: SetBkModeFn,
     set_text_color: SetTextColorFn,
     create_font: CreateFontWFn,
+    stretch_dib_bits: Option<StretchDIBitsFn>,
 }
 
 unsafe fn sym<T: Copy>(module: HMODULE, name: PCSTR) -> Option<T> {
@@ -247,6 +289,7 @@ fn api() -> Option<&'static PrivacyUser32Api> {
             set_bk_mode: sym(gdi, s!("SetBkMode"))?,
             set_text_color: sym(gdi, s!("SetTextColor"))?,
             create_font: sym(gdi, s!("CreateFontW"))?,
+            stretch_dib_bits: sym(gdi, s!("StretchDIBits")),
         })
     })
     .as_ref()
@@ -335,6 +378,57 @@ unsafe fn draw_centered_text(
     }
 }
 
+/// 把自定义海报等比缩放居中绘制到遮罩；成功返回 `true`。
+unsafe fn draw_custom_image(
+    a: &PrivacyUser32Api,
+    hdc: *mut c_void,
+    rc: &Rect,
+    img: &crate::privacy_image::DecodedImage,
+) -> bool {
+    let Some(f) = a.stretch_dib_bits else {
+        return false;
+    };
+    let (w, h) = ((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1));
+    let iw = img.width as i32;
+    let ih = img.height as i32;
+    if iw <= 0 || ih <= 0 {
+        return false;
+    }
+    // 等比适配（contain）：计算目标矩形并居中，避免拉伸变形。
+    let scale = (w as f64 / iw as f64).min(h as f64 / ih as f64);
+    let dw = ((iw as f64 * scale).round() as i32).max(1);
+    let dh = ((ih as f64 * scale).round() as i32).max(1);
+    let dx = rc.left + (w - dw) / 2;
+    let dy = rc.top + (h - dh) / 2;
+    let bih = BitmapInfoHeader {
+        size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+        width: iw,
+        // 负高度表示 top-down BGRA 缓冲区。
+        height: -ih,
+        planes: 1,
+        bit_count: 32,
+        compression: BI_RGB,
+        size_image: (iw as u32).saturating_mul(ih as u32).saturating_mul(4),
+        ..Default::default()
+    };
+    let copied = (f)(
+        hdc,
+        dx,
+        dy,
+        dw,
+        dh,
+        0,
+        0,
+        iw,
+        ih,
+        img.bgra.as_ptr() as *const c_void,
+        &bih as *const _ as *const c_void,
+        0,
+        SRCCOPY,
+    );
+    copied != 0
+}
+
 unsafe fn paint_curtain(a: &PrivacyUser32Api, hwnd: *mut c_void) {
     let mut ps = std::mem::zeroed::<PaintStruct>();
     let hdc = (a.begin_paint)(hwnd, &mut ps);
@@ -354,6 +448,34 @@ unsafe fn paint_curtain(a: &PrivacyUser32Api, hwnd: *mut c_void) {
                 let _ = (a.delete_object)(bg);
             }
             let _ = (a.set_bk_mode)(hdc, TRANSPARENT_BK);
+
+            // Phase 3：配置了自定义本地海报时优先绘制海报（BMP/PNG，等比居中），
+            // 底部保留退出提示；未配置或解码失败则回退到内置深空卡片。
+            let custom = curtain_image_slot()
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone());
+            if let Some(img) = custom {
+                if draw_custom_image(a, hdc, &rc, &img) {
+                    let mut hint_rc = Rect {
+                        left: rc.left + 12,
+                        top: rc.bottom - 40,
+                        right: rc.right - 12,
+                        bottom: rc.bottom - 12,
+                    };
+                    draw_centered_text(
+                        a,
+                        hdc,
+                        "MobiHop 隐私屏保 · 本机退出 Ctrl+Alt+Shift+P",
+                        &mut hint_rc,
+                        rgb(226, 232, 240),
+                        -15,
+                        FW_SEMIBOLD,
+                    );
+                    let _ = (a.end_paint)(hwnd, &ps);
+                    return;
+                }
+            }
 
             let w = (rc.right - rc.left).max(1);
             let h = (rc.bottom - rc.top).max(1);
@@ -500,11 +622,33 @@ impl WinPrivacyCurtain {
     /// 按指定模式启动覆盖整个虚拟桌面的防窥遮罩（`WDA_EXCLUDEFROMCAPTURE`，远端 DXGI 采集不受影响）。
     /// 本地用户按 `Ctrl+Alt+Shift+P` 可随时紧急退出。
     pub fn start_with_mode(initial_mode: PrivacyScreenMode) -> Result<Self, String> {
+        Self::start_with_options(initial_mode, None)
+    }
+
+    /// Phase 3：按指定模式与可选自定义海报（BMP/PNG）启动防窥遮罩。
+    pub fn start_with_options(
+        initial_mode: PrivacyScreenMode,
+        image_path: Option<&Path>,
+    ) -> Result<Self, String> {
         let initial_mode = if initial_mode == PrivacyScreenMode::Off {
             PrivacyScreenMode::DisplayOff
         } else {
             initial_mode
         };
+        if let Ok(mut slot) = curtain_image_slot().lock() {
+            *slot = match image_path {
+                Some(path) => match crate::privacy_image::load_privacy_image(path) {
+                    Ok(img) => Some(Arc::new(img)),
+                    Err(e) => {
+                        crate::log_diag(&format!(
+                            "[rd-privacy] custom image rejected, falling back to built-in card: {e}"
+                        ));
+                        None
+                    }
+                },
+                None => None,
+            };
+        }
         let a = api().ok_or_else(|| "user32.dll / gdi32.dll unavailable".to_string())?;
         if a.set_display_affinity.is_none() {
             return Err("SetWindowDisplayAffinity unavailable (requires Windows 10 2004+)".into());
@@ -655,6 +799,9 @@ impl WinPrivacyCurtain {
                 hwnd_t.store(0, Ordering::Release);
                 HOTKEY_REGISTERED.store(false, Ordering::Release);
                 ACTIVE_MODE.store(PrivacyScreenMode::Off.to_u8(), Ordering::Release);
+                if let Ok(mut slot) = curtain_image_slot().lock() {
+                    *slot = None;
+                }
             })
             .map_err(|e| format!("spawn privacy curtain thread failed: {e}"))?;
 

@@ -7,6 +7,7 @@
 //! - 使用内置极简 RFC 6455 实现 + `ring::digest::SHA1_FOR_LEGACY_USE_ONLY`，无重型 WS 依赖。
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1222,6 +1223,11 @@ fn try_start_native_viewer(
         audio_state_text: Mutex::new(String::new()),
         mic_state_text: Mutex::new(String::new()),
         download_requests: Mutex::new(Vec::new()),
+        remote_clipboard_offer: Mutex::new(None),
+        shared_dirs: Mutex::new(Vec::new()),
+        local_clipboard_offer: Mutex::new(None),
+        clipboard_paste_seq: AtomicU64::new(0),
+        clipboard_pull_seq: AtomicU64::new(0),
     });
     let host_dead = Arc::new(AtomicBool::new(false));
     let handle =
@@ -1289,6 +1295,426 @@ struct NativeDownload {
     name: String,
     next_offset: u64,
     total_bytes: u64,
+}
+
+struct NativeClipPullFile {
+    rel_path: String,
+    file: std::fs::File,
+    expected: u64,
+    next_offset: u64,
+}
+
+struct NativeClipPullImage {
+    width: u32,
+    height: u32,
+    mime: String,
+    total: u64,
+    data: Vec<u8>,
+    done: bool,
+}
+
+/// Phase 3：原生查看器按需拉取远端剪贴板文件/图片的会话内状态。
+struct NativeClipPull {
+    offer: crate::clipboard_offer::ClipboardOffer,
+    want_files: bool,
+    want_image: bool,
+    root: PathBuf,
+    files: std::collections::HashMap<String, NativeClipPullFile>,
+    completed: std::collections::HashSet<String>,
+    image: Option<NativeClipPullImage>,
+}
+
+impl NativeClipPull {
+    fn new(
+        offer: crate::clipboard_offer::ClipboardOffer,
+        want_files: bool,
+        want_image: bool,
+    ) -> Result<Self, String> {
+        let tag = crate::clipboard_offer::sha256_hex(offer.offer_id.as_bytes());
+        let root = std::env::temp_dir()
+            .join("MobiHop")
+            .join("RemoteClipboard")
+            .join(format!(
+                "{}-{}-{}",
+                &tag[..12],
+                std::process::id(),
+                crate::session::now_epoch_ms()
+            ));
+        std::fs::create_dir_all(&root).map_err(|e| format!("create clipboard pull dir: {e}"))?;
+        for e in offer.files.iter().filter(|e| e.is_dir) {
+            let p = root.join(e.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            std::fs::create_dir_all(&p).map_err(|e| format!("create clipboard dir: {e}"))?;
+        }
+        Ok(Self {
+            offer,
+            want_files,
+            want_image,
+            root,
+            files: std::collections::HashMap::new(),
+            completed: std::collections::HashSet::new(),
+            image: None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn accept_file_chunk(
+        &mut self,
+        offer_id: &str,
+        entry_id: &str,
+        rel_path: &str,
+        offset: u64,
+        total_bytes: u64,
+        bytes: &[u8],
+        eof: bool,
+        sha256: Option<&str>,
+    ) -> Result<(), String> {
+        if offer_id != self.offer.offer_id {
+            return Err("clipboard chunk offer_id mismatch".into());
+        }
+        let entry = self
+            .offer
+            .files
+            .iter()
+            .find(|e| e.entry_id == entry_id && !e.is_dir && e.rel_path == rel_path)
+            .ok_or_else(|| "clipboard chunk does not match offer entry".to_string())?;
+        if total_bytes != entry.size {
+            return Err("clipboard chunk total size mismatch".into());
+        }
+        use sha2::Digest;
+        use std::io::{Seek, SeekFrom, Write};
+        let file = match self.files.get_mut(entry_id) {
+            Some(f) => {
+                if f.next_offset != offset {
+                    return Err("out-of-order clipboard file chunk".into());
+                }
+                f
+            }
+            None => {
+                if offset != 0 {
+                    return Err("first clipboard file chunk must start at zero".into());
+                }
+                let dest = self
+                    .root
+                    .join(entry.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("create clipboard parent dir: {e}"))?;
+                }
+                let mut f = std::fs::File::create(&dest)
+                    .map_err(|e| format!("create clipboard file: {e}"))?;
+                let _ = f.seek(SeekFrom::Start(0));
+                self.files.insert(
+                    entry_id.to_string(),
+                    NativeClipPullFile {
+                        rel_path: rel_path.to_string(),
+                        file: f,
+                        expected: entry.size,
+                        next_offset: 0,
+                    },
+                );
+                self.files.get_mut(entry_id).unwrap()
+            }
+        };
+        let next = file
+            .next_offset
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| "clipboard offset overflow".to_string())?;
+        if next > file.expected {
+            return Err("clipboard chunk exceeds declared size".into());
+        }
+        file.file
+            .write_all(bytes)
+            .map_err(|e| format!("write clipboard file: {e}"))?;
+        file.next_offset = next;
+        if eof {
+            if next != file.expected {
+                return Err("clipboard file incomplete at eof".into());
+            }
+            file.file
+                .flush()
+                .map_err(|e| format!("flush clipboard file: {e}"))?;
+            let dest = self
+                .root
+                .join(file.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            {
+                let mut f = std::fs::File::open(&dest)
+                    .map_err(|e| format!("open clipboard file for hash: {e}"))?;
+                let mut hasher = sha2::Sha256::new();
+                let mut hbuf = [0u8; 48 * 1024];
+                loop {
+                    let n = std::io::Read::read(&mut f, &mut hbuf)
+                        .map_err(|e| format!("hash clipboard file: {e}"))?;
+                    if n == 0 {
+                        break;
+                    }
+                    use sha2::Digest;
+                    hasher.update(&hbuf[..n]);
+                }
+                if let Some(expected) = sha256.filter(|s| !s.is_empty()) {
+                    use sha2::Digest;
+                    let got: String = hasher
+                        .finalize()
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect();
+                    if got != expected {
+                        return Err("clipboard file checksum mismatch".into());
+                    }
+                }
+            }
+            self.completed.insert(entry_id.to_string());
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn accept_image_chunk(
+        &mut self,
+        offer_id: &str,
+        offset: u64,
+        total_bytes: u64,
+        width: u32,
+        height: u32,
+        mime: &str,
+        bytes: &[u8],
+        eof: bool,
+        sha256: Option<&str>,
+    ) -> Result<(), String> {
+        if offer_id != self.offer.offer_id {
+            return Err("clipboard image offer_id mismatch".into());
+        }
+        let meta = self
+            .offer
+            .image
+            .as_ref()
+            .ok_or_else(|| "clipboard offer has no image".to_string())?;
+        if !self.want_image
+            || meta.width != width
+            || meta.height != height
+            || meta.size != total_bytes
+            || meta.mime != mime
+        {
+            return Err("clipboard image metadata mismatch".into());
+        }
+        let img = self.image.get_or_insert_with(|| NativeClipPullImage {
+            width,
+            height,
+            mime: mime.to_string(),
+            total: total_bytes,
+            data: Vec::new(),
+            done: false,
+        });
+        if offset != img.data.len() as u64 {
+            return Err("out-of-order clipboard image chunk".into());
+        }
+        if img.data.len() + bytes.len() > img.total as usize
+            || img.data.len() + bytes.len() > meta.size as usize
+            || img.data.len() + bytes.len() > crate::clipboard_offer::MAX_CLIPBOARD_IMAGE_BYTES
+        {
+            return Err("clipboard image exceeds declared size".into());
+        }
+        img.data.extend_from_slice(bytes);
+        if eof {
+            if img.data.len() as u64 != meta.size {
+                return Err("clipboard image incomplete at eof".into());
+            }
+            if let Some(expected) = sha256.filter(|s| !s.is_empty()) {
+                if crate::clipboard_offer::sha256_hex(&img.data) != expected {
+                    return Err("clipboard image checksum mismatch".into());
+                }
+            }
+            img.done = true;
+        }
+        Ok(())
+    }
+
+    fn expected_files(&self) -> usize {
+        self.offer.files.iter().filter(|e| !e.is_dir).count()
+    }
+
+    fn is_complete(&self, want_files: bool, want_image: bool) -> bool {
+        let files_ok = !want_files
+            || self
+                .offer
+                .files
+                .iter()
+                .filter(|e| !e.is_dir)
+                .all(|e| self.completed.contains(&e.entry_id));
+        let image_ok = !want_image || self.image.as_ref().is_some_and(|i| i.done);
+        (want_files || want_image) && files_ok && image_ok
+    }
+
+    fn finalize_to_clipboard(&self, want_files: bool, want_image: bool) -> Result<(), String> {
+        if want_files && self.expected_files() > 0 {
+            let mut roots: Vec<PathBuf> = Vec::new();
+            for e in &self.offer.files {
+                let top = e.rel_path.split('/').next().unwrap_or_default();
+                if top.is_empty() {
+                    continue;
+                }
+                let p = self.root.join(top);
+                if !roots.contains(&p) {
+                    roots.push(p);
+                }
+            }
+            roots.truncate(crate::clipboard::MAX_CLIPBOARD_FILES);
+            if roots.is_empty() {
+                return Err("no clipboard files downloaded".into());
+            }
+            return crate::clipboard::write_system_files(&roots);
+        }
+        if want_image {
+            if let Some(img) = self.image.as_ref().filter(|i| i.done) {
+                let data = crate::clipboard_offer::ClipboardImageData {
+                    mime: img.mime.clone(),
+                    width: img.width,
+                    height: img.height,
+                    data: img.data.clone(),
+                };
+                return crate::clipboard::write_system_image(&data);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Phase 3：真正粘贴时把本机剪贴板清单内容按块上传到被控端（Ctrl+V 触发）。
+async fn upload_local_clipboard_offer(
+    ctrl_tx: tokio::sync::mpsc::Sender<ControlMsg>,
+    stop: Arc<AtomicBool>,
+    metrics: Arc<crate::win::viewer::NativeViewerMetrics>,
+    local: Arc<crate::clipboard_offer::LocalClipboardOffer>,
+) -> Result<(), String> {
+    use base64::Engine;
+    use sha2::Digest;
+    use std::io::Read as _;
+    let offer = &local.offer;
+    let files: Vec<&crate::clipboard_offer::ClipboardFileEntry> =
+        offer.files.iter().filter(|e| !e.is_dir).collect();
+    if files.is_empty() {
+        if let Some(image) = local.image_bytes() {
+            let total = image.data.len() as u64;
+            let sha = crate::clipboard_offer::sha256_hex(&image.data);
+            let mut offset = 0usize;
+            loop {
+                if stop.load(Ordering::Relaxed) {
+                    return Err("stopped".into());
+                }
+                let end = (offset + crate::file_transfer::FILE_CHUNK_BYTES).min(image.data.len());
+                let eof = end >= image.data.len();
+                if ctrl_tx
+                    .send(ControlMsg::ClipboardImageChunk {
+                        offer_id: offer.offer_id.clone(),
+                        offset: offset as u64,
+                        total_bytes: total,
+                        width: image.width,
+                        height: image.height,
+                        mime: image.mime.clone(),
+                        data_b64: base64::engine::general_purpose::STANDARD
+                            .encode(&image.data[offset..end]),
+                        eof,
+                        sha256: eof.then_some(sha.clone()),
+                    })
+                    .await
+                    .is_err()
+                {
+                    return Err("control channel closed".into());
+                }
+                offset = end;
+                if eof {
+                    break;
+                }
+            }
+            *metrics.action_hint.lock().unwrap() =
+                "已按需上传剪贴板图片到远端（可直接 Ctrl+V）".into();
+            return Ok(());
+        }
+        return Err("empty clipboard offer".into());
+    }
+    let last_idx = files.len().saturating_sub(1);
+    for (idx, entry) in files.iter().enumerate() {
+        if stop.load(Ordering::Relaxed) {
+            return Err("stopped".into());
+        }
+        let Some(path) = local.path_for(&entry.entry_id) else {
+            continue;
+        };
+        let file = std::fs::File::open(path)
+            .map_err(|e| format!("open clipboard source {}: {e}", entry.rel_path))?;
+        let total = entry.size;
+        let tid = format!(
+            "clipup-{}-{idx}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        );
+        *metrics.action_hint.lock().unwrap() =
+            format!("正在按需上传剪贴板文件：{} …", entry.rel_path);
+        ctrl_tx
+            .send(ControlMsg::ClipboardUploadBegin {
+                transfer_id: tid.clone(),
+                offer_id: offer.offer_id.clone(),
+                rel_path: entry.rel_path.clone(),
+                total_bytes: total,
+            })
+            .await
+            .map_err(|_| "control channel closed".to_string())?;
+        let mut file = file;
+        let mut hasher = sha2::Sha256::new();
+        let mut pos = 0u64;
+        let mut buf = vec![0u8; crate::file_transfer::FILE_CHUNK_BYTES];
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Err("stopped".into());
+            }
+            let n = file
+                .read(&mut buf)
+                .map_err(|e| format!("read clipboard source: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            if ctrl_tx
+                .send(ControlMsg::ClipboardUploadChunk {
+                    transfer_id: tid.clone(),
+                    offset: pos,
+                    data_b64: base64::engine::general_purpose::STANDARD.encode(&buf[..n]),
+                })
+                .await
+                .is_err()
+            {
+                return Err("control channel closed".into());
+            }
+            pos += n as u64;
+        }
+        if pos != total {
+            ctrl_tx
+                .send(ControlMsg::ClipboardUploadFinish {
+                    transfer_id: tid,
+                    sha256: None,
+                    clipboard_last: false,
+                })
+                .await
+                .map_err(|_| "control channel closed".to_string())?;
+            return Err("clipboard source changed during upload".into());
+        }
+        let sha: String = hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        ctrl_tx
+            .send(ControlMsg::ClipboardUploadFinish {
+                transfer_id: tid,
+                sha256: Some(sha),
+                clipboard_last: idx == last_idx,
+            })
+            .await
+            .map_err(|_| "control channel closed".to_string())?;
+    }
+    *metrics.action_hint.lock().unwrap() = "已按需上传剪贴板文件到远端（可直接 Ctrl+V）".into();
+    Ok(())
 }
 
 /// 判断路径是否符号链接 / Windows Reparse Point（含目录联接）。
@@ -1415,14 +1841,25 @@ async fn run_native_session(
     let mut clip_poll = tokio::time::interval(Duration::from_millis(600));
     clip_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut clip_deduper = crate::clipboard::ClipboardDeduper::new();
-    let mut file_clip_deduper = crate::clipboard::FileClipboardDeduper::new();
+    let mut image_clip_deduper = crate::clipboard::ImageClipboardDeduper::new();
+    let mut last_clip_fp: Option<String> = None;
+    let mut last_paste_seq = 0u64;
     if let Ok(initial) = crate::clipboard::read_system_text() {
         if !initial.is_empty() {
             let _ = clip_deduper.check_and_mark(&initial);
         }
     }
-    if let Ok(initial_files) = crate::clipboard::read_system_files() {
-        let _ = file_clip_deduper.check_and_mark(&initial_files);
+    if let Ok(initial_paths) = crate::clipboard::read_system_clipboard_paths() {
+        let initial_image = crate::clipboard::read_system_image().ok().flatten();
+        if let Some(img) = &initial_image {
+            let _ = image_clip_deduper.check_and_mark(&img.data);
+        }
+        let files = crate::clipboard::files_fingerprint(&initial_paths);
+        let img = initial_image
+            .as_ref()
+            .map(|i| crate::clipboard_offer::sha256_hex(&i.data))
+            .unwrap_or_default();
+        last_clip_fp = Some(format!("{files}|{img}"));
     }
     // 原生查看器建连后默认自动开启远端音频下行（与浏览器查看器一致，修复原生无声）。
     let _ = ctrl_tx.try_send(ControlMsg::AudioControl {
@@ -1436,6 +1873,9 @@ async fn run_native_session(
     // P0-1：仅接收本地原生查看器主动发起的下载任务，逐块校验 offset/total/sha256 后原子落盘。
     let mut active_downloads: std::collections::HashMap<String, NativeDownload> =
         std::collections::HashMap::new();
+    let mut clip_pull: Option<NativeClipPull> = None;
+    let mut last_pull_seq = 0u64;
+    let mut suppress_local_clip_offer_once = false;
 
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -1464,6 +1904,92 @@ async fn run_native_session(
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
+                // 如果远端内容刚刚写入本机剪贴板，下一次轮询只刷新基线，不回推清单。
+                if suppress_local_clip_offer_once {
+                    suppress_local_clip_offer_once = false;
+                    let paths = crate::clipboard::read_system_clipboard_paths().unwrap_or_default();
+                    let image = crate::clipboard::read_system_image().ok().flatten();
+                    let files = crate::clipboard::files_fingerprint(&paths);
+                    let img = image
+                        .as_ref()
+                        .map(|i| crate::clipboard_offer::sha256_hex(&i.data))
+                        .unwrap_or_default();
+                    last_clip_fp = Some(format!("{files}|{img}"));
+                }
+                let pull_seq = metrics.clipboard_pull_seq.load(Ordering::Acquire);
+                if pull_seq != last_pull_seq {
+                    last_pull_seq = pull_seq;
+                    let offer = metrics.remote_clipboard_offer.lock().unwrap().clone();
+                    if let Some(offer) = offer {
+                        let want_files = offer.files.iter().any(|e| !e.is_dir);
+                        let want_image = offer.image.is_some();
+                        match NativeClipPull::new(offer.clone(), want_files, want_image) {
+                            Ok(pull) => {
+                                clip_pull = Some(pull);
+                                let _ = ctrl_tx.try_send(ControlMsg::ClipboardPull {
+                                    offer_id: offer.offer_id.clone(),
+                                    want_files,
+                                    want_image,
+                                });
+                                *metrics.action_hint.lock().unwrap() =
+                                    format!("正在按需拉取远端剪贴板（{} 个文件）…", offer.file_count());
+                            }
+                            Err(e) => {
+                                *metrics.action_hint.lock().unwrap() =
+                                    format!("拉取远端剪贴板失败：{e}");
+                            }
+                        }
+                    }
+                }
+                let seq = metrics.clipboard_paste_seq.load(Ordering::Acquire);
+                if seq != last_paste_seq {
+                    last_paste_seq = seq;
+                    let local = metrics.local_clipboard_offer.lock().unwrap().clone();
+                    if let Some(local) = local {
+                        let tx = ctrl_tx.clone();
+                        let stop_up = stop.clone();
+                        let metrics_up = metrics.clone();
+                        tokio::spawn(async move {
+                            match upload_local_clipboard_offer(
+                                tx.clone(),
+                                stop_up,
+                                metrics_up.clone(),
+                                local,
+                            )
+                            .await
+                            {
+                                Ok(()) => {
+                                    let _ = tx
+                                        .send(ControlMsg::Input {
+                                            events: vec![
+                                                crate::input::InputEvent::Key {
+                                                    code: "ControlLeft".into(),
+                                                    down: true,
+                                                },
+                                                crate::input::InputEvent::Key {
+                                                    code: "KeyV".into(),
+                                                    down: true,
+                                                },
+                                                crate::input::InputEvent::Key {
+                                                    code: "KeyV".into(),
+                                                    down: false,
+                                                },
+                                                crate::input::InputEvent::Key {
+                                                    code: "ControlLeft".into(),
+                                                    down: false,
+                                                },
+                                            ],
+                                        })
+                                        .await;
+                                }
+                                Err(e) => {
+                                    *metrics_up.action_hint.lock().unwrap() =
+                                        format!("剪贴板按需上传失败：{e}");
+                                }
+                            }
+                        });
+                    }
+                }
             }
             _ = clip_poll.tick() => {
                 // P0-2 / P1-13：仅观看会话绝不自动外泄本机剪贴板文本与文件；具备控制权才同步。
@@ -1475,110 +2001,44 @@ async fn run_native_session(
                             }
                         }
                     }
-                    if let Ok(clip_files) = crate::clipboard::read_system_files() {
-                        if let Some(eligible) = file_clip_deduper.check_and_mark(&clip_files) {
-                            let tx_up = ctrl_tx.clone();
-                            let stop_up = stop.clone();
-                            let metrics_up = metrics.clone();
-                            tokio::spawn(async move {
-                                use base64::Engine;
-                                use sha2::Digest;
-                                use std::io::Read as _;
-                                for (idx, path) in eligible.into_iter().enumerate() {
-                                    if stop_up.load(Ordering::Relaxed) {
-                                        break;
-                                    }
-                                    let name = path
-                                        .file_name()
-                                        .map(|n| n.to_string_lossy().into_owned())
-                                        .unwrap_or_else(|| "file".into());
-                                    let Ok(meta) = std::fs::metadata(&path) else {
-                                        continue;
-                                    };
-                                    if !meta.is_file()
-                                        || meta.len() == 0
-                                        || meta.len() > crate::file_transfer::MAX_FILE_BYTES
-                                    {
-                                        continue;
-                                    }
-                                    let Ok(mut file) = std::fs::File::open(&path) else {
-                                        continue;
-                                    };
-                                    let total = meta.len();
-                                    let tid = format!(
-                                        "clipup-{}-{idx}",
-                                        std::time::SystemTime::now()
-                                            .duration_since(std::time::UNIX_EPOCH)
-                                            .map(|d| d.as_millis())
-                                            .unwrap_or(0)
-                                    );
-                                    *metrics_up.action_hint.lock().unwrap() =
-                                        format!("正在同步剪贴板文件到远端：{name} …");
-                                    if tx_up
-                                        .send(ControlMsg::FileUploadBegin {
-                                            transfer_id: tid.clone(),
-                                            name: name.clone(),
-                                            total_bytes: total,
-                                            resume: false,
-                                        })
-                                        .await
-                                        .is_err()
-                                    {
-                                        break;
-                                    }
-                                    let mut hasher = sha2::Sha256::new();
-                                    let mut pos = 0u64;
-                                    let mut buf = vec![0u8; 48 * 1024];
-                                    let mut aborted = false;
-                                    loop {
-                                        if stop_up.load(Ordering::Relaxed) {
-                                            return;
-                                        }
-                                        let n = match file.read(&mut buf) {
-                                            Ok(0) => break,
-                                            Ok(n) => n,
-                                            Err(_) => {
-                                                aborted = true;
-                                                break;
-                                            }
-                                        };
-                                        hasher.update(&buf[..n]);
-                                        let b64 = base64::engine::general_purpose::STANDARD
-                                            .encode(&buf[..n]);
-                                        if tx_up
-                                            .send(ControlMsg::FileUploadChunk {
-                                                transfer_id: tid.clone(),
-                                                offset: pos,
-                                                data_b64: b64,
-                                            })
-                                            .await
-                                            .is_err()
-                                        {
-                                            return;
-                                        }
-                                        pos += n as u64;
-                                    }
-                                    if aborted || pos != total {
-                                        let _ = tx_up
-                                            .send(ControlMsg::FileTransferCancel {
-                                                transfer_id: tid,
-                                            })
-                                            .await;
-                                        continue;
-                                    }
-                                    let digest = hasher.finalize();
-                                    let hex: String =
-                                        digest.iter().map(|b| format!("{b:02x}")).collect();
-                                    let _ = tx_up
-                                        .send(ControlMsg::FileUploadFinish {
-                                            transfer_id: tid,
-                                            sha256: Some(hex),
-                                        })
-                                        .await;
-                                    *metrics_up.action_hint.lock().unwrap() =
-                                        format!("已同步剪贴板文件到远端：{name}（远端可直接 Ctrl+V）");
+                    let clip_paths = crate::clipboard::read_system_clipboard_paths().unwrap_or_default();
+                    let clip_image = crate::clipboard::read_system_image().ok().flatten();
+                    let files_fp = crate::clipboard::files_fingerprint(&clip_paths);
+                    let img_fp = clip_image
+                        .as_ref()
+                        .map(|i| crate::clipboard_offer::sha256_hex(&i.data))
+                        .unwrap_or_default();
+                    let fp = format!("{files_fp}|{img_fp}");
+                    if last_clip_fp.as_deref() != Some(fp.as_str()) {
+                        last_clip_fp = Some(fp);
+                        if !clip_paths.is_empty() || clip_image.is_some() {
+                            if let Some(img) = &clip_image {
+                                let _ = image_clip_deduper.check_and_mark(&img.data);
+                            }
+                            let offer_id = format!(
+                                "viewer-clip-{}",
+                                std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_millis())
+                                    .unwrap_or(0)
+                            );
+                            match crate::clipboard_offer::build_local_offer(
+                                offer_id, &clip_paths, clip_image,
+                            ) {
+                                Ok(local) => {
+                                    let offer = local.offer.clone();
+                                    *metrics.local_clipboard_offer.lock().unwrap() =
+                                        Some(std::sync::Arc::new(local));
+                                    let _ = ctrl_tx
+                                        .try_send(ControlMsg::ClipboardOffer { offer });
+                                    *metrics.action_hint.lock().unwrap() =
+                                        "本机剪贴板已就绪：在远端会话按 Ctrl+V 时按需上传".into();
                                 }
-                            });
+                                Err(e) => {
+                                    *metrics.action_hint.lock().unwrap() =
+                                        format!("本机剪贴板清单构建失败：{e}");
+                                }
+                            }
                         }
                     }
                 }
@@ -1713,6 +2173,156 @@ async fn run_native_session(
                         slot.0 = text;
                         slot.1 = slot.1.wrapping_add(1);
                     }
+                    ControlMsg::ClipboardOffer { offer } => {
+                        if crate::clipboard_offer::validate_offer(&offer).is_ok() {
+                            let summary = if offer.file_count() > 0 {
+                                format!("远端剪贴板有 {} 个文件，点击“拉取远端剪贴板”按需传输", offer.file_count())
+                            } else {
+                                "远端剪贴板有图片，点击“拉取远端剪贴板”按需传输".to_string()
+                            };
+                            *metrics.remote_clipboard_offer.lock().unwrap() = Some(offer);
+                            *metrics.action_hint.lock().unwrap() = summary;
+                        }
+                    }
+                    ControlMsg::ClipboardFileChunk {
+                        offer_id,
+                        entry_id,
+                        rel_path,
+                        offset,
+                        total_bytes,
+                        data_b64,
+                        eof,
+                        sha256,
+                    } => {
+                        let bytes = base64::engine::general_purpose::STANDARD
+                            .decode(data_b64.as_bytes())
+                            .unwrap_or_default();
+                        let mut failed: Option<String> = None;
+                        let mut completed = false;
+                        if let Some(pull) = clip_pull.as_mut() {
+                            match pull.accept_file_chunk(
+                                &offer_id,
+                                &entry_id,
+                                &rel_path,
+                                offset,
+                                total_bytes,
+                                &bytes,
+                                eof,
+                                sha256.as_deref(),
+                            ) {
+                                Ok(()) => {
+                                    completed = pull.is_complete(pull.want_files, pull.want_image);
+                                }
+                                Err(e) => failed = Some(e),
+                            }
+                        } else {
+                            failed = Some("unexpected clipboard file chunk".into());
+                        }
+                        if let Some(e) = failed {
+                            clip_pull = None;
+                            *metrics.action_hint.lock().unwrap() = format!("拉取远端剪贴板失败：{e}");
+                        } else if completed {
+                            if let Some(pull) = clip_pull.take() {
+                                match pull.finalize_to_clipboard(pull.want_files, pull.want_image) {
+                                    Ok(()) => {
+                                        suppress_local_clip_offer_once = true;
+                                        *metrics.action_hint.lock().unwrap() =
+                                            "已拉取远端剪贴板内容（可直接 Ctrl+V）".into();
+                                    }
+                                    Err(e) => {
+                                        *metrics.action_hint.lock().unwrap() =
+                                            format!("写入本机剪贴板失败：{e}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ControlMsg::ClipboardImageChunk {
+                        offer_id,
+                        offset,
+                        total_bytes,
+                        width,
+                        height,
+                        mime,
+                        data_b64,
+                        eof,
+                        sha256,
+                    } => {
+                        let bytes = base64::engine::general_purpose::STANDARD
+                            .decode(data_b64.as_bytes())
+                            .unwrap_or_default();
+                        let mut failed: Option<String> = None;
+                        let mut completed = false;
+                        if let Some(pull) = clip_pull.as_mut() {
+                            match pull.accept_image_chunk(
+                                &offer_id,
+                                offset,
+                                total_bytes,
+                                width,
+                                height,
+                                &mime,
+                                &bytes,
+                                eof,
+                                sha256.as_deref(),
+                            ) {
+                                Ok(()) => {
+                                    completed = pull.is_complete(pull.want_files, pull.want_image);
+                                }
+                                Err(e) => failed = Some(e),
+                            }
+                        } else {
+                            failed = Some("unexpected clipboard image chunk".into());
+                        }
+                        if let Some(e) = failed {
+                            clip_pull = None;
+                            *metrics.action_hint.lock().unwrap() = format!("拉取远端剪贴板图片失败：{e}");
+                        } else if completed {
+                            if let Some(pull) = clip_pull.take() {
+                                match pull.finalize_to_clipboard(pull.want_files, pull.want_image) {
+                                    Ok(()) => {
+                                        suppress_local_clip_offer_once = true;
+                                        *metrics.action_hint.lock().unwrap() =
+                                            "已拉取远端剪贴板图片（可直接 Ctrl+V）".into();
+                                    }
+                                    Err(e) => {
+                                        *metrics.action_hint.lock().unwrap() =
+                                            format!("写入本机剪贴板失败：{e}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ControlMsg::ClipboardTransferDone {
+                        ok,
+                        saved_path,
+                        message,
+                        ..
+                    } => {
+                        if !ok {
+                            *metrics.action_hint.lock().unwrap() =
+                                format!("远端剪贴板写入失败：{message}");
+                        } else if let Some(path) = saved_path {
+                            crate::log_diag(&format!("[rd-clip-upload] saved {path}"));
+                        }
+                    }
+                    ControlMsg::SharedDirList { dirs } => {
+                        let count: usize = dirs.iter().map(|d| d.entries.len()).sum();
+                        *metrics.shared_dirs.lock().unwrap() = dirs;
+                        *metrics.action_hint.lock().unwrap() =
+                            format!("已加载受控共享目录（{count} 项）");
+                    }
+                    ControlMsg::SharedDirChunk {
+                        rel_path,
+                        data_b64,
+                        eof,
+                        ..
+                    } => {
+                        if eof {
+                            let _ = data_b64;
+                            *metrics.action_hint.lock().unwrap() =
+                                format!("已接收共享目录文件：{rel_path}");
+                        }
+                    }
                     ControlMsg::FileListResponse { dir, entries } => {
                         let mut slot = metrics.file_list.lock().unwrap();
                         slot.0 = dir;
@@ -1815,7 +2425,7 @@ async fn run_native_session(
                                 if eof {
                                     active_downloads.remove(&transfer_id);
                                     if let Some(path) = finalized {
-                                        file_clip_deduper.mark_remote(std::slice::from_ref(&path));
+                                        suppress_local_clip_offer_once = true;
                                         if let Err(e) =
                                             crate::clipboard::write_system_files(&[path])
                                         {
@@ -2160,6 +2770,122 @@ async fn run_local_server(
                                 })
                                 .to_string(),
                             );
+                        }
+                        ControlMsg::ClipboardOffer { offer } => {
+                            let _ = ws_stat_tx.try_send(
+                                json!({"type": "clipboard_offer", "offer": offer}).to_string(),
+                            );
+                        }
+                        ControlMsg::ClipboardFileChunk {
+                            offer_id,
+                            entry_id,
+                            rel_path,
+                            offset,
+                            total_bytes,
+                            data_b64,
+                            eof,
+                            sha256,
+                        } => {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                ws_stat_tx.send(
+                                    json!({
+                                        "type": "clipboard_file_chunk",
+                                        "offer_id": offer_id,
+                                        "entry_id": entry_id,
+                                        "rel_path": rel_path,
+                                        "offset": offset,
+                                        "total_bytes": total_bytes,
+                                        "data_b64": data_b64,
+                                        "eof": eof,
+                                        "sha256": sha256,
+                                    })
+                                    .to_string(),
+                                ),
+                            )
+                            .await;
+                        }
+                        ControlMsg::ClipboardImageChunk {
+                            offer_id,
+                            offset,
+                            total_bytes,
+                            width,
+                            height,
+                            mime,
+                            data_b64,
+                            eof,
+                            sha256,
+                        } => {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                ws_stat_tx.send(
+                                    json!({
+                                        "type": "clipboard_image_chunk",
+                                        "offer_id": offer_id,
+                                        "offset": offset,
+                                        "total_bytes": total_bytes,
+                                        "width": width,
+                                        "height": height,
+                                        "mime": mime,
+                                        "data_b64": data_b64,
+                                        "eof": eof,
+                                        "sha256": sha256,
+                                    })
+                                    .to_string(),
+                                ),
+                            )
+                            .await;
+                        }
+                        ControlMsg::ClipboardTransferDone {
+                            transfer_id,
+                            offer_id,
+                            ok,
+                            saved_path,
+                            message,
+                        } => {
+                            let _ = ws_stat_tx.try_send(
+                                json!({
+                                    "type": "clipboard_transfer_done",
+                                    "transfer_id": transfer_id,
+                                    "offer_id": offer_id,
+                                    "ok": ok,
+                                    "saved_path": saved_path,
+                                    "message": message,
+                                })
+                                .to_string(),
+                            );
+                        }
+                        ControlMsg::SharedDirList { dirs } => {
+                            let _ = ws_stat_tx.try_send(
+                                json!({"type": "shared_dir_list", "dirs": dirs}).to_string(),
+                            );
+                        }
+                        ControlMsg::SharedDirChunk {
+                            transfer_id,
+                            rel_path,
+                            offset,
+                            total_bytes,
+                            data_b64,
+                            eof,
+                            sha256,
+                        } => {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                ws_stat_tx.send(
+                                    json!({
+                                        "type": "shared_dir_chunk",
+                                        "transfer_id": transfer_id,
+                                        "rel_path": rel_path,
+                                        "offset": offset,
+                                        "total_bytes": total_bytes,
+                                        "data_b64": data_b64,
+                                        "eof": eof,
+                                        "sha256": sha256,
+                                    })
+                                    .to_string(),
+                                ),
+                            )
+                            .await;
                         }
                         ControlMsg::FileListResponse { dir, entries } => {
                             let _ = ws_stat_tx.try_send(
@@ -2516,6 +3242,7 @@ async fn run_local_server(
                                             "input"
                                                 | "system_action"
                                                 | "clipboard_request"
+                                                | "clipboard_pull"
                                                 | "clipboard_sync"
                                                 | "file_list_request"
                                                 | "file_upload_begin"
@@ -2624,6 +3351,43 @@ async fn run_local_server(
                                     }
                                     Some("clipboard_request") => {
                                         let _ = ctrl_tx_ws.try_send(ControlMsg::ClipboardRequest);
+                                    }
+                                    Some("clipboard_pull") => {
+                                        if let Some(offer_id) =
+                                            v.get("offer_id").and_then(Value::as_str)
+                                        {
+                                            let _ =
+                                                ctrl_tx_ws.try_send(ControlMsg::ClipboardPull {
+                                                    offer_id: offer_id.to_string(),
+                                                    want_files: v
+                                                        .get("want_files")
+                                                        .and_then(Value::as_bool)
+                                                        .unwrap_or(true),
+                                                    want_image: v
+                                                        .get("want_image")
+                                                        .and_then(Value::as_bool)
+                                                        .unwrap_or(false),
+                                                });
+                                        }
+                                    }
+                                    Some("shared_dir_list") => {
+                                        let _ =
+                                            ctrl_tx_ws.try_send(ControlMsg::SharedDirListRequest);
+                                    }
+                                    Some("shared_dir_download") => {
+                                        if let (Some(tid), Some(dir_id), Some(rel_path)) = (
+                                            v.get("transfer_id").and_then(Value::as_str),
+                                            v.get("dir_id").and_then(Value::as_str),
+                                            v.get("rel_path").and_then(Value::as_str),
+                                        ) {
+                                            let _ = ctrl_tx_ws.try_send(
+                                                ControlMsg::SharedDirDownloadRequest {
+                                                    transfer_id: tid.to_string(),
+                                                    dir_id: dir_id.to_string(),
+                                                    rel_path: rel_path.to_string(),
+                                                },
+                                            );
+                                        }
                                     }
                                     Some("clipboard_sync") => {
                                         if let Some(text) = v.get("text").and_then(Value::as_str) {

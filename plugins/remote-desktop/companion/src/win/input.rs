@@ -1,14 +1,41 @@
 //! Windows `SendInput` 注入后端（运行时动态加载 `user32.dll`，不静态链接）。
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::core::{s, w, PCSTR};
+use windows::Win32::Foundation::{POINT, RECT};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::UI::Controls::{
+    HSYNTHETICPOINTERDEVICE, POINTER_FEEDBACK_DEFAULT, POINTER_TYPE_INFO, POINTER_TYPE_INFO_0,
+};
+use windows::Win32::UI::Input::Pointer::{
+    POINTER_FLAGS, POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
+};
+use windows::Win32::UI::WindowsAndMessaging::{PT_PEN, PT_TOUCH};
 
-use crate::input::{dom_code_to_vk, DisplayGeometry, InputBackend, InputEvent, MouseButton};
+use crate::input::{
+    dom_code_to_vk, DisplayGeometry, InputBackend, InputEvent, MouseButton, PointerKind,
+    PointerPhase,
+};
 use crate::video::DisplayInfo;
+
+const POINTER_FLAG_INRANGE: u32 = 0x0000_0002;
+const POINTER_FLAG_INCONTACT: u32 = 0x0000_0004;
+const POINTER_FLAG_PRIMARY: u32 = 0x0000_2000;
+const POINTER_FLAG_CANCELED: u32 = 0x0000_8000;
+const POINTER_FLAG_DOWN: u32 = 0x0001_0000;
+const POINTER_FLAG_UPDATE: u32 = 0x0002_0000;
+const POINTER_FLAG_UP: u32 = 0x0004_0000;
+const TOUCH_MASK_CONTACTAREA: u32 = 0x0000_0001;
+const TOUCH_MASK_ORIENTATION: u32 = 0x0000_0002;
+const TOUCH_MASK_PRESSURE: u32 = 0x0000_0004;
+const PEN_MASK_PRESSURE: u32 = 0x0000_0001;
+const PEN_MASK_TILT_X: u32 = 0x0000_0004;
+const PEN_MASK_TILT_Y: u32 = 0x0000_0008;
+const MAX_SYNTHETIC_TOUCH: u32 = 10;
 
 const INPUT_MOUSE: u32 = 0;
 const INPUT_KEYBOARD: u32 = 1;
@@ -110,6 +137,17 @@ type SetThreadDpiCtxFn = unsafe extern "system" fn(isize) -> isize;
 type MonitorEnumProc = unsafe extern "system" fn(isize, isize, *const WinRect, isize) -> i32;
 type EnumDisplayMonitorsFn =
     unsafe extern "system" fn(isize, *const WinRect, MonitorEnumProc, isize) -> i32;
+type CreateSyntheticPointerDeviceFn = unsafe extern "system" fn(
+    windows::Win32::UI::WindowsAndMessaging::POINTER_INPUT_TYPE,
+    u32,
+    windows::Win32::UI::Controls::POINTER_FEEDBACK_MODE,
+) -> HSYNTHETICPOINTERDEVICE;
+type InjectSyntheticPointerInputFn = unsafe extern "system" fn(
+    HSYNTHETICPOINTERDEVICE,
+    *const POINTER_TYPE_INFO,
+    u32,
+) -> windows::core::BOOL;
+type DestroySyntheticPointerDeviceFn = unsafe extern "system" fn(HSYNTHETICPOINTERDEVICE);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -139,6 +177,9 @@ struct User32InputApi {
     close_desktop: Option<CloseDesktopFn>,
     set_thread_dpi_ctx: Option<SetThreadDpiCtxFn>,
     enum_display_monitors: Option<EnumDisplayMonitorsFn>,
+    create_synthetic_pointer: Option<CreateSyntheticPointerDeviceFn>,
+    inject_synthetic_pointer: Option<InjectSyntheticPointerInputFn>,
+    destroy_synthetic_pointer: Option<DestroySyntheticPointerDeviceFn>,
 }
 
 /// RAII 桌面句柄状态：线程退出（thread_local 析构）时自动 CloseDesktop，避免泄漏 HDESK。
@@ -268,6 +309,9 @@ fn api() -> Option<&'static User32InputApi> {
             close_desktop: sym(user, s!("CloseDesktop")),
             set_thread_dpi_ctx: sym(user, s!("SetThreadDpiAwarenessContext")),
             enum_display_monitors: sym(user, s!("EnumDisplayMonitors")),
+            create_synthetic_pointer: sym(user, s!("CreateSyntheticPointerDevice")),
+            inject_synthetic_pointer: sym(user, s!("InjectSyntheticPointerInput")),
+            destroy_synthetic_pointer: sym(user, s!("DestroySyntheticPointerDevice")),
         })
     })
     .as_ref()
@@ -341,6 +385,15 @@ pub struct WinInputBackend {
     last_layout: Option<(i32, i32, u32, u32, i32)>,
     /// 最近一次几何刷新时刻（兜底：即使签名相同也每 2s 复核一次布局）。
     last_refresh_at: Instant,
+    touch_device: Option<isize>,
+    pen_device: Option<isize>,
+    /// 查看器 pointerId → 合成触摸设备槽位（0..MAX_SYNTHETIC_TOUCH）。
+    touch_slots: HashMap<u32, u32>,
+    /// 当前主触点（合成设备要求第一个接触点标记 PRIMARY）。
+    primary_touch: Option<u32>,
+    /// 平滑滚轮累积余量（单位：滚轮 1/120 格）。
+    wheel_accum_x: f64,
+    wheel_accum_y: f64,
 }
 
 unsafe extern "system" fn collect_monitor_rect(
@@ -519,6 +572,12 @@ impl WinInputBackend {
             diag_left: 8,
             last_layout: Self::live_layout_signature(),
             last_refresh_at: Instant::now(),
+            touch_device: None,
+            pen_device: None,
+            touch_slots: HashMap::new(),
+            primary_touch: None,
+            wheel_accum_x: 0.0,
+            wheel_accum_y: 0.0,
         })
     }
 
@@ -562,6 +621,12 @@ impl WinInputBackend {
             diag_left: 8,
             last_layout: Self::live_layout_signature(),
             last_refresh_at: Instant::now(),
+            touch_device: None,
+            pen_device: None,
+            touch_slots: HashMap::new(),
+            primary_touch: None,
+            wheel_accum_x: 0.0,
+            wheel_accum_y: 0.0,
         })
     }
 
@@ -699,6 +764,229 @@ impl WinInputBackend {
             ));
         }
         self.geometry = geometry;
+    }
+
+    /// 归一化坐标 → 目标显示器物理像素坐标。
+    fn norm_to_pixel(&self, x: f64, y: f64) -> (i32, i32) {
+        let nx = x.clamp(0.0, 1.0);
+        let ny = y.clamp(0.0, 1.0);
+        (
+            (self.geometry.x as f64 + nx * self.geometry.width.saturating_sub(1) as f64).round()
+                as i32,
+            (self.geometry.y as f64 + ny * self.geometry.height.saturating_sub(1) as f64).round()
+                as i32,
+        )
+    }
+
+    /// 懒创建合成触摸/笔设备（依赖 Windows 10 1809+ 的 user32 导出；不可用时返回 None）。
+    fn ensure_pointer_device(&mut self, kind: PointerKind) -> Option<HSYNTHETICPOINTERDEVICE> {
+        let existing = match kind {
+            PointerKind::Touch => self.touch_device,
+            PointerKind::Pen => self.pen_device,
+        };
+        if let Some(raw) = existing {
+            return Some(HSYNTHETICPOINTERDEVICE(raw as *mut std::ffi::c_void));
+        }
+        let a = api()?;
+        let create = a.create_synthetic_pointer?;
+        let (pt, max) = match kind {
+            PointerKind::Touch => (PT_TOUCH, MAX_SYNTHETIC_TOUCH),
+            PointerKind::Pen => (PT_PEN, 1),
+        };
+        let dev = unsafe { create(pt, max, POINTER_FEEDBACK_DEFAULT) };
+        if dev.is_invalid() {
+            crate::log_diag(&format!(
+                "[rd-host-input] CreateSyntheticPointerDevice failed for {kind:?}: {}",
+                unsafe { windows::Win32::Foundation::GetLastError() }.0
+            ));
+            return None;
+        }
+        match kind {
+            PointerKind::Touch => self.touch_device = Some(dev.0 as isize),
+            PointerKind::Pen => self.pen_device = Some(dev.0 as isize),
+        }
+        Some(dev)
+    }
+
+    /// 注入单个触控/笔指针事件（Windows `CreateSyntheticPointerDevice` + `InjectSyntheticPointerInput`）。
+    #[allow(clippy::too_many_arguments)]
+    fn inject_pointer(
+        &mut self,
+        kind: PointerKind,
+        pointer_id: u32,
+        phase: PointerPhase,
+        x: f64,
+        y: f64,
+        pressure: f64,
+        tilt_x: f64,
+        tilt_y: f64,
+    ) -> Result<(), String> {
+        let a = api().ok_or_else(|| "user32.dll unavailable".to_string())?;
+        ensure_thread_on_input_desktop(a);
+        let Some(inject) = a.inject_synthetic_pointer else {
+            // 旧系统没有合成指针 API：触控/笔事件静默忽略，鼠标键盘主路径不受影响。
+            return Ok(());
+        };
+        // 槽位分配 / 释放。
+        let slot = match (kind, phase) {
+            (PointerKind::Touch, PointerPhase::Down) => {
+                if let Some(&s) = self.touch_slots.get(&pointer_id) {
+                    s
+                } else {
+                    let Some(free) = (0..MAX_SYNTHETIC_TOUCH)
+                        .find(|cand| !self.touch_slots.values().any(|v| v == cand))
+                    else {
+                        return Ok(());
+                    };
+                    self.touch_slots.insert(pointer_id, free);
+                    free
+                }
+            }
+            (PointerKind::Touch, _) => match self.touch_slots.get(&pointer_id) {
+                Some(&s) => s,
+                None => return Ok(()),
+            },
+            (PointerKind::Pen, _) => 0,
+        };
+        if kind == PointerKind::Touch && phase == PointerPhase::Down && self.primary_touch.is_none()
+        {
+            self.primary_touch = Some(pointer_id);
+        }
+        let is_primary = match (kind, phase) {
+            (PointerKind::Touch, PointerPhase::Down | PointerPhase::Move) => {
+                self.primary_touch == Some(pointer_id)
+            }
+            _ => false,
+        };
+        let (px, py) = self.norm_to_pixel(x, y);
+        let base_flags = match phase {
+            PointerPhase::Down => POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+            PointerPhase::Move => {
+                POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+            }
+            PointerPhase::Up => POINTER_FLAG_UP,
+            PointerPhase::Cancel => POINTER_FLAG_UP | POINTER_FLAG_CANCELED,
+        } | if is_primary { POINTER_FLAG_PRIMARY } else { 0 };
+        let pixel = POINT { x: px, y: py };
+        let pointer_info = POINTER_INFO {
+            pointerType: match kind {
+                PointerKind::Touch => PT_TOUCH,
+                PointerKind::Pen => PT_PEN,
+            },
+            pointerId: slot,
+            pointerFlags: POINTER_FLAGS(base_flags),
+            ptPixelLocation: pixel,
+            ptPixelLocationRaw: pixel,
+            ..Default::default()
+        };
+        let pressure_u32 = (pressure.clamp(0.0, 1.0) * 1024.0).round() as u32;
+        let mut info = POINTER_TYPE_INFO::default();
+        match kind {
+            PointerKind::Touch => {
+                let radius = (self.geometry.width.min(self.geometry.height) / 100).max(4) as i32;
+                info.r#type = PT_TOUCH;
+                info.Anonymous = POINTER_TYPE_INFO_0 {
+                    touchInfo: POINTER_TOUCH_INFO {
+                        pointerInfo: pointer_info,
+                        touchFlags: 0,
+                        touchMask: TOUCH_MASK_CONTACTAREA
+                            | TOUCH_MASK_ORIENTATION
+                            | TOUCH_MASK_PRESSURE,
+                        rcContact: RECT {
+                            left: px - radius,
+                            top: py - radius,
+                            right: px + radius,
+                            bottom: py + radius,
+                        },
+                        rcContactRaw: RECT {
+                            left: px - radius,
+                            top: py - radius,
+                            right: px + radius,
+                            bottom: py + radius,
+                        },
+                        orientation: 90,
+                        pressure: pressure_u32,
+                    },
+                };
+            }
+            PointerKind::Pen => {
+                info.r#type = PT_PEN;
+                info.Anonymous = POINTER_TYPE_INFO_0 {
+                    penInfo: POINTER_PEN_INFO {
+                        pointerInfo: pointer_info,
+                        penFlags: 0,
+                        penMask: PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y,
+                        pressure: pressure_u32,
+                        rotation: 0,
+                        tiltX: tilt_x.round().clamp(-90.0, 90.0) as i32,
+                        tiltY: tilt_y.round().clamp(-90.0, 90.0) as i32,
+                    },
+                };
+            }
+        }
+        let Some(device) = self.ensure_pointer_device(kind) else {
+            if kind == PointerKind::Touch {
+                self.touch_slots.remove(&pointer_id);
+            }
+            return Ok(());
+        };
+        let ok = unsafe { inject(device, &info as *const POINTER_TYPE_INFO, 1) };
+        if !ok.as_bool() {
+            crate::log_diag(&format!(
+                "[rd-host-input] InjectSyntheticPointerInput failed kind={kind:?} phase={phase:?} err={}",
+                unsafe { windows::Win32::Foundation::GetLastError() }.0
+            ));
+        }
+        if kind == PointerKind::Touch && matches!(phase, PointerPhase::Up | PointerPhase::Cancel) {
+            self.touch_slots.remove(&pointer_id);
+            if self.primary_touch == Some(pointer_id) {
+                self.primary_touch = self.touch_slots.keys().next().copied();
+            }
+        }
+        Ok(())
+    }
+
+    /// 平滑滚轮：把 CSS 像素增量累积成整数滚轮单位（120 为一格），按整数增量分片注入。
+    fn apply_wheel_smooth(&mut self, dx: f64, dy: f64) -> Result<(), String> {
+        const PX_PER_NOTCH: f64 = 100.0;
+        let ux = self.wheel_accum_x + dx.clamp(-2000.0, 2000.0) * 120.0 / PX_PER_NOTCH;
+        let uy = self.wheel_accum_y + dy.clamp(-2000.0, 2000.0) * 120.0 / PX_PER_NOTCH;
+        let ix = ux.trunc() as i32;
+        let iy = uy.trunc() as i32;
+        self.wheel_accum_x = ux - ix as f64;
+        self.wheel_accum_y = uy - iy as f64;
+        // 浏览器 deltaY 正方向为向下；现有 MouseWheel 约定正值向上，所以取负。
+        if iy != 0 {
+            self.send(WinInput {
+                r#type: INPUT_MOUSE,
+                u: InputUnion {
+                    mi: MouseInput {
+                        dx: 0,
+                        dy: 0,
+                        mouse_data: (-iy) as u32,
+                        dw_flags: MOUSEEVENTF_WHEEL,
+                        time: 0,
+                        dw_extra_info: 0,
+                    },
+                },
+            })?;
+        }
+        if ix != 0 {
+            self.send(WinInput {
+                r#type: INPUT_MOUSE,
+                u: InputUnion {
+                    mi: MouseInput {
+                        dx: 0,
+                        dy: 0,
+                        mouse_data: ix as u32,
+                        dw_flags: MOUSEEVENTF_HWHEEL,
+                        time: 0,
+                        dw_extra_info: 0,
+                    },
+                },
+            })?;
+        }
+        Ok(())
     }
 
     fn send(&self, input: WinInput) -> Result<(), String> {
@@ -890,6 +1178,26 @@ impl InputBackend for WinInputBackend {
                 }
                 Ok(())
             }
+            InputEvent::WheelSmooth { dx, dy } => self.apply_wheel_smooth(*dx, *dy),
+            InputEvent::Pointer {
+                pointer_kind,
+                pointer_id,
+                phase,
+                x,
+                y,
+                pressure,
+                tilt_x,
+                tilt_y,
+            } => self.inject_pointer(
+                *pointer_kind,
+                *pointer_id,
+                *phase,
+                *x,
+                *y,
+                *pressure,
+                *tilt_x,
+                *tilt_y,
+            ),
             InputEvent::Key { code, down } => {
                 let Some((vk, extended)) = dom_code_to_vk(code) else {
                     return Ok(()); // 未知键静默忽略，不中断会话
@@ -917,6 +1225,21 @@ impl InputBackend for WinInputBackend {
                         },
                     },
                 })
+            }
+        }
+    }
+}
+
+impl Drop for WinInputBackend {
+    fn drop(&mut self) {
+        if let Some(a) = api() {
+            if let Some(destroy) = a.destroy_synthetic_pointer {
+                for raw in [self.touch_device.take(), self.pen_device.take()]
+                    .into_iter()
+                    .flatten()
+                {
+                    unsafe { destroy(HSYNTHETICPOINTERDEVICE(raw as *mut std::ffi::c_void)) };
+                }
             }
         }
     }

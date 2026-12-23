@@ -20,7 +20,8 @@ use std::ptr::null_mut;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
 use windows::Win32::Security::{
-    DuplicateTokenEx, SecurityImpersonation, TokenPrimary, TOKEN_ALL_ACCESS,
+    DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TokenPrimary, TokenUIAccess,
+    TOKEN_ALL_ACCESS,
 };
 use windows::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
@@ -190,27 +191,46 @@ fn enable_all_token_groups(token: HANDLE) -> Result<(), String> {
     }
 }
 
-/// P1-16：尝试取当前用户**自己已验证的高完整性链接令牌**（UAC 提权后的管理员令牌）。
-/// 取不到说明用户本就是普通权限/无 UAC 链接令牌：保持原完整性，绝不把普通用户强行提到 High。
-fn linked_elevated_token(primary: HANDLE) -> Option<HANDLE> {
-    use windows::Win32::Security::{GetTokenInformation, TokenLinkedToken, TOKEN_LINKED_TOKEN};
+/// Phase 3：为 SYSTEM 服务令牌启用规范的 UIAccess 属性（替代旧的高完整性链接令牌暴力提权）。
+/// 需要调用方具备 SeTcbPrivilege（服务会话下的 SYSTEM 令牌默认具备）；失败时调用方回退普通令牌。
+fn enable_ui_access_token(primary: HANDLE) -> Result<(), String> {
+    let value: u32 = 1;
     unsafe {
-        let mut linked = TOKEN_LINKED_TOKEN::default();
-        let mut ret_len = 0u32;
-        let ok = GetTokenInformation(
+        SetTokenInformation(
             primary,
-            TokenLinkedToken,
-            Some(&mut linked as *mut _ as *mut core::ffi::c_void),
-            std::mem::size_of::<TOKEN_LINKED_TOKEN>() as u32,
-            &mut ret_len,
+            TokenUIAccess,
+            &value as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
         )
-        .is_ok();
-        if ok && !linked.LinkedToken.is_invalid() {
-            Some(linked.LinkedToken)
-        } else {
-            None
+    }
+    .map_err(|e| format!("SetTokenInformation(TokenUIAccess) 失败：{e}"))
+}
+
+fn set_ui_access_flag(primary: HANDLE, enabled: bool) {
+    let value: u32 = u32::from(enabled);
+    let _ = unsafe {
+        SetTokenInformation(
+            primary,
+            TokenUIAccess,
+            &value as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+}
+
+/// UIAccess 镜像必须位于受信任的 Program Files 目录；其他路径不尝试设置该令牌属性。
+fn exe_in_program_files(exe: &std::path::Path) -> bool {
+    let exe = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Ok(root) = std::env::var(var) {
+            let root = std::path::PathBuf::from(root);
+            let root = std::fs::canonicalize(&root).unwrap_or(root);
+            if exe.starts_with(&root) {
+                return true;
+            }
         }
     }
+    false
 }
 
 /// 把自己重新拉进交互会话；成功时**本函数不返回**（等子进程结束后以它的退出码退出）。
@@ -244,10 +264,15 @@ pub fn relaunch_in_interactive_session() -> Result<(), String> {
             eprintln!("[rd] 启用令牌全部分组失败（注入可能被拒）：{e}");
         }
 
-        // P1-16：不强制把普通用户令牌提到 High；仅当用户本身拥有 UAC 链接的提权令牌时改用其链接令牌。
-        if let Some(linked) = linked_elevated_token(primary) {
-            let _ = CloseHandle(primary);
-            primary = linked;
+        let exe = std::env::current_exe().map_err(|e| format!("current_exe 失败：{e}"))?;
+        // Phase 3：仅当程序位于受信任 Program Files 目录时尝试设置 UIAccess（可穿透 UAC/任务管理器窗口）；
+        // 失败不阻断启动，降级为普通交互令牌（绝不把普通用户强行提升完整性）。
+        let mut ui_access = false;
+        if exe_in_program_files(&exe) {
+            match enable_ui_access_token(primary) {
+                Ok(()) => ui_access = true,
+                Err(e) => eprintln!("[rd] 未启用 UIAccess（将降级为普通令牌）：{e}"),
+            }
         }
 
         // 匿名管道：父写 → 子 stdin；子 stdout → 父 stdout；子 stderr → 父 stderr（独立管道！
@@ -278,7 +303,6 @@ pub fn relaunch_in_interactive_session() -> Result<(), String> {
             windows::Win32::Foundation::HANDLE_FLAGS(0),
         );
 
-        let exe = std::env::current_exe().map_err(|e| format!("current_exe 失败：{e}"))?;
         let exe_w = wide(&exe.to_string_lossy());
         let mut cmdline = wide(&format!("\"{}\"", exe.to_string_lossy()));
 
@@ -294,7 +318,7 @@ pub fn relaunch_in_interactive_session() -> Result<(), String> {
         };
         let mut pi = PROCESS_INFORMATION::default();
 
-        let created = CreateProcessAsUserW(
+        let mut created = CreateProcessAsUserW(
             Some(primary),
             PCWSTR(exe_w.as_ptr()),
             Some(PWSTR(cmdline.as_mut_ptr())),
@@ -307,6 +331,29 @@ pub fn relaunch_in_interactive_session() -> Result<(), String> {
             &si,
             &mut pi,
         );
+        if created.is_err() && ui_access {
+            // UIAccess 令牌对镜像签名/路径有额外要求；创建失败时取消该属性并重试一次普通令牌。
+            eprintln!(
+                "[rd] UIAccess 令牌启动被拒，回退普通交互令牌重试：{}",
+                created.err().map(|e| e.to_string()).unwrap_or_default()
+            );
+            set_ui_access_flag(primary, false);
+            cmdline = wide(&format!("\"{}\"", exe.to_string_lossy()));
+            pi = PROCESS_INFORMATION::default();
+            created = CreateProcessAsUserW(
+                Some(primary),
+                PCWSTR(exe_w.as_ptr()),
+                Some(PWSTR(cmdline.as_mut_ptr())),
+                None,
+                None,
+                true,
+                CREATE_UNICODE_ENVIRONMENT,
+                None,
+                PCWSTR::null(),
+                &si,
+                &mut pi,
+            );
+        }
         let _ = CloseHandle(primary);
         let _ = CloseHandle(child_in_read);
         let _ = CloseHandle(child_out_write);

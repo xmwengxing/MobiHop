@@ -255,7 +255,7 @@ export function GuiPluginsPage({ socket }: { socket: UseWebSocketResult }) {
                 <span data-gui-plugin-health={plugin.id} className="rounded border border-slate-700 px-1.5 py-0.5" title={plugin.runtimeDetail ?? undefined}>{healthLabel(plugin.runtimeState, locale)}</span>
               </div>
               {plugin.requestedPermissions.length ? <p className="mt-1 break-words text-[11px] text-slate-500">{tPg('pg.guiPlugins.requestedPerms', undefined, locale)}<span className="font-mono">{plugin.requestedPermissions.join(listSep)}</span></p> : null}
-              {plugin.hasConfig && plugin.state !== 'revoked' ? <span className="mt-1 inline-block rounded border border-slate-700 px-1.5 py-0.5 text-[10px] text-slate-500">{tPg('pg.guiPlugins.configurable', undefined, locale)}</span> : null}
+              {plugin.hasConfig && plugin.id !== 'com.mobihop.remote-desktop' && plugin.state !== 'revoked' ? <span className="mt-1 inline-block rounded border border-slate-700 px-1.5 py-0.5 text-[10px] text-slate-500">{tPg('pg.guiPlugins.configurable', undefined, locale)}</span> : null}
             </div>
             <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
               {canOpen ? <button type="button" className="console-button" disabled={isOpening || busy} onClick={() => void open(plugin)}>
@@ -276,7 +276,7 @@ export function GuiPluginsPage({ socket }: { socket: UseWebSocketResult }) {
               </button> : <SurfaceLink surface="webui" to="plugins" className="console-button">{authInWebuiLabel}</SurfaceLink>}
             </div>
           </div>
-          {plugin.hasConfig && plugin.state !== 'revoked' ? <GuiPluginConfig plugin={plugin} /> : null}
+          {plugin.hasConfig && plugin.id !== 'com.mobihop.remote-desktop' && plugin.state !== 'revoked' ? <GuiPluginConfig plugin={plugin} /> : null}
           {!plugin.hasUi && enabled ? <p className="mt-2 break-words text-[11px] text-slate-500">{tPg('pg.guiPlugins.noUiManageHint', undefined, locale)}</p> : null}
           {rowError && rowError.id === plugin.id ? <div role="alert" className="mt-2 rounded-md border border-rose-500/30 bg-rose-500/5 px-2.5 py-2">
             <p className="break-words text-xs text-rose-200"><span className="font-semibold">{rowError.action === 'enable' ? tPg('pg.guiPlugins.enableFailed', undefined, locale) : tPg('pg.guiPlugins.disableFailed', undefined, locale)}</span>{rowError.message}</p>

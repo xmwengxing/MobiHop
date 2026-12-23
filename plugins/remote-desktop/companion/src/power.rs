@@ -19,6 +19,7 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 /// 可运行时开关的防休眠守护。`Drop` 时释放平台资源并回收守护线程。
 pub struct SleepInhibitor {
     enabled: Arc<AtomicBool>,
+    away_mode: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     wake: Arc<(Mutex<bool>, Condvar)>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -27,10 +28,17 @@ pub struct SleepInhibitor {
 impl SleepInhibitor {
     /// 创建守护线程并按 `enabled` 立即生效（不阻塞调用方）。
     pub fn new(enabled: bool) -> Self {
+        Self::new_with_away(enabled, false)
+    }
+
+    /// Phase 3：创建防休眠守护，并可启用 Windows Away Mode（熄屏但系统保持待命）。
+    pub fn new_with_away(enabled: bool, away_mode: bool) -> Self {
         let enabled_flag = Arc::new(AtomicBool::new(enabled));
+        let away_flag = Arc::new(AtomicBool::new(away_mode));
         let stop = Arc::new(AtomicBool::new(false));
         let wake = Arc::new((Mutex::new(false), Condvar::new()));
         let e = enabled_flag.clone();
+        let away = away_flag.clone();
         let s = stop.clone();
         let w = wake.clone();
         let thread = std::thread::Builder::new()
@@ -38,20 +46,24 @@ impl SleepInhibitor {
             .spawn(move || {
                 let mut guard = platform::Guard::new();
                 let mut active = false;
+                let mut active_away = false;
                 loop {
                     let want = e.load(Ordering::Acquire) && !s.load(Ordering::Acquire);
+                    let want_away = away.load(Ordering::Acquire);
                     if want {
-                        if !active {
+                        if !active || want_away != active_away {
                             active = true;
-                            let ok = guard.engage();
+                            active_away = want_away;
+                            let ok = guard.engage(want_away);
                             crate::log_diag(&format!(
-                                "[rd-power] sleep inhibitor engaged (prevent_sleep=on, ok={ok})"
+                                "[rd-power] sleep inhibitor engaged (prevent_sleep=on, away_mode={want_away}, ok={ok})"
                             ));
                         } else {
-                            let _ = guard.refresh();
+                            let _ = guard.refresh(want_away);
                         }
                     } else if active {
                         active = false;
+                        active_away = false;
                         guard.release();
                         crate::log_diag("[rd-power] sleep inhibitor released");
                     }
@@ -75,6 +87,7 @@ impl SleepInhibitor {
             .ok();
         Self {
             enabled: enabled_flag,
+            away_mode: away_flag,
             stop,
             wake,
             thread,
@@ -90,6 +103,16 @@ impl SleepInhibitor {
     /// 当前是否处于开启状态（配置值；平台实际生效以守护线程为准）。
     pub fn is_enabled(&self) -> bool {
         self.enabled.load(Ordering::Acquire)
+    }
+
+    /// Phase 3：切换 Away Mode（Windows 下熄屏但阻止进入睡眠，系统保持待命）。
+    pub fn set_away_mode(&self, away: bool) {
+        self.away_mode.store(away, Ordering::Release);
+        self.wake_worker();
+    }
+
+    pub fn is_away_mode(&self) -> bool {
+        self.away_mode.load(Ordering::Acquire)
     }
 
     fn wake_worker(&self) {
@@ -113,7 +136,8 @@ impl Drop for SleepInhibitor {
 #[cfg(windows)]
 mod platform {
     use windows::Win32::System::Power::{
-        SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+        SetThreadExecutionState, ES_AWAYMODE_REQUIRED, ES_CONTINUOUS, ES_DISPLAY_REQUIRED,
+        ES_SYSTEM_REQUIRED,
     };
 
     pub struct Guard;
@@ -123,18 +147,22 @@ mod platform {
             Self
         }
 
-        /// `ES_SYSTEM_REQUIRED` 阻止系统睡眠，`ES_DISPLAY_REQUIRED` 重置显示器空闲计时
-        /// （阻止息屏 / 屏保 / 由此触发的空闲锁屏）。
-        pub fn engage(&mut self) -> bool {
+        /// 普通模式：`ES_SYSTEM_REQUIRED` 阻止系统睡眠，`ES_DISPLAY_REQUIRED` 阻止息屏；
+        /// Away Mode：保留 `ES_SYSTEM_REQUIRED` 让系统保持待命，但不申请显示器常亮
+        ///（允许显示器按电源计划关闭）并附加 `ES_AWAYMODE_REQUIRED`。
+        pub fn engage(&mut self, away_mode: bool) -> bool {
             // 返回值是「上一次的线程执行状态」，首次调用为 0 属正常，不能据此判失败。
-            let _ = unsafe {
-                SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)
+            let flags = if away_mode {
+                ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED
+            } else {
+                ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
             };
+            let _ = unsafe { SetThreadExecutionState(flags) };
             true
         }
 
-        pub fn refresh(&mut self) -> bool {
-            self.engage()
+        pub fn refresh(&mut self, away_mode: bool) -> bool {
+            self.engage(away_mode)
         }
 
         pub fn release(&mut self) {
@@ -159,7 +187,7 @@ mod platform {
             Self { child: None }
         }
 
-        pub fn engage(&mut self) -> bool {
+        pub fn engage(&mut self, _away_mode: bool) -> bool {
             if let Some(child) = self.child.as_mut() {
                 if matches!(child.try_wait(), Ok(None)) {
                     return true;
@@ -194,8 +222,8 @@ mod platform {
             }
         }
 
-        pub fn refresh(&mut self) -> bool {
-            self.engage()
+        pub fn refresh(&mut self, away_mode: bool) -> bool {
+            self.engage(away_mode)
         }
 
         pub fn release(&mut self) {
@@ -221,7 +249,7 @@ mod platform {
             Self { child: None }
         }
 
-        pub fn engage(&mut self) -> bool {
+        pub fn engage(&mut self, _away_mode: bool) -> bool {
             if let Some(child) = self.child.as_mut() {
                 if matches!(child.try_wait(), Ok(None)) {
                     return true;
@@ -250,8 +278,8 @@ mod platform {
             }
         }
 
-        pub fn refresh(&mut self) -> bool {
-            self.engage()
+        pub fn refresh(&mut self, away_mode: bool) -> bool {
+            self.engage(away_mode)
         }
 
         pub fn release(&mut self) {
@@ -272,7 +300,7 @@ mod platform {
             Self
         }
 
-        pub fn engage(&mut self) -> bool {
+        pub fn engage(&mut self, _away_mode: bool) -> bool {
             false
         }
 
@@ -297,6 +325,11 @@ mod tests {
         assert!(!inhibitor.is_enabled());
         inhibitor.set_enabled(true);
         assert!(inhibitor.is_enabled());
+        assert!(!inhibitor.is_away_mode());
+        inhibitor.set_away_mode(true);
+        assert!(inhibitor.is_away_mode());
+        inhibitor.set_away_mode(false);
+        assert!(!inhibitor.is_away_mode());
         std::thread::sleep(Duration::from_millis(50));
         drop(inhibitor);
     }

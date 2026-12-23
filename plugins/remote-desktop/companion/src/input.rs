@@ -4,7 +4,7 @@
 //! - 断线、停止、权限收回时必须释放所有按下的键盘键与鼠标键，避免目标机卡键。
 //! - 鼠标坐标为所选显示器内的归一化 `[0.0, 1.0]`，由 Host 映射到真实虚拟桌面像素。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +16,22 @@ pub enum MouseButton {
     Middle,
     Back,
     Forward,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PointerKind {
+    Touch,
+    Pen,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PointerPhase {
+    Down,
+    Move,
+    Up,
+    Cancel,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -35,10 +51,29 @@ pub enum InputEvent {
         button: MouseButton,
         down: bool,
     },
-    /// 滚轮增量（正值向上/向右，单位：常见浏览器 wheel notch，±120 为一格）。
+    /// 滚轮/触控板增量（正值向上/向右，单位：常见浏览器 wheel notch，±120 为一格）。
     MouseWheel {
         dx: i32,
         dy: i32,
+    },
+    /// Phase 3：高精度平滑滚动增量（CSS 像素，正值向右/向下，匹配浏览器 WheelEvent）。
+    /// 宿主累积为整数滚轮单位后分片注入，避免整格跳变。
+    WheelSmooth {
+        dx: f64,
+        dy: f64,
+    },
+    /// Phase 3：原生触控 / 笔输入（归一化显示器坐标 `[0.0, 1.0]`）。
+    Pointer {
+        pointer_kind: PointerKind,
+        pointer_id: u32,
+        phase: PointerPhase,
+        x: f64,
+        y: f64,
+        /// 压力 `[0.0, 1.0]`（鼠标/无压感设备为 0）。
+        pressure: f64,
+        /// 笔倾角（度，范围约 -90..90；触控为 0）。
+        tilt_x: f64,
+        tilt_y: f64,
     },
     /// DOM `KeyboardEvent.code`（例如 `"KeyA"`, `"Enter"`, `"ControlLeft"`）。
     Key {
@@ -159,6 +194,7 @@ pub struct InputTracker<B: InputBackend> {
     backend: B,
     held_keys: BTreeSet<String>,
     held_buttons: BTreeSet<MouseButton>,
+    held_pointers: BTreeMap<u32, PointerKind>,
 }
 
 impl<B: InputBackend> InputTracker<B> {
@@ -167,6 +203,7 @@ impl<B: InputBackend> InputTracker<B> {
             backend,
             held_keys: BTreeSet::new(),
             held_buttons: BTreeSet::new(),
+            held_pointers: BTreeMap::new(),
         }
     }
 
@@ -189,7 +226,24 @@ impl<B: InputBackend> InputTracker<B> {
             }
             InputEvent::MouseMove { .. }
             | InputEvent::MouseMoveRel { .. }
-            | InputEvent::MouseWheel { .. } => {}
+            | InputEvent::MouseWheel { .. }
+            | InputEvent::WheelSmooth { .. } => {}
+            InputEvent::Pointer {
+                pointer_kind,
+                pointer_id,
+                phase: PointerPhase::Down,
+                ..
+            } => {
+                self.held_pointers.insert(*pointer_id, *pointer_kind);
+            }
+            InputEvent::Pointer {
+                pointer_id,
+                phase: PointerPhase::Up | PointerPhase::Cancel,
+                ..
+            } => {
+                self.held_pointers.remove(pointer_id);
+            }
+            InputEvent::Pointer { .. } => {}
         }
         self.backend.apply(event)
     }
@@ -211,11 +265,27 @@ impl<B: InputBackend> InputTracker<B> {
             let _ = self.backend.apply(&InputEvent::Key { code, down: false });
             released += 1;
         }
+        let pointers: Vec<(u32, PointerKind)> = std::mem::take(&mut self.held_pointers)
+            .into_iter()
+            .collect();
+        for (pointer_id, kind) in pointers {
+            let _ = self.backend.apply(&InputEvent::Pointer {
+                pointer_kind: kind,
+                pointer_id,
+                phase: PointerPhase::Cancel,
+                x: 0.0,
+                y: 0.0,
+                pressure: 0.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+            });
+            released += 1;
+        }
         released
     }
 
     pub fn held_count(&self) -> usize {
-        self.held_keys.len() + self.held_buttons.len()
+        self.held_keys.len() + self.held_buttons.len() + self.held_pointers.len()
     }
 
     pub fn backend(&self) -> &B {
@@ -455,5 +525,45 @@ mod tests {
         tracker.inject(&decoded).unwrap();
         assert_eq!(tracker.held_count(), 0);
         assert_eq!(tracker.backend().events, vec![ev]);
+    }
+
+    #[test]
+    fn smooth_wheel_and_pointer_events_roundtrip_and_release_all() {
+        let wheel = InputEvent::WheelSmooth { dx: 0.0, dy: -12.5 };
+        let json = serde_json::to_string(&wheel).unwrap();
+        assert!(json.contains("wheel_smooth"));
+        let back: InputEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, wheel);
+
+        let down = InputEvent::Pointer {
+            pointer_kind: PointerKind::Pen,
+            pointer_id: 7,
+            phase: PointerPhase::Down,
+            x: 0.25,
+            y: 0.75,
+            pressure: 0.6,
+            tilt_x: 12.0,
+            tilt_y: -3.0,
+        };
+        let json = serde_json::to_string(&down).unwrap();
+        assert!(json.contains("\"kind\":\"pointer\""));
+        assert!(json.contains("\"pointer_kind\":\"pen\""));
+        let decoded: InputEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, down);
+
+        let mut tracker = InputTracker::new(MockBackend::default());
+        tracker.inject(&decoded).unwrap();
+        assert_eq!(tracker.held_count(), 1);
+        let released = tracker.release_all();
+        assert_eq!(released, 1);
+        assert_eq!(tracker.held_count(), 0);
+        assert!(tracker.backend().events.iter().any(|e| matches!(
+            e,
+            InputEvent::Pointer {
+                pointer_id: 7,
+                phase: PointerPhase::Cancel,
+                ..
+            }
+        )));
     }
 }

@@ -78,6 +78,7 @@ title = "桌面墙收藏（内部）"
 min_length = 0
 max_length = 1024
 default = ""
+hidden = true
 
 [permissions]
 native_rpc = true

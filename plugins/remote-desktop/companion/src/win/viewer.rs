@@ -1153,6 +1153,15 @@ pub struct NativeViewerMetrics {
     pub mic_state_text: Mutex<String>,
     /// 原生查看器本地发起的文件下载请求 `(transfer_id, name)`，供会话泵按请求归属校验来包。
     pub download_requests: Mutex<Vec<(String, String)>>,
+    /// Phase 3：远端剪贴板清单（延迟拉取）与受控共享目录列表。
+    pub remote_clipboard_offer: Mutex<Option<crate::clipboard_offer::ClipboardOffer>>,
+    pub shared_dirs: Mutex<Vec<crate::shared_dirs::SharedDirSummary>>,
+    /// Phase 3：本机剪贴板清单（复制时只发清单，Ctrl+V 时才上传真实内容）。
+    pub local_clipboard_offer: Mutex<Option<Arc<crate::clipboard_offer::LocalClipboardOffer>>>,
+    /// 原生窗口收到 Ctrl+V 时递增，由会话泵读走并在上传完成后补发 Ctrl+V。
+    pub clipboard_paste_seq: AtomicU64,
+    /// 原生面板点击“拉取远端剪贴板”时递增，由会话泵发起延迟拉取。
+    pub clipboard_pull_seq: AtomicU64,
 }
 
 /// 启动原生查看器所需的上下文。
@@ -5308,12 +5317,27 @@ unsafe extern "system" fn video_wnd_proc(
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            state.send_input(InputEvent::MouseWheel { dx: 0, dy: delta });
+            if delta != 0 && delta.abs() < 120 {
+                // 高精度触控板/精密滚轮的亚格增量保留为平滑滚动，避免被宿主按整格吞掉。
+                state.send_input(InputEvent::WheelSmooth {
+                    dx: 0.0,
+                    dy: -(delta as f64) * 100.0 / 120.0,
+                });
+            } else {
+                state.send_input(InputEvent::MouseWheel { dx: 0, dy: delta });
+            }
             LRESULT(0)
         }
         WM_MOUSEHWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            state.send_input(InputEvent::MouseWheel { dx: delta, dy: 0 });
+            if delta != 0 && delta.abs() < 120 {
+                state.send_input(InputEvent::WheelSmooth {
+                    dx: (delta as f64) * 100.0 / 120.0,
+                    dy: 0.0,
+                });
+            } else {
+                state.send_input(InputEvent::MouseWheel { dx: delta, dy: 0 });
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -6125,6 +6149,10 @@ unsafe fn dispatch_viewer_command(
     }
     if cmd == ID_CLIP_PULL {
         let _ = state.ctrl_tx.try_send(ControlMsg::ClipboardRequest);
+        state
+            .metrics
+            .clipboard_pull_seq
+            .fetch_add(1, Ordering::Release);
         focus_main(hwnd);
         return;
     }
@@ -6356,12 +6384,27 @@ unsafe extern "system" fn viewer_wnd_proc(
         WM_XBUTTONDOWN | WM_XBUTTONUP => LRESULT(1),
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            state.send_input(InputEvent::MouseWheel { dx: 0, dy: delta });
+            if delta != 0 && delta.abs() < 120 {
+                // 高精度触控板/精密滚轮的亚格增量保留为平滑滚动，避免被宿主按整格吞掉。
+                state.send_input(InputEvent::WheelSmooth {
+                    dx: 0.0,
+                    dy: -(delta as f64) * 100.0 / 120.0,
+                });
+            } else {
+                state.send_input(InputEvent::MouseWheel { dx: 0, dy: delta });
+            }
             LRESULT(0)
         }
         WM_MOUSEHWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            state.send_input(InputEvent::MouseWheel { dx: delta, dy: 0 });
+            if delta != 0 && delta.abs() < 120 {
+                state.send_input(InputEvent::WheelSmooth {
+                    dx: (delta as f64) * 100.0 / 120.0,
+                    dy: 0.0,
+                });
+            } else {
+                state.send_input(InputEvent::MouseWheel { dx: delta, dy: 0 });
+            }
             LRESULT(0)
         }
         WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
@@ -6449,6 +6492,25 @@ unsafe extern "system" fn viewer_wnd_proc(
             // 允许 Alt+F4 在「主控端模式」下正常关闭本地原生窗口
             if !state.settings.capture_hotkeys && msg == WM_SYSKEYDOWN && vk == 0x73 {
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            // Phase 3：本机剪贴板有延迟上传清单时，Ctrl+V 先按需上传内容，完成后再向远端补发粘贴。
+            if msg == WM_KEYDOWN
+                && vk == 0x56
+                && (lparam.0 & (1 << 30)) == 0
+                && unsafe { GetAsyncKeyState(0x11) } < 0
+                && unsafe { GetAsyncKeyState(0x12) } >= 0
+                && state
+                    .metrics
+                    .local_clipboard_offer
+                    .lock()
+                    .unwrap()
+                    .is_some()
+            {
+                state
+                    .metrics
+                    .clipboard_paste_seq
+                    .fetch_add(1, Ordering::Release);
+                return LRESULT(0);
             }
             if let Some(code) = win_key_to_dom_code(vk, scan_code, extended) {
                 let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;

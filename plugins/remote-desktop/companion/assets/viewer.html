@@ -544,6 +544,15 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
           <button id="btn-clip-pull" class="btn">拉取远端剪贴板</button>
           <button id="btn-clip-push" class="btn">推送到远端</button>
         </div>
+        <div id="clip-offer" style="margin-top:6px;font-size:11px;color:var(--muted)"></div>
+        <div id="clip-pull-results" style="display:flex;flex-direction:column;gap:4px;margin-top:5px;max-height:110px;overflow-y:auto"></div>
+      </div>
+      <div>
+        <div class="group-label"><span>受控共享目录（按设备授权 · 只读）</span></div>
+        <div class="btn-row">
+          <button id="btn-shared-list" class="btn">加载共享目录</button>
+        </div>
+        <div id="shared-dirs" style="display:flex;flex-direction:column;gap:5px;margin-top:6px;max-height:150px;overflow-y:auto"></div>
       </div>
       <div>
         <div class="group-label"><span>文件互传（安全收件箱 · SHA-256 校验）</span><span id="file-progress"></span></div>
@@ -1753,7 +1762,15 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
   const elInboxHint = document.getElementById("inbox-dir-hint");
   const activeUploads = new Map();
   const activeDownloads = new Map();
+  const activeSharedDownloads = new Map();
+  let pendingClipOffer = null;
+  let clipPullFiles = new Map();
+  let clipPullImage = null;
+  let clipPullOfferId = "";
   let nextTransferId = 1;
+  const elClipOffer = document.getElementById("clip-offer");
+  const elClipResults = document.getElementById("clip-pull-results");
+  const elSharedDirs = document.getElementById("shared-dirs");
 
   function bytesToBase64(u8) {
     let bin = "";
@@ -1777,8 +1794,176 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
 
   document.getElementById("btn-clip-pull").addEventListener("click", () => {
     sendJson({ type: "clipboard_request" });
-    toast("正在拉取远端剪贴板…");
+    if (!allowControl) { toast("当前为仅查看模式，无法拉取远端剪贴板"); return; }
+    if (pendingClipOffer) {
+      clipPullOfferId = pendingClipOffer.offer_id;
+      clipPullFiles = new Map();
+      clipPullImage = null;
+      const wantFiles = (pendingClipOffer.files || []).some((f) => !f.is_dir);
+      const wantImage = !!pendingClipOffer.image;
+      sendJson({
+        type: "clipboard_pull",
+        offer_id: pendingClipOffer.offer_id,
+        want_files: wantFiles,
+        want_image: wantImage,
+      });
+      toast(wantFiles ? "正在按需拉取远端剪贴板文件…" : "正在按需拉取远端剪贴板图片…");
+    } else {
+      toast("正在拉取远端剪贴板文本…");
+    }
   });
+  function renderClipOfferHint() {
+    if (!pendingClipOffer) { elClipOffer.textContent = ""; return; }
+    const n = (pendingClipOffer.files || []).filter((f) => !f.is_dir).length;
+    elClipOffer.textContent = pendingClipOffer.image
+      ? ("远端剪贴板：" + (n ? (n + " 个文件 + ") : "") + "图片（按需拉取）")
+      : ("远端剪贴板：" + n + " 个文件（按需拉取）");
+  }
+  function addClipDownload(relPath, bytes) {
+    const row = document.createElement("div");
+    row.className = "row-between";
+    const label = document.createElement("span");
+    label.style.cssText = "font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap";
+    label.textContent = relPath;
+    const url = URL.createObjectURL(new Blob([bytes]));
+    const a = document.createElement("a");
+    a.className = "btn"; a.style.padding = "3px 8px"; a.href = url; a.download = relPath.split("/").pop() || "clipboard-file";
+    a.textContent = "下载";
+    row.appendChild(label); row.appendChild(a);
+    elClipResults.prepend(row);
+  }
+  async function addClipImage(bytes, mime) {
+    const row = document.createElement("div");
+    row.className = "row-between";
+    const label = document.createElement("span");
+    label.style.cssText = "font-size:12px";
+    label.textContent = "剪贴板图片 (" + bytes.length + " B)";
+    let pngBlob = null;
+    try {
+      const bmpBlob = new Blob([bytes], { type: mime || "image/bmp" });
+      const bmp = await createImageBitmap(bmpBlob);
+      const cv = document.createElement("canvas");
+      cv.width = bmp.width; cv.height = bmp.height;
+      cv.getContext("2d").drawImage(bmp, 0, 0);
+      pngBlob = await new Promise((res) => cv.toBlob(res, "image/png"));
+      label.textContent = "剪贴板图片 " + bmp.width + "×" + bmp.height;
+    } catch (_) {}
+    const btn = document.createElement("button");
+    btn.className = "btn"; btn.style.padding = "3px 8px";
+    btn.textContent = pngBlob ? "复制图片" : "下载图片";
+    btn.addEventListener("click", async () => {
+      if (pngBlob && navigator.clipboard && window.ClipboardItem) {
+        try {
+          await navigator.clipboard.write([new ClipboardItem({ "image/png": pngBlob })]);
+          toast("图片已写入本机剪贴板"); return;
+        } catch (_) {}
+      }
+      const url = URL.createObjectURL(pngBlob || new Blob([bytes], { type: mime || "image/bmp" }));
+      triggerDownload(url, "clipboard-image." + (pngBlob ? "png" : "bmp"));
+    });
+    row.appendChild(label); row.appendChild(btn);
+    elClipResults.prepend(row);
+  }
+  function handleClipboardOffer(msg) {
+    pendingClipOffer = msg.offer || null;
+    renderClipOfferHint();
+    if (pendingClipOffer) toast("远端剪贴板有新文件/图片，点击“拉取远端剪贴板”按需传输");
+  }
+  function handleClipboardFileChunk(msg) {
+    if (!pendingClipOffer || msg.offer_id !== clipPullOfferId) return;
+    const entry = (pendingClipOffer.files || []).find((f) => f.entry_id === msg.entry_id);
+    if (!entry || entry.is_dir || entry.rel_path !== msg.rel_path) return;
+    let job = clipPullFiles.get(msg.entry_id);
+    if (!job) { job = { relPath: msg.rel_path, total: msg.total_bytes, next: 0, chunks: [] }; clipPullFiles.set(msg.entry_id, job); }
+    if (msg.offset !== job.next) { toast("剪贴板文件分块乱序，已忽略"); clipPullFiles.delete(msg.entry_id); return; }
+    const bytes = base64ToBytes(msg.data_b64 || "");
+    job.chunks.push(bytes); job.next += bytes.length;
+    if (msg.eof) {
+      const all = new Uint8Array(job.next);
+      let off = 0; job.chunks.forEach((c) => { all.set(c, off); off += c.length; });
+      if (all.length !== job.total) { toast("剪贴板文件长度校验失败"); return; }
+      if (msg.sha256 && crypto && crypto.subtle) {
+        sha256Hex(all.buffer).then((sha) => { if (sha && sha !== msg.sha256) toast("剪贴板文件 SHA-256 校验失败"); });
+      }
+      addClipDownload(job.relPath, all);
+      clipPullFiles.delete(msg.entry_id);
+    }
+  }
+  function handleClipboardImageChunk(msg) {
+    if (!pendingClipOffer || msg.offer_id !== clipPullOfferId) return;
+    if (!clipPullImage) clipPullImage = { total: msg.total_bytes, width: msg.width, height: msg.height, mime: msg.mime, chunks: [], next: 0 };
+    const bytes = base64ToBytes(msg.data_b64 || "");
+    if (msg.offset !== clipPullImage.next) { toast("剪贴板图片分块乱序"); clipPullImage = null; return; }
+    clipPullImage.chunks.push(bytes); clipPullImage.next += bytes.length;
+    if (msg.eof) {
+      const all = new Uint8Array(clipPullImage.next);
+      let off = 0; clipPullImage.chunks.forEach((c) => { all.set(c, off); off += c.length; });
+      if (msg.sha256 && crypto && crypto.subtle) {
+        sha256Hex(all.buffer).then((sha) => { if (sha && sha !== msg.sha256) toast("剪贴板图片 SHA-256 校验失败"); });
+      }
+      addClipImage(all, clipPullImage.mime);
+      clipPullImage = null;
+    }
+  }
+  function renderSharedDirs(dirs) {
+    elSharedDirs.innerHTML = "";
+    if (!dirs || !dirs.length) {
+      elSharedDirs.innerHTML = '<span style="color:var(--muted);font-size:12px">没有按当前设备授权的共享目录</span>';
+      return;
+    }
+    dirs.forEach((d) => {
+      const box = document.createElement("div");
+      box.style.cssText = "border:1px solid rgba(148,163,184,0.2);border-radius:6px;padding:6px";
+      const title = document.createElement("div");
+      title.style.cssText = "font-size:12px;color:#93c5fd;margin-bottom:4px";
+      title.textContent = d.name;
+      box.appendChild(title);
+      const entries = d.entries || [];
+      if (!entries.length) {
+        const empty = document.createElement("div");
+        empty.style.cssText = "font-size:11px;color:var(--muted)";
+        empty.textContent = "（空目录）"; box.appendChild(empty);
+      }
+      entries.filter((e) => !e.is_dir).forEach((e) => {
+        const row = document.createElement("div");
+        row.className = "row-between";
+        const label = document.createElement("span");
+        label.style.cssText = "font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap";
+        label.textContent = e.rel_path + " (" + e.size + " B)";
+        const btn = document.createElement("button");
+        btn.className = "btn"; btn.style.padding = "2px 7px"; btn.textContent = "下载";
+        btn.addEventListener("click", () => {
+          const tid = "sd-" + (nextTransferId++);
+          activeSharedDownloads.set(tid, { relPath: e.rel_path, total: e.size, next: 0, chunks: [] });
+          sendJson({ type: "shared_dir_download", transfer_id: tid, dir_id: d.id, rel_path: e.rel_path });
+          toast("开始下载共享文件：" + e.rel_path);
+        });
+        row.appendChild(label); row.appendChild(btn); box.appendChild(row);
+      });
+      elSharedDirs.appendChild(box);
+    });
+  }
+  document.getElementById("btn-shared-list").addEventListener("click", () => {
+    sendJson({ type: "shared_dir_list" });
+    toast("正在加载共享目录…");
+  });
+  function handleSharedDirChunk(msg) {
+    const job = activeSharedDownloads.get(msg.transfer_id);
+    if (!job || job.relPath !== msg.rel_path) return;
+    if (msg.offset !== job.next) { activeSharedDownloads.delete(msg.transfer_id); toast("共享文件分块乱序"); return; }
+    const bytes = base64ToBytes(msg.data_b64 || "");
+    job.chunks.push(bytes); job.next += bytes.length;
+    if (msg.eof) {
+      const all = new Uint8Array(job.next);
+      let off = 0; job.chunks.forEach((c) => { all.set(c, off); off += c.length; });
+      if (msg.sha256 && crypto && crypto.subtle) {
+        sha256Hex(all.buffer).then((sha) => { if (sha && sha !== msg.sha256) toast("共享文件 SHA-256 校验失败"); });
+      }
+      const url = URL.createObjectURL(new Blob([all]));
+      triggerDownload(url, job.relPath.split("/").pop() || "shared-file");
+      activeSharedDownloads.delete(msg.transfer_id);
+    }
+  }
   document.getElementById("btn-clip-push").addEventListener("click", async () => {
     let text = elClipText.value || "";
     if (!text && navigator.clipboard && typeof navigator.clipboard.readText === "function") {
@@ -2365,15 +2550,58 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
   canvas.addEventListener("wheel", (ev) => {
     if (!allowControl) return;
     ev.preventDefault();
+    // Phase 3：高精度触控板/精密滚轮优先走平滑滚动（保留亚格精度），
+    // 行/页模式或 API 不支持时才退回整格 MouseWheel。
+    if (ev.deltaMode === 0 && (Math.abs(ev.deltaX) > 0.001 || Math.abs(ev.deltaY) > 0.001)) {
+      const scale = ev.ctrlKey ? 0.6 : 1.0;
+      sendJson({ type: "input", events: [{ kind: "wheel_smooth", dx: ev.deltaX * scale, dy: ev.deltaY * scale }] });
+      return;
+    }
     const dy = Math.round(-Math.sign(ev.deltaY) * 120);
     const dx = Math.round(Math.sign(ev.deltaX) * 120);
     sendJson({ type: "input", events: [{ kind: "mouse_wheel", dx, dy }] });
   }, { passive: false });
 
-  /* ── 移动端触摸手势（单指点击 / 长按右键 / 双指滚轮） ── */
+  /* ── Phase 3：原生笔 / 多点触控（Pointer Events → 合成指针注入） ── */
+  let nativePointerSeen = false;
+  function sendNativePointer(ev, phase) {
+    const pos = normPos(ev);
+    if (!pos) return;
+    const isPen = ev.pointerType === "pen";
+    const kind = isPen ? "pen" : "touch";
+    sendJson({ type: "input", events: [{
+      kind: "pointer",
+      pointer_kind: kind,
+      pointer_id: (ev.pointerId >>> 0),
+      phase,
+      x: pos.x,
+      y: pos.y,
+      pressure: isPen ? (ev.pressure || 0) : (ev.pressure || 0.5),
+      tilt_x: isPen ? (ev.tiltX || 0) : 0,
+      tilt_y: isPen ? (ev.tiltY || 0) : 0,
+    }]});
+  }
+  for (const [domType, phase] of [["pointerdown", "down"], ["pointermove", "move"], ["pointerup", "up"], ["pointercancel", "cancel"]]) {
+    canvas.addEventListener(domType, (ev) => {
+      if (!allowControl) return;
+      if (ev.pointerType !== "pen" && ev.pointerType !== "touch") return;
+      nativePointerSeen = true;
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      if (domType === "pointerdown") {
+        try { canvas.setPointerCapture(ev.pointerId); } catch (_) {}
+      }
+      sendNativePointer(ev, phase);
+      if (domType === "pointerup" || domType === "pointercancel") {
+        try { canvas.releasePointerCapture(ev.pointerId); } catch (_) {}
+      }
+    }, { capture: true, passive: false });
+  }
+
+  /* ── 移动端触摸手势（不支持 Pointer Events 时的回退：单指点击 / 长按右键 / 双指滚轮） ── */
   let touchTimer = null, touchLongFired = false, touchTwoY = null;
   canvas.addEventListener("touchstart", (ev) => {
-    if (!allowControl) return;
+    if (!allowControl || nativePointerSeen) return;
     ev.preventDefault();
     if (ev.touches.length === 1) {
       const t = ev.touches[0];
@@ -2393,7 +2621,7 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
     }
   }, { passive: false });
   canvas.addEventListener("touchmove", (ev) => {
-    if (!allowControl) return;
+    if (!allowControl || nativePointerSeen) return;
     ev.preventDefault();
     clearTimeout(touchTimer);
     if (ev.touches.length === 1) {
@@ -2409,7 +2637,7 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
     }
   }, { passive: false });
   canvas.addEventListener("touchend", (ev) => {
-    if (!allowControl) return;
+    if (!allowControl || nativePointerSeen) return;
     clearTimeout(touchTimer);
     if (ev.touches.length === 0 && !touchLongFired && touchTwoY === null) {
       sendJson({ type: "input", events: [
@@ -2621,6 +2849,19 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
           navigator.clipboard.writeText(msg.text || "").catch(() => {});
         }
         toast("已同步远端剪贴板（" + (msg.text || "").length + " 字符）");
+      } else if (msg.type === "clipboard_offer") {
+        handleClipboardOffer(msg);
+      } else if (msg.type === "clipboard_file_chunk") {
+        handleClipboardFileChunk(msg);
+      } else if (msg.type === "clipboard_image_chunk") {
+        handleClipboardImageChunk(msg);
+      } else if (msg.type === "clipboard_transfer_done") {
+        if (!msg.ok) toast("远端剪贴板写入失败：" + (msg.message || ""));
+      } else if (msg.type === "shared_dir_list") {
+        renderSharedDirs(msg.dirs || []);
+        toast("共享目录已加载");
+      } else if (msg.type === "shared_dir_chunk") {
+        handleSharedDirChunk(msg);
       } else if (msg.type === "file_list") {
         renderRemoteFiles(msg.dir || "", msg.entries || []);
       } else if (msg.type === "file_ack") {

@@ -2393,6 +2393,8 @@ export interface PluginConfigItem {
   maxLength?: number | null;
   min?: number | null;
   max?: number | null;
+  /** 内部配置项：值仍在 snapshot.values，但通用界面不展示、不编辑。 */
+  hidden?: boolean;
 }
 
 /** `GET/PUT /api/v1/plugins/{id}/config` 响应。 */

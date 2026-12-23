@@ -288,6 +288,11 @@ pub async fn put_plugin_config(
         .store()
         .write_config(&id, &request.values)
         .map_err(lifecycle_error)?;
+    // 配置写入统一路由：远程桌面的配置需同步到运行中的被控端（或下次自动启动），
+    // 避免通用弹窗保存后与插件设置页/被控端状态不一致。
+    if id == "com.mobihop.remote-desktop" {
+        let _ = crate::plugin_ui::ensure_remote_desktop_host_synced(&state, false).await;
+    }
     Ok(Json(snapshot))
 }
 

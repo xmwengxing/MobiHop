@@ -2,6 +2,7 @@
 
 pub mod audio;
 pub mod device_account;
+pub mod display_layout;
 pub mod dxgi;
 pub(crate) mod gpu;
 pub mod input;

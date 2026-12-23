@@ -91,6 +91,109 @@ impl FileClipboardDeduper {
     }
 }
 
+/// 解析 Windows DIB 头（`BITMAPINFOHEADER` 及其 V4/V5 扩展），返回 `(宽, 高, 位深)`。
+pub fn dib_dimensions(bytes: &[u8]) -> Option<(u32, u32, u16)> {
+    if bytes.len() < 40 {
+        return None;
+    }
+    let size = u32::from_le_bytes(bytes[0..4].try_into().ok()?) as usize;
+    if size < 40 || size > bytes.len() {
+        return None;
+    }
+    let width = i32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    let height = i32::from_le_bytes(bytes[8..12].try_into().ok()?);
+    let planes = u16::from_le_bytes(bytes[12..14].try_into().ok()?);
+    let bit_count = u16::from_le_bytes(bytes[14..16].try_into().ok()?);
+    if planes != 1 || width == 0 || height == 0 {
+        return None;
+    }
+    let w = width.unsigned_abs();
+    let h = height.unsigned_abs();
+    if w > 16384 || h > 16384 || !matches!(bit_count, 1 | 4 | 8 | 16 | 24 | 32) {
+        return None;
+    }
+    Some((w, h, bit_count))
+}
+
+/// 校验剪贴板图片字节是否可安全写入系统剪贴板。
+pub fn validate_image_bytes(
+    mime: &str,
+    width: u32,
+    height: u32,
+    bytes: &[u8],
+) -> Result<(), String> {
+    if width == 0 || height == 0 || width > 16384 || height > 16384 {
+        return Err("invalid image dimensions".into());
+    }
+    if bytes.is_empty() || bytes.len() > crate::clipboard_offer::MAX_CLIPBOARD_IMAGE_BYTES {
+        return Err("image is empty or exceeds size limit".into());
+    }
+    match mime {
+        "image/bmp" | "image/dib" => {
+            let dims = dib_dimensions(bytes).ok_or_else(|| "invalid DIB header".to_string())?;
+            if dims.0 != width || dims.1 != height {
+                return Err("DIB dimensions do not match metadata".into());
+            }
+            Ok(())
+        }
+        "raw_rgba" => {
+            let expected = width as usize * height as usize * 4;
+            if bytes.len() != expected {
+                return Err("raw RGBA length does not match dimensions".into());
+            }
+            Ok(())
+        }
+        "image/png" => {
+            if bytes.len() < 8 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+                return Err("invalid PNG signature".into());
+            }
+            Ok(())
+        }
+        other => Err(format!("unsupported image mime {other}")),
+    }
+}
+
+/// 把原始 RGBA 像素转换为 32bpp bottom-up `BITMAPINFOHEADER` DIB，供 Windows `CF_DIB` 使用。
+pub fn rgba_to_dib(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 || width > 16384 || height > 16384 {
+        return Err("invalid image dimensions".into());
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let row = w
+        .checked_mul(4)
+        .ok_or_else(|| "image dimensions overflow".to_string())?;
+    let pixels = row
+        .checked_mul(h)
+        .ok_or_else(|| "image dimensions overflow".to_string())?;
+    if rgba.len() != pixels || pixels + 40 > crate::clipboard_offer::MAX_CLIPBOARD_IMAGE_BYTES {
+        return Err("RGBA buffer size mismatch or too large".into());
+    }
+    let mut out = Vec::with_capacity(40 + pixels);
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(width as i32).to_le_bytes());
+    out.extend_from_slice(&(height as i32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    out.extend_from_slice(&(pixels as u32).to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes()); // x ppm
+    out.extend_from_slice(&0i32.to_le_bytes()); // y ppm
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    // DIB 默认 bottom-up，且 32bpp BI_RGB 的内存顺序为 BGRA。
+    for y in (0..h).rev() {
+        let src = &rgba[y * row..(y + 1) * row];
+        for px in src.as_chunks::<4>().0 {
+            out.push(px[2]);
+            out.push(px[1]);
+            out.push(px[0]);
+            out.push(255);
+        }
+    }
+    Ok(out)
+}
+
 /// 计算文本内容的 SHA-256 十六进制摘要（用于去重防回环）。
 pub fn text_sha256(text: &str) -> String {
     let digest = Sha256::digest(text.as_bytes());
@@ -100,6 +203,31 @@ pub fn text_sha256(text: &str) -> String {
         let _ = write!(hex, "{b:02x}");
     }
     hex
+}
+
+/// 剪贴板图片防回环去重器（按 DIB/RGBA 字节 SHA-256 去重）。
+#[derive(Debug, Default)]
+pub struct ImageClipboardDeduper {
+    last_hash: Option<String>,
+}
+
+impl ImageClipboardDeduper {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn check_and_mark(&mut self, data: &[u8]) -> Option<String> {
+        let hash = crate::clipboard_offer::sha256_hex(data);
+        if self.last_hash.as_deref() == Some(hash.as_str()) {
+            return None;
+        }
+        self.last_hash = Some(hash.clone());
+        Some(hash)
+    }
+
+    pub fn mark_remote(&mut self, data: &[u8]) {
+        self.last_hash = Some(crate::clipboard_offer::sha256_hex(data));
+    }
 }
 
 /// 剪贴板防回环去重器。
@@ -206,6 +334,18 @@ pub fn read_system_files() -> Result<Vec<std::path::PathBuf>, String> {
     }
 }
 
+/// 读取系统剪贴板中的文件与文件夹路径（含目录），供延迟拉取清单使用。
+pub fn read_system_clipboard_paths() -> Result<Vec<std::path::PathBuf>, String> {
+    #[cfg(windows)]
+    {
+        win_clip::read_paths(true)
+    }
+    #[cfg(not(windows))]
+    {
+        read_system_files()
+    }
+}
+
 /// 将本地文件路径列表写入系统剪贴板，方便用户在远端桌面直接粘贴文件
 /// （Windows `Ctrl+V` / Linux `Ctrl+V` / macOS `Cmd+V`）。
 pub fn write_system_files(paths: &[std::path::PathBuf]) -> Result<(), String> {
@@ -234,6 +374,33 @@ pub fn write_system_files(paths: &[std::path::PathBuf]) -> Result<(), String> {
     {
         let _ = paths;
         Err("system file clipboard is not supported on this platform".into())
+    }
+}
+
+/// 读取当前系统剪贴板中的图片（Windows 优先 `CF_DIBV5`，其次 `CF_DIB`）。
+/// 不存在图片时返回 `Ok(None)`。
+pub fn read_system_image() -> Result<Option<crate::clipboard_offer::ClipboardImageData>, String> {
+    #[cfg(windows)]
+    {
+        win_clip::read_image()
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(None)
+    }
+}
+
+/// 将图片写入系统剪贴板（Windows `CF_DIB`）。支持 `image/bmp`（DIB 字节）与 `raw_rgba`。
+pub fn write_system_image(img: &crate::clipboard_offer::ClipboardImageData) -> Result<(), String> {
+    validate_image_bytes(&img.mime, img.width, img.height, &img.data)?;
+    #[cfg(windows)]
+    {
+        win_clip::write_image(img)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = img;
+        Err("system image clipboard is not supported on this platform".into())
     }
 }
 
@@ -360,6 +527,8 @@ mod win_clip {
 
     const CF_UNICODETEXT: u32 = 13;
     const CF_HDROP: u32 = 15;
+    const CF_DIB: u32 = 8;
+    const CF_DIBV5: u32 = 17;
     const GMEM_MOVEABLE: u32 = 0x0002;
     const GMEM_ZEROINIT: u32 = 0x0040;
 
@@ -543,7 +712,94 @@ mod win_clip {
         }
     }
 
+    pub fn read_image() -> Result<Option<crate::clipboard_offer::ClipboardImageData>, String> {
+        let _guard = CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let a = api().ok_or_else(|| "Windows clipboard API unavailable".to_string())?;
+        ensure_thread_desktop(a);
+        unsafe {
+            if (a.open)(ptr::null_mut()) == 0 {
+                return Err("OpenClipboard failed (clipboard busy)".into());
+            }
+            let result = (|| {
+                for format in [CF_DIBV5, CF_DIB] {
+                    let handle = (a.get_data)(format);
+                    if handle.is_null() {
+                        continue;
+                    }
+                    let size = a
+                        .global_size
+                        .map(|f| f(handle as *const core::ffi::c_void))
+                        .unwrap_or(0);
+                    if !(40..=crate::clipboard_offer::MAX_CLIPBOARD_IMAGE_BYTES).contains(&size) {
+                        return Err("clipboard image has invalid size".into());
+                    }
+                    let src = (a.global_lock)(handle) as *const u8;
+                    if src.is_null() {
+                        return Err("GlobalLock failed".into());
+                    }
+                    let bytes = std::slice::from_raw_parts(src, size).to_vec();
+                    let _ = (a.global_unlock)(handle);
+                    let Some((width, height, _)) = super::dib_dimensions(&bytes) else {
+                        return Err("clipboard image has invalid DIB header".into());
+                    };
+                    return Ok(Some(crate::clipboard_offer::ClipboardImageData {
+                        mime: "image/bmp".into(),
+                        width,
+                        height,
+                        data: bytes,
+                    }));
+                }
+                Ok(None)
+            })();
+            let _ = (a.close)();
+            result
+        }
+    }
+
+    pub fn write_image(img: &crate::clipboard_offer::ClipboardImageData) -> Result<(), String> {
+        let dib = match img.mime.as_str() {
+            "image/bmp" | "image/dib" => img.data.clone(),
+            "raw_rgba" => super::rgba_to_dib(img.width, img.height, &img.data)?,
+            other => return Err(format!("unsupported image clipboard mime {other}")),
+        };
+        let _guard = CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let a = api().ok_or_else(|| "Windows clipboard API unavailable".to_string())?;
+        ensure_thread_desktop(a);
+        unsafe {
+            if (a.open)(ptr::null_mut()) == 0 {
+                return Err("OpenClipboard failed (clipboard busy)".into());
+            }
+            let res = (|| {
+                if (a.empty)() == 0 {
+                    return Err("EmptyClipboard failed".into());
+                }
+                let hmem = (a.global_alloc)(GMEM_MOVEABLE, dib.len());
+                if hmem.is_null() {
+                    return Err("GlobalAlloc failed".into());
+                }
+                let dst = (a.global_lock)(hmem) as *mut u8;
+                if dst.is_null() {
+                    let _ = (a.global_free)(hmem);
+                    return Err("GlobalLock failed".into());
+                }
+                ptr::copy_nonoverlapping(dib.as_ptr(), dst, dib.len());
+                let _ = (a.global_unlock)(hmem);
+                if (a.set_data)(CF_DIB, hmem).is_null() {
+                    let _ = (a.global_free)(hmem);
+                    return Err("SetClipboardData(CF_DIB) failed".into());
+                }
+                Ok(())
+            })();
+            let _ = (a.close)();
+            res
+        }
+    }
+
     pub fn read_files() -> Result<Vec<std::path::PathBuf>, String> {
+        read_paths(false)
+    }
+
+    pub fn read_paths(include_dirs: bool) -> Result<Vec<std::path::PathBuf>, String> {
         let _guard = CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let a = api().ok_or_else(|| "Windows clipboard API unavailable".to_string())?;
         ensure_thread_desktop(a);
@@ -575,7 +831,7 @@ mod win_clip {
                         query(hdrop, idx as u32, buf.as_mut_ptr(), buf.len() as u32) as usize;
                     if written > 0 {
                         let p = std::path::PathBuf::from(String::from_utf16_lossy(&buf[..written]));
-                        if p.is_file() {
+                        if p.is_file() || (include_dirs && p.is_dir()) {
                             paths.push(p);
                         }
                     }

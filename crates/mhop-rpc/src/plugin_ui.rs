@@ -1511,7 +1511,7 @@ async fn boot_load_plugin_once(state: &ApiState, plugin_id: &str) -> bool {
     }
 }
 
-async fn ensure_remote_desktop_host_synced(state: &ApiState, force_start: bool) -> bool {
+pub(crate) async fn ensure_remote_desktop_host_synced(state: &ApiState, force_start: bool) -> bool {
     const RD_PLUGIN_ID: &str = "com.mobihop.remote-desktop";
     let Some(lifecycle) = state.plugins.lifecycle() else {
         return true;
@@ -1716,18 +1716,45 @@ async fn ensure_remote_desktop_host_synced(state: &ApiState, force_start: bool) 
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let want_password = restrict_direct && auth_password;
+        let mut upd_args = json!({});
         if !has_inbound
             && (cur_count != trusted_peers.len()
                 || cur_mesh_trust != want_mesh_trust
                 || cur_device_auth != auth_account
                 || cur_password != want_password)
         {
-            let upd_args = json!({
-                "trustedPeerVips": if restrict_direct { Vec::<String>::new() } else { trusted_peers },
-                "allowMeshTrust": want_mesh_trust,
-                "allowDeviceAccountAuth": auth_account,
-                "authPassword": want_password,
+            upd_args["trustedPeerVips"] = json!(if restrict_direct {
+                Vec::<String>::new()
+            } else {
+                trusted_peers
             });
+            upd_args["allowMeshTrust"] = json!(want_mesh_trust);
+            upd_args["allowDeviceAccountAuth"] = json!(auth_account);
+            upd_args["authPassword"] = json!(want_password);
+            upd_args["allowAssist"] = json!(allow_assist);
+            upd_args["allowPowerActions"] = json!(allow_power);
+        }
+        // 以下两项允许活跃会话期间热更新（面板保存设置后的行为与此一致）。
+        let cur_prevent_sleep = status_val
+            .pointer("/host/prevent_sleep")
+            .and_then(Value::as_bool);
+        if cur_prevent_sleep != Some(prevent_sleep) {
+            upd_args["preventSleep"] = json!(prevent_sleep);
+        }
+        let want_preset = parse_preset_dims(&default_preset);
+        let cur_preset = status_val.pointer("/host/stream").and_then(|s| {
+            Some((
+                s.get("max_width")?.as_u64()? as u32,
+                s.get("max_height")?.as_u64()? as u32,
+                s.get("fps")?.as_u64()? as u32,
+            ))
+        });
+        if let (Some(want), Some(cur)) = (want_preset, cur_preset) {
+            if want != cur {
+                upd_args["preset"] = json!(default_preset);
+            }
+        }
+        if upd_args.as_object().is_some_and(|o| !o.is_empty()) {
             let h2 = handler.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 h2.call_native(RD_PLUGIN_ID, "desktop_host_settings_update", upd_args)
@@ -1736,6 +1763,19 @@ async fn ensure_remote_desktop_host_synced(state: &ApiState, force_start: bool) 
         }
         true
     }
+}
+
+/// 解析 `720p60` / `2k60` / `4k30` 形式的预设为编码目标尺寸与帧率，用于判断是否需要热更新。
+fn parse_preset_dims(name: &str) -> Option<(u32, u32, u32)> {
+    let (height_part, fps_part) = name.split_once('p')?;
+    let height = match height_part {
+        "2k" => 1440,
+        "4k" => 2160,
+        other => other.parse::<u32>().ok()?,
+    };
+    let fps = fps_part.parse::<u32>().ok()?;
+    let width = ((height as f64) * 16.0 / 9.0).round() as u32;
+    Some((width & !1, height, fps))
 }
 
 /// 文件传输插件：启用时立即拉起 Companion 与后台接收 daemon，不等用户打开界面。

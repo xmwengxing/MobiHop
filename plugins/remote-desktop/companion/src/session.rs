@@ -177,6 +177,10 @@ fn default_transport() -> String {
     "quic".to_string()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 impl fmt::Debug for Invite {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Invite")
@@ -689,20 +693,17 @@ impl PasswordGate {
 ///
 /// 有效期语义：**协助码在第一次被成功用于建链之前不过期**；一旦成功用过，
 /// 有效期从那一刻起算（`ttl_ms`），到期即失效；`ttl_ms = None` 表示永不过期。
+/// Phase 3：只保留令牌的 SHA-256 摘要（不保留明文），已消费后仍可校验候选是否正确，
+/// 以便 `allow_multi_view` 下用同一邀请链接接入只读观摩端时能区分「正确令牌的重放」
+/// 与「错误令牌」。
 pub struct TokenGate {
-    token: String,
+    token_hash: [u8; 32],
     /// 从**首次成功使用**起算的有效期（毫秒）；`None` = 不过期。
     ttl_ms: Option<u64>,
     /// 首次成功使用的时刻（epoch ms）；`None` = 尚未被使用过。
     first_used_ms: Option<u64>,
     consumed: bool,
     failures: u32,
-}
-
-impl Drop for TokenGate {
-    fn drop(&mut self) {
-        self.token.zeroize();
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -727,9 +728,13 @@ impl AuthDecision {
 }
 
 impl TokenGate {
-    pub fn new(token: String, ttl_ms: Option<u64>) -> Self {
+    pub fn new(mut token: String, ttl_ms: Option<u64>) -> Self {
+        let digest = Sha256::digest(token.trim().as_bytes());
+        let mut token_hash = [0u8; 32];
+        token_hash.copy_from_slice(&digest);
+        token.zeroize();
         Self {
-            token,
+            token_hash,
             ttl_ms,
             first_used_ms: None,
             consumed: false,
@@ -737,9 +742,18 @@ impl TokenGate {
         }
     }
 
+    fn matches(&self, candidate: &str) -> bool {
+        let digest = Sha256::digest(candidate.trim().as_bytes());
+        bool::from(self.token_hash.as_slice().ct_eq(digest.as_slice()))
+    }
+
     pub fn verify(&mut self, candidate: &str, now_ms: u64) -> AuthDecision {
         if self.consumed {
-            return AuthDecision::AlreadyUsed;
+            return if self.matches(candidate) {
+                AuthDecision::AlreadyUsed
+            } else {
+                AuthDecision::InvalidToken
+            };
         }
         if self.failures >= MAX_AUTH_FAILURES {
             return AuthDecision::LockedOut;
@@ -747,15 +761,13 @@ impl TokenGate {
         if self.is_expired(now_ms) {
             return AuthDecision::Expired;
         }
-        if ct_eq_str(&self.token, candidate) {
+        if self.matches(candidate) {
             self.consumed = true;
             self.first_used_ms = Some(now_ms);
-            self.token.zeroize();
             AuthDecision::Accepted
         } else {
             self.failures += 1;
             if self.failures >= MAX_AUTH_FAILURES {
-                self.token.zeroize();
                 AuthDecision::LockedOut
             } else {
                 AuthDecision::InvalidToken
@@ -1423,6 +1435,91 @@ pub enum ControlMsg {
     },
     /// RD9：Viewer 主动拉取被控端当前剪贴板文本。
     ClipboardRequest,
+    /// Phase 3：剪贴板文件/文件夹/图片元数据清单（复制时仅发清单，不传内容）。
+    ClipboardOffer {
+        offer: crate::clipboard_offer::ClipboardOffer,
+    },
+    /// Phase 3：按需拉取清单中的文件与/或图片。
+    ClipboardPull {
+        offer_id: String,
+        #[serde(default = "default_true")]
+        want_files: bool,
+        #[serde(default)]
+        want_image: bool,
+    },
+    /// Phase 3：剪贴板文件分块（由清单持有方向拉取方发送）。
+    ClipboardFileChunk {
+        offer_id: String,
+        entry_id: String,
+        rel_path: String,
+        offset: u64,
+        total_bytes: u64,
+        data_b64: String,
+        eof: bool,
+        #[serde(default)]
+        sha256: Option<String>,
+    },
+    /// Phase 3：剪贴板图片分块（`image/bmp` DIB 或 `raw_rgba`）。
+    ClipboardImageChunk {
+        offer_id: String,
+        offset: u64,
+        total_bytes: u64,
+        width: u32,
+        height: u32,
+        mime: String,
+        data_b64: String,
+        eof: bool,
+        #[serde(default)]
+        sha256: Option<String>,
+    },
+    /// Phase 3：Viewer 在真正粘贴时把本地剪贴板文件/图片分块上传至被控端。
+    ClipboardUploadBegin {
+        transfer_id: String,
+        offer_id: String,
+        rel_path: String,
+        total_bytes: u64,
+    },
+    ClipboardUploadChunk {
+        transfer_id: String,
+        offset: u64,
+        data_b64: String,
+    },
+    ClipboardUploadFinish {
+        transfer_id: String,
+        #[serde(default)]
+        sha256: Option<String>,
+        #[serde(default)]
+        clipboard_last: bool,
+    },
+    ClipboardTransferDone {
+        transfer_id: String,
+        #[serde(default)]
+        offer_id: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        saved_path: Option<String>,
+        message: String,
+    },
+    /// Phase 3：列出按当前 Viewer 设备授权的受控共享目录。
+    SharedDirListRequest,
+    SharedDirList {
+        dirs: Vec<crate::shared_dirs::SharedDirSummary>,
+    },
+    SharedDirDownloadRequest {
+        transfer_id: String,
+        dir_id: String,
+        rel_path: String,
+    },
+    SharedDirChunk {
+        transfer_id: String,
+        rel_path: String,
+        offset: u64,
+        total_bytes: u64,
+        data_b64: String,
+        eof: bool,
+        #[serde(default)]
+        sha256: Option<String>,
+    },
     /// RD9：Viewer 请求列出被控端安全收件箱目录的文件。
     FileListRequest,
     /// RD9：Host 返回收件箱目录路径与文件列表。
@@ -1856,8 +1953,9 @@ mod tests {
         let mut gate = TokenGate::new(tok.clone(), Some(1000));
         assert_eq!(gate.verify("wrong", 500), AuthDecision::InvalidToken);
         assert_eq!(gate.verify(&tok, 500), AuthDecision::Accepted);
-        // 一次性：第二次必须拒绝
+        // 一次性：第二次必须拒绝；Phase 3 仍区分正确令牌（可供只读观摩复用）与错误令牌
         assert_eq!(gate.verify(&tok, 501), AuthDecision::AlreadyUsed);
+        assert_eq!(gate.verify("wrong", 501), AuthDecision::InvalidToken);
 
         // 连续 3 次错误锁定
         let mut gate2 = TokenGate::new(tok.clone(), Some(1000));
