@@ -1289,9 +1289,9 @@ float4 ps_main(VsOut i) : SV_Target {
     float2 uv = src_norm.xy + i.uv * src_norm.zw;
     float yv = y_tex.Sample(lin_sampler, uv);
     float2 uvv = uv_tex.Sample(lin_sampler, uv);
-    float3 ycc = float3((yv * 1023.0 - 64.0) / 876.0,
-                        (uvv.x * 1023.0 - 512.0) / 896.0,
-                        (uvv.y * 1023.0 - 512.0) / 896.0);
+    float3 ycc = float3((yv * 1023.984375 - 64.0) / 876.0,
+                        (uvv.x * 1023.984375 - 512.0) / 896.0,
+                        (uvv.y * 1023.984375 - 512.0) / 896.0);
     float3 enc = saturate(yuv_to_rgb(ycc));
     bool hlg = params.w > 0.5;
     if (params.x > 0.5 && !hlg) return float4(enc, 1.0);
@@ -1490,6 +1490,8 @@ struct D3dPresenter {
     hdr_mode: Option<HdrOutputMode>,
     blitter: Option<P010Blitter>,
     p010_copy: Option<(u32, u32, ID3D11Texture2D)>,
+    /// 当前 P010 码流是否为 HLG（由 Host StreamConfigApplied 提供，而不是由本地交换链模式推断）。
+    source_hlg: bool,
 }
 
 impl D3dPresenter {
@@ -1662,6 +1664,7 @@ impl D3dPresenter {
             hdr_mode,
             blitter: None,
             p010_copy: None,
+            source_hlg: false,
         })
     }
 
@@ -2099,9 +2102,9 @@ impl D3dPresenter {
         };
         let dst_rect = plan.dst.to_rect();
         let (hdr, hlg) = match self.hdr_mode {
-            Some(HdrOutputMode::Pq) => (true, false),
-            Some(HdrOutputMode::Hlg) => (true, true),
-            None => (false, false),
+            Some(HdrOutputMode::Pq) => (true, self.source_hlg),
+            Some(HdrOutputMode::Hlg) => (true, self.source_hlg),
+            None => (false, self.source_hlg),
         };
         let local_hdr = crate::win::dxgi::hdr_info_for_window(HWND::default());
         self.blitter.as_ref().unwrap().draw(
@@ -4312,18 +4315,18 @@ fn run_viewer_thread(
             } else {
                 None
             };
-            let (mut presenter, mut decoder) = match initial_want_hdr {
+            let (mut presenter_opt, mut decoder_opt) = match initial_want_hdr {
                 Some(mode) => match open_pair(Some(mode), render_init_fmt, area_w0, area_h0) {
-                    Ok(pair) => {
+                    Ok((p, d)) => {
                         presenter_hdr_mode = Some(mode);
-                        pair
+                        (Some(p), Some(d))
                     }
                     Err(e) => {
                         crate::log_diag(&format!(
                             "[rd-viewer] HDR presenter init failed ({e}), falling back to SDR mapping"
                         ));
                         match open_pair(None, render_init_fmt, area_w0, area_h0) {
-                            Ok(pair) => pair,
+                            Ok((p, d)) => (Some(p), Some(d)),
                             Err(e2) => {
                                 let _ = render_init_tx
                                     .send(Err(format!("d3d11_presenter_init: {e2}")));
@@ -4333,7 +4336,7 @@ fn run_viewer_thread(
                     }
                 },
                 None => match open_pair(None, render_init_fmt, area_w0, area_h0) {
-                    Ok(pair) => pair,
+                    Ok((p, d)) => (Some(p), Some(d)),
                     Err(e) => {
                         let _ = render_init_tx
                             .send(Err(format!("mf_{}_decoder_init: {e}", render_codec.as_str())));
@@ -4424,7 +4427,7 @@ fn run_viewer_thread(
                     *f == cur_fmt && *h == cur_hdr_active && *c == cur_color
                 });
                 let need_switch = (presenter_hdr_mode != want_hdr || decoder_fmt != cur_fmt)
-                    && !(want_hdr.is_some() && hdr_blocked && decoder_fmt == cur_fmt);
+                    && !hdr_blocked;
                 if need_switch {
                     let aw = render_shared_t.area_w.load(Ordering::Relaxed).max(1);
                     let ah = render_shared_t.area_h.load(Ordering::Relaxed).max(1);
@@ -4433,8 +4436,8 @@ fn run_viewer_thread(
                     // DXGI flip-model 同一 HWND 同时只允许一个交换链：必须先释放旧 presenter
                     // （以及引用其 D3D 设备的解码器）再创建新的，否则 CreateSwapChainForHwnd
                     // 会返回 E_ACCESSDENIED。
-                    drop(decoder);
-                    drop(presenter);
+                    decoder_opt.take();
+                    presenter_opt.take();
                     let opened = match open_pair(want_hdr, cur_fmt, aw, ah) {
                         Ok(p) => Ok((p, want_hdr)),
                         Err(e) if want_hdr.is_some() => {
@@ -4447,8 +4450,8 @@ fn run_viewer_thread(
                     };
                     match opened {
                         Ok(((new_presenter, new_decoder), mode)) => {
-                            presenter = new_presenter;
-                            decoder = new_decoder;
+                            presenter_opt = Some(new_presenter);
+                            decoder_opt = Some(new_decoder);
                             presenter_hdr_mode = mode;
                             decoder_fmt = cur_fmt;
                             if want_hdr.is_some() && mode.is_none() {
@@ -4467,15 +4470,13 @@ fn run_viewer_thread(
                                 "[rd-viewer] decoder format switch to {} failed: {e}",
                                 cur_fmt.as_str()
                             ));
-                            if want_hdr.is_some() {
-                                hdr_failed_state =
-                                    Some((cur_fmt, cur_hdr_active, cur_color.clone()));
-                            }
+                            // 记录失败状态，避免非 HDR 格式切换失败时以帧率反复重建抖动。
+                            hdr_failed_state = Some((cur_fmt, cur_hdr_active, cur_color.clone()));
                             // 新组合打不开时恢复旧组合，保持已有画面可继续呈现。
                             match open_pair(old_mode, old_fmt, aw, ah) {
                                 Ok((restored_presenter, restored_decoder)) => {
-                                    presenter = restored_presenter;
-                                    decoder = restored_decoder;
+                                    presenter_opt = Some(restored_presenter);
+                                    decoder_opt = Some(restored_decoder);
                                     presenter_hdr_mode = old_mode;
                                     decoder_fmt = old_fmt;
                                     render_metrics
@@ -4505,7 +4506,7 @@ fn run_viewer_thread(
                     render_queue.pop_batch_wait(Duration::from_millis(50));
                 if reset_seq != seen_reset_seq {
                     seen_reset_seq = reset_seq;
-                    decoder.reset();
+                    decoder_opt.as_mut().expect("decoder").reset();
                 }
                 if batch.is_empty() {
                     if closed {
@@ -4530,7 +4531,11 @@ fn run_viewer_thread(
                     *render_metrics.decode_queue.lock().unwrap() =
                         Some(total.saturating_sub(idx + 1) as u32);
                     let t0 = Instant::now();
-                    match decoder.decode(&frame.data, frame.pts_us as i64 * 10) {
+                    match decoder_opt
+                        .as_mut()
+                        .expect("decoder")
+                        .decode(&frame.data, frame.pts_us as i64 * 10)
+                    {
                         Ok(surfaces) => {
                             decode_win.record_ms(t0.elapsed().as_secs_f64() * 1000.0);
                             render_shared_t
@@ -4552,7 +4557,7 @@ fn run_viewer_thread(
                                     decoder_fmt, render_codec.as_str()
                                 ));
                             }
-                            decoder.reset();
+                            decoder_opt.as_mut().expect("decoder").reset();
                             let _ = render_ctrl_tx.try_send(ControlMsg::RequestKeyframe);
                             break;
                         }
@@ -4590,7 +4595,18 @@ fn run_viewer_thread(
                         }
                     }
                     let plan = *render_shared_t.plan.lock().unwrap();
-                    match presenter.present_surface(&surface, aw, ah, plan) {
+                    let presenter_pre = presenter_opt.as_mut().expect("presenter");
+                    presenter_pre.source_hlg = render_metrics
+                        .stream_color_space
+                        .lock()
+                        .unwrap()
+                        .as_deref()
+                        .is_some_and(|c| c.eq_ignore_ascii_case("bt2020-hlg"));
+                    match presenter_opt
+                        .as_mut()
+                        .expect("presenter")
+                        .present_surface(&surface, aw, ah, plan)
+                    {
                         Ok(present_ms) => {
                             consecutive_present_errs = 0;
                             if last_presented_fmt != Some(surface.pixel_format)
@@ -4611,7 +4627,7 @@ fn run_viewer_thread(
                                 .screenshot_requested
                                 .swap(false, Ordering::AcqRel)
                             {
-                                match presenter.capture_png(&surface) {
+                                match presenter_opt.as_ref().expect("presenter").capture_png(&surface) {
                                     Ok(bytes) => {
                                         let saved = crate::viewer::download_dir().and_then(|dir| {
                                             std::fs::create_dir_all(&dir).ok()?;
@@ -4637,6 +4653,9 @@ fn run_viewer_thread(
                         }
                         Err(PresentError::DeviceLost) if device_recoveries < 2 => {
                             device_recoveries += 1;
+                            // 先释放引用旧设备的解码器和 Flip-Model 交换链，再重建，避免 E_ACCESSDENIED。
+                            decoder_opt.take();
+                            presenter_opt.take();
                             let vw2 = render_shared_t.area_w.load(Ordering::Relaxed).max(1);
                             let vh2 = render_shared_t.area_h.load(Ordering::Relaxed).max(1);
                             let rebuilt = match presenter_hdr_mode {
@@ -4653,8 +4672,8 @@ fn run_viewer_thread(
                                     cur_vw,
                                     cur_vh,
                                 ) {
-                                    presenter = new_presenter;
-                                    decoder = new_decoder;
+                                    presenter_opt = Some(new_presenter);
+                                    decoder_opt = Some(new_decoder);
                                     let _ = render_ctrl_tx.try_send(ControlMsg::RequestKeyframe);
                                 } else {
                                     render_stop.store(true, Ordering::SeqCst);
@@ -4689,8 +4708,8 @@ fn run_viewer_thread(
                     fps_window_start = Instant::now();
                 }
             }
-            drop(decoder);
-            drop(presenter);
+            drop(decoder_opt);
+            drop(presenter_opt);
             let _ = render_done_tx.send(());
         });
 

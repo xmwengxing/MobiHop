@@ -1660,10 +1660,12 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                     // 只有硬件 HEVC 编码器实测支持 P010/Main10 才声明 HDR 输出，
                     // 否则协商直接落到 NV12 SDR，避免握完手才发现只能输出 8 位。
                     #[cfg(windows)]
-                    if crate::win::mf::probe_hevc_hardware_encode_p010_verified()
-                        || crate::win::native_enc::av1_hardware_supported()
-                    {
-                        host_caps = host_caps.with_hdr_output();
+                    if crate::win::mf::probe_hevc_hardware_encode_p010_verified() {
+                        host_caps = host_caps.with_p010_codec("hevc");
+                    }
+                    #[cfg(windows)]
+                    if crate::win::native_enc::av1_hardware_supported() {
+                        host_caps = host_caps.with_p010_codec("av1");
                     }
                 }
                 let negotiated =
@@ -2471,6 +2473,8 @@ async fn run_streaming_session(
             .unwrap_or((u32::MAX, u32::MAX))
     };
     let mut source_size = source_dims(shared.display.load(Ordering::Relaxed));
+    // 显示器 HDR 开关（Win+Alt+B）热切换：由分辨率轮询事件同步当前状态并触发编码重配。
+    let mut last_display_hdr: Option<bool> = None;
     let (src_w, src_h) = source_size;
     *shared.stream.lock().unwrap() = Some(StreamSnapshot {
         max_width: pcfg.max_width,
@@ -4829,6 +4833,29 @@ async fn run_streaming_session(
                 if let Some(descs) = descs {
                     let idx = shared.display.load(Ordering::Relaxed);
                     if let Some(d) = descs.iter().find(|d| d.index == idx) {
+                        let display_hdr_now = d.hdr;
+                        if last_display_hdr.is_some_and(|prev| prev != display_hdr_now) && hdr_passthrough
+                        {
+                            let codec = controls.applied_snapshot().0;
+                            if matches!(codec, crate::video::VideoCodec::Hevc | crate::video::VideoCodec::Av1)
+                            {
+                                let want = if display_hdr_now {
+                                    crate::video::PixelFormat::P010
+                                } else {
+                                    crate::video::PixelFormat::Nv12
+                                };
+                                if controls.pixel_format.load(Ordering::Acquire) != want.code() {
+                                    controls.pixel_format.store(want.code(), Ordering::Release);
+                                    controls.encoder_reconfigure_seq.fetch_add(1, Ordering::AcqRel);
+                                    keyframe_req.store(true, Ordering::Release);
+                                    crate::log_diag(&format!(
+                                        "[rd-display] HDR switch detected -> {}",
+                                        want.as_str()
+                                    ));
+                                }
+                            }
+                        }
+                        last_display_hdr = Some(display_hdr_now);
                         let new_size = (d.width, d.height);
                         if new_size != source_size && new_size.0 >= 320 && new_size.1 >= 240 {
                             let old_source = source_size;
@@ -4934,7 +4961,7 @@ async fn run_streaming_session(
                         max_height: controls.target_max_height.load(Ordering::Relaxed),
                         fps: controls.target_fps.load(Ordering::Relaxed),
                         bitrate_bps: controls.target_bitrate.load(Ordering::Relaxed),
-                        abr_enabled: true,
+                        abr_enabled,
                         encoder_preference: controls
                             .encoder_preference
                             .lock()

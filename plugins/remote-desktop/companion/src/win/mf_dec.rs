@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
 };
 use windows::Win32::Media::MediaFoundation::{
-    eAVEncH265VProfile_Main_420_10, eAVEncH265VProfile_Main_444_8,
+    eAVEncAV1VProfile_Main_420_10, eAVEncH265VProfile_Main_420_10, eAVEncH265VProfile_Main_444_8,
     CODECAPI_AVDecVideoAcceleration_H264, CODECAPI_AVLowLatencyMode, IMFActivate, IMFDXGIBuffer,
     IMFDXGIDeviceManager, IMFMediaType, IMFSample, IMFTransform, MFCreateDXGIDeviceManager,
     MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFTEnumEx,
@@ -254,9 +254,25 @@ impl MfH264Decoder {
             let profile = eAVEncH265VProfile_Main_444_8.0 as u32;
             unsafe { in_type.SetUINT32(&MF_MT_MPEG2_PROFILE, profile) }
                 .map_err(|e| format!("SetUINT32(hevc 444 profile): {e}"))?;
+        } else if codec == VideoCodec::Av1 && pixel_format == PixelFormat::P010 {
+            // AV1 Main10 可能需要显式 profile，部分解码器则只从码流 Sequence Header 推断。
+            let profile = eAVEncAV1VProfile_Main_420_10.0 as u32;
+            if unsafe { in_type.SetUINT32(&MF_MT_MPEG2_PROFILE, profile) }.is_err() {
+                crate::log_diag("[rd-mf] AV1 Main10 profile attribute unsupported, falling back");
+            }
         }
-        unsafe { transform.SetInputType(0, &in_type, 0) }
-            .map_err(|e| format!("SetInputType({}): {e}", codec.display_label()))?;
+        if let Err(first) = unsafe { transform.SetInputType(0, &in_type, 0) } {
+            if codec == VideoCodec::Av1 && pixel_format == PixelFormat::P010 {
+                // 某些驱动不接受带 Main10 profile 的输入类型：去掉 profile 再试，
+                // 让解码器从码流 Sequence Header OBU 推断 10 位配置。
+                let fallback = make_video_type(in_subtype, init_w, init_h)?;
+                unsafe { transform.SetInputType(0, &fallback, 0) }.map_err(|e| {
+                    format!("SetInputType(AV1 Main10 fallback): {e} (initial: {first})")
+                })?;
+            } else {
+                return Err(format!("SetInputType({}): {first}", codec.display_label()));
+            }
+        }
 
         let (out_w, out_h, vis_w, vis_h) =
             negotiate_output(&transform, pixel_format, init_w, init_h)?;

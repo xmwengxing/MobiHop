@@ -994,7 +994,7 @@ impl NegotiationCaps {
                     codec: "av1".into(),
                     profile: "main".into(),
                     level: "5.1".into(),
-                    pixel_formats: vec!["nv12".into(), "p010".into()],
+                    pixel_formats: vec!["nv12".into()],
                     max_width,
                     max_height,
                     max_fps,
@@ -1012,13 +1012,15 @@ impl NegotiationCaps {
     /// 绝不把 10 位能力挂到 H.264 上。
     pub fn with_hdr_output(mut self) -> Self {
         self.hdr_output = true;
-        for codec in self
-            .codecs
-            .iter_mut()
-            .filter(|c| c.codec == "hevc" || c.codec == "av1")
-        {
-            if !codec.pixel_formats.iter().any(|f| f == "p010") {
-                codec.pixel_formats.insert(0, "p010".into());
+        self
+    }
+
+    /// 仅为实测支持 10 位 P010 的特定编解码器声明 HDR 输出能力（HEVC 与 AV1 分别探测）。
+    pub fn with_p010_codec(mut self, codec: &str) -> Self {
+        self.hdr_output = true;
+        if let Some(c) = self.codecs.iter_mut().find(|c| c.codec == codec) {
+            if !c.pixel_formats.iter().any(|f| f == "p010") {
+                c.pixel_formats.insert(0, "p010".into());
             }
         }
         self
@@ -2231,7 +2233,7 @@ mod tests {
     fn phase1_hdr_passthrough_requires_hevc_and_both_hdr() {
         let host = NegotiationCaps::h264_baseline(3840, 2160, 60, 1)
             .with_verified_hevc(3840, 2160, 60)
-            .with_hdr_output();
+            .with_p010_codec("hevc");
         let mut viewer =
             NegotiationCaps::h264_baseline(3840, 2160, 60, 1).with_verified_hevc(3840, 2160, 60);
 
@@ -2242,7 +2244,7 @@ mod tests {
         assert!(!p.hdr_passthrough);
 
         // 双端 HDR：HEVC + P010 透传。
-        viewer = viewer.with_hdr_output();
+        viewer = viewer.with_p010_codec("hevc");
         let p = negotiate_profile(&host, Some(&viewer));
         assert_eq!(p.codec, "hevc");
         assert_eq!(p.pixel_format, "p010");
@@ -2350,10 +2352,10 @@ mod tests {
     fn av1_10bit_hdr_negotiates_only_when_both_verified() {
         let host = NegotiationCaps::h264_baseline(3840, 2160, 60, 1)
             .with_verified_av1(3840, 2160, 60)
-            .with_hdr_output();
+            .with_p010_codec("av1");
         let viewer = NegotiationCaps::h264_baseline(3840, 2160, 60, 1)
             .with_verified_av1(3840, 2160, 60)
-            .with_hdr_output();
+            .with_p010_codec("av1");
         let p = negotiate_profile(&host, Some(&viewer));
         assert_eq!(p.codec, "av1");
         assert_eq!(p.pixel_format, "p010");

@@ -511,13 +511,13 @@ fn build_viewer_caps(window_mode: WindowLaunchMode) -> crate::session::Negotiati
     }
     #[cfg(windows)]
     if window_mode == WindowLaunchMode::Native {
-        let mut hdr_ok = false;
+        let mut p010_codecs: Vec<&'static str> = Vec::new();
         if crate::win::mf_dec::probe_av1_decode_verified(false) {
             caps = caps.with_verified_av1(3840, 2160, 120);
             if crate::win::dxgi::primary_display_hdr_supported()
                 && crate::win::mf_dec::probe_av1_decode_verified(true)
             {
-                hdr_ok = true;
+                p010_codecs.push("av1");
             }
         }
         if crate::win::mf_dec::probe_hevc_hardware_decode_verified() {
@@ -534,8 +534,11 @@ fn build_viewer_caps(window_mode: WindowLaunchMode) -> crate::session::Negotiati
             if crate::win::dxgi::primary_display_hdr_supported()
                 && crate::win::mf_dec::probe_hevc_p010_decode_verified()
             {
-                hdr_ok = true;
+                p010_codecs.push("hevc");
             }
+        }
+        for codec in p010_codecs {
+            caps = caps.with_p010_codec(codec);
         }
         if std::env::var_os("MRD_DEBUG_PROBE").is_some() {
             let hevc = caps
@@ -549,16 +552,6 @@ fn build_viewer_caps(window_mode: WindowLaunchMode) -> crate::session::Negotiati
                 hevc,
                 crate::win::mf_dec::supports_yuv444_decode()
             ));
-        }
-        if hdr_ok {
-            return caps.with_hdr_output();
-        }
-        if caps
-            .codecs
-            .iter()
-            .any(|c| c.codec == "av1" || c.codec == "hevc")
-        {
-            return caps;
         }
     }
     #[cfg(not(windows))]

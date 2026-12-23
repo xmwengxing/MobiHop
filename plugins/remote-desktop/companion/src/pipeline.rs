@@ -159,6 +159,8 @@ struct Nv12Frame {
     #[cfg(windows)]
     texture: Option<Arc<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>>,
     generation: u64,
+    /// 采集该帧时 `encoder_reconfigure_seq` 的值，防止重配前的旧格式帧触发错误确认。
+    reconfig_seq: u32,
     /// RD18：用 `Arc` 共享，静止画面复用缓存缓冲时**不再整帧深拷贝**
     /// （原来每帧一次 4K 12.4 MB / 2K 5.5 MB 的 memcpy）。
     data: Arc<Vec<u8>>,
@@ -971,6 +973,7 @@ fn capture_loop(
                     #[cfg(windows)]
                     texture,
                     generation: generation | u64::from(gpu),
+                    reconfig_seq: cur_reconfig,
                     data,
                     width: w,
                     height: h,
@@ -1115,7 +1118,7 @@ fn encode_loop(
             || current != (frame.width, frame.height)
             || active_fps != cur_fps
             || active_generation != Some(frame.generation)
-            || cur_reconfig != seen_reconfig_seq
+            || (cur_reconfig != seen_reconfig_seq && frame.reconfig_seq == cur_reconfig)
             || rejected_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(3));
         if need_rebuild {
             seen_reconfig_seq = cur_reconfig;
@@ -1155,6 +1158,28 @@ fn encode_loop(
                 pending_gpu = 0;
                 match crate::win::mf::open_gpu(&ec, texture) {
                     Ok(enc) => Ok(enc),
+                    Err(err) if ec.pixel_format == PixelFormat::Yuv444 => {
+                        // 非 NVIDIA 卡不支持 HEVC 4:4:4 原生编码时仅回落 NV12，不能永久禁用 GPU 管线。
+                        if std::env::var_os("MRD_DEBUG_PROBE").is_some() {
+                            eprintln!("[rd-pipe] open_gpu(Yuv444) failed: {err}, retry NV12");
+                        }
+                        shared.stats.lock().unwrap().gpu_fallback = Some(err.to_string());
+                        fallback_reason = Some("yuv444_encoder_unavailable".into());
+                        ec.pixel_format = PixelFormat::Nv12;
+                        ec.hdr_transfer = HdrTransfer::Sdr;
+                        controls
+                            .pixel_format
+                            .store(PixelFormat::Nv12.code(), Ordering::Release);
+                        match crate::win::mf::open_gpu(&ec, texture) {
+                            Ok(enc) => Ok(enc),
+                            Err(err2) => {
+                                shared.stats.lock().unwrap().gpu_fallback = Some(err2.to_string());
+                                shared.disable_gpu.store(true, Ordering::Release);
+                                keyframe_req.store(true, Ordering::Release);
+                                continue;
+                            }
+                        }
+                    }
                     Err(err) => {
                         if std::env::var_os("MRD_DEBUG_PROBE").is_some() {
                             eprintln!("[rd-pipe] open_gpu({:?}) failed: {err}", ec.pixel_format);
