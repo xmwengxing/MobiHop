@@ -558,7 +558,6 @@ mod win {
 
 #[cfg(not(windows))]
 mod win {
-    use super::*;
     pub struct ZakoModeGuard;
     impl ZakoModeGuard {
         pub fn restore(&mut self) {}

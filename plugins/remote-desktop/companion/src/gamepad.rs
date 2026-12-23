@@ -509,7 +509,6 @@ mod vigem {
 mod linux {
     use std::fs::{File, OpenOptions};
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
 
     use super::{

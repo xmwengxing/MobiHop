@@ -127,10 +127,10 @@ float3 eval_yuv(float2 uv) {
     float3 rgb = s.rgb;
     bool is_scrgb = color.z > 0.5;
     if (color.w < 0.5) {
-        // SDR BT.709 limited：scRGB 按 SDR 白电平归一，高光/广色域做单调保色肩部压缩。
-        float3 lin = is_scrgb ? rgb * (80.0 / max(color.x, 80.0))
-                              : linearize_srgb(rgb);
-        lin = compress_sdr(lin);
+        // SDR BT.709 limited：仅 scRGB 高光需要肩部压向 SDR 白；BGRA 本身已是 SDR，保持标准 0..1 映射。
+        float3 lin = is_scrgb
+            ? compress_sdr(rgb * (80.0 / max(color.x, 80.0)))
+            : linearize_srgb(rgb);
         float3 enc = linear_to_srgb(clamp(lin, 0.0, 1.0));
         float y = clamp(dot(enc, float3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
         float cb = (enc.b - y) / 1.8556;
@@ -233,9 +233,10 @@ float3 eval_sdr(float2 uv) {
     float4 s = src_tex.SampleLevel(lin_sampler, uv, 0.0);
     float3 rgb = s.rgb;
     bool is_scrgb = color.z > 0.5;
-    float3 lin = is_scrgb ? rgb * (80.0 / max(color.x, 80.0))
-                          : linearize_srgb(rgb);
-    lin = compress_sdr(lin);
+    // BGRA 是标准 SDR 输入，不套用 HDR 高光肩部；scRGB 才需要压向 SDR 白。
+    float3 lin = is_scrgb
+        ? compress_sdr(rgb * (80.0 / max(color.x, 80.0)))
+        : linearize_srgb(rgb);
     float3 enc = linear_to_srgb(clamp(lin, 0.0, 1.0));
     float y = clamp(dot(enc, float3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
     float cb = (enc.b - y) / 1.8556;
@@ -1929,8 +1930,18 @@ mod tests {
     #[test]
     #[ignore = "requires a D3D11 GPU and a hardware H.264 MFT"]
     fn hardware_texture_roundtrip() {
-        let texture = test_texture(D3D11_BIND_RENDER_TARGET.0 as u32);
         for (width, height, fps) in [(1280, 720, 60), (1920, 1080, 120), (3840, 2160, 60)] {
+            let pixels = vec![0xff3399ccu32; (width * height) as usize];
+            let texture = test_texture_with(
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                width,
+                height,
+                (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+                Some(unsafe {
+                    std::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), pixels.len() * 4)
+                }),
+                width * 4,
+            );
             let config = EncoderConfig {
                 width,
                 height,

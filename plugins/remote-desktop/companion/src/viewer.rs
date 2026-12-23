@@ -7,7 +7,6 @@
 //! - 使用内置极简 RFC 6455 实现 + `ring::digest::SHA1_FOR_LEGACY_USE_ONLY`，无重型 WS 依赖。
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1383,6 +1382,7 @@ struct NativeSharedDownload {
     next_offset: u64,
 }
 
+#[cfg(target_os = "windows")]
 struct NativeClipPullFile {
     rel_path: String,
     file: std::fs::File,
@@ -1390,6 +1390,7 @@ struct NativeClipPullFile {
     next_offset: u64,
 }
 
+#[cfg(target_os = "windows")]
 struct NativeClipPullImage {
     width: u32,
     height: u32,
@@ -1400,16 +1401,18 @@ struct NativeClipPullImage {
 }
 
 /// Phase 3：原生查看器按需拉取远端剪贴板文件/图片的会话内状态。
+#[cfg(target_os = "windows")]
 struct NativeClipPull {
     offer: crate::clipboard_offer::ClipboardOffer,
     want_files: bool,
     want_image: bool,
-    root: PathBuf,
+    root: std::path::PathBuf,
     files: std::collections::HashMap<String, NativeClipPullFile>,
     completed: std::collections::HashSet<String>,
     image: Option<NativeClipPullImage>,
 }
 
+#[cfg(target_os = "windows")]
 impl NativeClipPull {
     fn new(
         offer: crate::clipboard_offer::ClipboardOffer,
@@ -1633,7 +1636,7 @@ impl NativeClipPull {
 
     fn finalize_to_clipboard(&self, want_files: bool, want_image: bool) -> Result<(), String> {
         if want_files && self.expected_files() > 0 {
-            let mut roots: Vec<PathBuf> = Vec::new();
+            let mut roots: Vec<std::path::PathBuf> = Vec::new();
             for e in &self.offer.files {
                 let top = e.rel_path.split('/').next().unwrap_or_default();
                 if top.is_empty() {
@@ -1666,6 +1669,7 @@ impl NativeClipPull {
 }
 
 /// Phase 3：真正粘贴时把本机剪贴板清单内容按块上传到被控端（Ctrl+V 触发）。
+#[cfg(windows)]
 async fn upload_local_clipboard_offer(
     ctrl_tx: tokio::sync::mpsc::Sender<ControlMsg>,
     stop: Arc<AtomicBool>,
@@ -4929,6 +4933,51 @@ mod tests {
         // 正式观看回退到浏览器窗口，不是桌面墙后台预览。
         assert!(!snap.preview);
         assert!(snap.fallback_reason.is_some());
+
+        // Wave 3：回退后必须完成浏览器能力降级协商，本地 WS 收到 H.264 stream_config
+        // 之前不得放行旧 HEVC/AV1 或 P010/YUV444 流。
+        let port = viewer.local_addr.port();
+        let mut http = TcpStream::connect(viewer.local_addr).await.unwrap();
+        let get_req = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        http.write_all(get_req.as_bytes()).await.unwrap();
+        let mut html_resp = Vec::new();
+        http.read_to_end(&mut html_resp).await.unwrap();
+        let html_str = String::from_utf8_lossy(&html_resp);
+        let marker = "const LOCAL_TOKEN = \"";
+        let start = html_str.find(marker).unwrap() + marker.len();
+        let end = html_str[start..].find('"').unwrap() + start;
+        let local_token = html_str[start..end].to_string();
+
+        let mut ws = TcpStream::connect(viewer.local_addr).await.unwrap();
+        let ws_req = format!(
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        ws.write_all(ws_req.as_bytes()).await.unwrap();
+        let mut hdr = vec![0u8; 256];
+        let n = ws.read(&mut hdr).await.unwrap();
+        assert!(String::from_utf8_lossy(&hdr[..n]).contains("101 Switching Protocols"));
+        let auth = json!({"type":"auth","token":local_token}).to_string();
+        ws_write_client_text(&mut ws, &auth).await;
+        let mut stream_config: Option<Value> = None;
+        for _ in 0..16 {
+            let Ok(Ok(frame)) =
+                tokio::time::timeout(Duration::from_secs(3), ws_read_frame(&mut ws)).await
+            else {
+                break;
+            };
+            if let WsFrame::Text(text) = frame {
+                if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                    if v.get("type").and_then(Value::as_str) == Some("stream_config") {
+                        stream_config = Some(v);
+                        break;
+                    }
+                }
+            }
+        }
+        let config = stream_config.expect("fallback browser must receive stream_config");
+        assert_eq!(config["codec"], "h264", "config={config}");
+        assert_eq!(config["pixel_format"], "nv12", "config={config}");
+        assert_eq!(config["hdr_active"], false, "config={config}");
 
         viewer.stop();
         host.stop();

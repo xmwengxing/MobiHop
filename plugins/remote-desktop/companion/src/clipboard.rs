@@ -1268,19 +1268,19 @@ mod macos_clip {
     // 返回以换行分隔的 POSIX 路径列表，路径中若含换行符会被上层过滤掉。
     pub fn read_files() -> Result<Vec<PathBuf>, String> {
         // 通过 osascript 读取 NSPasteboard 上的文件 URL（与 Finder Cmd+C 兼容）。
+        // 单文件时剪贴板是 «class furl»，多文件/本模块写入时是 list；`as list` 两种都能遍历，
+        // 非文件文本会被上层 `is_file()` 过滤掉。
         let script = r#"use scripting additions
 set resultText to ""
 try
-  set i to 1
-  repeat
+  set itemsList to (the clipboard as list)
+  set n to count of itemsList
+  if n > 32 then set n to 32
+  repeat with i from 1 to n
     try
-      set oneFile to item i of (the clipboard as «class furl»)
+      set oneFile to item i of itemsList
       set resultText to resultText & (POSIX path of oneFile) & linefeed
-    on error
-      exit repeat
     end try
-    set i to i + 1
-    if i > 32 then exit repeat
   end repeat
 end try
 return resultText"#;
@@ -1441,5 +1441,67 @@ mod tests {
         .unwrap();
         assert!(out.status.success());
         assert!(String::from_utf8_lossy(&out.stdout).contains("hello"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires an X11/Wayland desktop session and xclip/xsel/wl-copy"]
+    fn linux_system_clipboard_text_and_files_roundtrip() {
+        let token = format!("mobihop-linux-clip-{}", std::process::id());
+        write_system_text(&token).expect("write_system_text");
+        assert_eq!(read_system_text().expect("read_system_text"), token);
+
+        let dir = std::env::temp_dir().join(format!("mobihop-clip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("clipboard.txt");
+        let file2 = dir.join("clipboard-2.txt");
+        std::fs::write(&file, b"mobi").unwrap();
+        std::fs::write(&file2, b"hop").unwrap();
+        write_system_files(&[file.clone(), file2.clone()]).expect("write_system_files");
+        let got = read_system_files().expect("read_system_files");
+        assert!(
+            got.iter().any(|p| p.file_name() == file.file_name())
+                && got.iter().any(|p| p.file_name() == file2.file_name()),
+            "got={got:?}"
+        );
+        write_system_files(std::slice::from_ref(&file)).expect("write_system_files single");
+        let got = read_system_files().expect("read_system_files single");
+        assert!(
+            got.iter().any(|p| p.file_name() == file.file_name()),
+            "got={got:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires a macOS GUI pasteboard session"]
+    fn macos_system_clipboard_text_and_files_roundtrip() {
+        let token = format!("mobihop-macos-clip-{}", std::process::id());
+        write_system_text(&token).expect("write_system_text");
+        assert_eq!(read_system_text().expect("read_system_text"), token);
+
+        let dir = std::env::temp_dir().join(format!("mobihop-clip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("clipboard.txt");
+        let file2 = dir.join("clipboard-2.txt");
+        std::fs::write(&file, b"mobi").unwrap();
+        std::fs::write(&file2, b"hop").unwrap();
+        write_system_files(&[file.clone(), file2.clone()]).expect("write_system_files");
+        let got = read_system_files().expect("read_system_files");
+        assert!(
+            got.iter().any(|p| p.file_name() == file.file_name())
+                && got.iter().any(|p| p.file_name() == file2.file_name()),
+            "got={got:?}"
+        );
+        write_system_files(std::slice::from_ref(&file)).expect("write_system_files single");
+        let got = read_system_files().expect("read_system_files single");
+        assert!(
+            got.iter().any(|p| p.file_name() == file.file_name()),
+            "got={got:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

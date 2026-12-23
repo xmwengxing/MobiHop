@@ -2573,7 +2573,7 @@ async fn run_streaming_session(
     shared: Arc<SharedState>,
     global_stop: Arc<AtomicBool>,
     audit: Arc<AuditLog>,
-    privacy_image: Option<PathBuf>,
+    #[cfg_attr(not(windows), allow(unused_variables))] privacy_image: Option<PathBuf>,
     follow_viewer_resolution: bool,
 ) {
     let keyframe_req = Arc::new(AtomicBool::new(true));
@@ -5043,6 +5043,7 @@ async fn run_streaming_session(
                                 message = "remote microphone active".into();
                             } else {
                                 mic_output_device = output_device;
+                                #[allow(unused_mut)]
                                 let mut mic_hint_override: Option<String> = None;
                                 // 跨平台统一桥接：SyncSender(16) -> std::sync::mpsc::channel -> 平台播放器
                                 let st = Arc::new(AtomicBool::new(false));

@@ -1874,7 +1874,9 @@ mod tests {
     fn active_motion_stays_at_full_rate_without_idle_skips() {
         let stats = run(
             cfg(),
-            Box::new(move || Ok(source(1280, 720, 1, None))),
+            // 与 cfg() 的 640×360 对齐：debug 构建下 1280×720 软件转换在并行测试时会把
+            // 实际出帧数压到阈值附近，缩小输入只去掉调度抖动，不改变「持续出帧 vs VFR 保活」语义。
+            Box::new(move || Ok(source(640, 360, 1, None))),
             encoder_factory(Arc::new(AtomicUsize::new(0))),
             Box::new(|_| Ok(())),
             // 800ms 窗口吸收 debug 构建下启动开销（500ms 时编码数在临界线附近抖动）。

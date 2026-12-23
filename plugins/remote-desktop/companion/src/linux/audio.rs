@@ -165,6 +165,7 @@ pub fn spawn_mic_player(
     };
 
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    let stop_thread = Arc::clone(&stop);
     let handle = std::thread::Builder::new()
         .name("mrd-linux-mic-play".into())
         .spawn(move || {
@@ -197,7 +198,7 @@ pub fn spawn_mic_player(
             let mut pcm_buf = vec![0i16; AUDIO_FRAME_SAMPLES * 2];
             let mut decoder = AudioPlaybackDecoder::new();
             loop {
-                if stop.load(Ordering::Relaxed) {
+                if stop_thread.load(Ordering::Relaxed) {
                     break;
                 }
                 match rx.recv_timeout(std::time::Duration::from_millis(50)) {

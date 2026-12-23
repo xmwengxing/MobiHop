@@ -238,7 +238,7 @@ fn run_mic_playback(
             buffers: [ptr::null_mut(); 4],
             rx: pcm_rx,
             stop: stop.clone(),
-            pending: Vec::new(),
+            pending: std::collections::VecDeque::new(),
             cb_count: 0,
         });
         let rc = AudioQueueNewOutput(
