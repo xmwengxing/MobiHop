@@ -16,7 +16,41 @@ use windows::Win32::{
     System::LibraryLoader::{GetProcAddress, LoadLibraryW},
 };
 
-use crate::video::{HdrTransfer, PixelFormat};
+use crate::video::{DirtyRect, HdrTransfer, PixelFormat};
+
+/// 32×16 tile 精确变化检测：每线程比较 2 个像素（横向跨度 32），
+/// 任一像素 RGB 变化即对该 tile 的脏标记做 InterlockedOr。
+const CHANGE_SHADER: &str = r#"
+Texture2D<float4> cur_tex : register(t0);
+Texture2D<float4> prev_tex : register(t1);
+RWStructuredBuffer<uint> tile_flags : register(u0);
+
+[numthreads(16, 16, 1)]
+void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
+    uint w, h;
+    cur_tex.GetDimensions(w, h);
+    uint x0 = gid.x * 32 + tid.x;
+    uint y = gid.y * 16 + tid.y;
+    bool changed = false;
+    if (y < h) {
+        if (x0 < w) {
+            if (any(cur_tex.Load(int3((int)x0, (int)y, 0)) != prev_tex.Load(int3((int)x0, (int)y, 0)))) {
+                changed = true;
+            }
+        }
+        uint x1 = x0 + 16;
+        if (x1 < w) {
+            if (any(cur_tex.Load(int3((int)x1, (int)y, 0)) != prev_tex.Load(int3((int)x1, (int)y, 0)))) {
+                changed = true;
+            }
+        }
+    }
+    if (changed) {
+        uint tiles_x = (w + 31) / 32;
+        InterlockedOr(tile_flags[gid.y * tiles_x + gid.x], 1u);
+    }
+}
+"#;
 
 const COMPUTE_SHADER: &str = r#"
 cbuffer Params : register(b0) {
@@ -496,6 +530,260 @@ fn gpu_err(step: &str, e: windows::core::Error) -> windows::core::Error {
         windows::Win32::Foundation::E_FAIL,
         format!("gpu {step}: {e} (0x{:08x})", e.code().0),
     )
+}
+
+/// 一次 GPU 变化检测的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChangeResult {
+    pub rect: Option<DirtyRect>,
+    pub changed_tiles: u32,
+    pub total_tiles: u32,
+    pub full: bool,
+}
+
+/// D3D11 compute shader 变化检测器：与上一帧逐像素比较，返回 32×16 tile 脏包围盒。
+pub(crate) struct ChangeDetector {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    shader: ID3D11ComputeShader,
+    prev: ID3D11Texture2D,
+    prev_srv: ID3D11ShaderResourceView,
+    tile_buf: ID3D11Buffer,
+    tile_uav: ID3D11UnorderedAccessView,
+    tile_stage: ID3D11Buffer,
+    width: u32,
+    height: u32,
+    tiles_x: u32,
+    tiles_y: u32,
+    has_prev: bool,
+    scratch: Vec<u32>,
+}
+
+impl ChangeDetector {
+    pub(crate) fn new(
+        device: &ID3D11Device,
+        source_texture: &ID3D11Texture2D,
+    ) -> std::result::Result<Self, String> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { source_texture.GetDesc(&mut desc) };
+        if desc.Width < 2 || desc.Height < 2 {
+            return Err("change detector: empty texture".into());
+        }
+        if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+            return Err(format!(
+                "change detector: unsupported format {:?}",
+                desc.Format
+            ));
+        }
+        let width = desc.Width;
+        let height = desc.Height;
+        let tiles_x = width.div_ceil(32);
+        let tiles_y = height.div_ceil(16);
+        let total_tiles = (tiles_x * tiles_y) as usize;
+        let context = unsafe { device.GetImmediateContext() }
+            .map_err(|e| format!("change detector: GetImmediateContext: {e}"))?;
+        let code = compile_hlsl(CHANGE_SHADER, "main", "cs_5_0")?;
+        let shader = unsafe {
+            let mut shader = None;
+            device
+                .CreateComputeShader(&code, None, Some(&mut shader))
+                .map_err(|e| format!("change detector: CreateComputeShader: {e}"))?;
+            shader.ok_or_else(|| "change detector: null compute shader".to_string())?
+        };
+        let prev_desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let prev = unsafe {
+            let mut prev = None;
+            device
+                .CreateTexture2D(&prev_desc, None, Some(&mut prev))
+                .map_err(|e| format!("change detector: CreateTexture2D(prev): {e}"))?;
+            prev.ok_or_else(|| "change detector: null previous texture".to_string())?
+        };
+        let prev_srv = unsafe {
+            let mut srv = None;
+            device
+                .CreateShaderResourceView(&prev, None, Some(&mut srv))
+                .map_err(|e| format!("change detector: CreateSRV(prev): {e}"))?;
+            srv.ok_or_else(|| "change detector: null previous SRV".to_string())?
+        };
+        let byte_width = (total_tiles * 4) as u32;
+        let tile_buf = unsafe {
+            let mut buf = None;
+            device
+                .CreateBuffer(
+                    &D3D11_BUFFER_DESC {
+                        ByteWidth: byte_width,
+                        Usage: D3D11_USAGE_DEFAULT,
+                        BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
+                        MiscFlags: D3D11_RESOURCE_MISC_BUFFER_STRUCTURED.0 as u32,
+                        StructureByteStride: 4,
+                        ..Default::default()
+                    },
+                    None,
+                    Some(&mut buf),
+                )
+                .map_err(|e| format!("change detector: CreateBuffer(tiles): {e}"))?;
+            buf.ok_or_else(|| "change detector: null tile buffer".to_string())?
+        };
+        let tile_uav = unsafe {
+            let mut uav = None;
+            device
+                .CreateUnorderedAccessView(
+                    &tile_buf,
+                    Some(&D3D11_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: DXGI_FORMAT_UNKNOWN,
+                        ViewDimension: D3D11_UAV_DIMENSION_BUFFER,
+                        Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
+                            Buffer: D3D11_BUFFER_UAV {
+                                FirstElement: 0,
+                                NumElements: total_tiles as u32,
+                                Flags: 0,
+                            },
+                        },
+                    }),
+                    Some(&mut uav),
+                )
+                .map_err(|e| format!("change detector: CreateUAV(tiles): {e}"))?;
+            uav.ok_or_else(|| "change detector: null tile UAV".to_string())?
+        };
+        let tile_stage = unsafe {
+            let mut stage = None;
+            device
+                .CreateBuffer(
+                    &D3D11_BUFFER_DESC {
+                        ByteWidth: byte_width,
+                        Usage: D3D11_USAGE_STAGING,
+                        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                        ..Default::default()
+                    },
+                    None,
+                    Some(&mut stage),
+                )
+                .map_err(|e| format!("change detector: CreateBuffer(stage): {e}"))?;
+            stage.ok_or_else(|| "change detector: null staging buffer".to_string())?
+        };
+        Ok(Self {
+            device: device.clone(),
+            context,
+            shader,
+            prev,
+            prev_srv,
+            tile_buf,
+            tile_uav,
+            tile_stage,
+            width,
+            height,
+            tiles_x,
+            tiles_y,
+            has_prev: false,
+            scratch: vec![0u32; total_tiles],
+        })
+    }
+
+    /// 比较 `texture` 与上一帧；首次调用或检测失败按整帧脏处理。
+    pub(crate) fn detect(
+        &mut self,
+        texture: &ID3D11Texture2D,
+    ) -> std::result::Result<ChangeResult, String> {
+        let total_tiles = (self.tiles_x * self.tiles_y) as usize;
+        let full = || ChangeResult {
+            rect: Some(DirtyRect::full(self.width, self.height)),
+            changed_tiles: total_tiles as u32,
+            total_tiles: total_tiles as u32,
+            full: true,
+        };
+        if !self.has_prev {
+            unsafe { self.context.CopyResource(&self.prev, texture) };
+            self.has_prev = true;
+            return Ok(full());
+        }
+        unsafe {
+            let mut srv = None;
+            self.device
+                .CreateShaderResourceView(texture, None, Some(&mut srv))
+                .map_err(|e| format!("change detector: CreateSRV(cur): {e}"))?;
+            let srv = srv.ok_or_else(|| "change detector: null current SRV".to_string())?;
+            self.context
+                .ClearUnorderedAccessViewUint(&self.tile_uav, &[0u32; 4]);
+            self.context.CSSetShader(&self.shader, None);
+            let srvs = [Some(srv), Some(self.prev_srv.clone())];
+            self.context.CSSetShaderResources(0, Some(&srvs));
+            let uavs = [Some(self.tile_uav.clone())];
+            self.context
+                .CSSetUnorderedAccessViews(0, 1, Some(uavs.as_ptr()), None);
+            self.context.Dispatch(self.tiles_x, self.tiles_y, 1);
+            let null_uav: [Option<ID3D11UnorderedAccessView>; 1] = [None];
+            self.context
+                .CSSetUnorderedAccessViews(0, 1, Some(null_uav.as_ptr()), None);
+            let null_srvs: [Option<ID3D11ShaderResourceView>; 2] = [None, None];
+            self.context.CSSetShaderResources(0, Some(&null_srvs));
+            self.context.CopyResource(&self.tile_stage, &self.tile_buf);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context
+                .Map(&self.tile_stage, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .map_err(|e| format!("change detector: Map: {e}"))?;
+            std::ptr::copy_nonoverlapping(
+                mapped.pData.cast::<u32>(),
+                self.scratch.as_mut_ptr(),
+                total_tiles,
+            );
+            self.context.Unmap(&self.tile_stage, 0);
+        }
+        let mut min_tx = u32::MAX;
+        let mut min_ty = u32::MAX;
+        let mut max_tx = 0u32;
+        let mut max_ty = 0u32;
+        let mut changed_tiles = 0u32;
+        for ty in 0..self.tiles_y {
+            for tx in 0..self.tiles_x {
+                let idx = (ty * self.tiles_x + tx) as usize;
+                if self.scratch[idx] != 0 {
+                    changed_tiles += 1;
+                    min_tx = min_tx.min(tx);
+                    min_ty = min_ty.min(ty);
+                    max_tx = max_tx.max(tx);
+                    max_ty = max_ty.max(ty);
+                }
+            }
+        }
+        if changed_tiles == 0 {
+            return Ok(ChangeResult {
+                rect: None,
+                changed_tiles: 0,
+                total_tiles: total_tiles as u32,
+                full: false,
+            });
+        }
+        unsafe { self.context.CopyResource(&self.prev, texture) };
+        let x = min_tx * 32;
+        let y = min_ty * 16;
+        let x2 = ((max_tx + 1) * 32).min(self.width);
+        let y2 = ((max_ty + 1) * 16).min(self.height);
+        Ok(ChangeResult {
+            rect: Some(DirtyRect {
+                x,
+                y,
+                width: x2.saturating_sub(x),
+                height: y2.saturating_sub(y),
+            }),
+            changed_tiles,
+            total_tiles: total_tiles as u32,
+            full: false,
+        })
+    }
 }
 
 pub(super) struct Converter {
@@ -1177,6 +1465,95 @@ mod tests {
     fn compute_shader_compiles_on_windows() {
         let code = compile_compute_shader().expect("D3DCompile cs_5_0");
         assert!(!code.is_empty());
+    }
+
+    #[test]
+    fn change_shader_compiles_on_windows() {
+        let code = compile_hlsl(CHANGE_SHADER, "main", "cs_5_0").expect("D3DCompile change cs");
+        assert!(!code.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires a D3D11 GPU"]
+    fn change_detector_reports_full_then_dirty_rect_and_unchanged() {
+        let w = 128u32;
+        let h = 96u32;
+        let base = vec![0xff204060u32; (w * h) as usize];
+        let tex = test_texture_with(
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            w,
+            h,
+            (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+            Some(unsafe { std::slice::from_raw_parts(base.as_ptr().cast::<u8>(), base.len() * 4) }),
+            w * 4,
+        );
+        let device = unsafe { tex.GetDevice().unwrap() };
+        let make = |pixels: &[u32]| -> ID3D11Texture2D {
+            let mut out = None;
+            let init = D3D11_SUBRESOURCE_DATA {
+                pSysMem: pixels.as_ptr().cast(),
+                SysMemPitch: w * 4,
+                SysMemSlicePitch: 0,
+            };
+            unsafe {
+                device
+                    .CreateTexture2D(
+                        &D3D11_TEXTURE2D_DESC {
+                            Width: w,
+                            Height: h,
+                            MipLevels: 1,
+                            ArraySize: 1,
+                            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
+                            Usage: D3D11_USAGE_DEFAULT,
+                            BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0
+                                as u32,
+                            ..Default::default()
+                        },
+                        Some(&init),
+                        Some(&mut out),
+                    )
+                    .unwrap();
+            }
+            out.unwrap()
+        };
+        let mut detector = ChangeDetector::new(&device, &tex).unwrap();
+        let first = detector.detect(&make(&base)).unwrap();
+        assert!(first.full && first.rect == Some(DirtyRect::full(w, h)));
+        let same = detector.detect(&make(&base)).unwrap();
+        assert_eq!(same.changed_tiles, 0);
+        assert!(same.rect.is_none());
+
+        let mut changed = base.clone();
+        changed[50 * w as usize + 70] ^= 0x00ff00; // tile (2,3) => x=64,y=48
+        let one = detector.detect(&make(&changed)).unwrap();
+        assert_eq!(one.changed_tiles, 1);
+        assert_eq!(
+            one.rect,
+            Some(DirtyRect {
+                x: 64,
+                y: 48,
+                width: 32,
+                height: 16
+            })
+        );
+
+        let mut edge = changed.clone();
+        edge[95 * w as usize + 127] ^= 0x00ff00; // 右下角 tile (3,5)
+        let corner = detector.detect(&make(&edge)).unwrap();
+        assert_eq!(corner.changed_tiles, 1);
+        assert_eq!(
+            corner.rect,
+            Some(DirtyRect {
+                x: 96,
+                y: 80,
+                width: 32,
+                height: 16
+            })
+        );
     }
 
     #[test]

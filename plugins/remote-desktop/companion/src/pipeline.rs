@@ -878,6 +878,26 @@ fn capture_loop(
                 } else {
                     None
                 };
+                // 非重复帧若源提供了脏矩形且未缩放，可在上一帧转换缓存上做区域增量
+                // 更新，避免 4:4:4 / CPU NV12 路径整帧重算。
+                let partial_base = if !repeated
+                    && frame.scrgb.is_none()
+                    && hdr10.is_none()
+                    && w == frame.width
+                    && h == frame.height
+                {
+                    source.dirty_rect().and_then(|rect| {
+                        if rect.is_empty() {
+                            return None;
+                        }
+                        cached_nv12
+                            .as_ref()
+                            .filter(|(cw, ch, _, cf)| *cw == w && *ch == h && *cf == format)
+                            .map(|(_, _, buf, _)| (rect, Arc::clone(buf)))
+                    })
+                } else {
+                    None
+                };
                 #[cfg(windows)]
                 // GPU 转换器支持 BGRA/scRGB → NV12/P010；YUV444 仍走 CPU 路径。
                 let texture = if format == PixelFormat::Yuv444 {
@@ -899,22 +919,50 @@ fn capture_loop(
                         Some((_, _, buf, _)) => Arc::clone(buf),
                         None => {
                             let conversion_start = Instant::now();
-                            let fresh = Arc::new(if let Some(sc) = frame.scrgb.as_ref() {
-                                let mut out = Vec::new();
-                                if format == PixelFormat::P010 {
-                                    crate::video::scrgb_to_p010(sc, w, h, hdr_transfer, &mut out);
+                            if let Some((rect, base)) = partial_base {
+                                let mut next = base;
+                                let buf: &mut Vec<u8> = Arc::make_mut(&mut next);
+                                if crate::video::bgra_to_region(
+                                    frame,
+                                    w,
+                                    h,
+                                    format,
+                                    rect,
+                                    buf.as_mut_slice(),
+                                ) {
+                                    shared.conversion_ms.record(conversion_start.elapsed());
+                                    cached_nv12 = Some((w, h, Arc::clone(&next), format));
+                                    next
                                 } else {
-                                    crate::video::scrgb_to_nv12(sc, w, h, &hdr_info, &mut out);
+                                    let fresh = Arc::new(convert_bgra(frame, w, h, format));
+                                    shared.conversion_ms.record(conversion_start.elapsed());
+                                    cached_nv12 = Some((w, h, Arc::clone(&fresh), format));
+                                    fresh
                                 }
-                                out
-                            } else if let Some(f10) = hdr10 {
-                                convert_hdr_frame(f10, w, h, format, max_display_nits)
                             } else {
-                                convert_bgra(frame, w, h, format)
-                            });
-                            shared.conversion_ms.record(conversion_start.elapsed());
-                            cached_nv12 = Some((w, h, Arc::clone(&fresh), format));
-                            fresh
+                                let fresh = Arc::new(if let Some(sc) = frame.scrgb.as_ref() {
+                                    let mut out = Vec::new();
+                                    if format == PixelFormat::P010 {
+                                        crate::video::scrgb_to_p010(
+                                            sc,
+                                            w,
+                                            h,
+                                            hdr_transfer,
+                                            &mut out,
+                                        );
+                                    } else {
+                                        crate::video::scrgb_to_nv12(sc, w, h, &hdr_info, &mut out);
+                                    }
+                                    out
+                                } else if let Some(f10) = hdr10 {
+                                    convert_hdr_frame(f10, w, h, format, max_display_nits)
+                                } else {
+                                    convert_bgra(frame, w, h, format)
+                                });
+                                shared.conversion_ms.record(conversion_start.elapsed());
+                                cached_nv12 = Some((w, h, Arc::clone(&fresh), format));
+                                fresh
+                            }
                         }
                     }
                 };

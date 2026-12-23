@@ -16,7 +16,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
     D3D11_RESOURCE_MISC_SHARED, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
     D3D11_USAGE_STAGING,
@@ -225,6 +225,8 @@ pub struct WgcSource {
     has_frame: bool,
     hide_video_cursor: bool,
     gpu_enabled: bool,
+    detector: Option<crate::win::gpu::ChangeDetector>,
+    dirty_rect: Option<crate::video::DirtyRect>,
 }
 
 // SAFETY: WGC 捕获对象与 D3D11 设备仅在采集线程内串行使用。
@@ -315,6 +317,15 @@ impl WgcSource {
             0,
         )?;
         let staging = make_tex(D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32)?;
+        let detector = match crate::win::gpu::ChangeDetector::new(&device, &target) {
+            Ok(det) => Some(det),
+            Err(err) => {
+                if std::env::var_os("MRD_DEBUG_PROBE").is_some() {
+                    crate::log_diag(&format!("[wgc] change detector disabled: {err}"));
+                }
+                None
+            }
+        };
         Ok(Self {
             capture,
             context,
@@ -326,6 +337,8 @@ impl WgcSource {
             has_frame: false,
             hide_video_cursor: false,
             gpu_enabled: true,
+            detector,
+            dirty_rect: None,
         })
     }
 
@@ -337,14 +350,35 @@ impl WgcSource {
             .unwrap_or_default()
     }
 
-    fn copy_to_staging(&mut self) -> Result<(), crate::video::CaptureError> {
+    /// 只把 `rect` 区域从 GPU 纹理回读到持久 CPU 帧，其余区域沿用上一帧。
+    fn copy_region_to_cpu(
+        &mut self,
+        source: &ID3D11Texture2D,
+        rect: crate::video::DirtyRect,
+    ) -> Result<(), crate::video::CaptureError> {
         let data = &mut self.frame.data;
         let needed = self.width as usize * self.height as usize * 4;
         if data.len() != needed {
             data.resize(needed, 0);
         }
+        let x = rect.x.min(self.width);
+        let y = rect.y.min(self.height);
+        let w = rect.width.min(self.width.saturating_sub(x));
+        let h = rect.height.min(self.height.saturating_sub(y));
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
         unsafe {
-            self.context.CopyResource(&self.staging, &*self.target);
+            let region = D3D11_BOX {
+                left: x,
+                top: y,
+                front: 0,
+                right: x + w,
+                bottom: y + h,
+                back: 1,
+            };
+            self.context
+                .CopySubresourceRegion(&self.staging, 0, x, y, 0, source, 0, Some(&region));
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
                 .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
@@ -352,11 +386,13 @@ impl WgcSource {
             let src = mapped.pData as *const u8;
             let stride = mapped.RowPitch as usize;
             let row_bytes = self.width as usize * 4;
-            for row in 0..self.height as usize {
+            let copy_bytes = w as usize * 4;
+            for row in y..y + h {
                 std::ptr::copy_nonoverlapping(
-                    src.add(row * stride),
-                    data.as_mut_ptr().add(row * row_bytes),
-                    row_bytes,
+                    src.add(row as usize * stride + x as usize * 4),
+                    data.as_mut_ptr()
+                        .add(row as usize * row_bytes + x as usize * 4),
+                    copy_bytes,
                 );
             }
             self.context.Unmap(&self.staging, 0);
@@ -367,6 +403,16 @@ impl WgcSource {
 
 impl crate::video::FrameSource for WgcSource {
     fn gpu_mode(&mut self, enabled: bool) -> Result<(), crate::video::CaptureError> {
+        // GPU 模式下不再每帧回读 CPU；切回 CPU（例如清晰文字 4:4:4）时立即从
+        // 始终同步的 target 纹理补一份完整 CPU 帧，避免用空/陈旧帧转换。
+        if !enabled && self.gpu_enabled && self.has_frame {
+            let target = self.target.clone();
+            self.copy_region_to_cpu(
+                &target,
+                crate::video::DirtyRect::full(self.width, self.height),
+            )?;
+            self.dirty_rect = Some(crate::video::DirtyRect::full(self.width, self.height));
+        }
         self.gpu_enabled = enabled;
         Ok(())
     }
@@ -392,10 +438,50 @@ impl crate::video::FrameSource for WgcSource {
         loop {
             match self.capture.try_get_next_frame_texture() {
                 Ok(Some(texture)) => {
+                    let change = match self.detector.as_mut() {
+                        Some(detector) => match detector.detect(&texture) {
+                            Ok(result) => result,
+                            Err(err) => {
+                                if std::env::var_os("MRD_DEBUG_PROBE").is_some() {
+                                    crate::log_diag(&format!(
+                                        "[wgc] change detector failed, fallback full: {err}"
+                                    ));
+                                }
+                                self.detector = None;
+                                crate::win::gpu::ChangeResult {
+                                    rect: Some(crate::video::DirtyRect::full(
+                                        self.width,
+                                        self.height,
+                                    )),
+                                    changed_tiles: 1,
+                                    total_tiles: 1,
+                                    full: true,
+                                }
+                            }
+                        },
+                        None => crate::win::gpu::ChangeResult {
+                            rect: Some(crate::video::DirtyRect::full(self.width, self.height)),
+                            changed_tiles: 1,
+                            total_tiles: 1,
+                            full: true,
+                        },
+                    };
+                    if change.changed_tiles == 0 {
+                        continue;
+                    }
+                    let rect = change
+                        .rect
+                        .unwrap_or(crate::video::DirtyRect::full(self.width, self.height));
                     unsafe {
                         self.context.CopyResource(&*self.target, &texture);
                     }
-                    let _ = self.copy_to_staging();
+                    self.dirty_rect = Some(rect);
+                    if self.gpu_enabled {
+                        // GPU 编码器直接读 target 纹理，CPU 帧保持不读回。
+                        self.has_frame = true;
+                        return Ok(crate::video::FrameStatus::Fresh);
+                    }
+                    self.copy_region_to_cpu(&texture, rect)?;
                     self.has_frame = true;
                     return Ok(crate::video::FrameStatus::Fresh);
                 }
@@ -415,6 +501,10 @@ impl crate::video::FrameSource for WgcSource {
 
     fn has_frame(&self) -> bool {
         self.has_frame
+    }
+
+    fn dirty_rect(&self) -> Option<crate::video::DirtyRect> {
+        self.dirty_rect
     }
 }
 

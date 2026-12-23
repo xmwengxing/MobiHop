@@ -203,6 +203,30 @@ pub enum FrameStatus {
     Unchanged,
 }
 
+/// 采集源相对上一帧的脏矩形（像素坐标，右/下开区间）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DirtyRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl DirtyRect {
+    pub fn full(width: u32, height: u32) -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+}
+
 /// 被控端光标形状与显隐变更事件（供本地硬件光标协议同步）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CursorShapeUpdate {
@@ -250,6 +274,13 @@ pub trait FrameSource: Send {
         None
     }
     fn has_frame(&self) -> bool;
+    /// 最近一次成功采集相对上一帧发生变化的像素包围盒。
+    ///
+    /// 默认 `None` 表示来源未提供脏区域，调用方按整帧处理；WGC 等支持 GPU
+    /// 变化检测的来源在 CPU 回读路径下返回该矩形，供流水线增量转换复用缓存。
+    fn dirty_rect(&self) -> Option<DirtyRect> {
+        None
+    }
 }
 
 /// 一帧 BGRA8 画面（紧凑排列，stride = width × 4）。
@@ -1163,6 +1194,122 @@ pub fn bgra_to_yuv444(src: &BgraFrame, dst_w: u32, dst_h: u32, out: &mut Vec<u8>
     }
 }
 
+/// 把 BGRA 源的一小块脏矩形增量写入已转换的 NV12 / YUV444 输出缓冲。
+///
+/// 仅支持源与目标同尺寸（`src.width == dst_w && src.height == dst_h`），且调用方
+/// 需保证 `out` 已经包含上一帧完整转换结果；返回 `false` 表示参数不支持，调用方
+/// 应回退到整帧转换。NV12 会按偶数像素边界向外对齐，匹配 2×2 色度块。
+pub fn bgra_to_region(
+    src: &BgraFrame,
+    dst_w: u32,
+    dst_h: u32,
+    format: PixelFormat,
+    rect: DirtyRect,
+    out: &mut [u8],
+) -> bool {
+    let (dw, dh) = (dst_w as usize, dst_h as usize);
+    let (sw, sh) = (src.width as usize, src.height as usize);
+    if sw != dw || sh != dh || dw == 0 || dh == 0 {
+        return false;
+    }
+    if !dst_w.is_multiple_of(2) || !dst_h.is_multiple_of(2) {
+        return false;
+    }
+    let expected = match format {
+        PixelFormat::Nv12 => dw * dh * 3 / 2,
+        PixelFormat::Yuv444 => dw * dh * 3,
+        _ => return false,
+    };
+    if out.len() != expected || src.data.len() < sw * sh * 4 {
+        return false;
+    }
+    if rect.is_empty() {
+        return true;
+    }
+    let mut x0 = (rect.x as usize).min(dw);
+    let mut y0 = (rect.y as usize).min(dh);
+    let mut x1 = (rect.x as usize + rect.width as usize).min(dw);
+    let mut y1 = (rect.y as usize + rect.height as usize).min(dh);
+    if format == PixelFormat::Nv12 {
+        x0 &= !1;
+        y0 &= !1;
+        x1 = (x1 + 1) & !1;
+        y1 = (y1 + 1) & !1;
+        if x1 > dw || y1 > dh {
+            return false;
+        }
+    }
+    if x0 >= x1 || y0 >= y1 {
+        return true;
+    }
+    let stride = sw * 4;
+    match format {
+        PixelFormat::Yuv444 => {
+            let (y_plane, chroma) = out.split_at_mut(dw * dh);
+            let (u_plane, v_plane) = chroma.split_at_mut(dw * dh);
+            for y in y0..y1 {
+                let src_row = y * stride;
+                let dst_row = y * dw;
+                for x in x0..x1 {
+                    let p = src_row + x * 4;
+                    let (b, g, r) = (
+                        src.data[p] as i32,
+                        src.data[p + 1] as i32,
+                        src.data[p + 2] as i32,
+                    );
+                    y_plane[dst_row + x] = rgb_to_y709(r, g, b);
+                    u_plane[dst_row + x] = rgb_to_u709(r, g, b);
+                    v_plane[dst_row + x] = rgb_to_v709(r, g, b);
+                }
+            }
+        }
+        PixelFormat::Nv12 => {
+            let (y_plane, uv_plane) = out.split_at_mut(dw * dh);
+            for y in y0..y1 {
+                let src_row = y * stride;
+                let dst_row = y * dw;
+                for x in x0..x1 {
+                    let p = src_row + x * 4;
+                    let (b, g, r) = (
+                        src.data[p] as i32,
+                        src.data[p + 1] as i32,
+                        src.data[p + 2] as i32,
+                    );
+                    y_plane[dst_row + x] = rgb_to_y709(r, g, b);
+                }
+            }
+            for cy in (y0 / 2)..(y1 / 2) {
+                let r0 = (cy * 2) * stride;
+                let r1 = (cy * 2 + 1) * stride;
+                let uv_row = cy * dw;
+                for cx in (x0 / 2)..(x1 / 2) {
+                    let p0 = r0 + cx * 8;
+                    let p1 = r1 + cx * 8;
+                    let b = (src.data[p0] as i32
+                        + src.data[p0 + 4] as i32
+                        + src.data[p1] as i32
+                        + src.data[p1 + 4] as i32)
+                        / 4;
+                    let g = (src.data[p0 + 1] as i32
+                        + src.data[p0 + 5] as i32
+                        + src.data[p1 + 1] as i32
+                        + src.data[p1 + 5] as i32)
+                        / 4;
+                    let r = (src.data[p0 + 2] as i32
+                        + src.data[p0 + 6] as i32
+                        + src.data[p1 + 2] as i32
+                        + src.data[p1 + 6] as i32)
+                        / 4;
+                    uv_plane[uv_row + cx * 2] = rgb_to_u709(r, g, b);
+                    uv_plane[uv_row + cx * 2 + 1] = rgb_to_v709(r, g, b);
+                }
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
 /// Phase 4：12 位 PQ（`G2084`）单个 10 位分量 → 8 位 SDR 的色调映射查表值
 /// （Reinhard 曲线在 1000 nits 峰值上归一化）。
 ///
@@ -1973,5 +2120,53 @@ mod tests {
             "startup probe must not claim session_verified"
         );
         assert_eq!(detected.missing_hint, None);
+    }
+
+    #[test]
+    fn bgra_region_incremental_matches_full_conversion() {
+        let w = 64u32;
+        let h = 48u32;
+        let mut frame = BgraFrame::new(w, h);
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let p = (y * w as usize + x) * 4;
+                frame.data[p] = ((x * 7 + y * 3) % 256) as u8;
+                frame.data[p + 1] = ((x * 5 + y * 11) % 256) as u8;
+                frame.data[p + 2] = ((x * 13 + y * 17) % 256) as u8;
+                frame.data[p + 3] = 255;
+            }
+        }
+        // 故意用非偶数边界，验证 NV12 的 2×2 色度块对齐。
+        let rect = DirtyRect {
+            x: 13,
+            y: 7,
+            width: 21,
+            height: 19,
+        };
+        for format in [PixelFormat::Nv12, PixelFormat::Yuv444] {
+            let mut cached = Vec::new();
+            match format {
+                PixelFormat::Nv12 => bgra_to_nv12(&frame, w, h, &mut cached),
+                PixelFormat::Yuv444 => bgra_to_yuv444(&frame, w, h, &mut cached),
+                _ => unreachable!(),
+            }
+            for y in rect.y..rect.y + rect.height {
+                for x in rect.x..rect.x + rect.width {
+                    let p = ((y * w + x) * 4) as usize;
+                    frame.data[p] = ((x * 29 + y * 31) % 256) as u8;
+                    frame.data[p + 1] = ((x * 37 + y * 41) % 256) as u8;
+                    frame.data[p + 2] = ((x * 43 + y * 47) % 256) as u8;
+                    frame.data[p + 3] = 255;
+                }
+            }
+            let mut expected = Vec::new();
+            match format {
+                PixelFormat::Nv12 => bgra_to_nv12(&frame, w, h, &mut expected),
+                PixelFormat::Yuv444 => bgra_to_yuv444(&frame, w, h, &mut expected),
+                _ => unreachable!(),
+            }
+            assert!(bgra_to_region(&frame, w, h, format, rect, &mut cached));
+            assert_eq!(cached, expected, "format={format:?}");
+        }
     }
 }
