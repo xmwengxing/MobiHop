@@ -2230,6 +2230,29 @@ async fn run_native_session(
                             Some(color_space)
                         };
                     }
+                    ControlMsg::ActionResult {
+                        action,
+                        ok,
+                        message,
+                        ..
+                    } => {
+                        *metrics.action_hint.lock().unwrap() = if ok {
+                            format!("{action} 成功：{message}")
+                        } else {
+                            format!("{action} 失败：{message}")
+                        };
+                    }
+                    ControlMsg::PrivacyState {
+                        privacy_screen,
+                        privacy_mode,
+                        ..
+                    } => {
+                        *metrics.action_hint.lock().unwrap() = format!(
+                            "隐私状态：屏幕{} · 模式 {}",
+                            if privacy_screen { "开启" } else { "关闭" },
+                            privacy_mode.as_str()
+                        );
+                    }
                     ControlMsg::ClipboardSync { text, sha256 } => {
                         // 远端剪贴板变化时直接写入本机系统剪贴板并记录哈希防回环，
                         // 同时更新面板编辑框。

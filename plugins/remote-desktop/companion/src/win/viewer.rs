@@ -2943,6 +2943,7 @@ impl WindowState {
             }
             MenuGroup::Quality => {
                 let mut items = vec![MenuItem::Section("分辨率".into())];
+                let fixed_res_mode = self.metrics.resolution_mode.lock().unwrap().is_none();
                 let cur_preset = self.metrics.preset.lock().unwrap().clone();
                 let cur_fps = self.metrics.target_fps.lock().unwrap().unwrap_or(60);
                 let cur_res_key = cur_preset
@@ -2986,7 +2987,7 @@ impl WindowState {
                         cmd_id: (ID_RES0 + i) as u32,
                         label: key.to_ascii_uppercase(),
                         hint,
-                        checked: cur_res_key == key,
+                        checked: fixed_res_mode && cur_res_key == key,
                         danger: false,
                         disabled: false,
                     });
@@ -3042,8 +3043,9 @@ impl WindowState {
                 items.push(MenuItem::Toggle {
                     cmd_id: ID_HDR10 as u32,
                     label: "HDR10 透传".into(),
-                    on: self.hdr10,
-                    disabled: false,
+                    on: self.hdr10 && self.metrics.stream_hdr_active.load(Ordering::Acquire),
+                    disabled: !crate::win::dxgi::primary_display_hdr_supported()
+                        || self.codec != crate::video::VideoCodec::Hevc,
                 });
                 items.push(MenuItem::Separator);
                 items.push(MenuItem::Action {
@@ -5746,7 +5748,15 @@ unsafe fn dispatch_viewer_command(
         if let Some(st) = state.mic_stop.take() {
             st.store(true, Ordering::SeqCst);
         }
+        if state.mic_en {
+            state.mic_en = false;
+            let _ = state.ctrl_tx.try_send(ControlMsg::MicControl {
+                enabled: false,
+                output_device: None,
+            });
+        }
         state.release_all();
+        state.refresh_panel(false);
         focus_main(hwnd);
         return;
     }
