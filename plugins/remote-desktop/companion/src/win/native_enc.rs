@@ -47,6 +47,33 @@ pub fn av1_hardware_supported() -> bool {
     // 握手/重连期间会多次查询；缓存首次探测结果，避免反复初始化 CUDA 干扰 Optimus 采集。
     static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *CACHE.get_or_init(|| {
+        use windows::Win32::Foundation::HMODULE;
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+        };
+        // 用 D3D11 + NVENC 探测，不初始化 CUDA，避免双显卡笔记本拉起独显影响核显采集。
+        let mut device = None;
+        let created = unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+        }
+        .is_ok();
+        let Some(device) = device.filter(|_| created) else {
+            return false;
+        };
+        let Ok(d3d) = (unsafe { D3d11Device::from_raw(device.as_raw()) }) else {
+            return false;
+        };
         let cfg = EncoderConfig {
             width: 640,
             height: 360,
@@ -61,7 +88,7 @@ pub fn av1_hardware_supported() -> bool {
             max_display_nits: 1000.0,
         };
         nv_config(&cfg, NvPixelFormat::P010).validate().is_ok()
-            && NvEncoder::new(&nv_config(&cfg, NvPixelFormat::P010)).is_ok()
+            && NvEncoder::with_d3d11(&nv_config(&cfg, NvPixelFormat::P010), &d3d).is_ok()
     })
 }
 
