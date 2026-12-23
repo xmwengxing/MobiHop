@@ -2129,14 +2129,18 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
       let pos = 0;
       for (const c of job.chunks) { merged.set(c, pos); pos += c.length; }
       const expected = (msg.sha256 || "").toLowerCase();
-      if (expected) {
-        const actual = await sha256Hex(merged.buffer);
-        if (actual.toLowerCase() !== expected) {
-          activeDownloads.delete(msg.transfer_id);
-          elFileProgress.textContent = "";
-          toast("✕ 下载校验失败：" + job.name + "（SHA-256 不匹配）");
-          return;
-        }
+      if (!/^[0-9a-f]{64}$/.test(expected)) {
+        activeDownloads.delete(msg.transfer_id);
+        elFileProgress.textContent = "";
+        toast("✕ 下载失败：" + job.name + "（缺少 SHA-256 校验值）");
+        return;
+      }
+      const actual = await sha256Hex(merged.buffer);
+      if (actual.toLowerCase() !== expected) {
+        activeDownloads.delete(msg.transfer_id);
+        elFileProgress.textContent = "";
+        toast("✕ 下载校验失败：" + job.name + "（SHA-256 不匹配）");
+        return;
       }
       activeDownloads.delete(msg.transfer_id);
       const blob = new Blob(job.chunks, { type: "application/octet-stream" });
@@ -2733,13 +2737,7 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
     return Boolean(a && (a.tagName === "INPUT" || a.tagName === "TEXTAREA" || a.isContentEditable));
   };
   window.addEventListener("keydown", (ev) => {
-    if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.code === "KeyV") {
-      // 文本框内粘贴保留浏览器原生行为；非文本框时先同步本地文本剪贴板，但不 preventDefault，
-      // 让原生 paste 事件继续触发（用于粘贴文件/截图上传）。
-      if (isTextEntryActive()) return;
-      if (allowControl) syncLocalClipboardToHost();
-      return;
-    }
+    // 直接转发 Ctrl+V 给远端；文本同步由 paste 事件统一完成，避免重复。
     // F11 切全屏：必须在录制/权限守卫之前拦截——Tauri WebView2 里 F11 默认无动作，
     // 浏览器里又可能被快捷键占用；这里统一接住并阻止转发给被控端（重复按下忽略）。
     if (ev.code === "F11") {
@@ -2873,6 +2871,7 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
         activeDisplay = typeof msg.active_display === "number" ? msg.active_display : 0;
         renderDisplays();
       } else if (msg.type === "stream_config") {
+        if (msg.codec) activeCodec = String(msg.codec).toLowerCase();
         currentFps = msg.fps || currentFps;
         activeDisplay = typeof msg.display === "number" ? msg.display : activeDisplay;
         const kbps = Math.round((msg.bitrate_bps || 3000000) / 1000);

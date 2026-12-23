@@ -501,8 +501,11 @@ impl Drop for ViewerHandle {
 
 /// 解析邀请串、连接 Host、完成 SPKI Pin + Token 认证，并启动本地 `127.0.0.1` 查看器服务（默认无头，供测试兼容）。
 fn build_viewer_caps(window_mode: WindowLaunchMode) -> crate::session::NegotiationCaps {
-    let mut caps =
-        crate::session::NegotiationCaps::h264_baseline(3840, 2160, 120, 1).with_opus_audio();
+    let mut caps = crate::session::NegotiationCaps::h264_baseline(3840, 2160, 120, 1);
+    // 浏览器查看器仅实现 IMA-ADPCM 实时音频解码，Opus 只对原生查看器协商。
+    if window_mode == WindowLaunchMode::Native {
+        caps = caps.with_opus_audio();
+    }
     if let Some(nits) = std::env::var("MRD_TARGET_PEAK_NITS")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
@@ -3212,6 +3215,11 @@ async fn run_local_server(
                     .replace("__MRD_STOP_TOKEN__", &shared.stop_token)
                     .replace("__MRD_VERSION__", env!("CARGO_PKG_VERSION"))
                     .replace("__MRD_PHASE__", crate::PHASE);
+                let frame_header = if shared.preview {
+                    String::new()
+                } else {
+                    "X-Frame-Options: DENY\r\n".to_string()
+                };
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\n\
                  Content-Type: text/html; charset=utf-8\r\n\
@@ -3219,12 +3227,12 @@ async fn run_local_server(
                  Cache-Control: no-store\r\n\
                  Content-Security-Policy: {}\r\n\
                  X-Content-Type-Options: nosniff\r\n\
-                 X-Frame-Options: {}\r\n\
+                 {}\
                  Referrer-Policy: no-referrer\r\n\
                  Connection: close\r\n\r\n{}",
                     html.len(),
                     csp,
-                    if shared.preview { "SAMEORIGIN" } else { "DENY" },
+                    frame_header,
                     html
                 );
                 let mut s = req.stream;
@@ -3294,6 +3302,19 @@ async fn run_local_server(
                 let stop_ws = shared.stop.clone();
                 let stats_ws = shared.stats.clone();
                 let can_control = !shared.preview && !shared.watch_only;
+                if shared.preview {
+                    // 桌面墙预览强制降档为低分辨率 1fps，避免缩略图占满编码资源。
+                    let _ = shared.ctrl_tx.try_send(ControlMsg::UpdateStreamConfig {
+                        preset: None,
+                        max_width: Some(480),
+                        max_height: Some(270),
+                        max_fps: Some(1),
+                        bitrate_bps: Some(300_000),
+                        abr_enabled: Some(false),
+                        encoder_preference: None,
+                        pixel_format: None,
+                    });
+                }
 
                 // 浏览器 -> Host（输入 / 关键帧请求 / 停止）
                 let read_task = tokio::spawn(async move {
@@ -3727,7 +3748,10 @@ async fn run_local_server(
             // 独立 stop_token 经 POST Body 传递 + Origin/Host 校验，且与 WS 会话并发响应。
             "/stop" => {
                 let origin_ok = match req.header("origin") {
-                    Some(o) => o.eq_ignore_ascii_case(&shared.expected_origin),
+                    Some(o) => {
+                        o.eq_ignore_ascii_case(&shared.expected_origin)
+                            || (shared.preview && o.eq_ignore_ascii_case("null"))
+                    }
                     None => true,
                 };
                 let body_tok = {
@@ -3990,7 +4014,7 @@ async fn ws_write_frame<W: tokio::io::AsyncWrite + Unpin>(
 ///   令牌只存在于本会话 URL 且在首次 WS 认证后即被消费、缩略页不发送输入也不显示 HUD。
 ///   `connect-src` 必须显式放行 `ws://127.0.0.1:*`：沙箱 iframe 是 opaque origin，
 ///   单写 `'self'` 在 opaque origin 下匹配不到自身，会把缩略页的 WebSocket 连接拦掉。
-const EMBED_FRAME: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:* ws://localhost:*; img-src 'self' data: blob:; media-src 'self' blob:";
+const EMBED_FRAME: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* ws://localhost:*; img-src 'self' data: blob:; media-src 'self' blob:";
 
 /// `/ws` 的 Origin 校验：普通查看器必须同源；桌面墙缩略页跑在 sandbox iframe 里
 /// （opaque origin），浏览器发送 `Origin: null`，仅在 WS 目标带 `preview=1` 时放行。

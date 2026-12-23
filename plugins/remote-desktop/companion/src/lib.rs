@@ -6,6 +6,7 @@
 //! - 每次请求默认 5 秒墙钟超时，所以 `tools/call` 必须快速返回；
 //! - 绝不把邀请串 / token 回显到错误消息或日志里。
 
+#![recursion_limit = "512"]
 pub mod abr;
 pub mod annexb;
 pub mod audio;
@@ -2504,6 +2505,14 @@ fn tool_definitions() -> Value {
                         "transport": {"type": "string", "enum": ["quic", "tcp"]},
                         "accessPassword": {"type": "string", "minLength": 4, "maxLength": 64},
                         "autoGeneratePassword": {"type": "boolean"},
+                        "dsuEnabled": {"type": "boolean"},
+                        "dsuPort": {"type": "integer", "minimum": 1, "maximum": 65535},
+                        "shareDirs": {"type": "array", "items": {"type": "string"}},
+                        "allowMultiView": {"type": "boolean"},
+                        "awayMode": {"type": "boolean"},
+                        "privacyImage": {"type": "string"},
+                        "followViewerResolution": {"type": "boolean"},
+                        "zakoDisplayMode": {"type": "string"},
                         "persistent": {"type": "boolean"}
                     },
                     "additionalProperties": false
@@ -2545,7 +2554,7 @@ fn tool_definitions() -> Value {
                         "windowMode": {"type": "string", "enum": ["native", "app", "browser", "none"]},
                         "preset": {"type": "string", "description": "Initial quality preset requested by the viewer (e.g. 1080p60); sent to the host right after Welcome."}
                     },
-                    "required": ["host", "password"],
+                    "required": ["host"],
                     "additionalProperties": false
                 }
             },

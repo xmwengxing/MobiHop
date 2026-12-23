@@ -1661,7 +1661,7 @@ pub(crate) async fn ensure_remote_desktop_host_synced(state: &ApiState, force_st
             "preset": default_preset,
             "transport": "quic",
             "persistent": true,
-            "allowControl": if restrict_direct { auth_account } else { true },
+            "allowControl": if restrict_direct { auth_account || auth_password } else { true },
             "allowMeshTrust": !restrict_direct,
             "trustedPeerVips": if restrict_direct { Vec::<String>::new() } else { trusted_peers },
             "allowAssist": allow_assist,
@@ -1728,11 +1728,19 @@ pub(crate) async fn ensure_remote_desktop_host_synced(state: &ApiState, force_st
             .unwrap_or(false);
         let want_password = restrict_direct && auth_password;
         let mut upd_args = json!({});
+        let cur_assist = status_val
+            .pointer("/host/allow_assist")
+            .and_then(Value::as_bool);
+        let cur_power = status_val
+            .pointer("/host/allow_power_actions")
+            .and_then(Value::as_bool);
         if !has_inbound
             && (cur_count != trusted_peers.len()
                 || cur_mesh_trust != want_mesh_trust
                 || cur_device_auth != auth_account
-                || cur_password != want_password)
+                || cur_password != want_password
+                || cur_assist != Some(allow_assist)
+                || cur_power != Some(allow_power))
         {
             upd_args["trustedPeerVips"] = json!(if restrict_direct {
                 Vec::<String>::new()
@@ -1778,7 +1786,14 @@ pub(crate) async fn ensure_remote_desktop_host_synced(state: &ApiState, force_st
 
 /// 解析 `720p60` / `2k60` / `4k30` 形式的预设为编码目标尺寸与帧率，用于判断是否需要热更新。
 fn parse_preset_dims(name: &str) -> Option<(u32, u32, u32)> {
-    let (height_part, fps_part) = name.split_once('p')?;
+    let lower = name.to_ascii_lowercase();
+    let (height_part, fps_part) = if let Some(rest) = lower.strip_prefix("2k") {
+        ("2k", rest)
+    } else if let Some(rest) = lower.strip_prefix("4k") {
+        ("4k", rest)
+    } else {
+        lower.split_once('p')?
+    };
     let height = match height_part {
         "2k" => 1440,
         "4k" => 2160,

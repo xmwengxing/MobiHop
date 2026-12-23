@@ -126,7 +126,8 @@
       const u = new URL(origin);
       if (u.protocol === "tauri:") return true;
       if (u.protocol === "http:" || u.protocol === "https:") {
-        return u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "tauri.localhost" || u.hostname === "[::1]";
+        const loopback = u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "tauri.localhost" || u.hostname === "[::1]";
+        return loopback || u.hostname === window.location.hostname;
       }
     } catch (_) {
       return false;
@@ -1128,13 +1129,6 @@
         menu.appendChild(el("span", null, "确认" + (action === "restart" ? "重启" : "关机") + " " + name + "？对方关机后本页无法再连。"));
         menu.appendChild(smallBtn("确认执行", "danger", busy, async () => {
           const auth = state.lastAuth[ip] || null;
-          if (!auth && state.config.restrictDirect) {
-            state.powerConfirm = null;
-            state.credFor = ip;
-            showActionMsg("", "本机已开启限制直控：请先在设备行填写访问密码或系统账号完成一次连接，再执行电源动作。");
-            renderDevices();
-            return;
-          }
           state.busyKey = "power:" + ip;
           try {
             const mode = auth ? (auth.authMode === "device_account" ? "device_account" : "access_password") : "mesh_trusted";
@@ -1368,9 +1362,10 @@
         ? ""
         : "本页签未亲手启动被控时不掌握本次密码；重启被控后在本页回显。";
       const portChanged = Number($("cfg-port").value || peerPort()) !== Number(portNum || peerPort()) && !active;
+      const liveHost = (state.companion && state.companion.host) || {};
       const dsuChanged =
-        ($("cfg-dsu-enabled").checked !== Boolean(state.config.dsuEnabled) ||
-          Number($("cfg-dsu-port").value || 26760) !== Number(state.config.dsuPort || 26760)) &&
+        ($("cfg-dsu-enabled").checked !== Boolean(liveHost.dsu_enabled ?? state.config.dsuEnabled) ||
+          Number($("cfg-dsu-port").value || 26760) !== Number(liveHost.dsu_port ?? state.config.dsuPort ?? 26760)) &&
         !active;
       $("port-restart-row").classList.toggle("hidden", !(portChanged || dsuChanged));
       $("port-restart-text").textContent = dsuChanged

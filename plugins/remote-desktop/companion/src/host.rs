@@ -729,6 +729,15 @@ impl HostHandle {
             *self.shared.password_gate.lock().unwrap() = new_gate;
             self.shared.direct_mode.store(enabled, Ordering::Release);
         }
+        let can_control = self.shared.password_gate.lock().unwrap().is_some()
+            || self.shared.allow_mesh_trust.load(Ordering::Acquire)
+            || self
+                .shared
+                .allow_device_account_auth
+                .load(Ordering::Acquire);
+        self.shared
+            .control_enabled
+            .store(can_control, Ordering::Release);
         Ok(())
     }
 
