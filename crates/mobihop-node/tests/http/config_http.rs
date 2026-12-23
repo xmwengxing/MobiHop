@@ -106,7 +106,7 @@ async fn http_sandbox_controls_real_file_calls_and_survives_reopening_the_config
     assert_eq!(readback["allowedCallers"], serde_json::json!([]));
     assert!(readback["selfAlias"].is_string(), "{readback}");
     assert_eq!(readback["advertisedTools"].as_array().unwrap().len(), 4);
-    assert_eq!(readback["capabilitiesExplicit"], serde_json::json!(false));
+    assert_eq!(readback["capabilitiesExplicit"], serde_json::json!(true));
     assert_eq!(call_file(&ep, &file, "fs_write", "late")["ok"], false);
     // D-P1-01：fs_read 输出首行是状态头，第二行起才是文件内容。
     let read_output = call_file(&ep, &file, "fs_read", "")["output"]

@@ -465,3 +465,269 @@ fn ipv4_pool_excludes_network_and_broadcast() {
     assert!(pool.is_usable("10.77.0.1".parse::<Ipv4Addr>().unwrap()));
     assert!(!pool.is_usable("10.78.0.1".parse::<Ipv4Addr>().unwrap()));
 }
+
+fn any_deny_rule(src: AclEndpoint, dst: AclEndpoint) -> AclRule {
+    AclRule {
+        priority: 0,
+        action: AclAction::Deny,
+        src,
+        dst,
+        protocol: AclProtocol::Any,
+        dst_port: None,
+        src_tags: Vec::new(),
+    }
+}
+
+fn allow_rule(priority: u32, proto: AclProtocol, port: Option<u16>) -> AclRule {
+    AclRule {
+        priority,
+        action: AclAction::Allow,
+        src: AclEndpoint::Any,
+        dst: AclEndpoint::Any,
+        protocol: proto,
+        dst_port: port,
+        src_tags: Vec::new(),
+    }
+}
+
+#[test]
+fn revocation_rules_cover_other_and_survive_full_publish() {
+    let svc = service();
+    let a = IdentityKey::generate();
+    let b = IdentityKey::generate();
+    let c = IdentityKey::generate();
+    for id in [&a, &b, &c] {
+        svc.register(register_req(id, "h")).unwrap();
+        svc.approve(id.node_id(), "admin", None, None).unwrap();
+    }
+
+    // 尚未发布 ACL 时吊销：生成双向 priority=0 Any Deny，默认动作保持 Allow（不中断其它节点互通）。
+    svc.revoke(a.node_id(), "compromised", "admin").unwrap();
+    let acl1 = svc.current_acl().expect("吊销应产生 ACL");
+    assert!(mobihop_crypto::verify_acl_self_issued(&acl1).is_ok());
+    assert_eq!(acl1.default_action, AclAction::Allow);
+    assert_eq!(
+        acl1.rules[0],
+        any_deny_rule(AclEndpoint::Node(a.node_id()), AclEndpoint::Any)
+    );
+    assert_eq!(
+        acl1.rules[1],
+        any_deny_rule(AclEndpoint::Any, AclEndpoint::Node(a.node_id()))
+    );
+    assert_eq!(acl1.rules.len(), 2);
+
+    // 管理员全量 publish 一条 priority=0 的宽松 Allow（甚至显式 Other Allow）：
+    // 吊销 Deny 仍排在最前、不被抹掉，且 Any Deny 语义覆盖 Other。
+    let loose = allow_rule(0, AclProtocol::Any, None);
+    let other_allow = allow_rule(1, AclProtocol::Other, None);
+    let acl2 = svc
+        .publish_acl(vec![loose, other_allow], AclAction::Allow, "admin")
+        .unwrap();
+    assert_eq!(acl2.rules.len(), 4, "2 条吊销 Deny + 2 条管理员规则");
+    assert_eq!(
+        acl2.rules[0],
+        any_deny_rule(AclEndpoint::Node(a.node_id()), AclEndpoint::Any)
+    );
+    assert_eq!(
+        acl2.rules[1],
+        any_deny_rule(AclEndpoint::Any, AclEndpoint::Node(a.node_id()))
+    );
+    assert_eq!(acl2.rules[2].action, AclAction::Allow);
+
+    // 再吊销 B 后重签（改 A 的标签触发重签）：吊销 Deny 恰好 4 条不重复，非模板手动规则不动。
+    svc.revoke(b.node_id(), "lost", "admin").unwrap();
+    let manual_c_deny = AclRule {
+        priority: 0,
+        action: AclAction::Deny,
+        src: AclEndpoint::Node(c.node_id()),
+        dst: AclEndpoint::Any,
+        protocol: AclProtocol::Tcp,
+        dst_port: Some(22),
+        src_tags: Vec::new(),
+    };
+    svc.publish_acl(
+        vec![
+            manual_c_deny.clone(),
+            any_deny_rule(AclEndpoint::Node(a.node_id()), AclEndpoint::Any),
+        ],
+        AclAction::Deny,
+        "admin",
+    )
+    .unwrap();
+    let acl3 = svc
+        .set_device_tags_and_publish(a.node_id(), &["prod".to_string()], "admin")
+        .unwrap()
+        .expect("已有 ACL 时应重签");
+    assert!(mobihop_crypto::verify_acl_self_issued(&acl3).is_ok());
+    // `revoked_node_ids` 按 NodeId 数值升序排列：不能假设随机生成的 a < b。
+    let mut expected_pairs: Vec<(mobihop_proto::NodeId, AclRule)> = Vec::new();
+    for id in [a.node_id(), b.node_id()] {
+        expected_pairs.push((id, any_deny_rule(AclEndpoint::Node(id), AclEndpoint::Any)));
+        expected_pairs.push((id, any_deny_rule(AclEndpoint::Any, AclEndpoint::Node(id))));
+    }
+    expected_pairs.sort_by_key(|(id, r)| {
+        let dir = if matches!(r.src, AclEndpoint::Node(_)) {
+            0u8
+        } else {
+            1u8
+        };
+        (*id, dir)
+    });
+    let canonical: Vec<AclRule> = expected_pairs.into_iter().map(|(_, r)| r).collect();
+    assert_eq!(acl3.rules.len(), 5);
+    assert_eq!(acl3.rules[..4], canonical[..]);
+    let a_src = any_deny_rule(AclEndpoint::Node(a.node_id()), AclEndpoint::Any);
+    assert_eq!(
+        acl3.rules.iter().filter(|r| **r == a_src).count(),
+        1,
+        "重复 publish/重签不得堆积重复吊销规则"
+    );
+    assert!(acl3.rules.contains(&manual_c_deny));
+    assert_eq!(
+        acl3.default_action,
+        AclAction::Deny,
+        "已有 ACL 沿用原默认动作"
+    );
+
+    // 标签背书同步写入签名 ACL，且存储层可读。
+    assert!(acl3
+        .peer_tags
+        .iter()
+        .any(|pt| { pt.node_id == a.node_id() && pt.tags == vec!["prod".to_string()] }));
+    assert!(svc.store().device_tags().iter().any(|(hex, tags)| {
+        hex == &a.node_id().to_string() && tags == &vec!["prod".to_string()]
+    }));
+}
+
+#[test]
+fn set_device_tags_validates_input_and_preserves_unpublished_acl_state() {
+    let svc = service();
+    let id = IdentityKey::generate();
+    svc.register(register_req(&id, "tagged")).unwrap();
+    svc.approve(id.node_id(), "admin", None, None).unwrap();
+
+    // 尚未发布 ACL 时设置标签：持久化标签但不凭空创建 default-Deny ACL。
+    let out = svc
+        .set_device_tags_and_publish(id.node_id(), &[" team-a ".into()], "admin")
+        .unwrap();
+    assert!(out.is_none());
+    assert!(svc.current_acl().is_none());
+    assert_eq!(
+        svc.store().device_tags(),
+        vec![(id.node_id().to_string(), vec!["team-a".to_string()])]
+    );
+
+    // 发布初始 ACL 时自动带上已保存的规范化标签背书。
+    let base = svc
+        .publish_acl(
+            vec![allow_rule(10, AclProtocol::Tcp, Some(443))],
+            AclAction::Deny,
+            "admin",
+        )
+        .unwrap();
+    assert_eq!(base.version, 1);
+    assert_eq!(base.peer_tags.len(), 1);
+    assert_eq!(base.peer_tags[0].node_id, id.node_id());
+    assert_eq!(base.peer_tags[0].tags, vec!["team-a".to_string()]);
+
+    // 非法标签一律 BadRequest，且不改变标签、ACL 版本与已有背书。
+    let bad_cases = [
+        vec!["".to_string()],
+        vec!["   ".to_string()],
+        vec!["x".repeat(33)],
+        vec!["t".to_string(); 33],
+    ];
+    for bad in bad_cases {
+        let err = svc
+            .set_device_tags_and_publish(id.node_id(), &bad, "admin")
+            .unwrap_err();
+        assert!(
+            matches!(&err, mobihop_control::ControlError::BadRequest(_)),
+            "{err}"
+        );
+        assert_eq!(svc.current_acl().unwrap().version, 1);
+        assert_eq!(svc.current_acl().unwrap().peer_tags, base.peer_tags);
+        assert_eq!(
+            svc.store().device_tags(),
+            vec![(id.node_id().to_string(), vec!["team-a".to_string()])]
+        );
+    }
+
+    // 不存在的设备：DeviceNotFound，不生成 ACL。
+    let err = svc
+        .set_device_tags_and_publish(nid(0x77), &["x".to_string()], "admin")
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        mobihop_control::ControlError::Store(mobihop_control::StoreError::DeviceNotFound(_))
+    ));
+
+    // 合法更新触发 ACL 版本递增并更新背书。
+    let updated = svc
+        .set_device_tags_and_publish(id.node_id(), &[" prod ".into(), "web".into()], "admin")
+        .unwrap()
+        .expect("已发布 ACL 后应返回新 ACL");
+    assert_eq!(updated.version, 2);
+    assert_eq!(updated.peer_tags[0].tags, vec!["prod", "web"]);
+}
+
+#[test]
+fn sqlite_tags_and_acl_commit_atomically_with_pinned_issuer() {
+    use mobihop_control::SqliteStore;
+
+    let store: mobihop_control::SharedStore =
+        Arc::new(SqliteStore::open_in_memory().expect("内存 SQLite 可用"));
+    let issuer = IdentityKey::generate();
+    let svc = ControlService::new(
+        store.clone(),
+        Ipam::new(
+            Ipv4Pool::new("10.77.0.0/24".parse().unwrap()).unwrap(),
+            None,
+        ),
+        IdentityKey::from_bytes(&issuer.to_bytes()),
+        [7u8; 32],
+        std::time::Duration::from_secs(5),
+    );
+
+    let id = IdentityKey::generate();
+    svc.register(register_req(&id, "sqlite-tags")).unwrap();
+    svc.approve(id.node_id(), "admin", None, None).unwrap();
+
+    // 未发布 ACL 时只落标签（SQLite `device_meta.tags` 与 `state.device_tags` 同步），不建 ACL。
+    assert!(svc
+        .set_device_tags_and_publish(id.node_id(), &["Edge".into()], "admin")
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        store
+            .state()
+            .device_tags
+            .get(&id.node_id().to_string())
+            .unwrap(),
+        &vec!["Edge".to_string()]
+    );
+
+    // 已知 issuer 公钥验签 + endorsed_peer_tags 与 SqliteStore::device_tags 一致。
+    let base = svc
+        .publish_acl(
+            vec![allow_rule(10, AclProtocol::Tcp, Some(443))],
+            AclAction::Deny,
+            "admin",
+        )
+        .unwrap();
+    mobihop_crypto::verify_acl(&base, &issuer.public()).expect("ACL 必须由钉扎 issuer 签发");
+    assert_eq!(base.peer_tags.len(), 1);
+    assert_eq!(base.peer_tags[0].tags, vec!["Edge".to_string()]);
+    assert_eq!(svc.endorsed_peer_tags(), base.peer_tags);
+
+    // 清空标签 → ACL 版本 +1、peer_tags 清空，而 alias 等其它 device_meta 字段不受影响（db 单测已验）。
+    let cleared = svc
+        .set_device_tags_and_publish(id.node_id(), &[], "admin")
+        .unwrap()
+        .unwrap();
+    assert_eq!(cleared.version, base.version + 1);
+    assert!(cleared.peer_tags.is_empty());
+    mobihop_crypto::verify_acl(&cleared, &issuer.public()).unwrap();
+    assert!(store.device_tags().is_empty());
+    assert!(store.state().device_tags.is_empty());
+}

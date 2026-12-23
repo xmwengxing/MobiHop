@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -179,6 +179,9 @@ pub struct ApprovalEntry {
 struct ApprovalFile {
     #[serde(default = "default_version")]
     version: u32,
+    /// 所属网络标识（十六进制；旧账本缺省为 None，首次写回时补齐，防止跨网络串用审批）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    network_id: Option<String>,
     /// 审批策略（缺省 = `auto`，保持既有行为）。
     #[serde(default)]
     policy: ApprovalPolicy,
@@ -186,46 +189,73 @@ struct ApprovalFile {
     entries: Vec<ApprovalEntry>,
 }
 
+/// 按网络绑定的准入上下文（热切换网络 / 锚点时整体原子替换）。
+struct AdmissionNet {
+    /// 本网络签发者私钥（仅自签网络用于签发；`IdentityKey` 不实现 `Clone`）。
+    issuer: IdentityKey,
+    /// 绑定网络（`kdf::network_id(network_name)`）。
+    network_id: [u8; 32],
+    /// 本网络签发者公钥（信任锚）。
+    trusted_issuer: [u8; 32],
+    /// 吊销账本路径。
+    path: PathBuf,
+    /// 审批账本路径。
+    approval_path: PathBuf,
+}
+
+/// 多网络共享 `data_dir` 时避免不同网络互相覆盖 `revocations.json` / `approvals.json`：
+/// 默认仍沿用单网络固定文件名（完全兼容旧账本）；若固定文件名里的吊销账本已属于
+/// 另一个网络，则当前网络改用带 `network_id` 的独立文件名，互不串网。
+fn ledger_paths(data_dir: &Path, network_id: &[u8; 32]) -> (PathBuf, PathBuf) {
+    let default_rev = data_dir.join(REVOCATION_FILE);
+    let default_app = data_dir.join(APPROVAL_FILE);
+    let hex: String = network_id.iter().map(|b| format!("{b:02x}")).collect();
+    let scoped_rev = data_dir.join(format!("revocations-{hex}.json"));
+    let scoped_app = data_dir.join(format!("approvals-{hex}.json"));
+    if scoped_rev.exists() || scoped_app.exists() {
+        return (scoped_rev, scoped_app);
+    }
+    if let Ok(text) = fs::read_to_string(&default_rev) {
+        if let Ok(file) = serde_json::from_str::<LedgerFile>(&text) {
+            if let Some(list) = file.list {
+                if list.network_id != *network_id {
+                    return (scoped_rev, scoped_app);
+                }
+            }
+        }
+    }
+    if let Ok(text) = fs::read_to_string(&default_app) {
+        if let Ok(file) = serde_json::from_str::<ApprovalFile>(&text) {
+            if let Some(nid) = file.network_id.as_deref() {
+                if !nid.eq_ignore_ascii_case(&hex) {
+                    return (scoped_rev, scoped_app);
+                }
+            }
+        }
+    }
+    (default_rev, default_app)
+}
+
 /// 设备准入状态机：签发者密钥 + 吊销名单 + 信任锚。
 pub struct DeviceAdmission {
-    /// 本网络签发者私钥（**仅创建网络的设备需要**；被邀请方只持公钥）。
-    issuer: IdentityKey,
-    /// 绑定网络（`BLAKE3(network_name)`）。
-    network_id: [u8; 32],
-    /// 本网络签发者公钥（信任锚；与 `issuer` 一致时即自签网络）。
-    trusted_issuer: [u8; 32],
+    net: RwLock<AdmissionNet>,
     /// 当前生效的吊销列表。
     list: Mutex<Option<RevocationList>>,
     /// 被吊销的 `node_id` 集合（`list` 的索引，供准入热路径 O(log n) 查询）。
     revoked: Mutex<BTreeSet<NodeId>>,
-    path: PathBuf,
     /// 审批策略（`auto` = 现状；`manual` = 新设备需批准）。
     policy: Mutex<ApprovalPolicy>,
     /// 审批账本（按 `node_id` 索引）。
     approvals: Mutex<BTreeMap<String, ApprovalEntry>>,
-    /// 审批账本路径。
-    approval_path: PathBuf,
+    /// 串行化「内存变更 + 落盘」，保证并发吊销/采纳写盘顺序与版本号递增一致。
+    /// 锁序固定：`persist_lock` → `net`/`list`/`revoked`/`approvals`（后者不再回调 `persist_lock`）。
+    persist_lock: Mutex<()>,
 }
 
 impl DeviceAdmission {
     /// 以本机签发者密钥构造（创建网络的设备 / 自签网络）。
     pub fn new_self_issued(data_dir: &Path, network_id: [u8; 32]) -> Result<Self> {
-        let issuer = load_or_generate_issuer(data_dir)?;
-        let trusted = issuer.public().to_bytes();
-        let me = Self {
-            issuer,
-            network_id,
-            trusted_issuer: trusted,
-            list: Mutex::new(None),
-            revoked: Mutex::new(BTreeSet::new()),
-            path: data_dir.join(REVOCATION_FILE),
-            policy: Mutex::new(ApprovalPolicy::default()),
-            approvals: Mutex::new(BTreeMap::new()),
-            approval_path: data_dir.join(APPROVAL_FILE),
-        };
-        me.load()?;
-        me.load_approvals()?;
-        Ok(me)
+        Self::build(data_dir, network_id, None)
     }
 
     /// 以**外部**签发者公钥构造（被邀请方：只认签发者，不自己签发）。
@@ -234,38 +264,117 @@ impl DeviceAdmission {
         network_id: [u8; 32],
         trusted_issuer: [u8; 32],
     ) -> Result<Self> {
-        // 仍生成/加载本机 issuer 密钥：它只在「本机也是签发者」时有意义，
-        // 但保持文件存在可让「升级为签发者」无需特殊路径。
+        Self::build(data_dir, network_id, Some(trusted_issuer))
+    }
+
+    fn build(
+        data_dir: &Path,
+        network_id: [u8; 32],
+        trusted_issuer: Option<[u8; 32]>,
+    ) -> Result<Self> {
+        // 仍生成/加载本机 issuer 密钥：保持文件存在可让「升级为签发者」无需特殊路径。
         let issuer = load_or_generate_issuer(data_dir)?;
-        let me = Self {
-            issuer,
-            network_id,
-            trusted_issuer,
+        let trusted = trusted_issuer.unwrap_or_else(|| issuer.public().to_bytes());
+        let (path, approval_path) = ledger_paths(data_dir, &network_id);
+        let list = read_revocations(&path, &trusted, &network_id)?;
+        let revoked = list
+            .as_ref()
+            .map(|l| l.revoked.iter().copied().collect())
+            .unwrap_or_default();
+        let (policy, approvals) = read_approvals(&approval_path, &network_id)?;
+        Ok(Self {
+            net: RwLock::new(AdmissionNet {
+                issuer,
+                network_id,
+                trusted_issuer: trusted,
+                path,
+                approval_path,
+            }),
+            list: Mutex::new(list),
+            revoked: Mutex::new(revoked),
+            policy: Mutex::new(policy),
+            approvals: Mutex::new(approvals),
+            persist_lock: Mutex::new(()),
+        })
+    }
+
+    /// 账本损坏触发 fail-closed 时的兜底实例：**不读取**吊销/审批账本，
+    /// 仅保证控制 API（含重新切网触发 `reload_for_network`）能继续提供服务。
+    pub(crate) fn new_unloaded(
+        data_dir: &Path,
+        network_id: [u8; 32],
+        trusted_issuer: Option<[u8; 32]>,
+    ) -> Result<Self> {
+        let issuer = load_or_generate_issuer(data_dir)?;
+        let trusted = trusted_issuer.unwrap_or_else(|| issuer.public().to_bytes());
+        let (path, approval_path) = ledger_paths(data_dir, &network_id);
+        Ok(Self {
+            net: RwLock::new(AdmissionNet {
+                issuer,
+                network_id,
+                trusted_issuer: trusted,
+                path,
+                approval_path,
+            }),
             list: Mutex::new(None),
             revoked: Mutex::new(BTreeSet::new()),
-            path: data_dir.join(REVOCATION_FILE),
             policy: Mutex::new(ApprovalPolicy::default()),
             approvals: Mutex::new(BTreeMap::new()),
-            approval_path: data_dir.join(APPROVAL_FILE),
-        };
-        me.load()?;
-        me.load_approvals()?;
-        Ok(me)
+            persist_lock: Mutex::new(()),
+        })
+    }
+
+    /// 运行中切换网络 / 信任锚时热重载准入状态（保持 `Arc<DeviceAdmission>` 指针不变）。
+    ///
+    /// 先在临时实例中完整加载并验签目标网络的账本；**全部成功后才一次性替换**
+    /// 当前内存状态，任何失败都不污染现有状态（由上层进入 fail-closed 暂停数据面）。
+    pub fn reload_for_network(
+        &self,
+        data_dir: &Path,
+        network_id: [u8; 32],
+        trusted_issuer: Option<[u8; 32]>,
+    ) -> Result<()> {
+        let _pl = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = Self::build(data_dir, network_id, trusted_issuer)?;
+        let new_net = fresh.net.into_inner().unwrap_or_else(|e| e.into_inner());
+        let new_list = fresh.list.into_inner().unwrap_or_else(|e| e.into_inner());
+        let new_revoked = fresh
+            .revoked
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
+        let new_policy = fresh.policy.into_inner().unwrap_or_else(|e| e.into_inner());
+        let new_approvals = fresh
+            .approvals
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
+        *self.net.write().unwrap_or_else(|e| e.into_inner()) = new_net;
+        *self.list.lock().unwrap_or_else(|e| e.into_inner()) = new_list;
+        *self.revoked.lock().unwrap_or_else(|e| e.into_inner()) = new_revoked;
+        *self.policy.lock().unwrap_or_else(|e| e.into_inner()) = new_policy;
+        *self.approvals.lock().unwrap_or_else(|e| e.into_inner()) = new_approvals;
+        Ok(())
     }
 
     /// 本网络签发者公钥（信任锚）。
     pub fn trusted_issuer(&self) -> [u8; 32] {
-        self.trusted_issuer
+        self.net
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .trusted_issuer
     }
 
     /// 本机是否就是本网络的签发者（只有签发者能新增吊销 / 签发凭据）。
     pub fn is_issuer(&self) -> bool {
-        self.issuer.public().to_bytes() == self.trusted_issuer
+        let net = self.net.read().unwrap_or_else(|e| e.into_inner());
+        net.issuer.public().to_bytes() == net.trusted_issuer
     }
 
     /// 绑定网络标识。
     pub fn network_id(&self) -> [u8; 32] {
-        self.network_id
+        self.net
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .network_id
     }
 
     /// 某设备是否已被吊销（准入热路径）。
@@ -313,8 +422,9 @@ impl DeviceAdmission {
     /// `Manual` 只影响**此后新发现**的设备：已在账本里 `Approved` 的设备不受影响
     /// （否则切一次策略就把整个网络断开）。
     pub fn set_approval_policy(&self, policy: ApprovalPolicy) -> Result<()> {
+        let _pl = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         *self.policy.lock().unwrap_or_else(|e| e.into_inner()) = policy;
-        self.persist_approvals()
+        self.persist_approvals_unlocked()
     }
 
     /// 审批账本快照（按 `node_id` 升序）。
@@ -386,8 +496,11 @@ impl DeviceAdmission {
                 },
             );
         }
-        if let Err(e) = self.persist_approvals() {
-            tracing::warn!(error = %e, "审批账本落盘失败");
+        {
+            let _pl = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(e) = self.persist_approvals_unlocked() {
+                tracing::warn!(error = %e, "审批账本落盘失败");
+            }
         }
         false
     }
@@ -397,6 +510,7 @@ impl DeviceAdmission {
         if self.is_revoked(id) {
             anyhow::bail!("设备 {id} 已被吊销，不能批准；如需恢复请先解除吊销");
         }
+        let _pl = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let key = id.to_string();
         let now = now_ms();
         let changed = {
@@ -428,7 +542,7 @@ impl DeviceAdmission {
                 }
             }
         };
-        self.persist_approvals()?;
+        self.persist_approvals_unlocked()?;
         Ok(changed)
     }
 
@@ -436,6 +550,7 @@ impl DeviceAdmission {
     ///
     /// 拒绝后该设备会被本机闸门挡住；它若再次出现会重新进「待批准」。
     pub fn reject(&self, id: NodeId) -> Result<bool> {
+        let _pl = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let key = id.to_string();
         let removed = self
             .approvals
@@ -444,7 +559,7 @@ impl DeviceAdmission {
             .remove(&key)
             .is_some();
         if removed {
-            self.persist_approvals()?;
+            self.persist_approvals_unlocked()?;
         }
         Ok(removed)
     }
@@ -468,12 +583,13 @@ impl DeviceAdmission {
         device: &IdentityPublicKey,
         expires_at_ms: u64,
     ) -> Result<DeviceCredential> {
+        let net = self.net.read().unwrap_or_else(|e| e.into_inner());
         let node_id = device.node_id();
         if self.is_revoked(node_id) {
             anyhow::bail!("设备 {node_id} 已被吊销，拒绝签发入网凭据");
         }
         let mut cred = DeviceCredential {
-            network_id: self.network_id,
+            network_id: net.network_id,
             node_id,
             identity_pubkey: device.to_bytes(),
             issued_at_ms: now_ms(),
@@ -481,16 +597,17 @@ impl DeviceAdmission {
             issuer_pubkey: [0; 32],
             signature: Vec::new(),
         };
-        sign_device_credential(&self.issuer, &mut cred)?;
+        sign_device_credential(&net.issuer, &mut cred)?;
         Ok(cred)
     }
 
     /// 验收一份对端出示的设备凭据（完整校验：验签 + 信任锚 + 网络 + 有效期 + 身份）。
     pub fn accept(&self, cred: &DeviceCredential, expected: NodeId) -> Result<()> {
+        let net = self.net.read().unwrap_or_else(|e| e.into_inner());
         accept_device_credential(
             cred,
-            &self.trusted_issuer,
-            &self.network_id,
+            &net.trusted_issuer,
+            &net.network_id,
             expected,
             now_ms(),
         )
@@ -514,6 +631,7 @@ impl DeviceAdmission {
     ///
     /// 返回新列表。调用方随后必须 [`Self::enforce_on`] 把名单同步给 Router。
     pub fn revoke(&self, id: NodeId) -> Result<RevocationList> {
+        let _pl = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut guard = self.list.lock().unwrap_or_else(|e| e.into_inner());
         let mut revoked: BTreeSet<NodeId> = guard
             .as_ref()
@@ -524,20 +642,24 @@ impl DeviceAdmission {
             anyhow::bail!("吊销名单已达上限 {MAX_REVOKED}，请改用轮换网络密钥");
         }
         let version = guard.as_ref().map(|l| l.version).unwrap_or(0) + 1;
-        let mut list = RevocationList {
-            version,
-            network_id: self.network_id,
-            issued_at_ms: now_ms(),
-            revoked: revoked.iter().copied().collect(),
-            issuer_pubkey: [0; 32],
-            signature: Vec::new(),
+        let list = {
+            let net = self.net.read().unwrap_or_else(|e| e.into_inner());
+            let mut list = RevocationList {
+                version,
+                network_id: net.network_id,
+                issued_at_ms: now_ms(),
+                revoked: revoked.iter().copied().collect(),
+                issuer_pubkey: [0; 32],
+                signature: Vec::new(),
+            };
+            sign_revocation_list(&net.issuer, &mut list)?;
+            list
         };
-        sign_revocation_list(&self.issuer, &mut list)?;
         *guard = Some(list.clone());
         *self.revoked.lock().unwrap_or_else(|e| e.into_inner()) = revoked;
         drop(guard);
-        self.persist()?;
-        Ok(list)
+        // 即使落盘失败，内存吊销也已生效（fail-closed）；返回 Err 仅提示持久化未成功。
+        self.persist_unlocked().map(|()| list)
     }
 
     /// 采纳一份从 Gossip 收到的签名吊销列表。
@@ -545,11 +667,16 @@ impl DeviceAdmission {
     /// **只接受更高 `version`**（防回滚）+ 完整验签 + 信任锚 + 网络绑定。
     /// 返回是否真的采纳了新列表。
     pub fn adopt(&self, list: &RevocationList) -> Result<bool> {
-        accept_revocation_list(list, &self.trusted_issuer, &self.network_id)
+        let (trusted, network_id) = {
+            let net = self.net.read().unwrap_or_else(|e| e.into_inner());
+            (net.trusted_issuer, net.network_id)
+        };
+        accept_revocation_list(list, &trusted, &network_id)
             .map_err(|e| anyhow::anyhow!("吊销列表验收失败：{e}"))?;
         if list.revoked.len() > MAX_REVOKED {
             anyhow::bail!("吊销名单超过上限 {MAX_REVOKED}，拒绝采纳");
         }
+        let _pl = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut guard = self.list.lock().unwrap_or_else(|e| e.into_inner());
         let current = guard.as_ref().map(|l| l.version).unwrap_or(0);
         if list.version <= current {
@@ -559,7 +686,8 @@ impl DeviceAdmission {
         *guard = Some(list.clone());
         *self.revoked.lock().unwrap_or_else(|e| e.into_inner()) = set;
         drop(guard);
-        self.persist()?;
+        // 落盘失败不撤回内存采纳：调用方收到 Err 后同样必须执行封禁。
+        self.persist_unlocked()?;
         Ok(true)
     }
 
@@ -574,68 +702,39 @@ impl DeviceAdmission {
         }
     }
 
-    fn load(&self) -> Result<()> {
-        if !self.path.exists() {
-            return Ok(());
-        }
-        let text = fs::read_to_string(&self.path)
-            .with_context(|| format!("read {}", self.path.display()))?;
-        let file: LedgerFile = serde_json::from_str(&text).map_err(|e| {
-            anyhow::anyhow!(
-                "吊销账本 {} 解析失败，拒绝启动（fail-closed，避免篡改后静默解除吊销）: {e}",
-                self.path.display()
-            )
-        })?;
-        let Some(list) = file.list else {
-            return Ok(());
-        };
-        // 落盘内容也要重新验签：文件被篡改不能换来「解除吊销」。
-        // Phase 2：验签失败改为 fail-closed（直接拒绝启动），不再按未吊销处理。
-        if let Err(e) = accept_revocation_list(&list, &self.trusted_issuer, &self.network_id) {
-            anyhow::bail!(
-                "吊销账本 {} 验签失败（文件被篡改或签发者已变更），拒绝启动（fail-closed）: {e}",
-                self.path.display()
-            );
-        }
-        let set: BTreeSet<NodeId> = list.revoked.iter().copied().collect();
-        *self.revoked.lock().unwrap_or_else(|e| e.into_inner()) = set;
-        *self.list.lock().unwrap_or_else(|e| e.into_inner()) = Some(list);
-        Ok(())
-    }
-
-    fn persist(&self) -> Result<()> {
+    /// 调用方必须已持有 `persist_lock`。
+    fn persist_unlocked(&self) -> Result<()> {
+        let path = self
+            .net
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .path
+            .clone();
         let file = LedgerFile {
             version: LEDGER_VERSION,
             list: self.list.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         };
-        let text = serde_json::to_string_pretty(&file)?;
-        let tmp = self.path.with_extension("json.tmp");
-        fs::write(&tmp, text).with_context(|| format!("write {}", tmp.display()))?;
-        fs::rename(&tmp, &self.path)
-            .with_context(|| format!("rename to {}", self.path.display()))?;
+        let text = serde_json::to_vec_pretty(&file)?;
+        crate::config_store::atomic_write(&path, &text)
+            .with_context(|| format!("atomic write {}", path.display()))?;
         Ok(())
     }
 
-    fn load_approvals(&self) -> Result<()> {
-        if !self.approval_path.exists() {
-            return Ok(());
-        }
-        let text = fs::read_to_string(&self.approval_path)
-            .with_context(|| format!("read {}", self.approval_path.display()))?;
-        let file: ApprovalFile = serde_json::from_str(&text)
-            .with_context(|| format!("parse {}", self.approval_path.display()))?;
-        *self.policy.lock().unwrap_or_else(|e| e.into_inner()) = file.policy;
-        let mut guard = self.approvals.lock().unwrap_or_else(|e| e.into_inner());
-        guard.clear();
-        for entry in file.entries {
-            guard.insert(entry.node_id.clone(), entry);
-        }
-        Ok(())
-    }
-
-    fn persist_approvals(&self) -> Result<()> {
+    /// 调用方必须已持有 `persist_lock`（`observe` 单独调用时自行加锁）。
+    fn persist_approvals_unlocked(&self) -> Result<()> {
+        let path = self
+            .net
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .approval_path
+            .clone();
+        let network_id_hex = {
+            let net = self.net.read().unwrap_or_else(|e| e.into_inner());
+            hex_encode(&net.network_id)
+        };
         let file = ApprovalFile {
             version: LEDGER_VERSION,
+            network_id: Some(network_id_hex),
             policy: self.approval_policy(),
             entries: self
                 .approvals
@@ -645,13 +744,66 @@ impl DeviceAdmission {
                 .cloned()
                 .collect(),
         };
-        let text = serde_json::to_string_pretty(&file)?;
-        let tmp = self.approval_path.with_extension("json.tmp");
-        fs::write(&tmp, text).with_context(|| format!("write {}", tmp.display()))?;
-        fs::rename(&tmp, &self.approval_path)
-            .with_context(|| format!("rename to {}", self.approval_path.display()))?;
+        let text = serde_json::to_vec_pretty(&file)?;
+        crate::config_store::atomic_write(&path, &text)
+            .with_context(|| format!("atomic write {}", path.display()))?;
         Ok(())
     }
+}
+
+fn read_revocations(
+    path: &Path,
+    trusted_issuer: &[u8; 32],
+    network_id: &[u8; 32],
+) -> Result<Option<RevocationList>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let file: LedgerFile = serde_json::from_str(&text).map_err(|e| {
+        anyhow::anyhow!(
+            "吊销账本 {} 解析失败，拒绝启动（fail-closed，避免篡改后静默解除吊销）: {e}",
+            path.display()
+        )
+    })?;
+    let Some(list) = file.list else {
+        return Ok(None);
+    };
+    // 落盘内容也要重新验签：文件被篡改不能换来「解除吊销」。
+    if let Err(e) = accept_revocation_list(&list, trusted_issuer, network_id) {
+        anyhow::bail!(
+            "吊销账本 {} 验签失败（文件被篡改或签发者已变更），拒绝启动（fail-closed）: {e}",
+            path.display()
+        );
+    }
+    Ok(Some(list))
+}
+
+fn read_approvals(
+    path: &Path,
+    network_id: &[u8; 32],
+) -> Result<(ApprovalPolicy, BTreeMap<String, ApprovalEntry>)> {
+    let mut map = BTreeMap::new();
+    if !path.exists() {
+        return Ok((ApprovalPolicy::default(), map));
+    }
+    let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let file: ApprovalFile =
+        serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+    let expected_hex = hex_encode(network_id);
+    if let Some(nid) = file.network_id.as_deref() {
+        if !nid.eq_ignore_ascii_case(&expected_hex) {
+            anyhow::bail!(
+                "审批账本 {} 属于其它网络（network_id={}），拒绝跨网络加载",
+                path.display(),
+                nid
+            );
+        }
+    }
+    for entry in file.entries {
+        map.insert(entry.node_id.clone(), entry);
+    }
+    Ok((file.policy, map))
 }
 
 /// 节点侧 [`mhop_rpc::NodeDeviceAdmission`] 实现（WebUI 唯一写入口）。
@@ -708,15 +860,13 @@ impl mhop_rpc::NodeDeviceAdmission for LocalDeviceAdmission {
         }
         let id = crate::config::parse_node_id(node_id.trim())
             .map_err(|e| mhop_rpc::ConfigStoreError::Invalid(format!("设备 id 不合法：{e}")))?;
-        let list = self
-            .admission
-            .revoke(id)
-            .map_err(|e| mhop_rpc::ConfigStoreError::Internal(e.to_string()))?;
-        // 本机立即生效：拒绝 + 摘除 + 清数据面会话（其余节点经 Gossip 扩散采纳）。
+        let revoked = self.admission.revoke(id);
+        // 本机立即生效：无论落盘成功与否，内存/路由/会话都已封禁（落盘失败则向调用方如实报错）。
         self.admission.enforce_on(&self.router).await;
         if let Some(sessions) = &self.sessions {
             sessions.drop_session(id).await;
         }
+        let list = revoked.map_err(|e| mhop_rpc::ConfigStoreError::Internal(e.to_string()))?;
         // **必须广播**：否则只有本机知道，别的节点仍会接受它 ——
         // 「定点止血」会退化成「只断本机」。
         self.broadcast(&list).await;
@@ -839,6 +989,9 @@ impl mhop_rpc::NodeDeviceAdmission for LocalDeviceAdmission {
         // 拒绝 = 本机继续挡住（不入吊销账本、不广播；它换一个入口仍能连别的节点）。
         self.router.block_peer(id);
         self.router.evict(id).await;
+        if let Some(sessions) = &self.sessions {
+            sessions.drop_session(id).await;
+        }
         Ok(removed)
     }
 
@@ -1258,5 +1411,52 @@ mod tests {
         assert!(parse_pubkey(&"a".repeat(63)).is_err());
         assert!(parse_pubkey(&"a".repeat(65)).is_err());
         assert!(parse_pubkey(&"ab".repeat(32)).is_ok());
+    }
+
+    #[test]
+    fn reload_for_network_isolates_ledgers_per_network() {
+        let dir = tmp_dir("reload-net");
+        let net_a = kdf::network_id("net-a");
+        let net_b = kdf::network_id("net-b");
+        let victim_a = IdentityKey::generate();
+        let victim_b = IdentityKey::generate();
+
+        let adm = DeviceAdmission::new_self_issued(&dir, net_a).unwrap();
+        adm.revoke(victim_a.node_id()).unwrap();
+        assert!(dir.join(REVOCATION_FILE).exists());
+
+        // 切到网络 B：共享同一 data_dir 但使用独立的按 network_id 隔离账本。
+        adm.reload_for_network(&dir, net_b, None).unwrap();
+        assert_eq!(adm.network_id(), net_b);
+        assert!(!adm.is_revoked(victim_a.node_id()));
+        adm.revoke(victim_b.node_id()).unwrap();
+        assert!(adm.is_revoked(victim_b.node_id()));
+
+        // 切回网络 A：原网络的吊销名单仍在，未被 B 覆盖或误验签。
+        adm.reload_for_network(&dir, net_a, None).unwrap();
+        assert!(adm.is_revoked(victim_a.node_id()));
+        assert!(!adm.is_revoked(victim_b.node_id()));
+
+        // 外部构造新实例验证持久化隔离同样成立。
+        let b_again = DeviceAdmission::new_self_issued(&dir, net_b).unwrap();
+        assert!(b_again.is_revoked(victim_b.node_id()));
+        assert!(!b_again.is_revoked(victim_a.node_id()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_failure_keeps_in_memory_revocation_enforced() {
+        let dir = tmp_dir("persist-fail");
+        let adm = admission(&dir);
+        // 预先把吊销账本路径占成目录：原子替换文件到已存在目录必然失败。
+        fs::create_dir_all(dir.join(REVOCATION_FILE)).unwrap();
+        let victim = IdentityKey::generate();
+        let res = adm.revoke(victim.node_id());
+        assert!(res.is_err(), "落盘失败必须如实返回 Err");
+        assert!(
+            adm.is_revoked(victim.node_id()),
+            "落盘失败时内存吊销仍必须保持生效（fail-closed）"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

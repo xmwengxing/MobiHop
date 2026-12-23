@@ -6,6 +6,7 @@
 pub mod acl_view;
 pub mod admission_guard;
 pub mod local_acl;
+#[cfg(feature = "agent")]
 pub mod trust_api;
 // Harmony H1 智能体协同（远端工具执行 / MCP 桥接 / 审批）：`agent` feature
 // 关闭时不编入，NAS 等最小部署只需组网核心。

@@ -198,6 +198,38 @@ pub(crate) fn current_user_sid() -> Option<String> {
         .map(str::to_string)
 }
 
+/// 枚举 `HKEY_USERS` 下已加载的用户配置单元 SID（`S-1-5-21-*`），用于服务以 SYSTEM
+/// 运行时仍允许当前交互式登录用户连接 Named Pipe（避免 DACL 只放 SYSTEM 导致桌面端拒绝访问）。
+#[cfg(windows)]
+pub(crate) fn interactive_user_sid() -> Option<String> {
+    use windows_sys::Win32::System::Registry::{RegEnumKeyExW, HKEY_USERS};
+    unsafe {
+        for index in 0u32..256 {
+            let mut buf = [0u16; 256];
+            let mut len = buf.len() as u32;
+            let rc = RegEnumKeyExW(
+                HKEY_USERS,
+                index,
+                buf.as_mut_ptr(),
+                &mut len,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            if rc != 0 {
+                // ERROR_NO_MORE_ITEMS (259) 或权限错误均停止枚举。
+                break;
+            }
+            let name = String::from_utf16_lossy(&buf[..len as usize]);
+            if name.starts_with("S-1-5-21-") && !name.ends_with("_Classes") {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(windows)]
 pub(crate) fn restrict_secret_acl(path: &Path) -> Result<()> {
     // 首选按 SID 授予（任何账户上下文都能解析）；退化为用户名；再退化为不指定用户
@@ -224,8 +256,9 @@ pub(crate) fn restrict_secret_acl(path: &Path) -> Result<()> {
             ]);
         }
     }
-    // 最后兜底：不移除继承，只补授 SYSTEM 读权限。
+    // 最后兜底：也必须移除继承，避免恢复父目录宽松 ACE 覆盖已收紧的 token/密钥 DACL。
     attempts.push(vec![
+        "/inheritance:r".into(),
         "/grant".into(),
         SERVICE_ACCOUNT_ACE.into(),
         ADMINISTRATORS_ACE.into(),

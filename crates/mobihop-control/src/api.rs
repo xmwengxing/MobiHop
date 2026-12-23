@@ -106,6 +106,7 @@ impl From<ControlError> for ApiError {
             ControlError::Store(crate::store::StoreError::DeviceExists(_)) => "already_exists",
             ControlError::Store(crate::store::StoreError::IpConflict(_)) => "ip_conflict",
             ControlError::Store(crate::store::StoreError::PoolExhausted) => "pool_exhausted",
+            ControlError::Store(crate::store::StoreError::AclSign(_)) => "acl_sign_failed",
             ControlError::Store(_) => "storage_error",
         };
         Self {
@@ -113,6 +114,25 @@ impl From<ControlError> for ApiError {
             message: e.to_string(),
         }
     }
+}
+
+/// 服务层错误的精确 HTTP 状态映射（签名失败 / 存储故障返回 500，绝不伪装成 409 冲突）。
+fn control_error_response(e: ControlError) -> Response {
+    let status = match &e {
+        ControlError::NotFound(_)
+        | ControlError::Store(crate::store::StoreError::DeviceNotFound(_)) => StatusCode::NOT_FOUND,
+        ControlError::BadRequest(_) => StatusCode::BAD_REQUEST,
+        ControlError::Auth => StatusCode::UNAUTHORIZED,
+        ControlError::Store(
+            crate::store::StoreError::DeviceExists(_)
+            | crate::store::StoreError::IpConflict(_)
+            | crate::store::StoreError::PoolExhausted
+            | crate::store::StoreError::NotApproved(_)
+            | crate::store::StoreError::InvalidIp(_),
+        ) => StatusCode::CONFLICT,
+        ControlError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, Json(ApiError::from(e))).into_response()
 }
 
 /// 全部依赖（axum `State`）。
@@ -151,6 +171,24 @@ fn is_write(method: &axum::http::Method) -> bool {
     )
 }
 
+/// 首启引导未完成时是否拒绝非回环来源。
+///
+/// 动态读取 `bootstrap_required`：完成首次改密后立即解除（无需重启控制面）；
+/// 数据库读取失败回退到启动期快照（保留启动时限制，fail-closed 倾向）。
+fn bootstrap_remote_denied(state: &ApiState, req: &Request) -> bool {
+    let bootstrap_active = state
+        .auth
+        .bootstrap_required()
+        .unwrap_or(state.bootstrap_only);
+    if !bootstrap_active {
+        return false;
+    }
+    !req.extensions()
+        .get::<ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip().is_loopback())
+        .unwrap_or(false)
+}
+
 /// 会话鉴权 + CSRF + 首启引导闸门。
 async fn require_session(
     State(state): State<Arc<ApiState>>,
@@ -158,15 +196,8 @@ async fn require_session(
     next: Next,
 ) -> Response {
     // 首启引导未完成：只允许本机（回环）访问，避免「公网 + 默认凭据」窗口。
-    if state.bootstrap_only {
-        let local = req
-            .extensions()
-            .get::<ConnectInfo<std::net::SocketAddr>>()
-            .map(|ci| ci.0.ip().is_loopback())
-            .unwrap_or(false);
-        if !local {
-            return auth_response(AuthError::Unauthenticated);
-        }
+    if bootstrap_remote_denied(&state, &req) {
+        return auth_response(AuthError::Unauthenticated);
     }
     let Some(token) = cookie_value(req.headers(), SESSION_COOKIE) else {
         return auth_response(AuthError::Unauthenticated);
@@ -478,10 +509,12 @@ async fn command_result(
 
 async fn bootstrap_status(State(state): State<Arc<ApiState>>) -> Json<serde_json::Value> {
     let user_count = state.auth.user_count().unwrap_or(0);
-    let bootstrap_required =
-        state.bootstrap_only || state.auth.bootstrap_required().unwrap_or(false);
+    let bootstrap_required = state
+        .auth
+        .bootstrap_required()
+        .unwrap_or(state.bootstrap_only);
     Json(serde_json::json!({
-        "initialized": !state.bootstrap_only && user_count > 0,
+        "initialized": !bootstrap_required && user_count > 0,
         "bootstrapRequired": bootstrap_required,
     }))
 }
@@ -519,6 +552,10 @@ fn client_ip(req: &Request) -> String {
 }
 
 async fn login(State(state): State<Arc<ApiState>>, req: Request) -> Response {
+    // 首启引导未完成时登录同样仅限回环：否则公网可先登录再改密接管管理员。
+    if bootstrap_remote_denied(&state, &req) {
+        return auth_response(AuthError::Unauthenticated);
+    }
     let ip = client_ip(&req);
     let user_agent = req
         .headers()
@@ -614,6 +651,10 @@ struct ChangePasswordBody {
 /// 本身正是解除该状态的唯一路径。这里只做会话校验（改密必须已登录），
 /// CSRF 风险可接受：请求必须携带有效会话 Cookie 且知道当前口令。
 async fn change_password_self(State(state): State<Arc<ApiState>>, req: Request) -> Response {
+    // 首启引导未完成时改密仅限回环，防止非本机来源用初始口令抢占管理员。
+    if bootstrap_remote_denied(&state, &req) {
+        return auth_response(AuthError::Unauthenticated);
+    }
     let Some(token) = cookie_value(req.headers(), SESSION_COOKIE) else {
         return auth_response(AuthError::Unauthenticated);
     };
@@ -851,24 +892,66 @@ async fn patch_device(
     if let Err(e) = principal.require(Role::Operator) {
         return auth_response(e);
     }
+    // 标签是 ACL `src_tags` 的信任根：修改标签必须 Admin 权限（Operator 只能改别名/备注/拉黑）。
+    if body.tags.is_some() {
+        if let Err(e) = principal.require(Role::Admin) {
+            return auth_response(e);
+        }
+    }
+    // 先完成全部输入预校验，再执行任何写操作，避免「标签非法但别名已被改写」的半更新。
+    if let Some(alias) = body.alias.as_deref() {
+        if alias.chars().count() > 64 {
+            return console_response(ConsoleError::BadRequest("别名最长 64 字符".into()));
+        }
+    }
+    // 先原子写入「标签 + 重签 ACL 背书」（同一存储事务，失败整体回滚，绝不 `let _ =` 吞错）；
+    // 随后以 `tags: None` 更新别名/备注/拉黑，避免覆盖刚写入的 `device_meta.tags`。
+    let node_key = parse_node_id(&node_id)
+        .map(|id| id.to_string())
+        .unwrap_or_else(|| node_id.clone());
+    if let Some(tags) = body.tags.as_deref() {
+        if tags.len() > 32
+            || tags
+                .iter()
+                .any(|t| t.trim().is_empty() || t.trim().chars().count() > 32)
+        {
+            return console_response(ConsoleError::BadRequest(
+                "标签需为 1–32 字符且最多 32 个".into(),
+            ));
+        }
+        let Some(nid) = parse_node_id(&node_id) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiError::new("bad_node_id", &node_id)),
+            )
+                .into_response();
+        };
+        if let Err(e) = state
+            .service
+            .set_device_tags_and_publish(nid, tags, &principal.username)
+        {
+            return control_error_response(e);
+        }
+    }
+
     match state.console.patch_device(
-        &node_id,
+        &node_key,
         body.alias.as_deref(),
-        body.tags.as_deref(),
+        None,
         body.notes.as_deref(),
         body.blocked,
     ) {
         Ok(d) => {
-            // P0-5：标签变更后重签 ACL 以更新控制面背书的 PeerTags（`src_tags` 信任根）。
-            if body.tags.is_some() {
-                let _ = state.service.republish_acl_for_tags(&principal.username);
-            }
             let _ = state.console.admin_audit(
                 Some(&principal.user_id),
                 &principal.username,
                 "device_patch",
-                Some(&node_id),
-                "更新别名/标签/备注/拉黑状态",
+                Some(&node_key),
+                if body.tags.is_some() {
+                    "更新别名/标签/备注/拉黑状态（标签已同步签发 ACL 背书）"
+                } else {
+                    "更新别名/备注/拉黑状态"
+                },
             );
             Json(d).into_response()
         }
@@ -976,6 +1059,9 @@ async fn revoke(
                     StatusCode::NOT_FOUND
                 }
                 ControlError::BadRequest(_) => StatusCode::BAD_REQUEST,
+                ControlError::Store(crate::store::StoreError::AclSign(_)) => {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
                 _ => StatusCode::CONFLICT,
             };
             let api: ApiError = e.into();

@@ -50,19 +50,31 @@ pub fn export_signed(
 ) -> anyhow::Result<PathBuf> {
     let bytes = std::fs::read(audit_path)
         .with_context(|| format!("读取审计日志失败：{}", audit_path.display()))?;
+    let manifest = build_signed_manifest(&bytes, identity)?;
+    std::fs::write(out, &bytes).with_context(|| format!("写出导出失败：{}", out.display()))?;
+    let mpath = manifest_path(out);
+    std::fs::write(&mpath, serde_json::to_vec_pretty(&manifest)?)
+        .with_context(|| format!("写出清单失败：{}", mpath.display()))?;
+    Ok(mpath)
+}
+
+/// 对同一份字节验链并签名生成清单（保证签名的字节 == 校验过哈希链的字节，消除重读 TOCTOU）。
+fn build_signed_manifest(bytes: &[u8], identity: &IdentityKey) -> anyhow::Result<ExportManifest> {
     if bytes.is_empty() {
         bail!("审计日志为空，拒绝产出无意义签名");
     }
-    let chain = mobihop_agent::audit::verify_file(audit_path)
-        .with_context(|| format!("校验审计哈希链失败：{}", audit_path.display()))?;
+    let chain = mobihop_agent::audit::verify_bytes(bytes);
     if !chain.ok {
         bail!(
             "审计哈希链校验失败，拒绝导出：{}",
             chain.error.as_deref().unwrap_or("未知断点")
         );
     }
-    let sig = identity.sign(&bytes);
-    let manifest = ExportManifest {
+    if chain.chained == 0 {
+        bail!("审计日志没有任何哈希链条目（chained=0，仅含 legacy 行），拒绝作为完整链导出签名");
+    }
+    let sig = identity.sign(bytes);
+    Ok(ExportManifest {
         node_id: format!("{}", identity.node_id()),
         public_key_hex: hex_encode(&identity.public().to_bytes()),
         bytes: bytes.len() as u64,
@@ -72,18 +84,13 @@ pub fn export_signed(
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0),
         chain: Some(chain),
-    };
-    std::fs::write(out, &bytes).with_context(|| format!("写出导出失败：{}", out.display()))?;
-    let mpath = manifest_path(out);
-    std::fs::write(&mpath, serde_json::to_vec_pretty(&manifest)?)
-        .with_context(|| format!("写出清单失败：{}", mpath.display()))?;
-    Ok(mpath)
+    })
 }
 
 /// Phase 4：控制 API 的审计签名导出后端（节点侧持有审计路径与身份私钥）。
 pub struct NodeAuditExportControl {
     audit_path: PathBuf,
-    export_dir: PathBuf,
+    _export_dir: PathBuf,
     identity: std::sync::Arc<IdentityKey>,
 }
 
@@ -95,7 +102,7 @@ impl NodeAuditExportControl {
     ) -> Self {
         Self {
             audit_path,
-            export_dir,
+            _export_dir: export_dir,
             identity,
         }
     }
@@ -105,30 +112,22 @@ impl NodeAuditExportControl {
 impl mhop_rpc::audit_control::AuditExportControl for NodeAuditExportControl {
     async fn export_signed(&self) -> Result<mhop_rpc::audit_control::AuditExportBundle, String> {
         let audit_path = self.audit_path.clone();
-        let export_dir = self.export_dir.clone();
         let identity = self.identity.clone();
         tokio::task::spawn_blocking(move || -> Result<_, String> {
-            std::fs::create_dir_all(&export_dir)
-                .map_err(|e| format!("创建审计导出目录失败：{e}"))?;
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0);
-            let stem = format!("agent-audit-{}-{stamp}", std::process::id());
-            let out = export_dir.join(format!("{stem}.jsonl"));
-            let manifest_path = export_signed(&audit_path, &out, &identity)
+            // 纯内存导出：不写临时文件，避免并发文件名冲突与错误残留；
+            // 对同一份字节先验链再签名，保证返回的 auditLog 与签名/长度严格一致。
+            let audit_bytes =
+                std::fs::read(&audit_path).map_err(|e| format!("读取审计日志失败：{e}"))?;
+            let manifest = build_signed_manifest(&audit_bytes, &identity)
                 .map_err(|e| format!("审计签名导出失败：{e:#}"))?;
-            let audit_bytes = std::fs::read(&out).map_err(|e| format!("读取导出文件失败：{e}"))?;
-            let manifest_bytes =
-                std::fs::read(&manifest_path).map_err(|e| format!("读取导出清单失败：{e}"))?;
-            let _ = std::fs::remove_file(&out);
-            let _ = std::fs::remove_file(&manifest_path);
-            let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes)
-                .map_err(|e| format!("解析导出清单失败：{e}"))?;
+            let audit_log = String::from_utf8(audit_bytes)
+                .map_err(|e| format!("审计日志包含非 UTF-8 字节，无法封装为 JSON 文本包：{e}"))?;
+            let manifest_value =
+                serde_json::to_value(&manifest).map_err(|e| format!("序列化导出清单失败：{e}"))?;
             Ok(mhop_rpc::audit_control::AuditExportBundle {
-                filename: format!("{stem}.bundle.json"),
-                audit_log: String::from_utf8_lossy(&audit_bytes).into_owned(),
-                manifest,
+                filename: format!("agent-audit-{}.bundle.json", manifest.node_id),
+                audit_log,
+                manifest: manifest_value,
             })
         })
         .await
@@ -167,14 +166,19 @@ pub fn verify_export(out: &Path, manifest: &ExportManifest) -> Result<(), String
             manifest_chain.error.as_deref().unwrap_or("ok=false")
         ));
     }
-    // 签名只证明「导出后未改」；再重算哈希链，覆盖「导出前被改写」。
-    let chain = mobihop_agent::audit::verify_file(out)
-        .map_err(|e| format!("读取导出内容校验哈希链失败：{e}"))?;
+    if manifest_chain.chained == 0 {
+        return Err("清单记录的哈希链条目数为 0（仅含 legacy 行），拒绝按完整链验签通过".into());
+    }
+    // 签名只证明「导出后未改」；在**已通过验签的同一批字节**上重算哈希链，覆盖「导出前被改写」。
+    let chain = mobihop_agent::audit::verify_bytes(&bytes);
     if !chain.ok {
         return Err(format!(
             "审计哈希链校验失败：{}",
             chain.error.as_deref().unwrap_or("未知断点")
         ));
+    }
+    if chain.chained == 0 {
+        return Err("导出文件没有任何哈希链条目（chained=0），拒绝验签通过".into());
     }
     let same = chain.entries == manifest_chain.entries
         && chain.chained == manifest_chain.chained
@@ -242,4 +246,96 @@ pub fn read_manifest(out: &Path) -> anyhow::Result<ExportManifest> {
     let bytes =
         std::fs::read(&mpath).with_context(|| format!("读取清单失败：{}", mpath.display()))?;
     Ok(serde_json::from_slice(&bytes)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mhop_rpc::audit_control::AuditExportControl;
+    use mobihop_agent::audit::{AuditEntry, AuditLog};
+
+    fn legacy_only_file(dir: &Path) -> PathBuf {
+        let path = dir.join("legacy.jsonl");
+        let entry = AuditEntry {
+            at_ms: 1_700_000_000_000,
+            caller_node_id: "0ad166dd28e151e0".into(),
+            tool_name: "old_tool".into(),
+            outcome: "done".into(),
+            ..Default::default()
+        };
+        std::fs::write(&path, serde_json::to_string(&entry).unwrap() + "\n").unwrap();
+        path
+    }
+
+    #[test]
+    fn pure_legacy_or_garbage_chain_is_refused_and_real_chain_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = IdentityKey::generate();
+
+        // 纯 legacy（可解析但无 hash，chained=0）拒绝导出。
+        let legacy = legacy_only_file(dir.path());
+        let report = mobihop_agent::audit::verify_file(&legacy).unwrap();
+        assert!(report.ok && report.chained == 0 && report.legacy == 1);
+        let err = export_signed(&legacy, &dir.path().join("l-out.jsonl"), &identity).unwrap_err();
+        assert!(err.to_string().contains("chained=0"), "{err}");
+
+        // 链前垃圾行拒绝导出。
+        let garbage = dir.path().join("garbage.jsonl");
+        std::fs::write(&garbage, "not-json\n").unwrap();
+        assert!(export_signed(&garbage, &dir.path().join("g-out.jsonl"), &identity).is_err());
+
+        // 真实链条目导出、验签与公钥钉扎均通过。
+        let chained = dir.path().join("chained.jsonl");
+        let log = AuditLog::new(&chained);
+        log.record(AuditEntry {
+            at_ms: 1_700_000_000_000,
+            caller_node_id: "0ad166dd28e151e0".into(),
+            tool_name: "fs_read".into(),
+            outcome: "done".into(),
+            ..Default::default()
+        });
+        let out = dir.path().join("out.jsonl");
+        export_signed(&chained, &out, &identity).unwrap();
+        let manifest = read_manifest(&out).unwrap();
+        verify_export(&out, &manifest).unwrap();
+        verify_export_pinned(&out, &manifest, &identity.public()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_control_exports_have_no_temp_file_conflicts_and_verify() {
+        let dir = tempfile::tempdir().unwrap();
+        let audit_path = dir.path().join("agent-audit.jsonl");
+        let log = AuditLog::new(&audit_path);
+        log.record(AuditEntry {
+            at_ms: 1_700_000_000_000,
+            caller_node_id: "0ad166dd28e151e0".into(),
+            tool_name: "fs_read".into(),
+            outcome: "done".into(),
+            ..Default::default()
+        });
+        let ctl = NodeAuditExportControl::new(
+            audit_path.clone(),
+            dir.path().join("exports"),
+            std::sync::Arc::new(IdentityKey::generate()),
+        );
+        let (b1, b2) = tokio::join!(ctl.export_signed(), ctl.export_signed());
+        let b1 = b1.unwrap();
+        let b2 = b2.unwrap();
+
+        // 返回包内 audit_log 与 manifest 严格匹配（不经 lossy 转换、无临时文件残留）。
+        for bundle in [b1, b2] {
+            let exported = dir.path().join("verify-target.jsonl");
+            std::fs::write(&exported, bundle.audit_log.as_bytes()).unwrap();
+            assert_eq!(
+                std::fs::read(&exported).unwrap(),
+                std::fs::read(&audit_path).unwrap()
+            );
+            let manifest: ExportManifest = serde_json::from_value(bundle.manifest).unwrap();
+            verify_export(&exported, &manifest).unwrap();
+        }
+        assert!(
+            !dir.path().join("exports").exists(),
+            "内存导出不应在磁盘留下临时文件"
+        );
+    }
 }

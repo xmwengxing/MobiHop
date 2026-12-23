@@ -8,8 +8,11 @@
 //! 纪律：
 //! - 控制 API 只搬运**已脱敏**的身份与目标（agent id / 设备 NodeId / 资源 id），
 //!   不含工具参数原文；
-//! - 审批是一次性的：批准后再调一次即消费掉（避免“一次批准换来永久放行”）；
-//! - 决定人（`by`）与时间入审计，不做匿名批准。
+//! - 支持挂起等待（oneshot）的调用在批准后被立即唤醒并自动续执行返回结果，无需手动重试；
+//!   不支持挂起的旧式调用仍可按「批准一次只消费一次」重试；
+//! - 批准可附带时效租约（`lease_ms`），租约绑定来源设备、具体目标、动作与参数摘要，
+//!   过期或撤销后必须重新审批（避免“一次批准换来永久放行”）；
+//! - 决定人与决定时间写入审批记录与哈希链审计（接入审计日志时），不做匿名批准。
 
 use async_trait::async_trait;
 use mobihop_agent::authorization::{
@@ -88,6 +91,9 @@ pub struct ApprovalLeaseView {
     pub expires_at_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// 租约绑定的参数摘要（如有）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params_digest: Option<String>,
 }
 
 impl From<&ApprovalLease> for ApprovalLeaseView {
@@ -102,6 +108,7 @@ impl From<&ApprovalLease> for ApprovalLeaseView {
             granted_at_ms: l.granted_at_ms,
             expires_at_ms: l.expires_at_ms,
             reason: l.reason.clone(),
+            params_digest: l.params_digest.clone(),
         }
     }
 }
@@ -132,7 +139,7 @@ pub struct ApprovalList {
 }
 
 /// 固定提示语。
-pub const APPROVAL_NOTE: &str = "统一审批/租约运行时：挂起请求可批准一次、授予 15/30 分钟或本次会话租约；租约在有效期内免重审；批准只放行一次。";
+pub const APPROVAL_NOTE: &str = "统一审批/租约运行时：支持挂起等待的调用在批准后自动续执行；可一次性批准或授予时效租约（上限 4 小时，绑定目标与参数摘要）；严格零信任模式下租约不生效，逐次强制审批。";
 
 /// `POST /api/v1/agent/approvals/{id}` 请求。
 #[derive(Clone, Debug, Deserialize)]
@@ -184,8 +191,15 @@ pub trait ApprovalControl: Send + Sync {
         by: &str,
         lease_ms: Option<u64>,
     ) -> Result<ApprovalView, ApprovalError> {
-        let _ = (lease_ms, id, approve, by);
+        if approve && lease_ms.is_some_and(|ms| ms > 0) {
+            return Err(ApprovalError::Invalid("当前审批后端不支持时效租约".into()));
+        }
         self.decide(id, approve, by)
+    }
+
+    /// 当前是否真实启用了授权策略规则评估（区别于常驻但仅占位的 `ApprovalRuntime`）。
+    fn policy_enforced(&self) -> bool {
+        self.policy().is_some()
     }
 
     /// Phase 2：当前有效租约列表（默认不支持，返回空）。

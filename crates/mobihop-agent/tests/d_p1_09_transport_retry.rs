@@ -1,12 +1,8 @@
-//! D-P1-09 回归：远端节点重启后，传输层超时必须**用同一个 request_id 重试一次**。
+//! P1-1 / D-P1-09 回归：普通工具 RPC 超时不盲目重发、不粗暴 `drop_session`。
 //!
-//! 背景：远端节点重启会清空它的会话状态，而发起侧仍握着旧会话 ⇒ 旧帧在对端
-//! 被丢弃 ⇒ 发起侧只能等到超时。修复后传输层在超时时会作废本地旧会话
-//! （触发重新握手）并用**同一个 request_id** 重发，远端因此可以用幂等缓存
-//! 识别出「重试」而不是「第二次独立调用」。
-//!
-//! 本测试用一个**永不回包**的远端节点制造超时，断言远端最终收到两次请求，
-//! 且两次的 request_id 完全相同。
+//! 单次 RPC 超时直接 `drop_session` 会误杀同一对端共享的 Noise/TUN 会话，打断无关并发调用；
+//! 而对非幂等工具盲目重发会造成「首次仍在执行、第二次并发双执行」。修复后超时只结束本次调用，
+//! 保留共享会话，后续新请求仍可正常经该链路发送。显式幂等重试仍可由调用方带 `mh_retry` 发起。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -83,7 +79,7 @@ fn request_id_of(inbound: &InboundAgentRpc) -> String {
 }
 
 #[tokio::test]
-async fn timed_out_call_is_retried_once_with_the_same_request_id() {
+async fn timed_out_call_does_not_replay_or_drop_shared_session() {
     let net = MemoryNetwork::new(41);
 
     // 远端：只收请求，永不回包 ⇒ 发起侧必然超时。
@@ -115,7 +111,7 @@ async fn timed_out_call_is_retried_once_with_the_same_request_id() {
     )
     .with_timeout(Duration::from_millis(300));
 
-    // 远端不回包 ⇒ 第一次超时 → 作废旧会话 → 同 request_id 重发 → 再次超时。
+    // 远端不回包 ⇒ 本次调用在 300ms 后超时返回 Err。
     let result = transport
         .call_remote_async(
             &remote.id.to_string(),
@@ -126,22 +122,29 @@ async fn timed_out_call_is_retried_once_with_the_same_request_id() {
         .await;
     assert!(result.is_err(), "远端不回包时调用必须失败");
 
-    // 远端应当收到两次请求：首发 + 重试，request_id 必须相同。
+    // 超时后不应盲目重发同一请求（800ms 观察窗内远端总共只收到 1 次）。
     let mut seen: Vec<String> = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    while seen.len() < 2 && tokio::time::Instant::now() < deadline {
-        match tokio::time::timeout(Duration::from_secs(2), req_rx.recv()).await {
-            Ok(Some(inbound)) => seen.push(request_id_of(&inbound)),
-            _ => break,
-        }
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(800);
+    while let Ok(Some(inbound)) = tokio::time::timeout_at(deadline, req_rx.recv()).await {
+        seen.push(request_id_of(&inbound));
     }
-    assert_eq!(
-        seen.len(),
-        2,
-        "远端应收到首发 + 重试两次请求，实际收到 {seen:?}"
-    );
-    assert_eq!(
-        seen[0], seen[1],
-        "重试必须沿用同一个 request_id（远端据此识别幂等），实际 {seen:?}"
-    );
+    assert_eq!(seen.len(), 1, "超时后不得盲目重发请求，实际收到 {seen:?}");
+
+    // 共享会话未被超时 drop 误杀：紧接着的新调用（新 request_id）仍能经同一路由送达对端。
+    let handle = tokio::spawn(async move {
+        transport
+            .call_remote_async(
+                &remote.id.to_string(),
+                &local.id.to_string(),
+                "tools/list",
+                &serde_json::json!({}),
+            )
+            .await
+    });
+    let second = tokio::time::timeout(Duration::from_secs(5), req_rx.recv())
+        .await
+        .expect("第二次调用应送达远端（共享会话仍可用）")
+        .expect("请求通道不应关闭");
+    assert_ne!(request_id_of(&second), seen[0], "新调用使用新 request_id");
+    let _ = handle.await;
 }

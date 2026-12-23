@@ -15,7 +15,18 @@ fn tmpdir(tag: &str) -> std::path::PathBuf {
 fn export_is_verifiable_and_detects_tampering() {
     let dir = tmpdir("ok");
     let audit = dir.join("agent-audit.jsonl");
-    std::fs::write(&audit, "{\"tool\":\"fs.read\"}\n{\"tool\":\"net.ping\"}\n").unwrap();
+    let log = AuditLog::new(&audit);
+    for tool in ["fs.read", "net.ping"] {
+        log.record(AuditEntry {
+            at_ms: 1_700_000_000_000,
+            caller_node_id: "0ad166dd28e151e0".into(),
+            caller_alias: "win11".into(),
+            tool_name: tool.into(),
+            args_summary: "path=<redacted>".into(),
+            outcome: "done".into(),
+            ..Default::default()
+        });
+    }
     let out = dir.join("export.jsonl");
     let identity = IdentityKey::generate();
 

@@ -5,7 +5,7 @@
 //! 公钥）。接入控制面后拒绝本机写入，读视图直接来自数据面当前已安装策略。
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 
 use async_trait::async_trait;
 use mhop_rpc::acl_control::{parse_rules, AclControl, LocalAclUpdateRequest, LocalAclView};
@@ -22,9 +22,9 @@ pub struct LocalAclControl {
     sessions: SessionManager,
     /// 节点身份私钥字节（更新时用来重建 `IdentityKey` 签名）。
     identity_bytes: Vec<u8>,
-    network_id: [u8; 32],
+    network_id: RwLock<[u8; 32]>,
     path: PathBuf,
-    control_managed: bool,
+    control_managed: RwLock<bool>,
     ceiling: AclCeiling,
     current: Mutex<Option<SignedAcl>>,
 }
@@ -42,9 +42,9 @@ impl LocalAclControl {
         let this = Self {
             sessions,
             identity_bytes: identity_bytes.to_vec(),
-            network_id,
+            network_id: RwLock::new(network_id),
             path,
-            control_managed,
+            control_managed: RwLock::new(control_managed),
             ceiling,
             current: Mutex::new(None),
         };
@@ -78,7 +78,7 @@ impl LocalAclControl {
         if acl.issuer_pubkey != identity.public().to_bytes() {
             return Err("本机 ACL 签发者不是当前节点身份".into());
         }
-        if acl.network_id != self.network_id {
+        if acl.network_id != self.network_id() {
             return Err("本机 ACL 的 network_id 与当前网络不一致".into());
         }
         self.ceiling
@@ -107,16 +107,58 @@ impl LocalAclControl {
         }
         let bytes =
             serde_json::to_vec_pretty(acl).map_err(|e| format!("序列化本机 ACL 失败: {e}"))?;
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, &bytes).map_err(|e| format!("写入本机 ACL 临时文件失败: {e}"))?;
-        std::fs::rename(&tmp, &self.path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("替换本机 ACL 文件失败: {e}")
-        })
+        crate::config_store::atomic_write(&self.path, &bytes)
+            .map_err(|e| format!("原子写入本机 ACL 文件失败: {e}"))
+    }
+
+    fn network_id(&self) -> [u8; 32] {
+        *self.network_id.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn is_control_managed(&self) -> bool {
+        *self
+            .control_managed
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 切网 / 控制面接入状态变化时同步网络身份与只读模式，并清理过期网络的 ACL。
+    pub fn set_network(&self, network_id: [u8; 32], control_managed: bool) {
+        *self.network_id.write().unwrap_or_else(|e| e.into_inner()) = network_id;
+        *self
+            .control_managed
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = control_managed;
+        let identity_pub = self.identity().ok().map(|id| id.public().to_bytes());
+        if let Some(installed) = self.sessions.acl_snapshot() {
+            let stale_network = installed.network_id != network_id;
+            let stale_self_signed =
+                control_managed && identity_pub.is_some_and(|pk| installed.issuer_pubkey == pk);
+            if stale_network || stale_self_signed {
+                self.sessions.clear_acl();
+                *self.current.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        } else {
+            // 数据面已无 ACL 时同步清空本机缓存视图，避免把已清除的旧策略继续报为已安装。
+            *self.current.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        if !control_managed {
+            let current_net = self
+                .current
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|a| a.network_id);
+            if current_net != Some(network_id) {
+                if let Err(err) = self.restore() {
+                    tracing::debug!(error = %err, "切网后无匹配的本机自签 ACL 可恢复");
+                }
+            }
+        }
     }
 
     fn reject_if_control_managed(&self) -> Result<(), String> {
-        if self.control_managed {
+        if self.is_control_managed() {
             return Err(
                 "当前节点已接入控制面，ACL 为只读（请由控制面统一下发，本机仍保留授权上限）".into(),
             );
@@ -128,7 +170,7 @@ impl LocalAclControl {
 #[async_trait]
 impl AclControl for LocalAclControl {
     fn view(&self) -> LocalAclView {
-        if self.control_managed {
+        if self.is_control_managed() {
             let acl = self.sessions.acl_snapshot();
             return LocalAclView::from_parts(acl.as_ref(), "control", true, self.ceiling);
         }
@@ -143,6 +185,13 @@ impl AclControl for LocalAclControl {
 
     async fn update_local(&self, req: LocalAclUpdateRequest) -> Result<LocalAclView, String> {
         self.reject_if_control_managed()?;
+        for (idx, rule) in req.rules.iter().enumerate() {
+            if !rule.src_tags.is_empty() {
+                return Err(format!(
+                    "rules[{idx}] 包含 srcTags：纯 P2P 本机 ACL 不支持 srcTags 标签维度"
+                ));
+            }
+        }
         let (default_action, rules) = parse_rules(&req)?;
         let current_version = self
             .current
@@ -154,9 +203,10 @@ impl AclControl for LocalAclControl {
             .chain(self.sessions.acl_version())
             .max()
             .unwrap_or(0);
+        let network_id = self.network_id();
         let mut acl = SignedAcl {
             version: current_version.saturating_add(1),
-            network_id: self.network_id,
+            network_id,
             issued_at_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
@@ -174,12 +224,25 @@ impl AclControl for LocalAclControl {
         self.ceiling
             .check(&acl)
             .map_err(|e| format!("ACL 超过本机授权上限: {e}"))?;
+        // 先持久化成功再改数据面：避免接口报错后磁盘与数据面状态分裂。
+        let prev_disk_acl = self.load_from_disk().ok().flatten();
+        self.persist(&acl)?;
+        let prev_issuer = self.sessions.acl_expected_issuer();
         self.sessions
             .set_acl_expected_issuer(identity.public().to_bytes());
-        self.sessions
-            .install_acl_authoritative(acl.clone())
-            .map_err(|e| format!("安装本机 ACL 失败: {e}"))?;
-        self.persist(&acl)?;
+        if let Err(err) = self.sessions.install_acl_authoritative(acl.clone()) {
+            // 安装失败回滚落盘与 expected issuer，保证报错即未生效。
+            match &prev_disk_acl {
+                Some(prev) => {
+                    let _ = self.persist(prev);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&self.path);
+                }
+            }
+            self.sessions.set_acl_expected_issuer_opt(prev_issuer);
+            return Err(format!("安装本机 ACL 失败: {err}"));
+        }
         *self.current.lock().unwrap_or_else(|e| e.into_inner()) = Some(acl);
         Ok(self.view())
     }
@@ -287,5 +350,63 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("只读"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn src_tags_rejected_and_set_network_clears_stale_acl() {
+        let dir = mobihop_host::test_support::TempDir::new("local-acl-tags");
+        let identity = IdentityKey::generate();
+        let net_a = [3u8; 32];
+        let net_b = [9u8; 32];
+        let sessions = session_manager(net_a);
+        let ctl = LocalAclControl::new(
+            sessions.clone(),
+            identity.to_bytes(),
+            net_a,
+            dir.path().to_path_buf(),
+            false,
+            AclCeiling::RECOMMENDED,
+        );
+        let err = ctl
+            .update_local(LocalAclUpdateRequest {
+                default_action: "deny".into(),
+                rules: vec![LocalAclRuleInput {
+                    priority: 1,
+                    action: "allow".into(),
+                    src: None,
+                    dst: None,
+                    protocol: "tcp".into(),
+                    dst_port: Some(443),
+                    src_tags: vec!["tag:admin".into()],
+                }],
+            })
+            .await
+            .unwrap_err();
+        // 文案不得含“只读/控制面”，否则 server.rs 会误判为 409 Conflict 而非 400。
+        assert!(err.contains("srcTags"), "{err}");
+        assert!(!err.contains("只读") && !err.contains("控制面"), "{err}");
+        assert!(
+            sessions.acl_snapshot().is_none(),
+            "srcTags 拒绝后不得安装 ACL"
+        );
+        assert!(!dir.path().join(LOCAL_ACL_FILE).exists(), "拒绝后不得写盘");
+
+        ctl.update_local(LocalAclUpdateRequest {
+            default_action: "deny".into(),
+            rules: vec![],
+        })
+        .await
+        .unwrap();
+        assert_eq!(sessions.acl_snapshot().map(|a| a.network_id), Some(net_a));
+
+        ctl.set_network(net_b, false);
+        assert!(
+            sessions.acl_snapshot().is_none(),
+            "切到 B 后不得残留 A 的 ACL"
+        );
+        assert_eq!(ctl.view().version, None);
+
+        ctl.set_network(net_a, true);
+        assert!(ctl.view().control_managed, "control_managed 热更新必须生效");
     }
 }

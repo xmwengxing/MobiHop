@@ -10,8 +10,10 @@
 //!   `Exhausted`，而不是无限吃内存。
 //! - **帧协议**：`open/data/input/resize/close/heartbeat/error`，与 ROADMAP 的
 //!   `PTY_OPEN/DATA/INPUT/RESIZE/CLOSE/HEARTBEAT/ERROR` 一一对应。
-//! - **终端查询应答**：ConPTY 与 TUI 会发 DSR / DA 查询（如 `ESC[6n`），由本层在读取
-//!   线程里就地应答（见 crate 内部的 `term` 模块），客户端不再需要模拟终端。
+//! - **终端查询应答**：ConPTY 与 TUI 会发 DSR / DA 查询（如 `ESC[6n`）。无活跃终端客户端
+//!   时由本层在读取线程里就地应答（见 crate 内部的 `term` 模块）；有活跃客户端订阅时
+//!   优先交由客户端终端（xterm.js）应答以避免双 DSR；若客户端在 1s 内从未回过 CPR
+//!   （脚本 / 自动化 WS 客户端不答 DSR），服务端兜底代答一次，防止 ConPTY 永久等待卡死。
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
@@ -189,7 +191,7 @@ pub enum PtyEvent {
 pub struct PtySession {
     pid: Option<u32>,
     child: Arc<Mutex<Option<Box<dyn portable_pty::Child + Send + Sync>>>>,
-    master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
+    master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
     writer: tokio::sync::mpsc::Sender<WriteJob>,
     output: broadcast::Sender<PtyEvent>,
     scrollback: Arc<Mutex<VecDeque<u8>>>,
@@ -197,7 +199,33 @@ pub struct PtySession {
     closed: Arc<AtomicBool>,
     exit_code: Arc<Mutex<Option<i32>>>,
     responder: Arc<Mutex<TerminalResponder>>,
+    /// 服务端实际写回 PTY 的查询应答数量（有活跃客户端由客户端应答时不计入）。
+    replies_sent: Arc<std::sync::atomic::AtomicU64>,
+    /// 可选的外部「活跃终端客户端计数」探针：由 `SessionManager` 注入，
+    /// 读取 `SessionEntry.output.receiver_count()`（不含常驻 forwarder 自身对 `pty.output` 的订阅）。
+    client_count_probe: Arc<std::sync::OnceLock<Arc<dyn Fn() -> usize + Send + Sync>>>,
+    /// 客户端是否已证明会应答光标位置报告（CPR）。一旦收到客户端 CPR 即置 true，
+    /// 此后 DSR 完全交给客户端；未置 true 时延迟定时器兜底代答，兼顾 xterm 与不答查询的脚本客户端。
+    client_answers_cpr: Arc<AtomicBool>,
     scrollback_cap: usize,
+}
+
+/// 输入流中是否包含终端光标位置报告（`ESC [ <digits/;> R`）。
+fn contains_cursor_report(data: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 3 < data.len() {
+        if data[i] == 0x1b && data[i + 1] == b'[' {
+            let mut j = i + 2;
+            while j < data.len() && (data[j].is_ascii_digit() || data[j] == b';') {
+                j += 1;
+            }
+            if j > i + 2 && j < data.len() && data[j] == b'R' {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 impl PtySession {
@@ -278,8 +306,14 @@ impl PtySession {
                 match job {
                     WriteJob::Bytes { data, ack } => {
                         let result = writer.write_all(&data).and_then(|_| writer.flush());
+                        let failed = result.is_err();
                         if let Some(ack) = ack {
                             let _ = ack.send(result);
+                        }
+                        // 底层管道已断开（子进程退出/PTY 已关闭）：及时退出写入线程，
+                        // 不空转消费后续必然失败的写入。
+                        if failed {
+                            break;
                         }
                     }
                 }
@@ -293,15 +327,27 @@ impl PtySession {
         let exit_code = Arc::new(Mutex::new(None));
         let reader_done = Arc::new(AtomicBool::new(false));
         let responder = Arc::new(Mutex::new(TerminalResponder::new(spec.cols(), spec.rows())));
+        let replies_sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let client_count_probe: Arc<std::sync::OnceLock<Arc<dyn Fn() -> usize + Send + Sync>>> =
+            Arc::new(std::sync::OnceLock::new());
+        let client_answers_cpr = Arc::new(AtomicBool::new(false));
+        let master_slot: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>> =
+            Arc::new(Mutex::new(Some(master)));
 
         // 读取线程：原始字节 → 终端查询应答 → 回放缓冲 + 广播。
         //
-        // 应答放在这里（而不是交给客户端）是因为它只依赖输出与 PTY 写入端：即使没有
-        // 任何客户端附着、或附着的是只读观察者，ConPTY 的 `ESC[6n` 也不会无人理会。
+        // P1-9② 双 DSR 修复：只在**没有活跃终端订阅客户端**时才由服务端写回 DSR/DA 应答
+        // （无人值守 / 无订阅者场景保证 ConPTY 启动查询有人回答）；一旦有活跃客户端
+        // （浏览器 xterm.js 等终端），应答职责交给客户端，服务端只跟踪光标并原样转发字节，
+        // 避免同一份 `ESC[6n` 被服务端与 xterm.js 各答一次产生乱码。
         {
             let output = output.clone();
             let scrollback = scrollback.clone();
             let responder = responder.clone();
+            let replies_sent = replies_sent.clone();
+            let client_count_probe = client_count_probe.clone();
+            let client_answers_cpr = client_answers_cpr.clone();
+            let closed_for_dsr = closed.clone();
             let writer = writer_tx.clone();
             let done = reader_done.clone();
             let cap = spec.scrollback_bytes();
@@ -315,25 +361,45 @@ impl PtySession {
                         Ok(n) => {
                             let replies = {
                                 let mut term = responder.lock().unwrap_or_else(|e| e.into_inner());
-                                term.feed(&buf[..n])
+                                let before = term.answered();
+                                let replies = term.feed(&buf[..n]);
+                                let answered_now = term.answered().saturating_sub(before);
+                                (replies, answered_now)
                             };
-                            if !replies.is_empty() {
+                            let (replies, answered_now) = replies;
+                            // 仅当 SessionManager 注入了「活跃终端客户端计数」且计数 >0 时，
+                            // 才把应答交给客户端。独立使用的 PtySession（未注入探针）默认无
+                            // 外部应答者，继续由服务端应答，避免 ConPTY 启动查询无人回应。
+                            let has_clients = match client_count_probe.get() {
+                                Some(probe) => (probe.as_ref())() > 0,
+                                None => false,
+                            };
+                            if !replies.is_empty() && !has_clients {
                                 // 写入队列满时短暂重试：子进程常在等这个应答，丢掉会卡住它。
-                                let pending = replies;
-                                for _ in 0..50 {
-                                    match writer.try_send(WriteJob::Bytes {
-                                        data: pending.clone(),
-                                        ack: None,
-                                    }) {
-                                        Ok(()) => break,
-                                        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                                            std::thread::sleep(std::time::Duration::from_millis(5));
-                                        }
-                                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                                            break;
-                                        }
+                                send_query_replies(&writer, &replies, answered_now, &replies_sent);
+                            } else if !replies.is_empty() {
+                                // 有客户端连接时先让客户端终端（如 xterm.js）应答；
+                                // 但非 xterm 的脚本 / 自动化 WS 客户端不会回 CPR，若 1s 内无任何 CPR
+                                // 由服务端兜底代答（客户端一旦回过 CPR 即永久信任客户端，不双答）。
+                                let writer_fb = writer.clone();
+                                let replies_fb = replies;
+                                let replies_sent_fb = replies_sent.clone();
+                                let closed_fb = closed_for_dsr.clone();
+                                let cpr_fb = client_answers_cpr.clone();
+                                std::thread::spawn(move || {
+                                    std::thread::sleep(std::time::Duration::from_millis(1000));
+                                    if closed_fb.load(Ordering::SeqCst)
+                                        || cpr_fb.load(Ordering::SeqCst)
+                                    {
+                                        return;
                                     }
-                                }
+                                    send_query_replies(
+                                        &writer_fb,
+                                        &replies_fb,
+                                        answered_now,
+                                        &replies_sent_fb,
+                                    );
+                                });
                             }
                             {
                                 let mut history =
@@ -355,6 +421,7 @@ impl PtySession {
         // 退出监视线程：`try_wait` 轮询（portable-pty 的 Child 只有阻塞 wait）。
         {
             let child = child.clone();
+            let master_for_exit = master_slot.clone();
             let output = output.clone();
             let closed = closed.clone();
             let exit_code = exit_code.clone();
@@ -377,6 +444,22 @@ impl PtySession {
                         {
                             std::thread::sleep(std::time::Duration::from_millis(5));
                         }
+                        // 若 reader 仍阻塞在 read（Windows ConPTY 子进程退出后不保证 EOF）：
+                        // 丢弃 master 触发 `ClosePseudoConsole` / 关闭 pty fd，使底层通道断开、
+                        // reader 解除阻塞退出；随后短暂等待 reader 收尾并释放 writer_tx 引用。
+                        if !reader_done.load(Ordering::SeqCst) {
+                            master_for_exit
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take();
+                            let close_deadline =
+                                std::time::Instant::now() + std::time::Duration::from_millis(200);
+                            while !reader_done.load(Ordering::SeqCst)
+                                && std::time::Instant::now() < close_deadline
+                            {
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
+                        }
                         closed.store(true, Ordering::SeqCst);
                         let code = status.exit_code() as i32;
                         *exit_code.lock().unwrap_or_else(|e| e.into_inner()) = Some(code);
@@ -397,7 +480,7 @@ impl PtySession {
         Ok(Self {
             pid,
             child,
-            master: Arc::new(Mutex::new(master)),
+            master: master_slot,
             writer: writer_tx,
             output,
             scrollback,
@@ -405,8 +488,16 @@ impl PtySession {
             closed,
             exit_code,
             responder,
+            replies_sent,
+            client_count_probe,
+            client_answers_cpr,
             scrollback_cap: spec.scrollback_bytes(),
         })
+    }
+
+    /// 注入「活跃终端客户端计数」探针（供 `SessionManager` 把外部订阅数与内部 forwarder 区分开）。
+    pub fn set_client_count_probe(&self, probe: Arc<dyn Fn() -> usize + Send + Sync>) {
+        let _ = self.client_count_probe.set(probe);
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -427,12 +518,9 @@ impl PtySession {
         self.scrollback_cap
     }
 
-    /// 已应答的终端查询（DSR / DA）数量：诊断与测试用，确认应答链路真的跑过。
+    /// 服务端实际写回 PTY 的查询应答（DSR / DA）数量：诊断与测试用。
     pub fn answered_queries(&self) -> u64 {
-        self.responder
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .answered()
+        self.replies_sent.load(Ordering::Relaxed)
     }
 
     /// 最近输出回放（附着时先发给客户端）。
@@ -445,11 +533,12 @@ impl PtySession {
             .collect()
     }
 
-    /// 订阅输出：返回（回放字节，接收端）。回放与后续事件之间可能有极小重叠，
-    /// 客户端按字节可容忍重复（终端重绘幂等）；这里保证不丢数据。
+    /// 订阅输出：返回（回放字节，接收端）。**先订阅再读快照**：快照与后续事件之间
+    /// 可能有极小重叠（终端重绘幂等可容忍），但绝不会漏掉两步之间产生的字节。
     pub fn subscribe(&self) -> (Vec<u8>, broadcast::Receiver<PtyEvent>) {
+        let rx = self.output.subscribe();
         let history = self.scrollback();
-        (history, self.output.subscribe())
+        (history, rx)
     }
 
     /// 写入键盘输入（字节原样交给 PTY）。
@@ -486,6 +575,9 @@ impl PtySession {
             }
         }
         let _pending = PendingGuard(&self.pending_input, data.len());
+        if contains_cursor_report(data) {
+            self.client_answers_cpr.store(true, Ordering::SeqCst);
+        }
         let (ack, done) = tokio::sync::oneshot::channel();
         let queued = self
             .writer
@@ -514,7 +606,10 @@ impl PtySession {
             return Err(HostError::Invalid("cols/rows 必须 ≥ 1".into()));
         }
         {
-            let master = self.master.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self.master.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(master) = guard.as_ref() else {
+                return Err(HostError::Conflict("PTY 已关闭，无法调整尺寸".into()));
+            };
             master
                 .resize(PtySize {
                     rows,
@@ -553,12 +648,42 @@ impl PtySession {
         if let Some(child) = guard.as_mut() {
             let _ = child.kill();
         }
+        drop(guard);
+        // 释放 master 触发 ClosePseudoConsole / 关闭 pty fd，解除 reader 阻塞读。
+        self.master.lock().unwrap_or_else(|e| e.into_inner()).take();
         self.closed.store(true, Ordering::SeqCst);
     }
 
     /// 心跳帧（空闲连接保活）。
     pub fn heartbeat(&self) -> PtyFrame {
         PtyFrame::Heartbeat { at_ms: now_ms() }
+    }
+}
+
+/// 写入查询应答到 PTY 写入队列（队列满时最多重试 ~250ms）。
+fn send_query_replies(
+    writer: &tokio::sync::mpsc::Sender<WriteJob>,
+    data: &[u8],
+    answered_now: u64,
+    replies_sent: &std::sync::atomic::AtomicU64,
+) {
+    if data.is_empty() {
+        return;
+    }
+    for _ in 0..50 {
+        match writer.try_send(WriteJob::Bytes {
+            data: data.to_vec(),
+            ack: None,
+        }) {
+            Ok(()) => {
+                replies_sent.fetch_add(answered_now, Ordering::Relaxed);
+                return;
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
+        }
     }
 }
 
@@ -576,6 +701,10 @@ impl Drop for PtySession {
         // 会话对象销毁时兜底杀进程，避免孤儿 PTY。
         if !self.closed.load(Ordering::SeqCst) {
             self.kill();
+        } else {
+            // 已自然退出：确保 master 句柄释放（ClosePseudoConsole / 关闭 pty fd），
+            // 使 reader/writer 不再持有底层管道引用。
+            self.master.lock().unwrap_or_else(|e| e.into_inner()).take();
         }
     }
 }
@@ -739,5 +868,82 @@ mod tests {
             Err(HostError::Exhausted(_))
         ));
         assert_eq!(pty.pending_input.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn dsr_answered_by_server_only_when_no_active_terminal_clients() {
+        // 子进程输出一次 ESC[6n 后保持存活，观察 answered_queries 是否增长。
+        let ps = {
+            let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+            let p = std::path::PathBuf::from(root)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe");
+            if p.is_file() {
+                p.display().to_string()
+            } else {
+                "powershell".to_string()
+            }
+        };
+        let script = "[Console]::Write([char]27 + '[6n'); Start-Sleep -Seconds 10";
+        let make_spec = || PtySpec {
+            command: ProcessSpec {
+                argv: vec![
+                    ps.clone(),
+                    "-NoProfile".into(),
+                    "-Command".into(),
+                    script.into(),
+                ],
+                cwd: None,
+                env: BTreeMap::new(),
+                stdin_mode: Default::default(),
+            },
+            cols: Some(80),
+            rows: Some(24),
+            scrollback_bytes: None,
+        };
+
+        // 1) 无外部终端客户端（探针返回 0）：服务端负责应答，防止 ConPTY/子进程卡死。
+        let server_side = PtySession::spawn(&make_spec()).unwrap();
+        let count0 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c0 = count0.clone();
+        server_side.set_client_count_probe(Arc::new(move || c0.load(Ordering::SeqCst)));
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while server_side.answered_queries() == 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(
+            server_side.answered_queries() >= 1,
+            "无活跃客户端时服务端应应答 DSR"
+        );
+        server_side.kill();
+
+        // 2) 有活跃终端客户端（探针返回 1）：服务端不代答，交由 xterm.js 应答，但字节照常转发。
+        let client_side = PtySession::spawn(&make_spec()).unwrap();
+        let count1 = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let c1 = count1.clone();
+        client_side.set_client_count_probe(Arc::new(move || c1.load(Ordering::SeqCst)));
+        let (mut history, mut rx) = client_side.subscribe();
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while !history.windows(4).any(|w| w == b"\x1b[6n") && std::time::Instant::now() < deadline {
+            if let Ok(Ok(PtyEvent::Data(bytes))) =
+                tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
+            {
+                history.extend_from_slice(&bytes);
+            }
+        }
+        assert!(
+            history.windows(4).any(|w| w == b"\x1b[6n"),
+            "原始 DSR 查询字节仍须原样转发给客户端"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            client_side.answered_queries(),
+            0,
+            "有活跃客户端时服务端不得再代答造成双 DSR"
+        );
+        client_side.kill();
     }
 }

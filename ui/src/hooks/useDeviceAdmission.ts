@@ -4,7 +4,7 @@
 //! **写入口唯一**：只有 WebUI 暴露吊销（专业操作会扩大访问边界，
 //! 按「专业开关只进 WebUI」纪律不进快速面板）。
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   approveDevice,
   fetchDeviceApprovals,
@@ -15,6 +15,7 @@ import {
 } from '../api/client';
 import type { ApprovalInfo, RevocationInfo } from '../api/types';
 import { useCapabilities } from './useCapabilities';
+import { subscribeRefresh } from '../api/fallback';
 
 function messageOf(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -33,34 +34,55 @@ export function useDeviceAdmission(poll = true) {
   const [pending, setPending] = useState(false);
   const canWrite = caps.canWrite('device.revoke');
   const canApprove = caps.canWrite('device.approval');
+  const inFlightRef = useRef(false);
 
   const reload = useCallback(async () => {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
     setLoading(true);
-    // 两个端点各自失败不互相拖累：吊销账本不可用时审批队列仍应可见；
-    // 但失败原因必须暴露到 error，不能像以前那样被 catch(() => null) 静默吞掉。
-    const failures: string[] = [];
-    const [revocations, approvalInfo] = await Promise.all([
-      fetchDeviceRevocations().catch((err) => {
-        failures.push(`吊销列表读取失败：${messageOf(err)}`);
-        return null;
-      }),
-      fetchDeviceApprovals().catch((err) => {
-        failures.push(`审批队列读取失败：${messageOf(err)}`);
-        return null;
-      }),
-    ]);
-    if (revocations) setData(revocations);
-    if (approvalInfo) setApprovals(approvalInfo);
-    setError(failures.length > 0 ? failures.join('；') : null);
-    setLoading(false);
+    try {
+      // 两个端点各自失败不互相拖累：吊销账本不可用时审批队列仍应可见；
+      // 但失败原因必须暴露到 error，不能像以前那样被 catch(() => null) 静默吞掉。
+      const failures: string[] = [];
+      const [revocations, approvalInfo] = await Promise.all([
+        fetchDeviceRevocations().catch((err) => {
+          failures.push(`吊销列表读取失败：${messageOf(err)}`);
+          return null;
+        }),
+        fetchDeviceApprovals().catch((err) => {
+          failures.push(`审批队列读取失败：${messageOf(err)}`);
+          return null;
+        }),
+      ]);
+      if (revocations) setData(revocations);
+      if (approvalInfo) setApprovals(approvalInfo);
+      setError(failures.length > 0 ? failures.join('；') : null);
+    } finally {
+      setLoading(false);
+      inFlightRef.current = false;
+    }
   }, []);
 
   useEffect(() => {
-    void reload();
     if (!poll) return;
-    const timer = window.setInterval(() => void reload(), 8_000);
-    return () => window.clearInterval(timer);
+    void reload();
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void reload();
+    }, 8_000);
+    const onVisibility = () => {
+      if (!document.hidden) void reload();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [reload, poll]);
+
+  useEffect(() => {
+    if (!poll) return;
+    return subscribeRefresh(() => void reload());
+  }, [poll, reload]);
 
   const revoke = useCallback(
     async (nodeId: string) => {

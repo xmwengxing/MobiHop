@@ -1767,3 +1767,295 @@ async fn disabled_account_requires_correct_password_before_reporting_disabled() 
     assert_eq!(value["code"], "account_disabled");
     drop(h);
 }
+
+#[tokio::test]
+async fn operator_cannot_edit_tags_and_admin_tag_updates_are_atomic() {
+    let h = harness();
+    seed_admin(&h);
+    {
+        let auth = AuthStore::open(
+            &h.db_path,
+            AuthConfig {
+                cookie_secure: false,
+            },
+        )
+        .unwrap();
+        auth.create_user(
+            "opsuser",
+            "ops-pass-1234",
+            mobihop_control::Role::Operator,
+            false,
+        )
+        .unwrap();
+    }
+
+    let (status, body, cookie_opt) = call(
+        &h.app,
+        json_post(
+            "/api/v1/auth/login",
+            r#"{"username":"opsuser","password":"ops-pass-1234"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ops_cookie = cookie_opt.unwrap().split(';').next().unwrap().to_string();
+    let ops_csrf = serde_json::from_str::<serde_json::Value>(&body).unwrap()["csrfToken"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let id = register_device(&h, "edge-a").await;
+    let nid_hex = id.node_id().to_string();
+    let path = format!("/api/v1/devices/{nid_hex}");
+    let (admin_cookie, admin_csrf) = login(&h).await;
+
+    let (status, body, _) = call(
+        &h.app,
+        json_write(
+            "POST",
+            &format!("/api/v1/devices/{nid_hex}/approve"),
+            "{}",
+            &admin_cookie,
+            &admin_csrf,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // 先发布基线 ACL（默认 Deny），随后改标签应在同一事务内重签并携带 peer_tags。
+    let (status, body, _) = call(
+        &h.app,
+        json_write(
+            "POST",
+            "/api/v1/acl",
+            r#"{"rules":[],"defaultAction":"Deny"}"#,
+            &admin_cookie,
+            &admin_csrf,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Operator 改 tags → 403 forbidden（标签是 ACL src_tags 的信任根）。
+    let (status, body, _) = call(
+        &h.app,
+        json_write(
+            "PATCH",
+            &path,
+            r#"{"tags":["admin"]}"#,
+            &ops_cookie,
+            &ops_csrf,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["code"],
+        "forbidden"
+    );
+
+    // Operator 只改别名/备注 → 200。
+    let (status, body, _) = call(
+        &h.app,
+        json_write(
+            "PATCH",
+            &path,
+            r#"{"alias":"ops-alias"}"#,
+            &ops_cookie,
+            &ops_csrf,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["alias"],
+        "ops-alias"
+    );
+
+    // Admin 改 tags + alias：响应与签名 ACL 的 peer_tags 同步更新（标签已 trim 规范化）。
+    let (status, body, _) = call(
+        &h.app,
+        json_write(
+            "PATCH",
+            &path,
+            r#"{"tags":[" Admin ","prod"],"alias":"edge-1"}"#,
+            &admin_cookie,
+            &admin_csrf,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["alias"], "edge-1");
+    assert_eq!(v["tags"], serde_json::json!(["Admin", "prod"]));
+
+    let expected_node_id = serde_json::to_value(id.node_id()).unwrap();
+    let (status, body, _) = call(&h.app, json_get("/api/v1/acl", Some(&admin_cookie))).await;
+    assert_eq!(status, StatusCode::OK);
+    let acl: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(mobihop_crypto::verify_acl(
+        &serde_json::from_value::<mobihop_proto::SignedAcl>(acl.clone()).unwrap(),
+        &h.issuer.public(),
+    )
+    .is_ok());
+    let peer_tags = acl["peer_tags"].as_array().expect("peer_tags 非空应序列化");
+    assert!(peer_tags.iter().any(|pt| pt["node_id"] == expected_node_id
+        && pt["tags"] == serde_json::json!(["Admin", "prod"])));
+
+    // Admin 清空 tags：device_meta.tags 清空但 alias 保留，peer_tags 同步清空。
+    let (status, body, _) = call(
+        &h.app,
+        json_write(
+            "PATCH",
+            &path,
+            r#"{"tags":[],"alias":"keep-me"}"#,
+            &admin_cookie,
+            &admin_csrf,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["tags"], serde_json::json!([]));
+    assert_eq!(v["alias"], "keep-me");
+
+    let (_, body, _) = call(&h.app, json_get("/api/v1/acl", Some(&admin_cookie))).await;
+    let acl: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let peer_tags_empty = acl
+        .get("peer_tags")
+        .and_then(|v| v.as_array())
+        .map(|a| a.is_empty())
+        .unwrap_or(true);
+    assert!(peer_tags_empty, "清空标签后 peer_tags 应为空: {acl}");
+
+    // 非法 tags 必须在任何写操作前返回 400：alias 不能被半更新。
+    for bad_body in [
+        r#"{"tags":[""],"alias":"should-not-apply"}"#,
+        r#"{"tags":["   "],"alias":"should-not-apply"}"#,
+    ] {
+        let (status, body, _) = call(
+            &h.app,
+            json_write("PATCH", &path, bad_body, &admin_cookie, &admin_csrf),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+    let (status, body, _) = call(&h.app, json_get(&path, Some(&admin_cookie))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let detail: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(detail["device"]["alias"], "keep-me");
+    assert_eq!(detail["device"]["tags"], serde_json::json!([]));
+}
+
+fn with_peer(mut req: Request<Body>, ip: &str) -> Request<Body> {
+    let addr: std::net::SocketAddr = format!("{ip}:12345").parse().unwrap();
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(addr));
+    req
+}
+
+#[tokio::test]
+async fn bootstrap_remote_access_denied_until_initial_password_changed() {
+    let h = harness();
+    // 只建 must_change=true 的管理员（bootstrap_required() == true），
+    // ApiState.bootstrap_only 保持 harness 默认的 false，验证动态判据生效。
+    {
+        let auth = AuthStore::open(
+            &h.db_path,
+            AuthConfig {
+                cookie_secure: false,
+            },
+        )
+        .unwrap();
+        auth.create_user(
+            "admin",
+            "initial-pass-123",
+            mobihop_control::Role::Admin,
+            true,
+        )
+        .unwrap();
+    }
+
+    // 1) 非回环来源登录（即使口令正确）与访问受保护接口一律 401。
+    let req = with_peer(
+        json_post(
+            "/api/v1/auth/login",
+            r#"{"username":"admin","password":"initial-pass-123"}"#,
+        ),
+        "203.0.113.10",
+    );
+    let (status, _, _) = call(&h.app, req).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let req = with_peer(json_get("/api/v1/bootstrap-status", None), "203.0.113.10");
+    let (status, body, _) = call(&h.app, req).await;
+    assert_eq!(status, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["bootstrapRequired"], true);
+    assert_eq!(v["initialized"], false);
+
+    // 2) 回环来源正常登录拿 cookie。
+    let req = with_peer(
+        json_post(
+            "/api/v1/auth/login",
+            r#"{"username":"admin","password":"initial-pass-123"}"#,
+        ),
+        "127.0.0.1",
+    );
+    let (status, body, cookie_opt) = call(&h.app, req).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let cookie = cookie_opt.unwrap().split(';').next().unwrap().to_string();
+
+    // 3) 非回环来源持已登录 cookie 仍不能访问受保护接口或远程改密抢占。
+    let req = with_peer(json_get("/api/v1/devices", Some(&cookie)), "203.0.113.10");
+    let (status, _, _) = call(&h.app, req).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let req = with_peer(
+        json_write(
+            "POST",
+            "/api/v1/auth/password",
+            r#"{"currentPassword":"initial-pass-123","newPassword":"new-admin-pass-456"}"#,
+            &cookie,
+            "",
+        ),
+        "203.0.113.10",
+    );
+    let (status, _, _) = call(&h.app, req).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // 4) 回环完成首次改密 → 同一进程内（不重启）立即解除回环限制，当前会话不被踢下线。
+    let req = with_peer(
+        json_write(
+            "POST",
+            "/api/v1/auth/password",
+            r#"{"currentPassword":"initial-pass-123","newPassword":"new-admin-pass-456"}"#,
+            &cookie,
+            "",
+        ),
+        "127.0.0.1",
+    );
+    let (status, body, _) = call(&h.app, req).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let req = with_peer(json_get("/api/v1/bootstrap-status", None), "203.0.113.10");
+    let (status, body, _) = call(&h.app, req).await;
+    assert_eq!(status, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["bootstrapRequired"], false);
+    assert_eq!(v["initialized"], true);
+
+    let req = with_peer(json_get("/api/v1/devices", Some(&cookie)), "203.0.113.10");
+    let (status, body, _) = call(&h.app, req).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let req = with_peer(
+        json_post(
+            "/api/v1/auth/login",
+            r#"{"username":"admin","password":"new-admin-pass-456"}"#,
+        ),
+        "203.0.113.10",
+    );
+    let (status, body, _) = call(&h.app, req).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}

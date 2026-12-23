@@ -32,6 +32,8 @@ pub const ACP_PROTOCOL_VERSION: u64 = 1;
 pub const ACP_DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 /// `session/prompt` 的默认等待上限（模型思考可能远超 30 秒，不能一刀切）。
 pub const ACP_PROMPT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// ACP 单行帧缓冲上限（1 MiB）：对端持续输出不含换行数据时防止内存膨胀。
+const MAX_FRAME_BUFFER_BYTES: usize = 1024 * 1024;
 
 /// 一次 `session/prompt` 的结果。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,12 +66,14 @@ pub struct AcpClient {
     sessions: Arc<SessionManager>,
     session_id: String,
     rx: broadcast::Receiver<SessionOutput>,
-    /// 未解析完的 stdout 残余。
-    buffer: String,
+    /// 未解析完的 stdout 原始字节残余（按字节缓存到 `\n`，避免跨块 UTF-8 被切碎）。
+    buffer: Vec<u8>,
     /// 已解析但尚未消费的帧。
     queue: VecDeque<Value>,
     next_id: AtomicI64,
     permission_handler: Option<AcpPermissionHandler>,
+    /// 串行化所有出方向帧（普通响应、并发审批任务回写与通知），保证一行一帧不交错。
+    write_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AcpClient {
@@ -81,10 +85,11 @@ impl AcpClient {
             sessions,
             session_id,
             rx,
-            buffer: String::new(),
+            buffer: Vec::new(),
             queue: VecDeque::new(),
             next_id: AtomicI64::new(1),
             permission_handler: None,
+            write_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -105,39 +110,15 @@ impl AcpClient {
 
     /// 发送一帧（自动补换行）。
     async fn send(&self, value: &Value) -> HostResult<()> {
-        let line = serde_json::to_string(value)
-            .map_err(|e| HostError::Invalid(format!("ACP 帧序列化失败: {e}")))?;
-        self.sessions
-            .write_input(&self.session_id, format!("{line}\n").as_bytes())
-            .await
+        send_frame(&self.sessions, &self.session_id, &self.write_lock, value).await
     }
 
     /// 把 stdout 字节吸收进帧队列（只接受完整 JSON 对象行）。
     ///
-    /// 帧缓冲上限 1 MiB：对端如果持续输出不含换行的数据（二进制/日志卡住），
-    /// 旧实现会让 `buffer` 无限增长；超限且仍凑不出完整帧时丢弃缓冲并告警。
-    const MAX_BUFFER_BYTES: usize = 1024 * 1024;
-
+    /// 先按原始字节切出以 `\n` 结尾的完整行再做 JSON/UTF-8 解码：多字节 UTF-8
+    /// 字符跨在两次 stdout 读取边界上时不会被 `from_utf8_lossy` 替换成 U+FFFD。
     fn absorb(&mut self, data: &[u8]) {
-        self.buffer.push_str(&String::from_utf8_lossy(data));
-        while let Some(index) = self.buffer.find('\n') {
-            let line = self.buffer[..index].trim().to_string();
-            self.buffer.drain(..=index);
-            if line.is_empty() {
-                continue;
-            }
-            // Agent 可能把日志写进 stdout：只接受完整 JSON 对象。
-            if let Ok(value @ Value::Object(_)) = serde_json::from_str::<Value>(&line) {
-                self.queue.push_back(value);
-            }
-        }
-        if self.buffer.len() > Self::MAX_BUFFER_BYTES {
-            tracing::warn!(
-                buffered = self.buffer.len(),
-                "ACP 帧缓冲超过 1 MiB 仍无完整帧，丢弃未完成内容"
-            );
-            self.buffer.clear();
-        }
+        absorb_lines(data, &mut self.buffer, &mut self.queue);
     }
 
     /// 取下一帧（带超时；会话退出时返回错误）。
@@ -145,7 +126,9 @@ impl AcpClient {
         if let Some(frame) = self.queue.pop_front() {
             return Ok(frame);
         }
-        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline = tokio::time::Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(tokio::time::Instant::now);
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
@@ -165,7 +148,13 @@ impl AcpClient {
                         exit.and_then(|e| e.code)
                     )))
                 }
-                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Lagged(skipped))) => {
+                    // 静默 continue 会把被挤掉的 JSON-RPC 响应或权限请求永久丢掉，
+                    // 让当前请求空转到 30 分钟超时。立即报错让调用方失败清理。
+                    return Err(HostError::Unavailable(format!(
+                        "ACP 会话输出流积压丢帧（落后 {skipped} 块），终止本次请求以防协议错序"
+                    )));
+                }
                 Ok(Err(broadcast::error::RecvError::Closed)) => {
                     return Err(HostError::Conflict("ACP 会话输出通道已关闭".into()))
                 }
@@ -197,38 +186,40 @@ impl AcpClient {
             if frame.get("method").is_some() && frame.get("id").is_some() {
                 if frame["method"] == "session/request_permission" {
                     let request_id = frame["id"].clone();
-                    let allowed = match self.permission_handler.clone() {
-                        Some(handler) => handler(frame.clone()).await,
-                        None => false,
-                    };
-                    let result = if allowed {
-                        let option_id = frame
-                            .get("params")
-                            .and_then(|p| p.get("options"))
-                            .and_then(Value::as_array)
-                            .and_then(|options| {
-                                options.iter().find_map(|option| {
-                                    let kind = option.get("kind").and_then(Value::as_str)?;
-                                    (kind.starts_with("allow") || kind == "selected")
-                                        .then(|| option.get("optionId").cloned())
-                                        .flatten()
-                                })
-                            });
-                        match option_id {
-                            Some(option_id) => json!({
-                                "outcome": { "outcome": "selected", "optionId": option_id }
-                            }),
-                            None => json!({ "outcome": { "outcome": "cancelled" } }),
+                    match self.permission_handler.clone() {
+                        None => {
+                            self.send(&json!({
+                                "jsonrpc": "2.0",
+                                "id": request_id,
+                                "result": permission_result(&frame, false)
+                            }))
+                            .await?;
                         }
-                    } else {
-                        json!({ "outcome": { "outcome": "cancelled" } })
-                    };
-                    self.send(&json!({
-                        "jsonrpc": "2.0",
-                        "id": request_id,
-                        "result": result
-                    }))
-                    .await?;
+                        Some(handler) => {
+                            // 人工审批最长可挂起 55s：派生并发任务等待裁决并通过写锁回写，
+                            // 读循环继续排空 `rx`，避免审批期间广播缓冲溢出 Lagged 丢帧。
+                            let sessions = self.sessions.clone();
+                            let session_id = self.session_id.clone();
+                            let write_lock = self.write_lock.clone();
+                            tokio::spawn(async move {
+                                let allowed = handler(frame.clone()).await;
+                                let response = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": request_id,
+                                    "result": permission_result(&frame, allowed)
+                                });
+                                if let Err(err) =
+                                    send_frame(&sessions, &session_id, &write_lock, &response).await
+                                {
+                                    tracing::warn!(
+                                        session_id = %session_id,
+                                        error = %err,
+                                        "ACP 权限审批结果回写失败"
+                                    );
+                                }
+                            });
+                        }
+                    }
                 }
                 continue;
             }
@@ -335,7 +326,16 @@ impl AcpClient {
                 &mut transcript,
                 on_update,
             )
-            .await?;
+            .await;
+        let result = match result {
+            Ok(result) => result,
+            Err(err) => {
+                // 超时/出错/流异常时主动通知 Agent 取消当前轮次（尽力而为），
+                // 避免迟到的 session/update 污染下一轮 prompt。
+                let _ = self.cancel(acp_session_id).await;
+                return Err(err);
+            }
+        };
         Ok(AcpPromptOutcome {
             acp_session_id: acp_session_id.to_string(),
             stop_reason: result
@@ -359,6 +359,86 @@ impl AcpClient {
     }
 }
 
+async fn send_frame(
+    sessions: &SessionManager,
+    session_id: &str,
+    write_lock: &tokio::sync::Mutex<()>,
+    value: &Value,
+) -> HostResult<()> {
+    let line = serde_json::to_string(value)
+        .map_err(|e| HostError::Invalid(format!("ACP 帧序列化失败: {e}")))?;
+    let _guard = write_lock.lock().await;
+    sessions
+        .write_input(session_id, format!("{line}\n").as_bytes())
+        .await
+}
+
+fn trim_ascii(mut slice: &[u8]) -> &[u8] {
+    while let Some((first, rest)) = slice.split_first() {
+        if first.is_ascii_whitespace() {
+            slice = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((last, rest)) = slice.split_last() {
+        if last.is_ascii_whitespace() {
+            slice = rest;
+        } else {
+            break;
+        }
+    }
+    slice
+}
+
+fn absorb_lines(data: &[u8], buffer: &mut Vec<u8>, queue: &mut VecDeque<Value>) {
+    buffer.extend_from_slice(data);
+    while let Some(index) = buffer.iter().position(|b| *b == b'\n') {
+        let drained: Vec<u8> = buffer.drain(..=index).collect();
+        // drained 最后一个字节是 '\n'。
+        let line = trim_ascii(&drained[..drained.len().saturating_sub(1)]);
+        if line.is_empty() {
+            continue;
+        }
+        // Agent 可能把日志写进 stdout：只接受合法 UTF-8 的完整 JSON 对象行。
+        if let Ok(value @ Value::Object(_)) = serde_json::from_slice::<Value>(line) {
+            queue.push_back(value);
+        }
+    }
+    if buffer.len() > MAX_FRAME_BUFFER_BYTES {
+        tracing::warn!(
+            buffered = buffer.len(),
+            "ACP 帧缓冲超过 1 MiB 仍无完整帧，丢弃未完成内容"
+        );
+        buffer.clear();
+    }
+}
+
+fn permission_result(frame: &Value, allowed: bool) -> Value {
+    if allowed {
+        let option_id = frame
+            .get("params")
+            .and_then(|p| p.get("options"))
+            .and_then(Value::as_array)
+            .and_then(|options| {
+                options.iter().find_map(|option| {
+                    let kind = option.get("kind").and_then(Value::as_str)?;
+                    (kind.starts_with("allow") || kind == "selected")
+                        .then(|| option.get("optionId").cloned())
+                        .flatten()
+                })
+            });
+        match option_id {
+            Some(option_id) => json!({
+                "outcome": { "outcome": "selected", "optionId": option_id }
+            }),
+            None => json!({ "outcome": { "outcome": "cancelled" } }),
+        }
+    } else {
+        json!({ "outcome": { "outcome": "cancelled" } })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,29 +446,79 @@ mod tests {
     #[test]
     fn absorb_only_accepts_complete_json_objects() {
         // 协议纪律：智能体的日志行与半截帧不得进帧队列。
-        let mut buffer = String::new();
+        let mut buffer = Vec::new();
         let mut queue = VecDeque::new();
-        let absorb = |data: &str, buffer: &mut String, queue: &mut VecDeque<Value>| {
-            buffer.push_str(data);
-            while let Some(index) = buffer.find('\n') {
-                let line = buffer[..index].trim().to_string();
-                buffer.drain(..=index);
-                if line.is_empty() {
-                    continue;
-                }
-                if let Ok(value @ Value::Object(_)) = serde_json::from_str::<Value>(&line) {
-                    queue.push_back(value);
-                }
-            }
-        };
-        absorb(
-            "log line\n{\"id\":1,\"result\":{}}\n{\"id\":2",
+        absorb_lines(
+            b"log line\n{\"id\":1,\"result\":{}}\n{\"id\":2",
             &mut buffer,
             &mut queue,
         );
         assert_eq!(queue.len(), 1, "只接受完整 JSON 对象行");
-        absorb(",\"result\":{}}\n", &mut buffer, &mut queue);
+        absorb_lines(b",\"result\":{}}\n", &mut buffer, &mut queue);
         assert_eq!(queue.len(), 2, "半截帧补齐后应入队");
-        assert_eq!(buffer, "");
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn absorb_handles_multibyte_utf8_split_at_every_byte_boundary() {
+        let text = "你好🌍，ACP 流式增量解析✅";
+        let raw = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": { "sessionId": "s1", "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": text } } }
+        })
+        .to_string()
+        + "\n";
+        let bytes = raw.as_bytes();
+
+        // 逐字节喂入：所有多字节 UTF-8 字符都会被切在不同块边界上。
+        let mut buffer = Vec::new();
+        let mut queue = VecDeque::new();
+        for byte in bytes {
+            absorb_lines(std::slice::from_ref(byte), &mut buffer, &mut queue);
+        }
+        assert_eq!(queue.len(), 1);
+        assert_eq!(
+            queue[0]["params"]["update"]["content"]["text"].as_str(),
+            Some(text)
+        );
+        assert!(buffer.is_empty());
+
+        // 非 UTF-8 二进制日志行不应毒化缓冲，下一行合法 JSON 照常解析。
+        let mut mixed = VecDeque::new();
+        let mut payload = vec![0xffu8, 0xfe, 0x80];
+        payload.extend_from_slice(b" binary noise\n");
+        payload.extend_from_slice(raw.as_bytes());
+        absorb_lines(&payload, &mut buffer, &mut mixed);
+        assert_eq!(mixed.len(), 1);
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn permission_result_selects_allow_option_or_cancels() {
+        let frame = json!({
+            "method": "session/request_permission",
+            "params": {
+                "options": [
+                    { "optionId": "rej-1", "kind": "reject_once" },
+                    { "optionId": "allow-1", "kind": "allow_once" },
+                    { "optionId": "allow-always", "kind": "allow_always" }
+                ]
+            }
+        });
+        assert_eq!(
+            permission_result(&frame, true),
+            json!({ "outcome": { "outcome": "selected", "optionId": "allow-1" } })
+        );
+        assert_eq!(
+            permission_result(&frame, false),
+            json!({ "outcome": { "outcome": "cancelled" } })
+        );
+        let only_reject =
+            json!({ "params": { "options": [{ "optionId": "r", "kind": "reject_once" }] } });
+        assert_eq!(
+            permission_result(&only_reject, true),
+            json!({ "outcome": { "outcome": "cancelled" } })
+        );
     }
 }

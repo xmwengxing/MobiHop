@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -134,16 +134,103 @@ impl TokenError {
     }
 }
 
+/// 撤销表全局 nonce 条目硬上限（防御按 nonce 撤销接口被刷爆内存）。
+const MAX_REVOCATION_NONCES: usize = 100_000;
+/// 撤销表跟踪的会话 ID 上限。
+const MAX_REVOCATION_SESSIONS: usize = 16_384;
+
+#[derive(Debug, Default)]
+struct RevocationState {
+    revoked_sessions: HashSet<String>,
+    /// nonce -> 原 token 过期时间（expires_at_ms）。token 自然过期后 verify 在过期分支即拒绝，
+    /// 无需再在撤销表保留其 nonce，因此到期即可安全遗忘。
+    revoked_nonces: HashMap<String, u64>,
+    /// 每个会话已签发的 nonce 集合（nonce -> expires_at_ms）：整会话撤销时逐个搬进
+    /// `revoked_nonces`，解除会话撤销后旧 token 也不会复活。
+    session_nonces: HashMap<String, HashMap<String, u64>>,
+    /// 见过的最大业务时间戳：作为惰性清理基准（与测试传入的固定时间轴兼容）。
+    max_now_ms: u64,
+    /// 上次全量清理已过期 nonce 时的 `max_now_ms`（避免每次签发都做 O(n) 全表扫描）。
+    last_prune_ms: u64,
+}
+
+impl RevocationState {
+    fn observe_time(&mut self, now_ms: u64) {
+        if now_ms > self.max_now_ms {
+            self.max_now_ms = now_ms;
+        }
+    }
+
+    fn prune_expired_nonces(&mut self) {
+        let now = self.max_now_ms;
+        self.revoked_nonces.retain(|_, exp| *exp > now);
+        self.session_nonces.retain(|_, nonces| {
+            nonces.retain(|_, exp| *exp > now);
+            !nonces.is_empty()
+        });
+    }
+
+    fn enforce_caps(&mut self) {
+        let total_nonces = self.revoked_nonces.len()
+            + self
+                .session_nonces
+                .values()
+                .map(HashMap::len)
+                .sum::<usize>();
+        if self.max_now_ms.saturating_sub(self.last_prune_ms) >= 10_000
+            || total_nonces > MAX_REVOCATION_NONCES
+        {
+            self.prune_expired_nonces();
+            self.last_prune_ms = self.max_now_ms;
+        }
+        let total_nonces = self.revoked_nonces.len()
+            + self
+                .session_nonces
+                .values()
+                .map(HashMap::len)
+                .sum::<usize>();
+        if total_nonces > MAX_REVOCATION_NONCES {
+            // 收集所有 nonce 的过期时间并只保留最晚到期的一部分。
+            let mut all: Vec<(String, u64)> = self
+                .revoked_nonces
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect();
+            for nonces in self.session_nonces.values() {
+                for (k, v) in nonces {
+                    all.push((k.clone(), *v));
+                }
+            }
+            all.sort_unstable_by_key(|(_, exp)| *exp);
+            let keep_from = all.len().saturating_sub(MAX_REVOCATION_NONCES / 2);
+            let keep: HashSet<&str> = all[keep_from..]
+                .iter()
+                .map(|(nonce, _)| nonce.as_str())
+                .collect();
+            self.revoked_nonces.retain(|k, _| keep.contains(k.as_str()));
+            for nonces in self.session_nonces.values_mut() {
+                nonces.retain(|k, _| keep.contains(k.as_str()));
+            }
+            self.session_nonces.retain(|_, nonces| !nonces.is_empty());
+        }
+        if self.revoked_sessions.len() > MAX_REVOCATION_SESSIONS {
+            while self.revoked_sessions.len() > MAX_REVOCATION_SESSIONS {
+                let Some(first) = self.revoked_sessions.iter().next().cloned() else {
+                    break;
+                };
+                self.revoked_sessions.remove(&first);
+            }
+        }
+    }
+}
+
 /// Phase 2：进程内共享的 token 撤销表（按整会话与按 nonce）。
 ///
 /// 只存在内存中；节点重启后旧 token 仍受短 TTL 上限约束（≤60 分钟）。
+/// nonce 记录携带原 token 过期时间并惰性清理，不随续签无限增长。
 #[derive(Debug, Default)]
 pub struct TokenRevocationStore {
-    revoked_sessions: RwLock<HashSet<String>>,
-    revoked_nonces: RwLock<HashSet<String>>,
-    /// 每个会话已签发的 nonce 集合：整会话撤销时逐个搬进 `revoked_nonces`，
-    /// 这样之后即使解除会话撤销，旧 token 也永远不会复活（只允许重新签发新 token）。
-    session_nonces: RwLock<HashMap<String, HashSet<String>>>,
+    inner: Mutex<RevocationState>,
 }
 
 impl TokenRevocationStore {
@@ -151,16 +238,22 @@ impl TokenRevocationStore {
         Self::default()
     }
 
-    fn register_issued(&self, session_id: &str, nonce: &str) {
-        if session_id.is_empty() || nonce.is_empty() {
+    fn lock(&self) -> std::sync::MutexGuard<'_, RevocationState> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn register_issued(&self, claims: &SessionTokenClaims) {
+        if claims.session_id.is_empty() || claims.nonce.is_empty() {
             return;
         }
-        self.session_nonces
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(session_id.to_string())
+        let mut state = self.lock();
+        state.observe_time(claims.issued_at_ms);
+        state
+            .session_nonces
+            .entry(claims.session_id.clone())
             .or_default()
-            .insert(nonce.to_string());
+            .insert(claims.nonce.clone(), claims.expires_at_ms);
+        state.enforce_caps();
     }
 
     /// 撤销某个会话的全部 Session Token。
@@ -168,59 +261,74 @@ impl TokenRevocationStore {
         if session_id.is_empty() {
             return;
         }
-        self.revoked_sessions
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(session_id.to_string());
-        if let Some(nonces) = self
-            .session_nonces
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(session_id)
-        {
-            self.revoked_nonces
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .extend(nonces);
+        let mut state = self.lock();
+        state.revoked_sessions.insert(session_id.to_string());
+        if let Some(nonces) = state.session_nonces.remove(session_id) {
+            state.revoked_nonces.extend(nonces);
         }
+        state.enforce_caps();
     }
 
     /// 解除会话撤销（旧 token 已逐个撤销，不会复活；允许重新签发新 token）。
     pub fn unrevoke_session(&self, session_id: &str) -> bool {
-        self.revoked_sessions
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(session_id)
+        self.lock().revoked_sessions.remove(session_id)
     }
 
     /// 会话是否处于撤销态（新签发应被拒绝）。
     pub fn is_session_revoked(&self, session_id: &str) -> bool {
-        self.revoked_sessions
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(session_id)
+        self.lock().revoked_sessions.contains(session_id)
     }
 
-    /// 按 token 的 nonce 精确撤销单个 token。
+    /// 按 token 的 nonce 精确撤销单个 token（保留上限为最大 token 寿命）。
     pub fn revoke_nonce(&self, nonce: &str) {
         if nonce.is_empty() {
             return;
         }
-        self.revoked_nonces
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(nonce.to_string());
+        let mut state = self.lock();
+        // 本签发器签出的任何 token 都满足 `issued_at <= max_now_ms`，故其过期时间
+        // 不超过 `max_now_ms + MAX_TTL_MS`；用同一时间轴计算保留期，既不误清未过期
+        // token 的撤销记录，也能在到期后安全遗忘。
+        let base = if state.max_now_ms == 0 {
+            crate::error::now_ms()
+        } else {
+            state.max_now_ms
+        };
+        let exp = base.saturating_add(MAX_TTL_MS);
+        state.revoked_nonces.insert(nonce.to_string(), exp);
+        state.enforce_caps();
+    }
+
+    /// 按已知过期时间撤销 nonce（供内部精确撤销已签发 token 使用）。
+    pub fn revoke_nonce_until(&self, nonce: &str, expires_at_ms: u64) {
+        if nonce.is_empty() {
+            return;
+        }
+        let mut state = self.lock();
+        if expires_at_ms > state.max_now_ms {
+            state
+                .revoked_nonces
+                .insert(nonce.to_string(), expires_at_ms);
+        }
+        state.enforce_caps();
     }
 
     pub fn is_nonce_revoked(&self, nonce: &str) -> bool {
-        self.revoked_nonces
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(nonce)
+        self.lock().revoked_nonces.contains_key(nonce)
     }
 
     pub fn is_revoked(&self, claims: &SessionTokenClaims) -> bool {
-        self.is_session_revoked(&claims.session_id) || self.is_nonce_revoked(&claims.nonce)
+        self.is_revoked_at(claims, claims.issued_at_ms)
+    }
+
+    fn is_revoked_at(&self, claims: &SessionTokenClaims, now_ms: u64) -> bool {
+        let mut state = self.lock();
+        state.observe_time(now_ms.max(claims.issued_at_ms));
+        // 惰性清理仅在写锁内顺带执行，避免每次 verify 都做全表扫描。
+        if state.revoked_nonces.len() > 4096 || state.session_nonces.len() > 1024 {
+            state.prune_expired_nonces();
+        }
+        state.revoked_sessions.contains(&claims.session_id)
+            || state.revoked_nonces.contains_key(&claims.nonce)
     }
 }
 
@@ -300,8 +408,7 @@ impl SessionTokenIssuer {
         let payload = serde_json::to_vec(&claims)?;
         let encoded = URL_SAFE_NO_PAD.encode(payload);
         let signature = self.key.sign(signing_message(&encoded).as_bytes());
-        self.revocations
-            .register_issued(&claims.session_id, &claims.nonce);
+        self.revocations.register_issued(&claims);
         Ok(format!(
             "{TOKEN_VERSION}.{encoded}.{}",
             URL_SAFE_NO_PAD.encode(signature.to_bytes())
@@ -335,6 +442,12 @@ impl SessionTokenIssuer {
     /// 按 nonce 撤销单个 token。
     pub fn revoke_nonce(&self, nonce: &str) {
         self.revocations.revoke_nonce(nonce);
+    }
+
+    /// 按 token 中的过期时间精确撤销单个 token（避免无差别延长 nonce 驻留）。
+    pub fn revoke_claims_token(&self, claims: &SessionTokenClaims) {
+        self.revocations
+            .revoke_nonce_until(&claims.nonce, claims.expires_at_ms);
     }
 }
 
@@ -394,7 +507,7 @@ impl SessionTokenVerifier {
         if claims.expired(now_ms) {
             return Err(TokenError::Expired);
         }
-        if self.revocations.is_revoked(&claims) {
+        if self.revocations.is_revoked_at(&claims, now_ms) {
             return Err(TokenError::Revoked);
         }
         Ok(claims)
@@ -412,7 +525,7 @@ impl SessionTokenVerifier {
         if claims.expired(now_ms) {
             return Err(TokenError::Expired);
         }
-        if self.revocations.is_revoked(claims) {
+        if self.revocations.is_revoked_at(claims, now_ms) {
             return Err(TokenError::Revoked);
         }
         Ok(())
@@ -533,6 +646,9 @@ fn key_path(data_dir: &Path) -> PathBuf {
 fn load_or_generate_key(data_dir: &Path) -> HostResult<IdentityKey> {
     let path = key_path(data_dir);
     if path.exists() {
+        // 旧版本生成的 host-token.key 在 Windows 上可能仍是继承的宽松 DACL：
+        // 每次加载都做一次幂等收紧（尽力而为，失败降级告警不阻断启动）。
+        tighten_key_permissions(&path);
         return read_key_retry(&path);
     }
     std::fs::create_dir_all(data_dir)
@@ -592,11 +708,10 @@ fn write_key_temp(tmp_path: &Path, hex_key: &str) -> HostResult<()> {
         .map_err(|e| HostError::Internal(format!("写入 host-token.key 失败: {e}")))?;
     file.sync_all()
         .map_err(|e| HostError::Internal(format!("落盘 host-token.key 失败: {e}")))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-    }
+    drop(file);
+    // 在硬链接发布前收紧临时文件 ACL：NTFS 硬链接共享同一安全描述符，
+    // 因此最终路径从出现的第一刻起就是收紧后的权限，不存在可读窗口。
+    tighten_key_permissions(tmp_path);
     Ok(())
 }
 
@@ -615,16 +730,120 @@ fn create_key_file(path: &Path, hex_key: &str) -> std::io::Result<bool> {
         Ok(mut file) => {
             file.write_all(hex_key.as_bytes())?;
             file.sync_all()?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-            }
+            drop(file);
+            tighten_key_permissions(path);
             Ok(true)
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
         Err(err) => Err(err),
     }
+}
+
+/// 收紧 `host-token.key` 文件权限：Unix `0600`；Windows 去继承并仅授
+/// 当前进程用户 SID（完全控制）+ Administrators（完全控制）+ SYSTEM（读）。
+///
+/// 与 `mobihop-node/src/keystore.rs` 同一纪律：必须按 SID（而非用户名）授权，
+/// 避免服务账户下 `%USERNAME%` 是 `HOST$` 机器账户导致 icacls 解析失败；
+/// 收紧失败只降级告警，不阻断节点启动。
+fn tighten_key_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            tracing::warn!(path = %path.display(), error = %err, "收紧 host-token.key 0600 权限失败");
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Err(err) = restrict_windows_key_acl(path) {
+            tracing::warn!(path = %path.display(), error = %err, "icacls 收紧 host-token.key ACL 失败（保留现有权限）");
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = path;
+}
+
+#[cfg(windows)]
+fn windows_system_tool(name: &str) -> PathBuf {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let abs = PathBuf::from(root).join("System32").join(name);
+    if abs.is_file() {
+        abs
+    } else {
+        PathBuf::from(name)
+    }
+}
+
+#[cfg(windows)]
+fn current_process_user_sid() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let output = std::process::Command::new(windows_system_tool("whoami.exe"))
+        .arg("/user")
+        .stdin(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.split_whitespace()
+        .find(|t| t.starts_with("S-1-"))
+        .map(str::to_string)
+}
+
+#[cfg(windows)]
+fn restrict_windows_key_acl(path: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    // SID 形式不受系统显示语言影响：S-1-5-32-544 = Administrators，S-1-5-18 = LocalSystem。
+    const ADMINISTRATORS_SID: &str = "*S-1-5-32-544:F";
+    const SYSTEM_READ_SID: &str = "*S-1-5-18:R";
+
+    let mut attempts: Vec<Vec<String>> = Vec::new();
+    if let Some(sid) = current_process_user_sid() {
+        attempts.push(vec![
+            "/inheritance:r".into(),
+            "/grant:r".into(),
+            format!("*{sid}:F"),
+            ADMINISTRATORS_SID.into(),
+            SYSTEM_READ_SID.into(),
+        ]);
+        // SYSTEM 完全控制兜底（当本进程非交互管理员运行时也能保证服务后续可读写替换）。
+        attempts.push(vec![
+            "/inheritance:r".into(),
+            "/grant:r".into(),
+            format!("*{sid}:F"),
+            ADMINISTRATORS_SID.into(),
+            "*S-1-5-18:F".into(),
+        ]);
+    }
+    // 无法解析当前用户 SID 时：保留继承同时至少不缩小现有属主权限，补 SYSTEM/Administrators。
+    attempts.push(vec![
+        "/grant".into(),
+        "*S-1-5-18:R".into(),
+        ADMINISTRATORS_SID.into(),
+    ]);
+
+    let icacls = windows_system_tool("icacls.exe");
+    let mut last_err = String::new();
+    for args in &attempts {
+        match std::process::Command::new(&icacls)
+            .arg(path)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            Ok(output) if output.status.success() => return Ok(()),
+            Ok(output) => {
+                last_err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            }
+            Err(err) => last_err = err.to_string(),
+        }
+    }
+    Err(last_err)
 }
 
 /// 读取密钥；若文件刚刚被并发创建、内容尚未就绪（空文件或半截），短暂重试。
@@ -935,6 +1154,77 @@ mod tests {
         assert_eq!(
             verifier.verify_claims_live(&claims, 1_000).unwrap_err(),
             TokenError::Revoked
+        );
+    }
+
+    #[test]
+    fn revocation_store_prunes_expired_nonces_and_caps_explicit_revoke() {
+        let issuer = issuer();
+        let verifier = issuer.verifier();
+
+        // 短 TTL token：签发后撤销会话，解除会话撤销后旧 token 依然因 nonce 撤销被拒。
+        let short = issuer.issue(&scope("s-short"), 500, 1_000).unwrap();
+        issuer.revoke_session("s-short");
+        assert!(issuer.revocations().unrevoke_session("s-short"));
+        assert_eq!(
+            verifier.verify(&short, "s-short", 1_100).unwrap_err(),
+            TokenError::Revoked
+        );
+        assert_eq!(
+            issuer
+                .revocations()
+                .inner
+                .lock()
+                .unwrap()
+                .revoked_nonces
+                .len(),
+            1
+        );
+
+        // 时间推进超过该 token 的过期时间（1_500ms）并再触发新签发：过期 nonce 被惰性清理。
+        let _ = issuer.issue(&scope("s-later"), 500, 20_000).unwrap();
+        let revocations = issuer.revocations();
+        let state = revocations.inner.lock().unwrap();
+        assert!(
+            state.revoked_nonces.is_empty(),
+            "已过期 token 的撤销 nonce 应被清理，实际 {} 条",
+            state.revoked_nonces.len()
+        );
+        drop(state);
+
+        // 直接按字符串撤销的 nonce 也有过期上限，推进时间后会被清除而非永久驻留。
+        issuer.revoke_nonce("manual-nonce");
+        assert!(issuer.revocations().is_nonce_revoked("manual-nonce"));
+        let _ = issuer
+            .issue(&scope("s-future"), 500, 20_000 + MAX_TTL_MS + 60_000)
+            .unwrap();
+        assert!(
+            !issuer.revocations().is_nonce_revoked("manual-nonce"),
+            "超出最大保留窗口的手动撤销 nonce 必须被清理"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_key_file_acl_excludes_broad_inherited_access() {
+        let dir = crate::test_support::TempDir::new("token-acl-win");
+        let a = SessionTokenIssuer::load_or_generate(dir.path(), "inst-acl").unwrap();
+        let path = dir.path().join(KEY_FILE);
+        // 加载已存在密钥也应保持可读并幂等收紧 ACL。
+        let b = SessionTokenIssuer::load_or_generate(dir.path(), "inst-acl").unwrap();
+        assert_eq!(a.node_id(), b.node_id());
+
+        let output = std::process::Command::new(super::windows_system_tool("icacls.exe"))
+            .arg(&path)
+            .output()
+            .expect("运行 icacls 查询 ACL");
+        assert!(output.status.success());
+        let text = String::from_utf8_lossy(&output.stdout);
+        // 收紧后不应再保留 BUILTIN\Users 或 Everyone 的继承 ACE。
+        assert!(!text.contains("Everyone:"), "ACL 不应包含 Everyone: {text}");
+        assert!(
+            !text.contains("BUILTIN\\Users:"),
+            "ACL 不应包含 Users: {text}"
         );
     }
 }

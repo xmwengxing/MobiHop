@@ -67,7 +67,7 @@ impl AgentHealthBackend for NodeAgentHealth {
             )
         });
 
-        // 2) 调用方白名单（空 = 拒绝一切远端调用）
+        // 2) 调用方白名单（是否限制取决于组网信任模式：PersonalMutual 不按此名单拒绝）
         let callers: Vec<String> = match &live {
             Some(view) => view.allowed_callers.clone().unwrap_or_default(),
             None => self.config.agent_allowed_callers.clone(),
@@ -76,8 +76,8 @@ impl AgentHealthBackend for NodeAgentHealth {
             AgentHealthCheck::warn(
                 "callers.allowlist",
                 "允许调用本机工具的调用方",
-                "白名单为空：任何远端调用都会被拒绝（零信任默认）",
-                "把需要调用本机工具的设备 NodeId 加进 agent_allowed_callers（控制台「安全 → 沙箱」可热改）",
+                "白名单为空：个人同网互信模式下远端按信任与沙箱策略放行；团队/严格模式由可信设备名单或白名单限制",
+                "如需限制来源设备，请到「安全 → 访问与 ACL（#security-access，信任模式）」配置可信设备或白名单（热生效）",
             )
         } else {
             AgentHealthCheck::ok(
@@ -145,7 +145,7 @@ impl AgentHealthBackend for NodeAgentHealth {
             None => AgentHealthCheck::ok(
                 "policy.runtime",
                 "授权策略",
-                "未配置 agent-policy.json：不设审批闸门，远端调用按白名单口径",
+                "未配置 agent-policy.json：不设显式规则闸门，远端调用按组网信任模式与沙箱策略裁决",
             ),
             Some(runtime) => {
                 let rules = runtime.policy().rules.len();
@@ -158,15 +158,23 @@ impl AgentHealthBackend for NodeAgentHealth {
         });
 
         // 6) 网格里的节点与已宣告智能体能力的节点
+        let self_id = self.router.self_id();
         let descriptors = self.router.descriptors().await;
-        let caps = self.router.agent_capabilities().await;
+        let remote_node_count = descriptors.iter().filter(|d| d.node_id != self_id).count();
+        let caps: Vec<_> = self
+            .router
+            .agent_capabilities()
+            .await
+            .into_iter()
+            .filter(|(id, _)| *id != self_id)
+            .collect();
         checks.push(if caps.is_empty() {
             AgentHealthCheck::warn(
                 "mesh.peers",
                 "可见的智能体设备",
                 format!(
-                    "已知 {n} 个节点，但没有任何节点宣告智能体能力",
-                    n = descriptors.len()
+                    "已知 {n} 个远端节点（不含本机），但没有任何远端节点宣告智能体能力",
+                    n = remote_node_count
                 ),
                 "确认对端节点也启用了智能体能力宣告，并且两台设备在同一个网络 / 能互通",
             )
@@ -175,8 +183,8 @@ impl AgentHealthBackend for NodeAgentHealth {
                 "mesh.peers",
                 "可见的智能体设备",
                 format!(
-                    "已知 {} 个节点，其中 {} 个宣告了智能体能力",
-                    descriptors.len(),
+                    "已知 {} 个远端节点（不含本机），其中 {} 个宣告了智能体能力",
+                    remote_node_count,
                     caps.len()
                 ),
             )

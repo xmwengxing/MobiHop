@@ -110,6 +110,8 @@ interface WebWorkspaceTab {
   harnessId: string;
   harnessLabel: string;
   opened: OpenedWebSession;
+  workspace?: string | null;
+  targetPort?: number;
   /** 若由本机旧反代 `createBrowserSession` 签发，记录 proxyId 以便准确撤销。 */
   legacyProxyId?: string;
 }
@@ -217,6 +219,7 @@ function TerminalTabPane({
   const [socket, setSocket] = useState<WebSocket | null>(null);
   const [status, setStatus] = useState<'connecting' | 'open' | 'closed' | 'error'>('connecting');
   const [writable, setWritable] = useState(true);
+  const [peerController, setPeerController] = useState<string | null>(null);
   const [readOnlyNotice, setReadOnlyNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [reconnectSeq, setReconnectSeq] = useState(0);
@@ -230,6 +233,7 @@ function TerminalTabPane({
       setStatus('connecting');
       setErrorMsg(null);
       setReadOnlyNotice(null);
+      setPeerController(null);
       try {
         if (tab.scope === 'local') {
           let canWrite = true;
@@ -303,6 +307,12 @@ function TerminalTabPane({
   }, [tab.scope, tab.peer, tab.sessionId, holder, reconnectSeq]);
 
   const handleFrame = useCallback((frame: TerminalFrame) => {
+    if (typeof frame.writable === 'boolean') {
+      setWritable(frame.writable);
+    }
+    if (typeof frame.controller === 'string' && frame.controller) {
+      setPeerController(frame.controller);
+    }
     if (frame.type === 'error' && frame.code === 'permission_denied') {
       setWritable(false);
       setReadOnlyNotice(taRef.current('remote.readOnlyDenied'));
@@ -375,7 +385,7 @@ function TerminalTabPane({
           >
             {writable
               ? ta('remote.controlHolding')
-              : ta('remote.readOnlyObserve', { holder: controller || ta('remote.unknownHolder') })}
+              : ta('remote.readOnlyObserve', { holder: controller || peerController || ta('remote.unknownHolder') })}
           </span>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -473,7 +483,8 @@ function WebTabPane({
   const isDirect = tab.opened.accessMode === 'mesh_direct';
   const urlSafe = isSafeRemoteWebUiUrl(tab.opened.url);
   const isLocalhostTunnel = !isDirect && /\.localhost(?::|\/|$)/i.test(tab.opened.url);
-  const mobileTunnelBlocked = urlSafe && isLocalhostTunnel && (isAndroid || isMobileBrowser());
+  const browserTunnelSupport = currentBrowserSessionSupport();
+  const mobileTunnelBlocked = urlSafe && isLocalhostTunnel && (isAndroid || isMobileBrowser() || !browserTunnelSupport.supported);
 
   async function handleReopen() {
     setReopening(true);
@@ -486,6 +497,14 @@ function WebTabPane({
 
   async function handleOpenExternal() {
     setOpenError(null);
+    if (mobileTunnelBlocked) {
+      setOpenError(
+        locale === 'zh-CN'
+          ? '当前浏览器与节点不在同一台机器（或为手机端），`*.localhost` 隧道地址只会解析到本机回环，无法在此外链打开。请在节点本机浏览器打开，或改用带 Session Token 的网关客户端。'
+          : 'This browser is not on the node host (or is on mobile): *.localhost resolves to the viewer machine loopback, not the node. Open the console on the node host instead.',
+      );
+      return;
+    }
     const ok = await openWebUiExternal(tab.opened.url);
     if (!ok) setOpenError(ta('remote.openExternalFailed'));
   }
@@ -562,6 +581,11 @@ function WebTabPane({
             {ta('remote.web.mobileTunnelTitle')}
           </div>
           <p className="text-xs leading-relaxed text-amber-100/90">{ta('remote.web.mobileTunnelDesc')}</p>
+          <p className="text-xs leading-relaxed text-amber-100/90">
+            {locale === 'zh-CN'
+              ? '原因：独立子域隧道使用 `*.localhost` 作为授权来源，浏览器会把它解析到「运行浏览器的这台设备」而非远端节点。跨设备或非回环控制面访问时该地址不可达，请改用带 Session Token 的网关访问或在节点本机打开。'
+              : 'Why: isolated tunnel origins use *.localhost, which browsers resolve to the machine running the browser — not the remote node. Use a Session Token gateway client or open the console on the node itself.'}
+          </p>
           <p className="break-all rounded-lg border border-amber-500/30 bg-slate-950/60 px-3 py-2 font-mono text-xs text-amber-100">
             {tab.opened.url}
           </p>
@@ -601,9 +625,9 @@ function WebTabPane({
           <iframe
             src={tab.opened.url}
             title={`${tab.deviceLabel} - ${tab.harnessLabel} WebUI`}
-            sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads allow-modals"
+            sandbox="allow-scripts allow-same-origin allow-forms allow-downloads allow-popups"
             referrerPolicy="no-referrer"
-            allow="clipboard-read; clipboard-write; fullscreen"
+            allow="clipboard-write; fullscreen"
             className={`${fullscreen ? 'min-h-0 flex-1' : 'h-[600px]'} w-full rounded-lg border border-[var(--console-border)] bg-[var(--mhop-embed-bg)]`}
           />
           {fullscreen ? null : (
@@ -648,6 +672,8 @@ export function RemoteAgentView({ tab = 'workspace', socket }: RemoteAgentViewPr
   const [launchWorkspace, setLaunchWorkspace] = useState('');
   const [launchBusy, setLaunchBusy] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
+  const [waitingApproval, setWaitingApproval] = useState(false);
+  const launchCancelRef = useRef(false);
 
   // 记录已处理过的跨页直达 hash，避免轮询重复打开
   const handledHashRef = useRef<string>('');
@@ -944,6 +970,11 @@ export function RemoteAgentView({ tab = 'workspace', socket }: RemoteAgentViewPr
           cwd: workspace,
           interaction: 'interactive',
         });
+        if (launchCancelRef.current) {
+          await sessionAction(created.id, 'terminate').catch(() => undefined);
+          void refreshAll(true);
+          return;
+        }
         openOrFocusTuiTab({
           scope: 'local',
           peer: 'local',
@@ -957,6 +988,10 @@ export function RemoteAgentView({ tab = 'workspace', socket }: RemoteAgentViewPr
           workspace,
           targetPort: target.detectedPort,
         });
+        if (launchCancelRef.current) {
+          if (opened.grantId) await revokeRemoteWebSession(opened.grantId).catch(() => undefined);
+          return;
+        }
         const tabId = `local:web:${opened.grantId ?? opened.url}`;
         setOpenTabs((prev) => [
           ...prev.filter((t) => t.id !== tabId),
@@ -969,6 +1004,8 @@ export function RemoteAgentView({ tab = 'workspace', socket }: RemoteAgentViewPr
             harnessId: target.harnessId,
             harnessLabel: target.harnessLabel,
             opened,
+            workspace: workspace ?? null,
+            targetPort: target.detectedPort,
           },
         ]);
         setActiveTabId(tabId);
@@ -979,6 +1016,11 @@ export function RemoteAgentView({ tab = 'workspace', socket }: RemoteAgentViewPr
         mode: 'tui',
         workspace,
       });
+      if (launchCancelRef.current) {
+        await actRemoteSession(target.peer, created.session.id, 'terminate').catch(() => undefined);
+        void refreshAll(true);
+        return;
+      }
       openOrFocusTuiTab({
         scope: 'remote',
         peer: target.peer,
@@ -993,6 +1035,10 @@ export function RemoteAgentView({ tab = 'workspace', socket }: RemoteAgentViewPr
         workspace,
         targetPort: target.detectedPort,
       });
+      if (launchCancelRef.current) {
+        if (opened.grantId) await revokeRemoteWebSession(opened.grantId).catch(() => undefined);
+        return;
+      }
       const tabId = `remote:${target.peer}:web:${opened.grantId ?? opened.url}`;
       setOpenTabs((prev) => [
         ...prev.filter((t) => t.id !== tabId),
@@ -1005,6 +1051,8 @@ export function RemoteAgentView({ tab = 'workspace', socket }: RemoteAgentViewPr
           harnessId: target.harnessId,
           harnessLabel: target.harnessLabel,
           opened,
+          workspace: workspace ?? null,
+          targetPort: target.detectedPort,
         },
       ]);
       setActiveTabId(tabId);
@@ -1016,34 +1064,53 @@ export function RemoteAgentView({ tab = 'workspace', socket }: RemoteAgentViewPr
   async function directLaunch(target: LaunchTarget, mode: 'tui' | 'web') {
     const key = `${target.scope}:${target.peer}:${target.harnessId}:${mode}`;
     if (directBusyKey) return;
+    launchCancelRef.current = false;
+    setWaitingApproval(false);
+    const waitTimer = window.setTimeout(() => {
+      if (!launchCancelRef.current) setWaitingApproval(true);
+    }, 3000);
     setDirectBusyKey(key);
     setError(null);
     setNotice(null);
     try {
       await runLaunch(target, mode, target.defaultWorkspace);
-      setNotice(
-        ta(mode === 'web' ? 'remote.directLaunchedWeb' : 'remote.directLaunchedTui', {
-          device: target.deviceLabel,
-          harness: target.harnessLabel,
-        }),
-      );
+      if (launchCancelRef.current) {
+        setNotice(locale === 'zh-CN' ? '已取消本次启动等待。' : 'Launch wait cancelled.');
+      } else {
+        setNotice(
+          ta(mode === 'web' ? 'remote.directLaunchedWeb' : 'remote.directLaunchedTui', {
+            device: target.deviceLabel,
+            harness: target.harnessLabel,
+          }),
+        );
+      }
     } catch (err) {
-      setError(describeHostError(err, mode === 'web' ? 'web' : 'create'));
+      if (!launchCancelRef.current) setError(describeHostError(err, mode === 'web' ? 'web' : 'create'));
     } finally {
+      window.clearTimeout(waitTimer);
+      setWaitingApproval(false);
       setDirectBusyKey(null);
     }
   }
 
   async function handleConfirmLaunch() {
     if (!launchTarget) return;
+    launchCancelRef.current = false;
+    setWaitingApproval(false);
+    const waitTimer = window.setTimeout(() => {
+      if (!launchCancelRef.current) setWaitingApproval(true);
+    }, 3000);
     setLaunchBusy(true);
     setLaunchError(null);
     try {
       await runLaunch(launchTarget, launchMode, launchWorkspace);
-      setLaunchTarget(null);
+      if (!launchCancelRef.current) setLaunchTarget(null);
+      else setLaunchError(locale === 'zh-CN' ? '已取消启动等待，未打开新工作区。' : 'Launch wait cancelled.');
     } catch (err) {
-      setLaunchError(describeHostError(err, launchMode === 'web' ? 'web' : 'create'));
+      if (!launchCancelRef.current) setLaunchError(describeHostError(err, launchMode === 'web' ? 'web' : 'create'));
     } finally {
+      window.clearTimeout(waitTimer);
+      setWaitingApproval(false);
       setLaunchBusy(false);
     }
   }
@@ -1142,17 +1209,18 @@ export function RemoteAgentView({ tab = 'workspace', socket }: RemoteAgentViewPr
   }
 
   async function handleReopenWebTab(target: WebWorkspaceTab) {
-    const oldGrant = target.opened.grantId;
-    if (target.legacyProxyId && oldGrant) {
-      await revokeBrowserSession(target.legacyProxyId, oldGrant);
-    } else if (oldGrant) {
-      await revokeRemoteWebSession(oldGrant);
-    }
     try {
       const reopened =
         target.scope === 'local'
-          ? await openLocalHarnessWeb(target.harnessId)
-          : await openRemoteWebSession(target.peer, { harnessId: target.harnessId });
+          ? await openLocalHarnessWeb(target.harnessId, {
+              workspace: target.workspace ?? undefined,
+              targetPort: target.targetPort,
+            })
+          : await openRemoteWebSession(target.peer, {
+              harnessId: target.harnessId,
+              workspace: target.workspace ?? undefined,
+              targetPort: target.targetPort,
+            });
       setOpenTabs((prev) =>
         prev.map((item) =>
           item.id === target.id && item.kind === 'web'
@@ -1160,6 +1228,13 @@ export function RemoteAgentView({ tab = 'workspace', socket }: RemoteAgentViewPr
             : item,
         ),
       );
+      // 先成功拿到新授权并替换标签页，再撤销旧授权，避免重开失败时旧窗口也失效。
+      const oldGrant = target.opened.grantId;
+      if (target.legacyProxyId && oldGrant) {
+        await revokeBrowserSession(target.legacyProxyId, oldGrant);
+      } else if (oldGrant && oldGrant !== reopened.grantId) {
+        await revokeRemoteWebSession(oldGrant);
+      }
     } catch (err) {
       setError(describeHostError(err, 'web'));
     }
@@ -1233,6 +1308,25 @@ export function RemoteAgentView({ tab = 'workspace', socket }: RemoteAgentViewPr
         >
           {notice}
         </p>
+      ) : null}
+      {waitingApproval ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-100">
+          <span>
+            {locale === 'zh-CN'
+              ? '等待对端审批中…（批准后自动继续执行；也可取消本次等待）'
+              : 'Waiting for approval… (resumes automatically once approved; you can cancel waiting)'}
+          </span>
+          <button
+            type="button"
+            className="console-button"
+            onClick={() => {
+              launchCancelRef.current = true;
+              setWaitingApproval(false);
+            }}
+          >
+            {locale === 'zh-CN' ? '取消等待' : 'Cancel wait'}
+          </button>
+        </div>
       ) : null}
 
       <div
@@ -1467,8 +1561,18 @@ export function RemoteAgentView({ tab = 'workspace', socket }: RemoteAgentViewPr
                           {peer.error ? (
                             <p className="flex flex-wrap items-start gap-1.5 rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[11px] leading-relaxed text-amber-200">
                               <AlertCircle aria-hidden="true" className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                              <span className="min-w-0 flex-1">{friendlyPeerError(peer.error, ta)}</span>
-                              {/白名单|allowed_callers|未授权|allowlist/i.test(peer.error) ? (
+                              <span className="min-w-0 flex-1">
+                                {friendlyPeerError(peer.error, ta)}
+                                {/审批|approval|permission|denied|forbidden|权限|未共享/i.test(peer.error) ? (
+                                  <span className="mt-0.5 block text-[11px] text-amber-100/90">
+                                    {locale === 'zh-CN'
+                                      ? '这是对端设备的准入/审批限制：需对端机主在对端的「安全中心 → 审批与策略 / 访问与 ACL」批准本设备（NodeId）或调整对端信任模式/共享设置，改本机安全页无法放行对端。'
+                                      : 'This is enforced by the remote device: ask the remote owner to approve this device NodeId or adjust trust/sharing on the remote security settings. Changing your local security page cannot bypass it.'}
+                                  </span>
+                                ) : null}
+                              </span>
+                              {/白名单|allowed_callers|未授权|allowlist/i.test(peer.error) &&
+                              !/对端|remote peer|审批|approval|permission|denied|forbidden/i.test(peer.error) ? (
                                 <a href="#security-access" className="console-link shrink-0 text-[11px]">
                                   {ta('remote.goAuthorize')}
                                 </a>
@@ -1769,10 +1873,10 @@ export function RemoteAgentView({ tab = 'workspace', socket }: RemoteAgentViewPr
               {ta('common.cancel')}
             </button>
             <button
-              type="button"
+              type="submit"
+              form="remote-launch-form"
               className="console-button console-primary"
               disabled={launchBusy}
-              onClick={() => void handleConfirmLaunch()}
             >
               {launchBusy ? ta('remote.launching') : launchMode === 'web' ? ta('remote.launchWeb') : ta('remote.launchTui')}
             </button>
@@ -1780,7 +1884,33 @@ export function RemoteAgentView({ tab = 'workspace', socket }: RemoteAgentViewPr
         }
       >
         {launchTarget ? (
-          <div className="space-y-4 text-sm">
+          <form
+            id="remote-launch-form"
+            className="space-y-4 text-sm"
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (!launchBusy) void handleConfirmLaunch();
+            }}
+          >
+            {waitingApproval ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-100">
+                <span>
+                  {locale === 'zh-CN'
+                    ? '等待审批中…（批准后自动继续执行）'
+                    : 'Waiting for approval… (auto-resumes once approved)'}
+                </span>
+                <button
+                  type="button"
+                  className="console-button"
+                  onClick={() => {
+                    launchCancelRef.current = true;
+                    setWaitingApproval(false);
+                  }}
+                >
+                  {locale === 'zh-CN' ? '取消等待' : 'Cancel wait'}
+                </button>
+              </div>
+            ) : null}
             {launchError ? (
               <p className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
                 {launchError}
@@ -1842,7 +1972,7 @@ export function RemoteAgentView({ tab = 'workspace', socket }: RemoteAgentViewPr
                     ? ta('remote.launchHintTunnelPort', { port: launchTarget.detectedPort })
                     : ta('remote.launchHintTunnelManaged')}
             </p>
-          </div>
+          </form>
         ) : null}
       </Modal>
 

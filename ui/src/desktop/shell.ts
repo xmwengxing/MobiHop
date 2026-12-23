@@ -314,21 +314,94 @@ export async function openWebUiExternal(raw: string): Promise<boolean> {
       return false;
     }
   }
-  if (typeof document === 'undefined') return false;
-  // `window.open(..., 'noopener')` 按规范会返回 null，即使新标签页已正常打开；
-  // 用带 rel=noopener 的临时链接触发真实用户打开，既隔离 opener 又能可靠返回成功。
-  const link = document.createElement('a');
-  link.href = trimmed;
-  link.target = '_blank';
-  link.rel = 'noopener noreferrer';
-  link.style.display = 'none';
-  document.body.appendChild(link);
+  if (typeof window === 'undefined') return false;
+  // 不使用带 noopener 的 window.open 特性串（那会按规范固定返回 null，无法区分拦截）；
+  // 显式打开后手动清空 opener，window.open 返回 null 时如实判定为「可能被拦截」。
+  const opened = window.open(trimmed, '_blank');
+  if (!opened) return false;
   try {
-    link.click();
-  } finally {
-    link.remove();
+    opened.opener = null;
+  } catch {
+    // 跨源句柄的 opener 清理失败不阻断已打开的窗口。
   }
   return true;
+}
+
+/** 预开外部 WebUI 句柄：在按钮点击的同步调用栈创建，异步拿到 URL 后再提交地址。 */
+export interface ExternalWebOpenHandle {
+  open: (url: string) => Promise<boolean>;
+  cancel: () => void;
+}
+
+/**
+ * 在按钮同步 onClick 里先调 `beginExternalWebOpen()`，等 `await` 接口拿到 URL 后调
+ * `await handle.open(url)`（失败或异常时调 `handle.cancel()` 回收预开的 about:blank）。
+ * 这样即使远程冷启动超过浏览器 transient user activation 窗口也不会被弹窗拦截。
+ * Tauri 桌面壳无需预开窗口，直接走原生 `mh_open_webui_in_browser`。
+ */
+export function beginExternalWebOpen(): ExternalWebOpenHandle {
+  if (tauriInvoke()) {
+    return {
+      open: (url: string) => openWebUiExternal(url),
+      cancel() { /* 桌面壳未预开窗口 */ },
+    };
+  }
+  let preWindow: Window | null = null;
+  if (typeof window !== 'undefined' && typeof window.open === 'function') {
+    try {
+      preWindow = window.open('about:blank', '_blank');
+    } catch {
+      preWindow = null;
+    }
+    if (preWindow) {
+      try {
+        preWindow.opener = null;
+      } catch {
+        // 忽略 opener 清理异常
+      }
+    }
+  }
+  const closePre = () => {
+    if (preWindow && !preWindow.closed) {
+      try {
+        preWindow.close();
+      } catch {
+        // 忽略已关闭窗口
+      }
+    }
+    preWindow = null;
+  };
+  return {
+    async open(url: string) {
+      const trimmed = url.trim();
+      if (!isSafeRemoteWebUiUrl(trimmed)) {
+        closePre();
+        return false;
+      }
+      if (tauriInvoke()) {
+        closePre();
+        return openWebUiExternal(trimmed);
+      }
+      if (preWindow && !preWindow.closed) {
+        try {
+          const targetWin = preWindow;
+          preWindow = null;
+          targetWin.location.href = trimmed;
+          try {
+            targetWin.focus();
+          } catch {
+            // 聚焦失败不影响导航
+          }
+          return true;
+        } catch {
+          preWindow = null;
+        }
+      }
+      preWindow = null;
+      return openWebUiExternal(trimmed);
+    },
+    cancel: closePre,
+  };
 }
 
 export async function openShellWindow(

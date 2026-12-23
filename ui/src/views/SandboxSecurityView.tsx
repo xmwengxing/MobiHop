@@ -6,12 +6,11 @@
  * 2. 管理命令过滤黑名单；
  * 3. B-5：管理命令策略（只读模式 + 显式白名单）—— 原来页面看不到这两项，用户无从判断
  *    「只读模式是否开启、白名单里有什么」；
- * 4. 查看历史审计日志（表格 + 过滤）。
  *
  * 数据来源：
  * - REST `GET/PUT /api/v1/agent/sandbox`（白名单 + 黑名单 + 命令策略）
- * - REST `GET /api/v1/agent/audit`（历史审计日志）
  * 调用方白名单与内置工具暴露已归位到「安全 → 信任模式」与「智能体协同 → 工具联邦」。
+ * 审计日志已统一合并到「安全 → 安全审计」的 HostCallAuditCard，本页不再重复拉取或渲染。
  */
 
 import { useEffect, useMemo, useState } from 'react';
@@ -22,22 +21,18 @@ import {
   History,
   Plus,
   Save,
-  ScrollText,
   ShieldAlert,
   ShieldCheck,
   Trash2,
 } from 'lucide-react';
-import { fetchAuditLog, fetchSandbox, saveSandbox } from '../api/client';
-import type { AuditEntry, SandboxAllowedDir, SandboxDirMode } from '../api/types';
+import { fetchSandbox, saveSandbox } from '../api/client';
+import type { SandboxAllowedDir, SandboxDirMode } from '../api/types';
 import { Section, StateBanner, ToggleSwitch, useConfirm } from '../components';
 import { useApi } from '../hooks/useApi';
 import { useCapabilities } from '../hooks/useCapabilities';
 import { useUnsavedChanges } from '../hooks/useUnsavedChanges';
 import { useI18n, type MessageParams } from '../i18n';
 import { tAgents, type AgentsMessageKey } from '../i18n/agents';
-
-/** 审计裁决结果筛选选项（对应后端 `AuditEntry.outcome`）。 */
-type ResultFilter = 'all' | 'allowed' | 'denied' | 'done' | 'pending-approval';
 
 /** 白名单目录行。 */
 function DirRow({
@@ -124,78 +119,12 @@ function CommandRow({
   );
 }
 
-/** 审计日志表格。 */
-function AuditTable({ entries }: { entries: AuditEntry[] }) {
-  const { locale } = useI18n();
-  const ta = (key: AgentsMessageKey, params?: MessageParams) => tAgents(key, params, locale);
-  if (entries.length === 0) {
-    return <StateBanner kind="empty" message={ta('sandbox.audit.empty')} />;
-  }
-  return (
-    <div className="overflow-x-auto">
-      <table className="w-full min-w-[680px] border-collapse text-left">
-        <caption className="sr-only">{ta('sandbox.audit.caption')}</caption>
-        <thead>
-          <tr className="border-b border-slate-700 text-[11px] uppercase tracking-wider text-slate-500">
-            <th scope="col" className="px-3 py-2 font-medium">
-              {ta('sandbox.audit.colTime')}
-            </th>
-            <th scope="col" className="px-3 py-2 font-medium">
-              {ta('sandbox.audit.colCaller')}
-            </th>
-            <th scope="col" className="px-3 py-2 font-medium">
-              {ta('sandbox.audit.colTool')}
-            </th>
-            <th scope="col" className="px-3 py-2 font-medium">
-              {ta('sandbox.audit.colSummary')}
-            </th>
-            <th scope="col" className="px-3 py-2 font-medium">
-              {ta('sandbox.audit.colOutcome')}
-            </th>
-          </tr>
-        </thead>
-        <tbody>
-          {entries.map((entry) => (
-            <tr
-              key={`${entry.atMs}-${entry.nodeAlias}-${entry.toolName}`}
-              className="table-row-hover border-b border-slate-800/70 transition-colors last:border-b-0"
-            >
-              <td className="whitespace-nowrap px-3 py-2 font-mono text-[11px] text-slate-400">
-                {new Date(entry.atMs).toLocaleString(locale, { hour12: false })}
-              </td>
-              <td className="px-3 py-2 font-mono text-xs text-violet-300">{entry.nodeAlias}</td>
-              <td className="px-3 py-2 font-mono text-xs text-cyan-300">{entry.toolName}</td>
-              <td className="max-w-[360px] px-3 py-2 font-mono text-[11px] text-slate-400">
-                <span className="break-all">{entry.summary || '—'}</span>
-              </td>
-              <td className="px-3 py-2">
-                <span
-                  className={`rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${
-                    entry.outcome === 'allowed' || entry.outcome === 'done'
-                      ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
-                      : entry.outcome === 'denied'
-                        ? 'border-rose-500/40 bg-rose-500/10 text-rose-300'
-                        : 'border-amber-500/40 bg-amber-500/10 text-amber-300'
-                  }`}
-                >
-                  {entry.outcome}
-                </span>
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
-  );
-}
-
 export function SandboxSecurityView({ tab }: { tab: string }) {
   const { locale } = useI18n();
   const ta = (key: AgentsMessageKey, params?: MessageParams) => tAgents(key, params, locale);
   const caps = useCapabilities();
   const [confirm, confirmDialog] = useConfirm();
   const sandboxQuery = useApi(() => fetchSandbox());
-  const auditQuery = useApi(() => fetchAuditLog());
 
   /** 本地草稿状态（编辑中，未保存）。 */
   const [dirs, setDirs] = useState<SandboxAllowedDir[]>([]);
@@ -211,11 +140,7 @@ export function SandboxSecurityView({ tab }: { tab: string }) {
   const [saveMsg, setSaveMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [modified, setModified] = useState(false);
   const canWrite = caps.canWrite('sandbox.policy') && !!sandboxQuery.data && !sandboxQuery.error && !sandboxQuery.refreshing && !saving;
-  useUnsavedChanges(
-    modified ||
-      Boolean(newPath.trim() || newCommand.trim() || newAllowCommand.trim()) ||
-      saving,
-  );
+  const hasPendingInput = Boolean(newPath.trim() || newCommand.trim() || newAllowCommand.trim());
 
   const unsavedCount = useMemo(() => {
     const server = sandboxQuery.data;
@@ -228,9 +153,13 @@ export function SandboxSecurityView({ tab }: { tab: string }) {
     return count;
   }, [sandboxQuery.data, dirs, blocked, commandReadOnly, commandAllowList]);
 
-  /** 审计日志过滤条件。 */
-  const [resultFilter, setResultFilter] = useState<ResultFilter>('all');
-  const [auditKeyword, setAuditKeyword] = useState('');
+  const dirty = unsavedCount > 0 || hasPendingInput;
+  useUnsavedChanges(dirty || saving);
+
+  // 用户把值改回与服务端一致时同步清除 modified，避免「显示无未保存变更却仍拦截离开」。
+  useEffect(() => {
+    if (modified && unsavedCount === 0 && !saving) setModified(false);
+  }, [modified, unsavedCount, saving]);
 
   /** 从后端数据初始化草稿。 */
   useEffect(() => {
@@ -248,12 +177,18 @@ export function SandboxSecurityView({ tab }: { tab: string }) {
     setNewCommand('');
     setNewAllowCommand('');
     setSaveMsg(null);
+    if (sandboxQuery.data) {
+      setDirs(sandboxQuery.data.allowedDirs);
+      setBlocked(sandboxQuery.data.blockedCommands);
+      setCommandReadOnly(sandboxQuery.data.commandReadOnly ?? null);
+      setCommandAllowList(sandboxQuery.data.commandAllowList ?? null);
+    }
     sandboxQuery.reload();
   };
 
   /** 保存沙箱配置。 */
   const handleSave = async () => {
-    if (!canWrite || !modified || newPath.trim() || newCommand.trim() || newAllowCommand.trim()) return;
+    if (!canWrite || unsavedCount === 0 || hasPendingInput) return;
     if (!(await confirm({ title: ta('sandbox.saveConfirmTitle'), message: ta('sandbox.saveConfirmMessage'), confirmText: ta('sandbox.saveConfirmText') }))) return;
     setSaving(true);
     setSaveMsg(null);
@@ -317,21 +252,6 @@ export function SandboxSecurityView({ tab }: { tab: string }) {
     setModified(true);
     setNewAllowCommand('');
   };
-
-  /** 过滤后的审计记录。 */
-  const filteredAudit = useMemo(() => {
-    const entries = auditQuery.data?.entries ?? [];
-    const kw = auditKeyword.trim().toLowerCase();
-    return entries.filter((e) => {
-      if (resultFilter !== 'all' && e.outcome !== resultFilter) return false;
-      if (!kw) return true;
-      return (
-        e.nodeAlias.toLowerCase().includes(kw) ||
-        e.toolName.toLowerCase().includes(kw) ||
-        e.summary.toLowerCase().includes(kw)
-      );
-    });
-  }, [auditQuery.data, resultFilter, auditKeyword]);
 
   return (
     <div className="space-y-5">
@@ -596,74 +516,15 @@ export function SandboxSecurityView({ tab }: { tab: string }) {
       </div>
       </> : null}
 
-      {tab === 'audit' ? <Section
-        id="sandbox-audit"
-        title={ta('sandbox.auditTitle')}
-        description={ta('sandbox.auditDesc')}
-        icon={<ScrollText className="h-4 w-4" />}
-        actions={
-          <>
-            <div
-              role="group"
-              aria-label={ta('sandbox.auditFilterAria')}
-              className="inline-flex rounded-lg border border-slate-700 bg-slate-900/80 p-0.5"
-            >
-              {(
-                [
-                  ['all', 'sandbox.filter.all'],
-                  ['allowed', 'sandbox.filter.allowed'],
-                  ['denied', 'sandbox.filter.denied'],
-                  ['pending-approval', 'sandbox.filter.pending-approval'],
-                  ['done', 'sandbox.filter.done'],
-                ] as [ResultFilter, AgentsMessageKey][]
-              ).map(([value, labelKey]) => (
-                <button
-                  key={value}
-                  type="button"
-                  aria-pressed={resultFilter === value}
-                  onClick={() => setResultFilter(value)}
-                  className={`rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${
-                    resultFilter === value
-                      ? 'bg-gradient-to-r from-cyan-500/25 to-violet-500/25 text-cyan-200'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  {ta(labelKey)}
-                </button>
-              ))}
-            </div>
-            <input
-              type="search"
-              value={auditKeyword}
-              onChange={(e) => setAuditKeyword(e.target.value)}
-              placeholder={ta('sandbox.auditSearchPlaceholder')}
-              aria-label={ta('sandbox.auditSearchAria')}
-              className="w-full rounded-md border border-slate-700 bg-slate-950/70 px-2.5 py-1.5 text-xs text-slate-200 placeholder:text-slate-600 focus:border-cyan-500/60 focus:outline-none sm:w-52"
-            />
-          </>
-        }
-      >
-        {auditQuery.loading ? (
-          <StateBanner kind="loading" message={ta('sandbox.auditLoading')} />
-        ) : auditQuery.error ? (
-          <StateBanner
-            kind="error"
-            message={ta('sandbox.auditLoadFailed')}
-            detail={auditQuery.error}
-            onRetry={auditQuery.reload}
-          />
-        ) : (
-          <AuditTable entries={filteredAudit} />
-        )}
-      </Section> : null}
-
-      <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/30 bg-amber-500/5 px-4 py-3">
-        <ShieldAlert aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
-        <p className="text-xs leading-relaxed text-amber-200/90">
-          <History aria-hidden="true" className="mr-1 inline h-3.5 w-3.5" />
-          {ta('sandbox.zeroTrustFooter')}
-        </p>
-      </div>
+      {tab === 'sandbox' ? (
+        <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/30 bg-amber-500/5 px-4 py-3">
+          <ShieldAlert aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+          <p className="text-xs leading-relaxed text-amber-200/90">
+            <History aria-hidden="true" className="mr-1 inline h-3.5 w-3.5" />
+            {ta('sandbox.zeroTrustFooter')}
+          </p>
+        </div>
+      ) : null}
       {confirmDialog}
     </div>
   );

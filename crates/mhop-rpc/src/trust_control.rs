@@ -54,12 +54,12 @@ pub fn default_mode_options() -> Vec<TrustModeOption> {
         TrustModeOption {
             id: "team_governed".into(),
             label: "团队受控共享".into(),
-            description: "仅可信设备名单内的设备可访问；会话创建与写入/命令执行首次需要审批，可授予 15 分钟/30 分钟/本次会话时效租约。".into(),
+            description: "仅可信设备名单内的设备可访问；会话创建与写入/命令执行首次需要审批，可授予时效租约（上限 4 小时）。".into(),
         },
         TrustModeOption {
             id: "strict_zero_trust".into(),
             label: "严格零信任".into(),
-            description: "仅显式白名单设备可访问；新建会话与写入/命令执行逐次强制审批。".into(),
+            description: "仅显式白名单设备可访问；新建会话与写入/命令执行逐次强制审批，时效租约不生效。".into(),
         },
     ]
 }

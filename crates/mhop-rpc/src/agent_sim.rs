@@ -1,7 +1,8 @@
 //! F-2：智能体授权**策略模拟器**（`POST /api/v1/agent/authorization-policy/simulate`）。
 //!
-//! 与 ACL 模拟器（`acl_sim.rs`）同一思路：**只读**、**与运行时同一套匹配函数**
-//! （`AuthorizationPolicy::evaluate_detailed`），不改计数、不写配置、不产生审批记录。
+//! 与 ACL 模拟器（`acl_sim.rs`）同一思路：**只读**、**与运行时同一套规则裁决函数**
+//! （普通工具调用走 `AuthorizationPolicy::evaluate_detailed`，Host/gated 操作走
+//! `AuthorizationPolicy::evaluate_gated_detailed`），不改计数、不写配置、不产生审批记录。
 //!
 //! 价值：E-5 让策略可以在线编辑，用户改完最想验证的是「这条调用会怎么判、命中了哪条规则」。
 
@@ -140,7 +141,7 @@ pub fn simulate_request(
             policy_active: false,
             policy_name: None,
             decision: "allow".into(),
-            reason: "本节点未启用授权策略：远端调用按调用方白名单口径裁决（策略模拟不适用）".into(),
+            reason: "本节点未启用授权策略（策略层不拦截；实际是否放行由当前组网信任模式与沙箱目录/命令边界共同裁决）".into(),
             matched_rule: None,
             candidates: 0,
             compared_rules: 0,
@@ -149,14 +150,26 @@ pub fn simulate_request(
         });
     };
 
+    let target_kind = req
+        .target_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("tool");
     let ctx = AuthorizationContext {
         caller: AgentPrincipal::new(agent_id, device),
-        target: ResourcePrincipal::new(target, req.target_kind.as_deref().unwrap_or("tool").trim()),
+        target: ResourcePrincipal::new(target, target_kind),
         action,
         now_ms: mobihop_agent::mcp::now_millis(),
         params: req.params.clone(),
     };
-    let detailed = policy.evaluate_detailed(&ctx);
+    // 与 remote.rs / approvals.rs 运行时对齐：Host / 会话类 gated 目标走 evaluate_gated_detailed
+    // （无显式规则时要求审批而非直接 default deny），普通工具调用走 evaluate_detailed。
+    let detailed = if target_kind == "host" {
+        policy.evaluate_gated_detailed(&ctx, "远端 Host / 会话高危操作需要人工审批")
+    } else {
+        policy.evaluate_detailed(&ctx)
+    };
     let (decision, reason) = decision_label(&detailed.decision);
     Ok(AgentPolicySimResponse {
         policy_active: true,
@@ -267,6 +280,45 @@ mod tests {
         assert!(!out.policy_active);
         assert!(out.reason.contains("未启用授权策略"));
         assert!(out.matched_rule.is_none());
+    }
+
+    #[test]
+    fn simulation_matches_runtime_gated_and_admin_protection_semantics() {
+        let mut host_req = request("admin");
+        host_req.target = "host.session.create".into();
+        host_req.target_kind = Some("host".into());
+        let out = simulate_request(Some(&policy()), &host_req).unwrap();
+        assert_eq!(out.decision, "require-approval", "{out:?}");
+
+        let tool_out = simulate_request(Some(&policy()), &request("admin")).unwrap();
+        assert_eq!(tool_out.decision, "deny");
+
+        let mut p = policy();
+        p.rules.push(PolicyRule {
+            id: "allow-admin-no-approve".into(),
+            caller_agent: None,
+            caller_device: None,
+            target: "host.session.create".into(),
+            action: AuthAction::Admin,
+            effect: Effect::Allow,
+            requires_approval: false,
+            required_tags: vec![],
+            priority: 100,
+        });
+        let sim = simulate_request(Some(&p), &host_req).unwrap();
+        assert_eq!(sim.decision, "require-approval");
+        let rt = mobihop_agent::authorization::ApprovalRuntime::new(p);
+        let ctx = mobihop_agent::authorization::AuthorizationContext {
+            caller: AgentPrincipal::new("remote", parse_node_id(&host_req.caller_device).unwrap()),
+            target: ResourcePrincipal::new("host.session.create", "host"),
+            action: AuthAction::Admin,
+            now_ms: mobihop_agent::mcp::now_millis(),
+            params: None,
+        };
+        assert!(matches!(
+            rt.authorize_gated_operation(&ctx, "gated"),
+            mobihop_agent::authorization::RuntimeDecision::Pending { .. }
+        ));
     }
 
     #[test]

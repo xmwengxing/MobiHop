@@ -218,31 +218,13 @@ pub fn default_deny_list() -> Vec<String> {
 /// P0-4：**不得**包含可读取任意路径文件的命令（`cat` / `type` / `head` / `tail` /
 /// `grep` / `find` / `fd` / `sort` / `diff` / `jq` ...）。命令沙箱只校验 argv，
 /// 不约束这些命令参数里的文件路径，放进只读白名单等于让任意文件读取绕过目录白名单
-/// （`cat ~/.ssh/id_rsa`、`grep -r key /` 等）。文件读取统一走 `fs_read`（带目录沙箱）。
+/// （`cat ~/.ssh/id_rsa`、`grep -r key /` 等）。同理也不放 `git diff/log/show/status`：
+/// `git diff --no-index` 可读任意文件，`textconv`/`diff.external`/`core.fsmonitor`
+/// 会执行外部命令。文件读取统一走 `fs_read`（带目录沙箱）。
 pub fn read_only_allow_list() -> Vec<String> {
     vec![
-        "pwd",
-        "ls",
-        "dir",
-        "echo",
-        "ps",
-        "top",
-        "uptime",
-        "date",
-        "whoami",
-        "id",
-        "uname",
-        "hostname",
-        "which",
-        "whereis",
-        "git status",
-        "git log",
-        "git diff",
-        "git show",
-        "ip addr",
-        "ip route",
-        "ifconfig",
-        "ping",
+        "pwd", "ls", "dir", "echo", "ps", "top", "uptime", "date", "whoami", "id", "uname",
+        "hostname", "which", "whereis", "ip addr", "ip route", "ifconfig", "ping",
     ]
     .into_iter()
     .map(String::from)
@@ -289,7 +271,7 @@ impl SandboxPolicy {
     /// 1. **规范化**：`..` 折叠、`.` 去除、重复分隔符归一；
     /// 2. **绝对化**：相对路径以当前工作目录为基准；
     /// 3. **逐条比对**授权目录：规范化后的路径必须是授权目录的**子路径**
-    ///    （用 `Path::starts_with`，避免 `/a/bc` 误配 `/a/b`）；
+    ///    （按路径分量比较，Windows 忽略大小写，避免 `/a/bc` 误配 `/a/b`）；
     /// 4. **写操作**额外要求该条授权为 `ReadWrite`。
     ///
     /// > 注意：`starts_with` 按**路径分量**比较，不是字符串前缀 —— 这是防
@@ -301,7 +283,7 @@ impl SandboxPolicy {
         //    判定在 `verify_real_path` 里按 canonicalize 后的真实路径完成。
         let lexically_allowed = self.allowed_dirs.iter().any(|allowed| {
             let base = normalize_path(&allowed.path);
-            normalized.starts_with(&base)
+            path_components_match(&normalized, &base, cfg!(windows))
         });
         if !lexically_allowed {
             // 未命中：区分「路径穿越」与「不在白名单」—— 前者更具体，便于审计。
@@ -327,9 +309,9 @@ impl SandboxPolicy {
     /// - 目标存在 → `canonicalize` 目标本身；
     /// - 目标不存在（典型为新建文件）→ 向上找**最近的已存在祖先**做 `canonicalize`，
     ///   再把缺失的尾段拼回去；悬空链接 / 无法解析的中间项 → 保守拒绝；
-    /// - 基目录（授权目录）本身**必须**能解析出真实路径：它本应存在；解析失败
-    ///   （被替换、权限异常、配置指向不存在的目录）一律按穿越拒绝，不回退词法判定
-    ///   ——词法回退会把「校验时刻已不可信」的路径放行。
+    /// - 无法解析真实路径的无关授权目录（如暂时离线的移动盘）跳过、不拖垮其它有效
+    ///   授权目录；只有**全部**授权基目录都无法解析时才返回 Io 错误（保守拒绝，
+    ///   不回退词法判定 —— 词法回退会把「校验时刻已不可信」的路径放行）。
     /// - 两者再做分量级包含比较（Windows 忽略大小写），并选出**真实路径**上最具体的
     ///   授权条目来裁决写权限（P0-4）。
     ///
@@ -342,12 +324,24 @@ impl SandboxPolicy {
     fn verify_real_path(&self, normalized: &Path, write: bool) -> Result<PathBuf, SandboxError> {
         let real_target = canonical_with_missing_tail(normalized)?;
         let mut best: Option<(usize, bool)> = None;
+        let mut resolved_bases = 0usize;
+        let mut first_base_err: Option<SandboxError> = None;
         for allowed in &self.allowed_dirs {
             let base = normalize_path(&allowed.path);
-            let real_base = canonical_with_missing_tail(&base).map_err(|e| {
-                // 基目录不可解析（权限异常等）→ 目录状态不可信，保守拒绝并保留原因。
-                SandboxError::Io(format!("授权目录基路径无法解析（保守拒绝）: {e}"))
-            })?;
+            let real_base = match canonical_with_missing_tail(&base) {
+                Ok(rb) => {
+                    resolved_bases += 1;
+                    rb
+                }
+                Err(e) => {
+                    if first_base_err.is_none() {
+                        first_base_err = Some(SandboxError::Io(format!(
+                            "授权目录基路径无法解析（保守拒绝）: {e}"
+                        )));
+                    }
+                    continue;
+                }
+            };
             if !path_within(&real_target, &real_base) {
                 continue;
             }
@@ -362,6 +356,9 @@ impl SandboxPolicy {
             if better {
                 best = Some((depth, writable));
             }
+        }
+        if let Some(err) = first_base_err.filter(|_| resolved_bases == 0) {
+            return Err(err);
         }
         let Some((_, writable)) = best else {
             return Err(SandboxError::PathTraversal {
@@ -622,6 +619,36 @@ fn short_flag_cluster_contains(arg: &str, flag: char) -> bool {
     !rest.starts_with('-') && rest.chars().any(|c| c == flag)
 }
 
+/// GNU getopt_long / git parse-options 支持唯一长选项前缀缩写（`--out=x` → `--output=x`）。
+fn long_option_matches_prefix(arg: &str, long: &str) -> bool {
+    let Some(body) = arg.strip_prefix("--") else {
+        return false;
+    };
+    if body.starts_with('-') {
+        return false;
+    }
+    let name = body.split('=').next().unwrap_or("");
+    !name.is_empty() && long.starts_with(name)
+}
+
+fn is_git_unsafe_readonly_arg(a: &str) -> bool {
+    if a == "-c" || (a.starts_with("-c") && !a.starts_with("--") && a.len() > 2) {
+        return true;
+    }
+    if short_flag_cluster_contains(a, 'o') {
+        return true;
+    }
+    long_option_matches_prefix(a, "output")
+        || long_option_matches_prefix(a, "no-index")
+        || long_option_matches_prefix(a, "ext-diff")
+        || long_option_matches_prefix(a, "textconv")
+        || long_option_matches_prefix(a, "paginate")
+        || long_option_matches_prefix(a, "exec-path")
+        || long_option_matches_prefix(a, "git-dir")
+        || long_option_matches_prefix(a, "work-tree")
+        || long_option_matches_prefix(a, "config-env")
+}
+
 fn readonly_args_unsafe(tokens: &[String]) -> Option<&'static str> {
     let base = command_basename(&tokens[0]);
     let args = &tokens[1..];
@@ -646,20 +673,63 @@ fn readonly_args_unsafe(tokens: &[String]) -> Option<&'static str> {
             .map(|_| "find 的写/执行类谓词（-exec/-delete/-fprint 等）"),
         "sort" => args
             .iter()
-            .find(|a| short_flag_cluster_contains(a, 'o') || a.starts_with("--compress-program"))
+            .find(|a| {
+                short_flag_cluster_contains(a, 'o')
+                    || long_option_matches_prefix(a, "output")
+                    || long_option_matches_prefix(a, "compress-program")
+            })
             .map(|_| "sort 写出文件或执行外部程序"),
         "tree" => args
             .iter()
-            .find(|a| short_flag_cluster_contains(a, 'o'))
+            .find(|a| {
+                short_flag_cluster_contains(a, 'o') || long_option_matches_prefix(a, "output")
+            })
             .map(|_| "tree 写出文件"),
         "date" => args
             .iter()
-            .find(|a| short_flag_cluster_contains(a, 's') || a.starts_with("--set"))
+            .find(|a| short_flag_cluster_contains(a, 's') || long_option_matches_prefix(a, "set"))
             .map(|_| "date 修改系统时间"),
         "git" => args
             .iter()
-            .find(|a| a.as_str() == "--output" || a.starts_with("--output="))
-            .map(|_| "git --output 写出文件"),
+            .find(|a| is_git_unsafe_readonly_arg(a))
+            .map(|_| "git 只读模式禁止的参数（写出/外部 diff/分页器/配置注入/仓库重定向）"),
+        "fd" => args
+            .iter()
+            .find(|a| {
+                short_flag_cluster_contains(a, 'x')
+                    || short_flag_cluster_contains(a, 'X')
+                    || a.as_str() == "--exec"
+                    || a.starts_with("--exec=")
+                    || a.as_str() == "--exec-batch"
+                    || a.starts_with("--exec-batch=")
+            })
+            .map(|_| "fd 的 -x/-X/--exec 执行子命令参数"),
+        "uniq" => {
+            let mut positional = 0usize;
+            let mut skip_next = false;
+            for a in args {
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                if matches!(
+                    a.as_str(),
+                    "-f" | "-s" | "-w" | "--skip-fields" | "--skip-chars" | "--check-chars"
+                ) {
+                    skip_next = true;
+                    continue;
+                }
+                if a.starts_with('-') && a != "-" {
+                    continue;
+                }
+                positional += 1;
+            }
+            if positional >= 2 {
+                Some("uniq 第二个位置参数是输出文件")
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -1358,6 +1428,129 @@ mod tests {
                 "只读模式应允许无副作用用法: {cmd}"
             );
         }
+    }
+
+    #[test]
+    fn read_only_default_blocks_git_and_explicit_allowlist_blocks_unsafe_variants() {
+        let default_ro = SandboxPolicy {
+            command_filter: CommandFilter {
+                read_only: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for cmd in [
+            "git status",
+            "git log -1",
+            "git diff --stat",
+            "git show HEAD",
+            "git diff --no-index secret.txt empty.txt",
+        ] {
+            assert!(
+                default_ro.check_command(cmd).is_err(),
+                "默认只读必须拒绝: {cmd}"
+            );
+        }
+
+        let p = SandboxPolicy {
+            command_filter: CommandFilter {
+                read_only: true,
+                allow_list: vec![
+                    "sort".into(),
+                    "tree".into(),
+                    "date".into(),
+                    "git".into(),
+                    "git diff".into(),
+                    "fd".into(),
+                    "uniq".into(),
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for cmd in [
+            "sort --out=x in.txt",
+            "sort --ou x in.txt",
+            "tree --o=x .",
+            "date --s 2020-01-01",
+            "date --se=2020-01-01",
+            "git diff --out=x",
+            "git diff --no-index a b",
+            "git diff --ext-diff",
+            "git diff --textconv",
+            "git log --paginate",
+            "git -c core.pager=sh log",
+            "git -ccore.sshCommand=sh fetch",
+            "git --config-env=core.pager=X log",
+            "git --git-dir=/tmp/other/.git log",
+            "git --work-tree=/tmp log",
+            "git --exec-path=/tmp log",
+            "git diff -o out.patch",
+            "fd -x id",
+            "fd -ax id",
+            "fd -X rm {}",
+            "fd --exec id",
+            "fd --exec-batch rm",
+            "uniq in.txt out.txt",
+            "uniq -f 1 in.txt out.txt",
+        ] {
+            assert!(p.check_command(cmd).is_err(), "显式白名单下仍须拒绝: {cmd}");
+        }
+        for cmd in [
+            "sort -r in.txt",
+            "date",
+            "git diff --stat",
+            "git --no-pager diff --stat",
+            "git diff --no-ext-diff --no-textconv",
+            "fd pattern .",
+            "uniq in.txt",
+            "uniq -f 1 in.txt",
+        ] {
+            assert!(p.check_command(cmd).is_ok(), "安全只读用法应放行: {cmd}");
+        }
+    }
+
+    #[test]
+    fn offline_allowed_dir_does_not_break_valid_dir_and_windows_case_insensitive() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("work");
+        std::fs::create_dir_all(&good).unwrap();
+        std::fs::write(good.join("a.txt"), "hello").unwrap();
+        let missing = dir.path().join("offline-usb");
+        let p = SandboxPolicy {
+            allowed_dirs: vec![
+                AllowedDir {
+                    path: good.clone(),
+                    mode: DirMode::ReadWrite,
+                },
+                AllowedDir {
+                    path: missing,
+                    mode: DirMode::ReadOnly,
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(p.check_path(&good.join("a.txt"), false).is_ok());
+        assert!(p.check_path(&good.join("new.txt"), true).is_ok());
+
+        if cfg!(windows) {
+            let raw = good.to_string_lossy().to_uppercase();
+            assert!(p
+                .check_path(Path::new(&format!("{raw}\\a.txt")), false)
+                .is_ok());
+        }
+
+        let all_offline = SandboxPolicy {
+            allowed_dirs: vec![AllowedDir {
+                path: dir.path().join("gone-1"),
+                mode: DirMode::ReadOnly,
+            }],
+            ..Default::default()
+        };
+        assert!(matches!(
+            all_offline.check_path(&good.join("a.txt"), false),
+            Err(SandboxError::PathNotAllowed { .. }) | Err(SandboxError::Io(_))
+        ));
     }
 
     /// P0-4：黑名单大小写不敏感 + 剥 `.exe/.bat/.cmd` 后缀，不能靠改名绕过。

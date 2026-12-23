@@ -9,10 +9,11 @@
  * 纪律：全部**只读**；结果完全来自后端（同一套匹配 / 同一份审计），前端不本地推断。
  */
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Activity, BarChart3, ScanSearch, Search, Stethoscope, Users } from 'lucide-react';
 import {
   discoverMcpClients,
+  fetchAgentInventory,
   fetchAgentCallTimeline,
   fetchAgentHealth,
   fetchAgentStats,
@@ -21,6 +22,7 @@ import {
   removeMcpClient,
   simulateAgentPolicy,
 } from '../api/client';
+import { useApi } from '../hooks/useApi';
 import type {
   AgentCallTimeline,
   AgentHealthReport,
@@ -53,6 +55,35 @@ const ROLE_LABEL_KEY: Record<string, AgentsMessageKey> = {
   'pending-approval': 'agentOps.role.pending-approval',
   denied: 'agentOps.role.denied',
 };
+
+/** 体检项 id → 对应修复/配置入口的站内跳转（精准跳转，不在前端直接执行危险写操作）。 */
+function healthFixHref(checkId: string): string | null {
+  switch (checkId) {
+    case 'self.capabilities':
+    case 'tools.dynamic':
+      return '#agents-tools';
+    case 'callers.allowlist':
+      return '#security-access';
+    case 'sandbox.dirs':
+    case 'sandbox.commands':
+      return '#security-sandbox';
+    case 'policy.runtime':
+      return '#security-approvals';
+    case 'mesh.peers':
+    case 'identity.peerKeys':
+      return '#agents-tools';
+    case 'mesh.edge':
+      return '#network-profiles';
+    case 'mesh.path':
+      return '#optimize-doctor';
+    case 'bridge.mcp':
+      return '#agents-mcp';
+    case 'host.runtime':
+      return '#remote-workspace';
+    default:
+      return null;
+  }
+}
 
 /** F-1：一键体检。 */
 export function AgentHealthCard() {
@@ -126,7 +157,19 @@ export function AgentHealthCard() {
                   <span className="font-medium">{check.title}</span>
                 </div>
                 <p className="mt-1 text-slate-300">{check.detail}</p>
-                {check.fix ? <p className="mt-1 text-[11px] text-slate-400">{ta('agentOps.health.fixPrefix', { fix: check.fix })}</p> : null}
+                {check.fix ? (
+                  <p className="mt-1 text-[11px] text-slate-400">
+                    {ta('agentOps.health.fixPrefix', { fix: check.fix })}
+                    {healthFixHref(check.id) ? (
+                      <>
+                        {' '}
+                        <a href={healthFixHref(check.id)!} className="console-link text-[11px]">
+                          {locale === 'zh-CN' ? '去处理 →' : 'Fix / review →'}
+                        </a>
+                      </>
+                    ) : null}
+                  </p>
+                ) : null}
               </li>
             ))}
           </ul>
@@ -141,24 +184,55 @@ export function AgentHealthCard() {
 export function AgentPolicySimCard() {
   const { locale } = useI18n();
   const ta = (key: AgentsMessageKey, params?: MessageParams) => tAgents(key, params, locale);
+  const inventoryQuery = useApi(() => fetchAgentInventory());
+  const devices = inventoryQuery.data?.devices ?? [];
   const [callerDevice, setCallerDevice] = useState('');
   const [callerAgent, setCallerAgent] = useState('');
+  const [targetKind, setTargetKind] = useState<'tool' | 'host'>('tool');
   const [target, setTarget] = useState('node-a__fs_write');
   const [action, setAction] = useState('write');
+  const [paramsText, setParamsText] = useState('');
   const [result, setResult] = useState<AgentPolicySimResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  useEffect(() => {
+    if (!callerDevice && devices.length > 0) {
+      const preferred = devices.find((d) => d.online) ?? devices[0];
+      if (preferred?.nodeId) setCallerDevice(preferred.nodeId);
+    }
+  }, [callerDevice, devices]);
+
   async function run() {
-    setBusy(true);
     setError(null);
+    const effectiveCaller = callerDevice.trim() || devices[0]?.nodeId || '';
+    if (!effectiveCaller) {
+      setError(locale === 'zh-CN' ? '请填写或选择调用方设备的 16 位十六进制 NodeId。' : 'Enter or select a caller device NodeId (16 hex chars).');
+      return;
+    }
+    if (!target.trim()) {
+      setError(locale === 'zh-CN' ? '目标资源不能为空。' : 'Target resource cannot be empty.');
+      return;
+    }
+    let params: unknown;
+    if (paramsText.trim()) {
+      try {
+        params = JSON.parse(paramsText);
+      } catch {
+        setError(locale === 'zh-CN' ? 'params 不是合法 JSON，请检查括号与引号。' : 'params is not valid JSON. Please check brackets and quotes.');
+        return;
+      }
+    }
+    setBusy(true);
     try {
       setResult(
         await simulateAgentPolicy({
-          callerDevice: callerDevice.trim(),
+          callerDevice: effectiveCaller,
           callerAgent: callerAgent.trim() || undefined,
           target: target.trim(),
           action,
+          targetKind,
+          ...(params !== undefined ? { params } : {}),
         }),
       );
     } catch (e) {
@@ -169,8 +243,9 @@ export function AgentPolicySimCard() {
     }
   }
 
-  const decisionClass =
-    result?.decision === 'allow'
+  const decisionClass = !result?.policyActive
+    ? 'border-slate-600/70 bg-slate-800/40 text-slate-200'
+    : result.decision === 'allow'
       ? STATUS_CLASS.ok
       : result?.decision === 'require-approval'
         ? STATUS_CLASS.warn
@@ -192,14 +267,28 @@ export function AgentPolicySimCard() {
         </button>
       }
     >
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+      <form
+        onSubmit={(event) => {
+          event.preventDefault();
+          void run();
+        }}
+      >
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
         <Field label={ta('agentOps.sim.callerDevice')}>
           <input
             value={callerDevice}
             onChange={(e) => setCallerDevice(e.target.value)}
+            list="agent-sim-caller-devices"
             placeholder={ta('agentOps.sim.callerDevicePh')}
             className="w-full rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-100 placeholder:text-slate-600"
           />
+          <datalist id="agent-sim-caller-devices">
+            {devices.map((device) => (
+              <option key={device.nodeId} value={device.nodeId}>
+                {device.alias ?? device.nodeId.slice(0, 8)}
+              </option>
+            ))}
+          </datalist>
         </Field>
         <Field label={ta('agentOps.sim.callerAgent')}>
           <input
@@ -209,13 +298,45 @@ export function AgentPolicySimCard() {
             className="w-full rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-100 placeholder:text-slate-600"
           />
         </Field>
+        <Field label={locale === 'zh-CN' ? '模拟类型（targetKind）' : 'Target kind'}>
+          <select
+            value={targetKind}
+            onChange={(e) => {
+              const next = e.target.value as 'tool' | 'host';
+              setTargetKind(next);
+              if (next === 'host' && !target.startsWith('host.')) {
+                setTarget('host.session.create');
+                setAction('manage');
+              } else if (next === 'tool' && target.startsWith('host.')) {
+                setTarget('node-a__fs_write');
+                setAction('write');
+              }
+            }}
+            className="w-full rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-100"
+          >
+            <option value="tool">{locale === 'zh-CN' ? 'MCP 工具（tool）' : 'MCP tool (tool)'}</option>
+            <option value="host">{locale === 'zh-CN' ? '远程 Host 操作（host）' : 'Remote Host operation (host)'}</option>
+          </select>
+        </Field>
+      </div>
+
+      <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
         <Field label={ta('agentOps.sim.target')}>
           <input
             value={target}
             onChange={(e) => setTarget(e.target.value)}
+            list={targetKind === 'host' ? 'agent-sim-host-targets' : undefined}
             placeholder={ta('agentOps.sim.targetPh')}
             className="w-full rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-100 placeholder:text-slate-600"
           />
+          {targetKind === 'host' ? (
+            <datalist id="agent-sim-host-targets">
+              <option value="host.session.create">host.session.create</option>
+              <option value="host.session.control">host.session.control</option>
+              <option value="host.webproxy.open">host.webproxy.open</option>
+              <option value="host.tokens.request">host.tokens.request</option>
+            </datalist>
+          ) : null}
         </Field>
         <Field label={ta('agentOps.sim.action')}>
           <select
@@ -230,7 +351,17 @@ export function AgentPolicySimCard() {
             ))}
           </select>
         </Field>
+        <Field label="params (JSON)">
+          <input
+            value={paramsText}
+            onChange={(e) => setParamsText(e.target.value)}
+            placeholder='{"workspace":"..."}（可选 / optional）'
+            className="w-full rounded-md border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-xs text-slate-100 placeholder:text-slate-600"
+          />
+        </Field>
       </div>
+      <button type="submit" className="sr-only">{ta('agentOps.sim.run')}</button>
+      </form>
 
       {error ? (
         <p className="mt-3 rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
@@ -242,7 +373,9 @@ export function AgentPolicySimCard() {
         <div className="mt-3 space-y-2">
           <div className={`rounded-md border px-3 py-2 text-xs ${decisionClass}`}>
             <p className="font-medium">
-              {result.decision === 'allow'
+              {!result.policyActive
+                ? (locale === 'zh-CN' ? '策略未启用（仅供参考，非真实放行裁决）' : 'Policy disabled (informational only, not an enforcement decision)')
+                : result.decision === 'allow'
                 ? ta('agentOps.sim.allow')
                 : result.decision === 'require-approval'
                   ? ta('agentOps.sim.requireApproval')
@@ -572,24 +705,32 @@ export function McpClientsCard() {
   const [data, setData] = useState<McpClientSessions | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const inFlightRef = useRef(false);
 
-  async function load() {
-    setBusy(true);
-    setError(null);
+  async function load(quiet = false) {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
+    if (!quiet) {
+      setBusy(true);
+      setError(null);
+    }
     try {
       setData(await fetchMcpClients());
+      setError(null);
     } catch (e) {
-      setData(null);
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusy(false);
+      inFlightRef.current = false;
+      if (!quiet) setBusy(false);
     }
   }
 
   // 自动加载并周期刷新已连接客户端与最近调用次数。
   useEffect(() => {
-    void load();
-    const timer = setInterval(() => { void load(); }, 15_000);
+    void load(true);
+    const timer = setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') void load(true);
+    }, 15_000);
     return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -598,10 +739,10 @@ export function McpClientsCard() {
     <Section
       title={ta('agentOps.mcpClients.title')}
       description={ta('agentOps.mcpClients.desc')}
-      actions={
-        <button
-          type="button"
-          onClick={() => void load()}
+          actions={
+            <button
+              type="button"
+              onClick={() => void load(false)}
           disabled={busy}
           className="inline-flex items-center gap-1.5 rounded-md border border-cyan-500/40 bg-cyan-500/10 px-3 py-1.5 text-xs text-cyan-200 hover:bg-cyan-500/20 disabled:opacity-60"
         >
@@ -625,33 +766,35 @@ export function McpClientsCard() {
           </p>
         ) : (
           <div className="space-y-2">
-            <table className="w-full text-left text-[11px] text-slate-300">
-              <thead className="text-[10px] uppercase tracking-wider text-slate-500">
-                <tr>
-                  <th className="pb-1">{ta('agentOps.mcpClients.colClient')}</th>
-                  <th className="pb-1">{ta('agentOps.mcpClients.colTransport')}</th>
-                  <th className="pb-1">{ta('agentOps.mcpClients.colCalls')}</th>
-                  <th className="pb-1">{ta('agentOps.mcpClients.colListCalls')}</th>
-                  <th className="pb-1">{ta('agentOps.mcpClients.colLastSeen')}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {data.clients.map((client) => (
-                  <tr key={client.key} className="border-t border-slate-800/70">
-                    <td className="py-1">
-                      {client.clientName ?? ta('agentOps.mcpClients.uninitialized')}
-                      {client.clientVersion ? (
-                        <span className="ml-1 text-slate-500">v{client.clientVersion}</span>
-                      ) : null}
-                    </td>
-                    <td className="py-1 font-mono">{client.transport}</td>
-                    <td className="py-1">{client.calls}</td>
-                    <td className="py-1">{client.listCalls}</td>
-                    <td className="py-1">{new Date(client.lastSeenAtMs).toLocaleTimeString(locale)}</td>
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[560px] text-left text-[11px] text-slate-300">
+                <thead className="text-[10px] uppercase tracking-wider text-slate-500">
+                  <tr>
+                    <th className="pb-1">{ta('agentOps.mcpClients.colClient')}</th>
+                    <th className="pb-1">{ta('agentOps.mcpClients.colTransport')}</th>
+                    <th className="pb-1">{ta('agentOps.mcpClients.colCalls')}</th>
+                    <th className="pb-1">{ta('agentOps.mcpClients.colListCalls')}</th>
+                    <th className="pb-1">{ta('agentOps.mcpClients.colLastSeen')}</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {data.clients.map((client) => (
+                    <tr key={client.key} className="border-t border-slate-800/70">
+                      <td className="py-1">
+                        {client.clientName ?? ta('agentOps.mcpClients.uninitialized')}
+                        {client.clientVersion ? (
+                          <span className="ml-1 text-slate-500">v{client.clientVersion}</span>
+                        ) : null}
+                      </td>
+                      <td className="py-1 font-mono">{client.transport}</td>
+                      <td className="py-1">{client.calls}</td>
+                      <td className="py-1">{client.listCalls}</td>
+                      <td className="py-1">{new Date(client.lastSeenAtMs).toLocaleTimeString(locale)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
             <p className="text-[11px] text-slate-500">{data.note}</p>
           </div>
         )

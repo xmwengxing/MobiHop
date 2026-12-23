@@ -5,11 +5,14 @@
  * 并热更新运行时；设备候选来自当前网络对端列表。
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshCw, Save, ShieldCheck } from 'lucide-react';
-import { fetchTrust, saveTrust } from '../api/client';
+import { fetchStatus, fetchTrust, saveTrust } from '../api/client';
+import { subscribeRefresh } from '../api/fallback';
 import type { TrustView } from '../api/types';
+import { useApi } from '../hooks/useApi';
 import { usePeersOverview } from '../hooks/usePeersOverview';
+import { useUnsavedChanges } from '../hooks/useUnsavedChanges';
 import { useI18n, type MessageParams } from '../i18n';
 import { tAgents, type AgentsMessageKey } from '../i18n/agents';
 import { Section } from './Section';
@@ -18,10 +21,44 @@ function messageOf(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+const MATRIX_ROWS: { level: [string, string]; personal: [string, string]; team: [string, string]; strict: [string, string] }[] = [
+  {
+    level: ['L0 · 发现（harnesses / tools 列表）', 'L0 · Discovery (harnesses / tools list)'],
+    personal: ['自动放行（仅返回已共享项）', 'Auto-allowed (shared items only)'],
+    team: ['可信设备自动放行', 'Allowed for trusted devices'],
+    strict: ['仅白名单设备放行', 'Explicit allowlist only'],
+  },
+  {
+    level: ['L1 · 只读工具 / 终端观摩', 'L1 · Read-only tools / terminal observe'],
+    personal: ['自动放行（受沙箱目录约束）', 'Auto-allowed (sandboxed)'],
+    team: ['可信设备自动放行', 'Allowed for trusted devices'],
+    strict: ['按显式规则放行', 'By explicit policy rules'],
+  },
+  {
+    level: ['L2 · 远程会话（TUI / WebUI）', 'L2 · Remote sessions (TUI / WebUI)'],
+    personal: ['已共享 Harness 直接放行', 'Allowed for shared Harness'],
+    team: ['首次需审批，可授时效租约', 'Approval on first use + lease'],
+    strict: ['每次新建会话强制审批', 'Approval for every session'],
+  },
+  {
+    level: ['L3 · 写入与命令执行', 'L3 · Write & command execution'],
+    personal: ['默认沙箱保护或高危审批', 'Sandbox + high-risk approval'],
+    team: ['必须审批（支持时效租约）', 'Approval required (lease supported)'],
+    strict: ['逐次强制审批', 'Per-call approval'],
+  },
+  {
+    level: ['本机控制台（Local Bearer）', 'Local console (Local Bearer)'],
+    personal: ['直接放行', 'Directly allowed'],
+    team: ['直接放行（危险操作前端确认）', 'Allowed (confirm on danger)'],
+    strict: ['直接放行 / 可选本机复核', 'Allowed / optional review'],
+  },
+];
+
 export function TrustModeCard() {
   const { locale } = useI18n();
   const ta = (key: AgentsMessageKey, params?: MessageParams) => tAgents(key, params, locale);
-  const overview = usePeersOverview();
+  const statusQuery = useApi(() => fetchStatus());
+  const overview = usePeersOverview(statusQuery.data?.nodeId);
   const [view, setView] = useState<TrustView | null>(null);
   const [mode, setMode] = useState('');
   const [trusted, setTrusted] = useState<string[]>([]);
@@ -29,6 +66,7 @@ export function TrustModeCard() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [confirmDiscard, setConfirmDiscard] = useState<(() => void) | null>(null);
 
   const apply = useCallback((next: TrustView) => {
     setView(next);
@@ -37,7 +75,25 @@ export function TrustModeCard() {
     setAllowlist(next.explicitAllowlist);
   }, []);
 
-  const load = useCallback(async () => {
+  const dirty = Boolean(
+    view &&
+      (mode !== view.mode ||
+        [...trusted].sort().join(',') !== [...view.trustedDevices].sort().join(',') ||
+        [...allowlist].sort().join(',') !== [...view.explicitAllowlist].sort().join(',')),
+  );
+  useUnsavedChanges(dirty || busy);
+  const dirtyRef = useRef(dirty);
+  dirtyRef.current = dirty;
+
+  const load = useCallback(async (force = false) => {
+    if (!force && dirtyRef.current) {
+      setConfirmDiscard(() => () => {
+        setConfirmDiscard(null);
+        void load(true);
+      });
+      return;
+    }
+    setConfirmDiscard(null);
     setError(null);
     try {
       apply(await fetchTrust());
@@ -47,23 +103,24 @@ export function TrustModeCard() {
   }, [apply]);
 
   useEffect(() => {
-    void load();
+    void load(true);
   }, [load]);
 
+  // Token 保存 / 全局刷新信号到达时，在无未保存草稿的前提下自动恢复读取。
+  useEffect(() => subscribeRefresh(() => {
+    if (!dirtyRef.current) {
+      void fetchTrust().then(apply).catch(() => undefined);
+    }
+  }), [apply]);
+
   const candidates = useMemo(() => {
-    const local = overview.localPeer?.nodeId;
+    const local = statusQuery.data?.nodeId ?? overview.localPeer?.nodeId;
     return overview.peers.filter((peer) => peer.nodeId !== local);
-  }, [overview.peers, overview.localPeer]);
+  }, [overview.peers, overview.localPeer, statusQuery.data?.nodeId]);
 
   const toggle = (list: string[], id: string) =>
     list.includes(id) ? list.filter((item) => item !== id) : [...list, id];
 
-  const dirty = Boolean(
-    view &&
-      (mode !== view.mode ||
-        trusted.join(',') !== view.trustedDevices.join(',') ||
-        allowlist.join(',') !== view.explicitAllowlist.join(',')),
-  );
   const editable = Boolean(view?.editable) && !busy;
 
   async function submit() {
@@ -95,6 +152,9 @@ export function TrustModeCard() {
           ? 'trust.hint.strict'
           : null;
 
+  const activeModeLabel = view?.modes.find((item) => item.id === mode)?.label ?? mode;
+  const colKey = mode === 'team_governed' ? 'team' : mode === 'strict_zero_trust' ? 'strict' : 'personal';
+
   return (
     <Section
       title={ta('trust.title')}
@@ -123,6 +183,27 @@ export function TrustModeCard() {
         </div>
       }
     >
+      {confirmDiscard ? (
+        <div role="alert" className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-100">
+          <span>
+            {locale === 'zh-CN'
+              ? '当前有未保存的信任模式草稿，重新加载会丢弃这些修改。'
+              : 'You have unsaved trust-mode changes. Reloading will discard them.'}
+          </span>
+          <div className="flex items-center gap-2">
+            <button type="button" className="console-button" onClick={() => setConfirmDiscard(null)}>
+              {ta('common.cancel')}
+            </button>
+            <button
+              type="button"
+              className="console-button console-danger"
+              onClick={() => confirmDiscard()}
+            >
+              {locale === 'zh-CN' ? '放弃草稿并刷新' : 'Discard and reload'}
+            </button>
+          </div>
+        </div>
+      ) : null}
       {error ? (
         <p role="alert" className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
           {error}
@@ -162,6 +243,25 @@ export function TrustModeCard() {
           </fieldset>
 
           {hintKey ? <p className="text-[11px] text-slate-400">{ta(hintKey)}</p> : null}
+
+          <div className="overflow-x-auto rounded-lg border border-slate-800/80">
+            <table className="w-full min-w-[460px] text-left text-[11px]">
+              <thead className="bg-slate-900/70 text-slate-400">
+                <tr>
+                  <th className="px-2.5 py-1.5 font-medium">{locale === 'zh-CN' ? '权限矩阵' : 'Capability'}</th>
+                  <th className="px-2.5 py-1.5 font-medium text-cyan-200">{activeModeLabel}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/70 text-slate-300">
+                {MATRIX_ROWS.map((row) => (
+                  <tr key={row.level[0]}>
+                    <td className="px-2.5 py-1.5 text-slate-400">{row.level[locale === 'zh-CN' ? 0 : 1]}</td>
+                    <td className="px-2.5 py-1.5">{row[colKey][locale === 'zh-CN' ? 0 : 1]}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
 
           {mode === 'team_governed' || mode === 'strict_zero_trust' ? (
             <div className="space-y-1.5 rounded-lg border border-slate-800 bg-slate-950/40 p-3">

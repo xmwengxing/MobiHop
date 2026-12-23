@@ -2258,38 +2258,30 @@ async fn mcp_clients_expanded_discovery_snippet_and_inject_use_host_home() {
     let state = state_with_host_config(&dir, cfg);
     let addr = spawn_server(state).await;
 
-    // 1) 片段生成：Codex 返回 TOML，OpenCode 返回 mcp.mobihop JSON。
-    let (status, body) = http(
-        addr,
-        "GET",
-        "/api/v1/agent/mcp-config?client=codex",
-        Some(TOKEN),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(v["format"], "toml");
-    assert!(v["config"]
-        .as_str()
-        .unwrap()
-        .contains("[mcp_servers.mobihop]"));
-
-    let (status, body) = http(
-        addr,
-        "GET",
-        "/api/v1/agent/mcp-config?client=opencode",
-        Some(TOKEN),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(v["format"], "json");
-    assert!(v["config"]
-        .as_str()
-        .unwrap()
-        .contains("\"type\": \"local\""));
+    // 1) API 片段生成在测试宿主（无 system config_path 且 exe 非 mobihop CLI）失败关闭返回 409；
+    //    片段渲染器本身对 Codex 返回 TOML、OpenCode 返回 mcp.mobihop JSON。
+    let args = vec![
+        "mcp-bridge".to_string(),
+        "--config".to_string(),
+        "C:/mock/node.toml".to_string(),
+    ];
+    for client in ["codex", "opencode"] {
+        let (status, _) = http(
+            addr,
+            "GET",
+            &format!("/api/v1/agent/mcp-config?client={client}"),
+            Some(TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(status, 409, "不满足桥命令条件时 API 失败关闭: {client}");
+    }
+    let (codex_cfg, _) =
+        mhop_rpc::mcp_clients::render_snippet("codex", "C:/mock/mobihop.exe", &args).unwrap();
+    assert!(codex_cfg.contains("[mcp_servers.mobihop]"), "{codex_cfg}");
+    let (oc_cfg, _) =
+        mhop_rpc::mcp_clients::render_snippet("opencode", "C:/mock/mobihop.exe", &args).unwrap();
+    assert!(oc_cfg.contains("\"type\": \"local\""), "{oc_cfg}");
 
     // 2) 发现接口应使用 Host 注入的 fake_home，识别到 4 个已存在配置文件。
     let (status, body) = http(addr, "GET", "/api/v1/agent/mcp-clients", Some(TOKEN), None).await;
@@ -2304,9 +2296,9 @@ async fn mcp_clients_expanded_discovery_snippet_and_inject_use_host_home() {
         assert_eq!(item["configured"], false, "{item}");
     }
 
-    // 3) 逐个一键注入并验证幂等与原内容保留。
+    // 3) HTTP 注入在不满足桥命令条件时失败关闭（409），且绝不落盘改写用户配置。
     for id in ["opencode", "codex", "gemini-cli", "qwen-code"] {
-        let (status, body) = http(
+        let (status, _) = http(
             addr,
             "POST",
             &format!("/api/v1/agent/mcp-clients/{id}/inject"),
@@ -2314,8 +2306,17 @@ async fn mcp_clients_expanded_discovery_snippet_and_inject_use_host_home() {
             Some(r#"{"confirm":true}"#),
         )
         .await;
-        assert_eq!(status, 200, "inject {id} failed: {body}");
-        let res: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(status, 409, "不满足条件时注入应 409: {id}");
+    }
+    // 底层注入器在合法桥命令下完成写入：验证格式、备份、原注释保留与重新发现 configured=true。
+    let entry = serde_json::json!({
+        "command": "C:/mock/mobihop.exe",
+        "args": ["mcp-bridge", "--config", "C:/mock/node.toml"],
+    });
+    for id in ["opencode", "codex", "gemini-cli", "qwen-code"] {
+        let outcome = mhop_rpc::mcp_clients::inject(&fake_home, id, &entry)
+            .unwrap_or_else(|e| panic!("inject {id}: {e}"));
+        let res = serde_json::to_value(&outcome).unwrap();
         assert_eq!(res["outcome"], "created", "{res}");
         assert!(res["backup"].as_str().is_some(), "{res}");
     }
@@ -2676,7 +2677,8 @@ async fn mesh_session_gateway_and_local_bridge_e2e_tui_and_replay() {
     let first_text = first.into_text().unwrap();
     assert!(first_text.contains("\"type\":\"open\""), "{first_text}");
 
-    // 发送命令并等待包含 R2_MESH_ECHO 的输出。
+    // 发送命令并等待包含 R2_MESH_ECHO 的输出。ConPTY 在 shell 完成初始化前可能丢弃极早期输入，
+    // 因此在 10s 窗口内每隔 ~600ms 重发一次只读无副作用的 `echo`，直到收到回显（不打断回放断言）。
     let marker = "R2_MESH_ECHO_OK";
     let input_frame = PtyFrame::Input {
         data: base64::Engine::encode(
@@ -2685,18 +2687,27 @@ async fn mesh_session_gateway_and_local_bridge_e2e_tui_and_replay() {
         ),
     }
     .to_json();
-    ws.send(tokio_tungstenite::tungstenite::Message::Text(
-        input_frame.into(),
-    ))
-    .await
-    .unwrap();
 
     let mut seen_marker = false;
+    let mut samples: Vec<String> = Vec::new();
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut last_sent: Option<std::time::Instant> = None;
     while std::time::Instant::now() < deadline {
-        if let Ok(Some(Ok(msg))) = tokio::time::timeout(Duration::from_millis(500), ws.next()).await
+        if last_sent.is_none_or(|t| t.elapsed() >= Duration::from_millis(600)) {
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                input_frame.clone().into(),
+            ))
+            .await
+            .unwrap();
+            last_sent = Some(std::time::Instant::now());
+        }
+        if let Ok(Some(Ok(msg))) = tokio::time::timeout(Duration::from_millis(300), ws.next()).await
         {
             if let Ok(text) = msg.into_text() {
+                if samples.len() < 24 {
+                    let short: String = text.chars().take(180).collect();
+                    samples.push(short);
+                }
                 if let Ok(PtyFrame::Data { data, .. }) = PtyFrame::from_json(&text) {
                     if let Ok(bytes) = PtyFrame::decode_payload(&data) {
                         if String::from_utf8_lossy(&bytes).contains(marker) {
@@ -2708,7 +2719,10 @@ async fn mesh_session_gateway_and_local_bridge_e2e_tui_and_replay() {
             }
         }
     }
-    assert!(seen_marker, "未在远程终端桥接中收到回显标记 {marker}");
+    assert!(
+        seen_marker,
+        "未在远程终端桥接中收到回显标记 {marker}；收到帧样本: {samples:?}"
+    );
 
     // 4) 断开 WS（不杀进程）并重新连接，验证拿到历史回放缓冲中的标记。
     drop(ws);

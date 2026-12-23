@@ -44,7 +44,7 @@ export const LOCAL_PEER: PeerInfo = {
   rttMs: 0,
   lossRate: 0,
   isGateway: true,
-  agentTools: ['fs_read', 'fs_search', 'shell_exec', 'clipboard_sync', 'port_tunnel'],
+  agentTools: ['fs_read', 'fs_search', 'shell_exec', 'clipboard_sync'],
   natType: 'restricted',
   up: true,
   txBps: 184320,
@@ -282,7 +282,7 @@ export const MOCK_PEERS: PeerInfo[] = [
     rttMs: 87,
     lossRate: 0.031,
     isGateway: false,
-    agentTools: ['fs_read', 'shell_exec', 'port_tunnel'],
+    agentTools: ['fs_read', 'shell_exec', 'fs_search'],
     natType: 'symmetric',
     up: true,
     txBps: 41980,
@@ -317,7 +317,7 @@ export const MOCK_PEERS: PeerInfo[] = [
     rttMs: 176,
     lossRate: 0.014,
     isGateway: false,
-    agentTools: ['fs_read', 'fs_write', 'fs_search', 'shell_exec', 'clipboard_sync', 'port_tunnel'],
+    agentTools: ['fs_read', 'fs_write', 'fs_search', 'shell_exec', 'clipboard_sync'],
     natType: 'open',
     up: true,
     txBps: 512000,
@@ -392,12 +392,6 @@ export const MOCK_AGENT_TOOLS: FederatedTool[] = [
     permission: 'execute',
   },
   {
-    nodeAlias: 'office_mac',
-    toolName: 'port_tunnel',
-    description: '拉起远端内网 Web 服务并映射到本地端口',
-    permission: 'read-write',
-  },
-  {
     nodeAlias: 'cloud_ubuntu',
     toolName: 'fs_read',
     description: '读取云端文件',
@@ -425,12 +419,6 @@ export const MOCK_AGENT_TOOLS: FederatedTool[] = [
     nodeAlias: 'cloud_ubuntu',
     toolName: 'clipboard_sync',
     description: '同步云端剪贴板',
-    permission: 'read-write',
-  },
-  {
-    nodeAlias: 'cloud_ubuntu',
-    toolName: 'port_tunnel',
-    description: '映射云端数据库连接',
     permission: 'read-write',
   },
   {
@@ -518,8 +506,8 @@ export const MOCK_AUDIT_LOG: AuditEntry[] = [
   {
     atMs: Date.now() - 77000,
     nodeAlias: 'cloud_ubuntu',
-    toolName: 'port_tunnel',
-    summary: 'remote=5432 local=15432',
+    toolName: 'fs_search',
+    summary: 'query="*.log" root=/var/log',
     outcome: 'done',
   },
   {

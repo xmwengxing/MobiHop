@@ -14,6 +14,7 @@ import { useWebSocket, type UseWebSocketResult } from './hooks/useWebSocket';
 import { useI18n, type MessageKey, type TranslateFn } from './i18n';
 import {
   WEB_VIEWS,
+  canonicalWebHash,
   findWebFeatures,
   parseWebRoute,
   readWebRoute,
@@ -64,6 +65,10 @@ export default function App() {
   const { t } = useI18n();
   const [route, setRoute] = useState(readWebRoute);
   const currentRoute = useRef(route);
+  const [, setRawHash] = useState(() => (typeof location === 'undefined' ? '' : location.hash));
+  const currentRawHash = useRef(typeof location === 'undefined' ? '' : location.hash);
+  const acceptedRawHash = useRef(currentRawHash.current);
+  const pendingRawHashRef = useRef<string | null>(null);
   const [drafts] = useState(() => new Set<symbol>());
   const [pendingRoute, setPendingRoute] = useState<WebRoute | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -89,7 +94,10 @@ export default function App() {
     setSearchOpen(true);
   }
 
-  function selectRoute(next: WebRoute) {
+  function selectRoute(next: WebRoute, nextRawHash?: string) {
+    const effectiveRaw = nextRawHash ?? (typeof location !== 'undefined' ? location.hash : '') ?? '';
+    currentRawHash.current = effectiveRaw;
+    acceptedRawHash.current = effectiveRaw;
     currentRoute.current = next;
     setRoute(next);
     setMenuOpen(false);
@@ -102,6 +110,33 @@ export default function App() {
   }
 
   useEffect(() => {
+    function applyHash(nextRawInput: string, initial = false) {
+      const canonical = canonicalWebHash(nextRawInput);
+      const nextRaw = canonical ?? nextRawInput;
+      if (canonical && canonical !== nextRawInput) {
+        history.replaceState(null, '', nextRaw);
+      }
+      currentRawHash.current = nextRaw;
+      setRawHash(nextRaw);
+      const next = parseWebRoute(nextRaw);
+      if (next.fragment === currentRoute.current.fragment) {
+        acceptedRawHash.current = nextRaw;
+        if (initial) currentRoute.current = next;
+        return;
+      }
+      if (next.view !== currentRoute.current.view && drafts.size) {
+        pendingRawHashRef.current = nextRaw;
+        setMenuOpen(false);
+        setSearchOpen(false);
+        history.replaceState(null, '', acceptedRawHash.current || `#${currentRoute.current.fragment}`);
+        currentRawHash.current = acceptedRawHash.current;
+        setRawHash(currentRawHash.current);
+        setPendingRoute(next);
+        return;
+      }
+      pendingRawHashRef.current = null;
+      selectRoute(next, nextRaw);
+    }
     function guardNavigation(event: MouseEvent) {
       if (!drafts.size || event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
       const link = event.target instanceof Element ? event.target.closest<HTMLAnchorElement>('a[href^="#"]') : null;
@@ -109,20 +144,13 @@ export default function App() {
       const next = parseWebRoute(link.hash);
       if (next.view === currentRoute.current.view) return;
       event.preventDefault();
+      pendingRawHashRef.current = link.hash;
       setPendingRoute(next);
     }
     function onHashChange() {
-      const next = readWebRoute();
-      if (next.fragment === currentRoute.current.fragment) return;
-      if (next.view !== currentRoute.current.view && drafts.size) {
-        setMenuOpen(false);
-        setSearchOpen(false);
-        history.replaceState(null, '', `#${currentRoute.current.fragment}`);
-        setPendingRoute(next);
-        return;
-      }
-      selectRoute(next);
+      applyHash(location.hash);
     }
+    applyHash(typeof location === 'undefined' ? '' : location.hash, true);
     function onKeyDown(event: KeyboardEvent) {
       if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'k' || document.querySelector('dialog[open]')) return;
       event.preventDefault();
@@ -153,7 +181,7 @@ export default function App() {
         <SurfaceLink surface="gui" className="console-link"><ExternalLink size={15} aria-hidden="true" />{t('common.surface.openGui')}</SurfaceLink>
       </aside>
       <div className="console-workspace">
-        <AppHeader surface="webui" status={socket.status} breadcrumb={`${groupLabel} / ${pageLabel}`} onMenu={() => setMenuOpen(true)} onSearch={showSearch} approvalCount={approvalInbox.pending.length} />
+        <AppHeader surface="webui" status={socket.status} breadcrumb={`${groupLabel} / ${pageLabel}`} onMenu={() => setMenuOpen(true)} onSearch={showSearch} approvalCount={approvalInbox.pending.length} approvalInbox={approvalInbox} />
         <main className="console-work" id="console-content" tabIndex={-1} ref={main}>
           <div className="console-content">
             <BackendOfflineBanner status={backend} className="mb-4" onOpenToken={openToken} onOpenLogs={() => { location.hash = 'diagnostics-logs'; }} />
@@ -186,12 +214,14 @@ export default function App() {
         {searchResults.length === 0 ? <p className="text-sm text-slate-400">{t('common.header.noSearchMatch')}</p> : null}
       </div>
     </Modal>
-    <Modal open={pendingRoute !== null} onClose={() => setPendingRoute(null)} title={t('common.unsaved.title')} size="sm" footer={<>
-      <button type="button" className="console-button" onClick={() => setPendingRoute(null)}>{t('common.unsaved.keepEditing')}</button>
+    <Modal open={pendingRoute !== null} onClose={() => { pendingRawHashRef.current = null; setPendingRoute(null); }} title={t('common.unsaved.title')} size="sm" footer={<>
+      <button type="button" className="console-button" onClick={() => { pendingRawHashRef.current = null; setPendingRoute(null); }}>{t('common.unsaved.keepEditing')}</button>
       <button type="button" className="console-button console-danger" onClick={() => {
         if (!pendingRoute) return;
-        history.pushState(null, '', `#${pendingRoute.fragment}`);
-        selectRoute(pendingRoute);
+        const targetRaw = pendingRawHashRef.current || `#${pendingRoute.fragment}`;
+        pendingRawHashRef.current = null;
+        history.pushState(null, '', targetRaw);
+        selectRoute(pendingRoute, targetRaw);
         setPendingRoute(null);
       }}>{t('common.unsaved.discardAndLeave')}</button>
     </>}>{t('common.unsaved.body')}</Modal>

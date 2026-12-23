@@ -127,6 +127,29 @@ function hashKey(raw = ''): string {
   return raw.replace(/^#/, '').split('&')[0].trim().toLowerCase();
 }
 
+/**
+ * 把少数目标明确的旧书签别名规范化为带完整深链参数的 canonical hash。
+ * 仅在 hash 需要改变时返回 `#...` 字符串，否则返回 `null`（不改动调用方 history）。
+ */
+export function canonicalWebHash(raw?: string): string | null {
+  const source = (raw ?? '').trim();
+  const body = source.replace(/^#/, '');
+  const amp = body.indexOf('&');
+  const key = (amp >= 0 ? body.slice(0, amp) : body).trim().toLowerCase();
+  const queryPart = amp >= 0 ? body.slice(amp + 1) : '';
+  let target: string | null = null;
+  if (key === 'agents-policy' || key === 'agent-policy') target = 'agents-tasks';
+  else if (key === 'remote-approvals') target = 'security-approvals';
+  if (!target) return null;
+  const params = new URLSearchParams(queryPart);
+  if (target === 'agents-tasks' && !params.get('drawer')) {
+    params.set('drawer', 'outbound');
+  }
+  const qs = params.toString();
+  const nextHash = `#${target}${qs ? `&${qs}` : ''}`;
+  return nextHash === `#${body}` ? null : nextHash;
+}
+
 export function parseWebRoute(raw?: string): WebRoute {
   const key = hashKey(raw);
   return WEB_ROUTES.get(webAliases.get(key) ?? key) ?? { view: 'overview', fragment: 'overview' };

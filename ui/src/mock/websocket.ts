@@ -31,7 +31,7 @@ function pick<T>(list: readonly T[]): T {
 /** 随机生成智能体调用事件。 */
 function randomAgentCall(now: number): WsEvent {
   const nodes = ['home_win11', 'office_mac', 'cloud_ubuntu'] as const;
-  const tools = ['fs_read', 'fs_write', 'shell_exec', 'fs_search', 'clipboard_sync', 'port_tunnel'];
+  const tools = ['fs_read', 'fs_write', 'shell_exec', 'fs_search', 'clipboard_sync'];
   const roll = Math.random();
   const state: 'running' | 'done' | 'denied' = roll < 0.2 ? 'running' : roll < 0.85 ? 'done' : 'denied';
   return {
@@ -44,7 +44,7 @@ function randomAgentCall(now: number): WsEvent {
         'cmd=grep -rn "TODO" .',
         'query="*.csv" root=/data',
         'mode=read',
-        'remote=8080 local=18080',
+        'path=/srv/notes.md',
       ]) ?? '',
     atMs: now,
     state,

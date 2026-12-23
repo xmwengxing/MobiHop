@@ -15,9 +15,66 @@
 //! - 响应里回显解析到的家目录，且优先采用 `HostConfig.session_env`（应对 Windows 服务账户）。
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// 进程内串行化 MCP 配置读-改-写（防止两个并发 HTTP 请求同时改同一配置文件互相覆盖）。
+static MCP_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// 临时文件与备份文件唯一序号（跨多次调用不重用，避免覆盖历史备份或并发写同一 tmp）。
+static MCP_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_write_seq() -> u64 {
+    MCP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+/// 同目录唯一临时文件写入 + fsync + 原子 rename（失败时清理临时文件）。
+fn atomic_replace_file(path: &Path, content: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+    let file_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "mcp-config".to_string());
+    let seq = next_write_seq();
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.mobihop-tmp-{}-{seq}",
+        std::process::id()
+    ));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("原子替换配置失败（{}）：{error}", path.display()));
+    }
+    Ok(())
+}
+
+/// 写唯一备份文件（`create_new` 独占创建，绝不覆盖既有历史备份）。
+fn write_unique_backup(path: &Path, ext: &str, text: &str) -> Result<PathBuf, String> {
+    use std::io::Write as _;
+    let seq = next_write_seq();
+    let backup_path =
+        path.with_extension(format!("mobihop-bak-{}-{seq}.{ext}", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&backup_path)
+        .map_err(|e| format!("创建备份文件失败（{}）：{e}", backup_path.display()))?;
+    file.write_all(text.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("写备份失败（{}）：{e}", backup_path.display()))?;
+    Ok(backup_path)
+}
 
 /// 客户端配置文件格式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -348,9 +405,11 @@ pub fn inject(home: &Path, client_id: &str, entry: &Value) -> Result<InjectOutco
             target.label
         ));
     }
+    let _lock = MCP_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = target_path(home, &target).ok_or_else(|| "客户端路径为空".to_string())?;
     if !path.is_file() {
         // 首次注入：客户端尚未生成用户级 profile 时创建最小合法配置文件（仅新建，不覆盖）。
+        // 使用 create_new 防 TOCTOU 覆盖其它进程刚写入的配置。
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("创建配置目录失败：{}：{e}", parent.display()))?;
@@ -359,8 +418,23 @@ pub fn inject(home: &Path, client_id: &str, entry: &Value) -> Result<InjectOutco
             ClientConfigFormat::TomlMcpServers => "",
             ClientConfigFormat::JsonMcpServers | ClientConfigFormat::JsonOpencodeMcp => "{}\n",
         };
-        std::fs::write(&path, initial)
-            .map_err(|e| format!("创建配置文件失败：{}：{e}", path.display()))?;
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                use std::io::Write as _;
+                file.write_all(initial.as_bytes())
+                    .map_err(|e| format!("写入初始配置失败：{}：{e}", path.display()))?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                // 外部进程恰好同时创建了该文件：继续走下方读改写流程。
+            }
+            Err(error) => {
+                return Err(format!("创建配置文件失败：{}：{error}", path.display()));
+            }
+        }
     }
     match target.config_format {
         ClientConfigFormat::JsonMcpServers => inject_json_key(&path, "mcpServers", entry),
@@ -381,6 +455,7 @@ pub fn remove(home: &Path, client_id: &str) -> Result<InjectOutcome, String> {
             target.label
         ));
     }
+    let _lock = MCP_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = target_path(home, &target).ok_or_else(|| "客户端路径为空".to_string())?;
     if !path.is_file() {
         return Ok(InjectOutcome {
@@ -413,12 +488,9 @@ fn remove_json_key(path: &Path, container_key: &str) -> Result<InjectOutcome, St
             backup: None,
         });
     }
-    let backup_path = path.with_extension("mobihop-bak.json");
-    std::fs::write(&backup_path, &text).map_err(|e| format!("写备份失败：{e}"))?;
+    let backup_path = write_unique_backup(path, "json", &text)?;
     let rendered = serde_json::to_string_pretty(&root).map_err(|e| format!("序列化失败：{e}"))?;
-    let tmp = path.with_extension("mobihop-tmp.json");
-    std::fs::write(&tmp, format!("{rendered}\n")).map_err(|e| format!("写临时文件失败：{e}"))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("原子替换失败：{e}"))?;
+    atomic_replace_file(path, format!("{rendered}\n").as_bytes())?;
     Ok(InjectOutcome {
         outcome: "removed".into(),
         path: path.display().to_string(),
@@ -441,15 +513,12 @@ fn remove_codex_toml(path: &Path) -> Result<InjectOutcome, String> {
             backup: None,
         });
     }
-    let backup_path = path.with_extension("mobihop-bak.toml");
-    std::fs::write(&backup_path, &text).map_err(|e| format!("写备份失败：{e}"))?;
+    let backup_path = write_unique_backup(path, "toml", &text)?;
     let mut rendered = doc.to_string();
     if !rendered.ends_with('\n') {
         rendered.push('\n');
     }
-    let tmp = path.with_extension("mobihop-tmp.toml");
-    std::fs::write(&tmp, rendered).map_err(|e| format!("写临时文件失败：{e}"))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("原子替换失败：{e}"))?;
+    atomic_replace_file(path, rendered.as_bytes())?;
     Ok(InjectOutcome {
         outcome: "removed".into(),
         path: path.display().to_string(),
@@ -497,16 +566,12 @@ fn inject_json_key(
     };
     let mut backup = None;
     if outcome != "unchanged" {
-        let backup_path = path.with_extension("mobihop-bak.json");
-        std::fs::write(&backup_path, &text).map_err(|e| format!("写备份失败：{e}"))?;
+        let backup_path = write_unique_backup(path, "json", &text)?;
         backup = Some(backup_path.display().to_string());
         servers.insert("mobihop".into(), entry.clone());
         let rendered =
             serde_json::to_string_pretty(&root).map_err(|e| format!("序列化失败：{e}"))?;
-        let tmp = path.with_extension("mobihop-tmp.json");
-        std::fs::write(&tmp, format!("{rendered}\n"))
-            .map_err(|e| format!("写临时文件失败：{e}"))?;
-        std::fs::rename(&tmp, path).map_err(|e| format!("原子替换失败：{e}"))?;
+        atomic_replace_file(path, format!("{rendered}\n").as_bytes())?;
     }
     Ok(InjectOutcome {
         outcome: outcome.into(),
@@ -552,8 +617,7 @@ fn inject_codex_toml(path: &Path, entry: &Value) -> Result<InjectOutcome, String
 
     let mut backup = None;
     if outcome != "unchanged" {
-        let backup_path = path.with_extension("mobihop-bak.toml");
-        std::fs::write(&backup_path, &text).map_err(|e| format!("写备份失败：{e}"))?;
+        let backup_path = write_unique_backup(path, "toml", &text)?;
         backup = Some(backup_path.display().to_string());
 
         let mut mobihop_table = toml_edit::Table::new();
@@ -569,9 +633,7 @@ fn inject_codex_toml(path: &Path, entry: &Value) -> Result<InjectOutcome, String
         if !rendered.ends_with('\n') {
             rendered.push('\n');
         }
-        let tmp = path.with_extension("mobihop-tmp.toml");
-        std::fs::write(&tmp, rendered).map_err(|e| format!("写临时文件失败：{e}"))?;
-        std::fs::rename(&tmp, path).map_err(|e| format!("原子替换失败：{e}"))?;
+        atomic_replace_file(path, rendered.as_bytes())?;
     }
 
     Ok(InjectOutcome {

@@ -141,10 +141,8 @@ impl CachedControlState {
     pub fn save(&self, data_dir: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(data_dir)?;
         let path = Self::state_path(data_dir);
-        let tmp = path.with_extension("json.tmp");
         let text = serde_json::to_string(self).map_err(std::io::Error::other)?;
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, &path)
+        crate::config_store::atomic_write(&path, text.as_bytes())
     }
 }
 
@@ -516,22 +514,33 @@ pub fn spawn(
     // 首次恢复若尚无锚点，则对缓存 ACL 做自洽验签后 TOFU 钉扎（仅发生一次并落盘）。
     if let Some(acl) = &cached.acl {
         if anchor.is_none() {
-            match mobihop_crypto::verify_acl_self_issued(acl) {
-                Ok(()) => {
-                    anchor = Some(acl.issuer_pubkey);
-                    cached.trusted_control_issuer = anchor;
-                    let _ = cached.save(&cfg.data_dir);
-                    tracing::warn!(
-                        issuer = %hex_short(&acl.issuer_pubkey),
-                        "P0-1：首次从本地缓存 TOFU 钉扎控制面签发公钥"
-                    );
-                }
-                Err(_) => {
-                    tracing::warn!("缓存 ACL 签名自洽校验失败，忽略（不建立信任锚）");
+            if tofu_forbidden(&cfg) {
+                tracing::error!(
+                    "P0-1：非回环明文 HTTP 控制端点禁止 TOFU，跳过缓存 ACL 锚点建立；请配置 control_issuer_pubkey 或改用 HTTPS/回环地址"
+                );
+            } else if let Err(e) = precheck_tofu_acl(acl, &cfg) {
+                tracing::warn!(error = %e, "缓存 ACL 预检失败，忽略（不建立信任锚）");
+            } else {
+                sessions.set_acl_expected_issuer(acl.issuer_pubkey);
+                match sessions.install_acl(acl.clone()) {
+                    Ok(v) => {
+                        anchor = Some(acl.issuer_pubkey);
+                        cached.trusted_control_issuer = anchor;
+                        if let Err(err) = cached.save(&cfg.data_dir) {
+                            tracing::warn!(error = %err, "P0-1：TOFU 锚点落盘失败（仅保留本次进程内生效）");
+                        }
+                        tracing::warn!(
+                            issuer = %hex_short(&acl.issuer_pubkey),
+                            version = v,
+                            "P0-1：首次从本地缓存 TOFU 钉扎控制面签发公钥"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "缓存 ACL 无效，忽略（不建立信任锚）");
+                    }
                 }
             }
-        }
-        if let Some(pk) = anchor {
+        } else if let Some(pk) = anchor {
             sessions.set_acl_expected_issuer(pk);
             match sessions.install_acl(acl.clone()) {
                 Ok(v) => tracing::info!(version = v, "启动时从缓存恢复 ACL"),
@@ -711,18 +720,27 @@ async fn control_round(
     // 迭代 5：执行控制面下发的白名单远程动作（**钉扎验签 + 过期 + 目标校验**后执行）。
     for cmd in resp.commands {
         // P0-1：尚无锚点时，对首个签名自洽的指令做一次 TOFU 钉扎并落盘。
-        if cfg.control_issuer_pubkey.is_none()
+        if !tofu_forbidden(cfg)
+            && cfg.control_issuer_pubkey.is_none()
             && state.trusted_control_issuer.is_none()
             && mobihop_crypto::verify_command_self_issued(&cmd, identity.node_id(), now_ms())
                 .is_ok()
         {
-            state.trusted_control_issuer = Some(cmd.issuer_pubkey);
-            sessions.set_acl_expected_issuer(cmd.issuer_pubkey);
-            let _ = state.save(&cfg.data_dir);
-            tracing::warn!(
-                issuer = %hex_short(&cmd.issuer_pubkey),
-                "P0-1：首次收到控制面指令，TOFU 钉扎控制面签发公钥"
-            );
+            let mut next = state.clone();
+            next.trusted_control_issuer = Some(cmd.issuer_pubkey);
+            match next.save(&cfg.data_dir) {
+                Ok(()) => {
+                    state.trusted_control_issuer = Some(cmd.issuer_pubkey);
+                    sessions.set_acl_expected_issuer(cmd.issuer_pubkey);
+                    tracing::warn!(
+                        issuer = %hex_short(&cmd.issuer_pubkey),
+                        "P0-1：首次收到控制面指令，TOFU 钉扎控制面签发公钥"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "P0-1：TOFU 锚点落盘失败，本轮不建立锚点（拒绝执行未持久化锚点的指令）");
+                }
+            }
         }
         let outcome = execute_command(&cmd, identity.node_id(), cfg, &state).await;
         let report = match outcome {
@@ -863,25 +881,114 @@ fn hex_short(pubkey: &[u8; 32]) -> String {
         .collect::<String>()
 }
 
-/// P0-1：确保已有钉扎锚点。若显式配置/缓存锚点均不存在，则对候选签发者做一次 TOFU
-/// 钉扎并写入状态（仅当调用方已确认消息签名自洽）。
-fn pin_issuer_tofu(
-    candidate: [u8; 32],
+/// 判断端点是否为「非回环明文 HTTP」（与 [`ControlTransport::build`] 同样缺省 `http` scheme）。
+///
+/// 非回环明文 HTTP 可被链路上任意中间人篡改，**禁止**在其上建立 TOFU 信任锚。
+fn plain_non_loopback_http(endpoint: &str) -> bool {
+    let trimmed = endpoint.trim();
+    let (scheme, authority) = trimmed.split_once("://").unwrap_or(("http", trimmed));
+    if !scheme.eq_ignore_ascii_case("http") {
+        return false;
+    }
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
+    let Ok(url) = reqwest::Url::parse(&format!("http://{authority}")) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return false;
+    }
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(ip) => !ip.is_loopback(),
+        Err(_) => true,
+    }
+}
+
+fn tofu_forbidden(cfg: &ControlClientConfig) -> bool {
+    cfg.control_issuer_pubkey.is_none() && plain_non_loopback_http(&cfg.endpoint)
+}
+
+/// TOFU 预检：在改动 `SessionManager` 全局锚点或落盘之前，离线校验候选 ACL 的
+/// 签名、`issuer_pubkey` 一致性、`network_id` 绑定与本机 `acl_ceiling`。
+fn precheck_tofu_acl(acl: &SignedAcl, cfg: &ControlClientConfig) -> Result<(), ClientError> {
+    let pk = mobihop_crypto::identity::IdentityPublicKey::from_bytes(&acl.issuer_pubkey)
+        .map_err(|_| ClientError::Json("候选控制面签发公钥非法，拒绝 TOFU 钉扎".into()))?;
+    mobihop_crypto::verify_acl(acl, &pk)
+        .map_err(|_| ClientError::Json("ACL 签名无效（无法建立信任锚）".into()))?;
+    if acl.network_id != cfg.network_id {
+        return Err(ClientError::Json(
+            "ACL network_id 与本机配置不符，拒绝 TOFU 钉扎".into(),
+        ));
+    }
+    cfg.acl_ceiling
+        .check(acl)
+        .map_err(|e| ClientError::Json(format!("ACL 超过本机授权上限，拒绝 TOFU 钉扎: {e}")))?;
+    Ok(())
+}
+
+/// P0-1：安装 ACL；仅在「离线预检 → 安装成功 → 锚点落盘成功」全部通过后才提交新 TOFU 锚点。
+///
+/// 任一步失败都不会污染 `state.trusted_control_issuer` 或 `control-state.json`。
+fn install_acl_with_tofu(
+    acl: &SignedAcl,
     sessions: &SessionManager,
     state: &mut CachedControlState,
     cfg: &ControlClientConfig,
+    authoritative: bool,
     what: &str,
-) {
-    if cfg.control_issuer_pubkey.is_some() || state.trusted_control_issuer.is_some() {
-        return;
+) -> Result<u64, ClientError> {
+    let is_new_tofu = cfg.control_issuer_pubkey.is_none() && state.trusted_control_issuer.is_none();
+    if is_new_tofu {
+        if tofu_forbidden(cfg) {
+            return Err(ClientError::Json(
+                "非回环明文 HTTP 控制端点禁止 TOFU 钉扎，请配置 control_issuer_pubkey 或改用 HTTPS/回环地址"
+                    .into(),
+            ));
+        }
+        precheck_tofu_acl(acl, cfg)?;
     }
-    state.trusted_control_issuer = Some(candidate);
+    let candidate = cfg
+        .control_issuer_pubkey
+        .or(state.trusted_control_issuer)
+        .unwrap_or(acl.issuer_pubkey);
+    let prev_state_anchor = state.trusted_control_issuer;
+    let prev_session_anchor = sessions.acl_expected_issuer();
     sessions.set_acl_expected_issuer(candidate);
-    let _ = state.save(&cfg.data_dir);
-    tracing::warn!(
-        issuer = %hex_short(&candidate),
-        "{what}：首次信任（TOFU）钉扎控制面签发公钥"
-    );
+    let installed = if authoritative {
+        sessions.install_acl_authoritative(acl.clone())
+    } else {
+        sessions.install_acl(acl.clone())
+    };
+    let version = match installed {
+        Ok(v) => v,
+        Err(e) => {
+            sessions.set_acl_expected_issuer_opt(prev_session_anchor);
+            return Err(ClientError::Json(e.to_string()));
+        }
+    };
+    if is_new_tofu {
+        state.trusted_control_issuer = Some(candidate);
+    }
+    state.acl = Some(acl.clone());
+    state.acl_version = version;
+    if let Err(e) = state.save(&cfg.data_dir) {
+        if is_new_tofu {
+            state.trusted_control_issuer = prev_state_anchor;
+            sessions.set_acl_expected_issuer_opt(prev_session_anchor);
+            return Err(ClientError::Io(e));
+        }
+        tracing::warn!(error = %e, "控制面 ACL 缓存落盘失败（本次内存安装已生效）");
+    }
+    if is_new_tofu {
+        tracing::warn!(
+            issuer = %hex_short(&candidate),
+            "P0-1：{what} 首次信任（TOFU）钉扎控制面签发公钥并已落盘"
+        );
+    }
+    Ok(version)
 }
 
 fn apply_response(
@@ -895,23 +1002,8 @@ fn apply_response(
     state.virtual_ipv4 = resp.virtual_ipv4;
     state.virtual_ipv6 = resp.virtual_ipv6;
     if let Some(acl) = &resp.acl {
-        // P0-1：尚无锚点时先验证签名自洽再 TOFU 钉扎，然后安装（钉扎验签）。
-        if cfg.control_issuer_pubkey.is_none() && state.trusted_control_issuer.is_none() {
-            mobihop_crypto::verify_acl_self_issued(acl)
-                .map_err(|_| ClientError::Json("ACL 签名无效（无法建立信任锚）".into()))?;
-            pin_issuer_tofu(acl.issuer_pubkey, sessions, &mut state, cfg, "注册应答");
-        }
-        let anchor = cfg
-            .control_issuer_pubkey
-            .or(state.trusted_control_issuer)
-            .ok_or_else(|| ClientError::Json("缺少控制面签发公钥锚点".into()))?;
-        sessions.set_acl_expected_issuer(anchor);
-        // 注册应答里的 ACL 也要钉扎验签 + 版本检查。
-        sessions
-            .install_acl(acl.clone())
-            .map_err(|e| ClientError::Json(e.to_string()))?;
-        state.acl = Some(acl.clone());
-        state.acl_version = acl.version;
+        // 注册应答里的 ACL 走钉扎验签 + 版本检查；TOFU 先预检安装成功再提交锚点。
+        install_acl_with_tofu(acl, sessions, &mut state, cfg, false, "注册应答")?;
     }
     *handle.state.write().unwrap_or_else(|e| e.into_inner()) = state;
     Ok(())
@@ -929,32 +1021,17 @@ fn install_and_cache(
     // 此时控制面下发的版本低于本地缓存。若仍按「严格递增」比较，节点会
     // **永久停留在旧策略**（真机实测发现）。因此：以控制面为权威 —
     // 下发版本与本地不同时一律采纳（仍强制钉扎验签 + network_id 绑定）。
-    // P0-1：尚无锚点时先验签名自洽再 TOFU 钉扎，随后安装走钉扎验签。
-    if cfg.control_issuer_pubkey.is_none() && state.trusted_control_issuer.is_none() {
-        mobihop_crypto::verify_acl_self_issued(acl)
-            .map_err(|_| ClientError::Json("ACL 签名无效（无法建立信任锚）".into()))?;
-        pin_issuer_tofu(acl.issuer_pubkey, sessions, state, cfg, "心跳应答");
-    }
-    let anchor = cfg
-        .control_issuer_pubkey
-        .or(state.trusted_control_issuer)
-        .ok_or_else(|| ClientError::Json("缺少控制面签发公钥锚点".into()))?;
-    sessions.set_acl_expected_issuer(anchor);
     let local = state.acl_version;
-    let version = if acl.version != local {
-        sessions
-            .install_acl_authoritative(acl.clone())
-            .map_err(|e| ClientError::Json(e.to_string()))?
-    } else {
-        // 同版本：幂等跳过（控制面在节点版本落后时才下发，正常路径不会命中）。
+    let is_new_tofu = cfg.control_issuer_pubkey.is_none() && state.trusted_control_issuer.is_none();
+    // 同版本且无新锚点：幂等跳过（控制面在节点版本落后时才下发，正常路径不会命中）。
+    let version = if acl.version == local && !is_new_tofu {
         local
+    } else {
+        install_acl_with_tofu(acl, sessions, state, cfg, true, "心跳应答")?
     };
-    state.acl = Some(acl.clone());
-    state.acl_version = version;
     if version != local {
         tracing::info!(version, previous = local, "已安装控制面下发的新 ACL");
     }
-    let _ = state.save(&cfg.data_dir);
     Ok(())
 }
 
@@ -1513,5 +1590,99 @@ mod tests {
             assert!(!ok, "{action} 未实现不得伪报成功");
             assert!(!result.is_empty(), "{action} 须给出明确原因");
         }
+    }
+
+    #[test]
+    fn non_loopback_plain_http_detection() {
+        assert!(plain_non_loopback_http("http://203.0.113.10:8080"));
+        assert!(plain_non_loopback_http("203.0.113.10:8080"));
+        assert!(plain_non_loopback_http("http://control.example.com:8080"));
+        assert!(!plain_non_loopback_http("http://127.0.0.1:8080"));
+        assert!(!plain_non_loopback_http("http://localhost:8080"));
+        assert!(!plain_non_loopback_http("http://[::1]:8080"));
+        assert!(!plain_non_loopback_http("https://example.com"));
+    }
+
+    fn test_acl(issuer: &IdentityKey, network_id: [u8; 32], version: u64) -> SignedAcl {
+        let mut acl = SignedAcl {
+            version,
+            network_id,
+            issued_at_ms: 1_700_000_000_000,
+            default_action: mobihop_proto::AclAction::Allow,
+            rules: Vec::new(),
+            peer_tags: Vec::new(),
+            issuer_pubkey: [0u8; 32],
+            sig_version: None,
+            raw_signed_bytes: None,
+            signature: Vec::new(),
+        };
+        mobihop_crypto::sign_acl(issuer, &mut acl).unwrap();
+        acl
+    }
+
+    fn loopback_sessions(network_id: [u8; 32]) -> SessionManager {
+        let tunnel = TunnelKey::generate();
+        let (router, _data_rx) = Router::new(
+            IdentityKey::generate(),
+            TunnelKey::from_bytes(tunnel.to_bytes()),
+        )
+        .unwrap();
+        let (tun_tx, _tun_rx) = tokio::sync::mpsc::channel(4);
+        SessionManager::spawn(router, tunnel, network_id, [9u8; 32], tun_tx)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tofu_refuses_non_loopback_plain_http() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = IdentityKey::generate();
+        let sessions = loopback_sessions([7u8; 32]);
+        let mut cfg = test_cfg();
+        cfg.endpoint = "http://203.0.113.10:8080".into();
+        cfg.data_dir = dir.path().to_path_buf();
+        let acl = test_acl(&issuer, [7u8; 32], 1);
+        let mut state = CachedControlState::default();
+
+        let err = install_and_cache(&acl, &sessions, &mut state, &cfg).unwrap_err();
+        assert!(err.to_string().contains("非回环明文 HTTP"), "{err}");
+        assert!(state.trusted_control_issuer.is_none());
+        assert!(sessions.acl_expected_issuer().is_none());
+        assert!(sessions.acl_snapshot().is_none());
+        assert!(!dir.path().join(STATE_FILE).exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tofu_rejects_wrong_network_without_polluting_anchor() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = IdentityKey::generate();
+        let sessions = loopback_sessions([7u8; 32]);
+        let mut cfg = test_cfg();
+        cfg.endpoint = "http://127.0.0.1:19999".into();
+        cfg.data_dir = dir.path().to_path_buf();
+        // 签名自洽但 network_id 是另一个网络的 ACL。
+        let bad_acl = test_acl(&issuer, [8u8; 32], 1);
+        let mut state = CachedControlState::default();
+
+        assert!(install_and_cache(&bad_acl, &sessions, &mut state, &cfg).is_err());
+        assert!(state.trusted_control_issuer.is_none());
+        assert!(sessions.acl_expected_issuer().is_none());
+        assert!(!dir.path().join(STATE_FILE).exists());
+
+        // 随后正确的 ACL 仍可正常 TOFU 钉扎并持久化。
+        let good_acl = test_acl(&issuer, [7u8; 32], 2);
+        install_and_cache(&good_acl, &sessions, &mut state, &cfg).unwrap();
+        assert_eq!(
+            state.trusted_control_issuer,
+            Some(issuer.public().to_bytes())
+        );
+        assert_eq!(
+            sessions.acl_expected_issuer(),
+            Some(issuer.public().to_bytes())
+        );
+        assert_eq!(sessions.acl_version(), Some(2));
+        let persisted = CachedControlState::load(dir.path());
+        assert_eq!(
+            persisted.trusted_control_issuer,
+            Some(issuer.public().to_bytes())
+        );
     }
 }

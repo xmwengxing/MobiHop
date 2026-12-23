@@ -52,9 +52,10 @@ pub const TASKS_FILE: &str = "agent-tasks.jsonl";
 /// B-4：调度器发起调用时声明的 Agent 标识（被调方授权策略的 `caller_agent` 维度）。
 pub const SCHEDULER_AGENT_ID: &str = "agent-scheduler";
 
-/// D-3：任务在远端的 request_id（由任务 id 派生，取消 / 熔断时据此发 `tools/cancel`）。
+/// D-3：任务在远端的 request_id（直接等于任务 id，使发送端 request_id、远端审计 `call_id`、
+/// 本地审计 `call_id` 与 `tools/cancel` 四者完全一致，`audit/call` 可直接按同一 callId 对上）。
 pub fn remote_request_id(task_id: &str) -> String {
-    format!("mh-task-{task_id}")
+    task_id.to_string()
 }
 /// 授权策略文件名（`mobihop_agent::authorization::AuthorizationPolicy`）。
 const AUTHZ_POLICY_FILE: &str = "agent-policy.json";
@@ -322,7 +323,7 @@ impl RemoteCall for DataPlaneRemoteCall {
             .await
         {
             Ok(response) => match (response.result, response.error) {
-                (_, Some(error)) => classify_error(&error.message),
+                (_, Some(error)) => classify_rpc_error(error.code, &error.message),
                 (Some(result), None) => {
                     // 远端工具执行失败时 RPC 仍成功返回，结果体里是 `ok:false` +
                     // `error`。不能把它当 Done 掩盖掉（真机验收发现）。
@@ -392,6 +393,18 @@ impl RemoteCall for DataPlaneRemoteCall {
     }
 }
 
+/// 优先按远端结构化 RPC 错误码归类，避免仅凭文案误判。
+fn classify_rpc_error(code: i64, message: &str) -> CallOutcome {
+    use mobihop_agent::mcp::error_codes;
+    match code {
+        error_codes::PERMISSION_DENIED | error_codes::SANDBOX_DENIED => {
+            CallOutcome::Denied(format!("远端拒绝：{message}"))
+        }
+        error_codes::TARGET_UNREACHABLE => CallOutcome::Offline(format!("目标不可达：{message}")),
+        _ => classify_error(message),
+    }
+}
+
 /// 把远端错误文本归类为「拒绝 / 离线 / 失败」。
 fn classify_error(message: &str) -> CallOutcome {
     if message.contains("未获授权") || message.contains("不在授权来源列表") {
@@ -406,6 +419,13 @@ fn classify_error(message: &str) -> CallOutcome {
         || message.contains("授权目录")
     {
         return CallOutcome::Denied(format!("远端沙箱拒绝：{message}"));
+    }
+    if message.contains("授权策略拒绝")
+        || message.contains("需要人工审批")
+        || message.contains("审批已被拒绝")
+        || message.contains("审批等待超时")
+    {
+        return CallOutcome::Denied(format!("远端拒绝：{message}"));
     }
     if message.contains("不在线")
         || message.contains("不可达")
@@ -640,6 +660,12 @@ impl NodeAgentControl {
         let policy_path = data_dir.join(SCHEDULE_POLICY_FILE);
         let usage_path = data_dir.join("agent-usage.json");
         let policy = load_policy(&policy_path).unwrap_or_default();
+        // 初始策略立即同步到共享出站保护器（MCP 桥与本调度器共用同一实例）。
+        outbound.update_limits(
+            policy.max_concurrent,
+            policy.rate_limit_per_min,
+            policy.daily_budget,
+        );
         let usage = load_usage(&usage_path);
         // D-4：任务历史持久化（JSONL，与审计同模式；重启后恢复终态记录）。
         let mut tasks = TaskStore::with_path(data_dir.join(TASKS_FILE));
@@ -676,22 +702,24 @@ impl NodeAgentControl {
             .clone()
     }
 
-    fn bump_usage(&self) -> Result<u32, AgentControlError> {
+    /// 单次锁临界区内检查并扣减每日预算（跨天自动重置），落盘失败回滚内存计数。
+    fn try_consume_daily_budget(&self, limit: u32) -> Result<bool, AgentControlError> {
         let today = utc_date();
         let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
         if usage.date != today {
             usage.date = today;
             usage.used = 0;
         }
+        if usage.used >= limit {
+            return Ok(false);
+        }
         let previous = usage.clone();
         usage.used = usage.used.saturating_add(1);
-        // 持锁落盘：写失败时回滚内存计数，避免「任务没创建却消耗了一次每日预算」；
-        // 同时防止并发 create_task 的计数回滚互相覆盖。
         if let Err(e) = persist_json(&self.usage_path, &*usage) {
             *usage = previous;
             return Err(AgentControlError::Internal(format!("写入用量失败: {e}")));
         }
-        Ok(usage.used)
+        Ok(true)
     }
 
     fn used_today(&self) -> u32 {
@@ -701,6 +729,19 @@ impl NodeAgentControl {
             usage.used
         } else {
             0
+        }
+    }
+
+    /// 已预扣日预算后被后续检查（如速率窗口）拒绝时退还当日计数，避免未建任务却耗预算。
+    fn refund_daily_budget(&self) {
+        let today = utc_date();
+        let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+        if usage.date == today && usage.used > 0 {
+            let previous = usage.clone();
+            usage.used -= 1;
+            if persist_json(&self.usage_path, &*usage).is_err() {
+                *usage = previous;
+            }
         }
     }
 
@@ -771,56 +812,76 @@ impl NodeAgentControl {
         error: Option<String>,
         result: Option<String>,
     ) {
+        self.transition_state(task_id, None, state, error, result);
+    }
+
+    /// 带前置状态校验的原子状态迁移（compare-and-swap）：仅当当前状态等于 `expected`
+    /// （或 `expected` 为 `None`）时才改写状态并执行审计/落盘等收尾；返回是否实际迁移。
+    fn transition_state(
+        &self,
+        task_id: &str,
+        expected: Option<AgentTaskState>,
+        state: AgentTaskState,
+        error: Option<String>,
+        result: Option<String>,
+    ) -> bool {
         let snapshot = {
             let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(task) = tasks.tasks.get_mut(task_id) {
-                task.state = state;
-                if error.is_some() {
-                    task.error = error;
+            match tasks.tasks.get_mut(task_id) {
+                Some(task) if expected.is_none_or(|want| task.state == want) => {
+                    task.state = state;
+                    if error.is_some() {
+                        task.error = error;
+                    }
+                    if result.is_some() {
+                        task.result_summary = result;
+                    }
+                    if state.is_terminal() {
+                        task.finished_at_ms = Some(now_ms());
+                    }
+                    Some(task.clone())
                 }
-                if result.is_some() {
-                    task.result_summary = result;
-                }
-                if state.is_terminal() {
-                    task.finished_at_ms = Some(now_ms());
-                }
-                Some(task.clone())
-            } else {
-                None
+                _ => None,
             }
         };
-        if let Some(snapshot) = snapshot {
-            self.record_audit(&snapshot);
-            // D-4：终态快照落盘（重启后仍能回查）。
-            self.tasks
+        let Some(snapshot) = snapshot else {
+            return false;
+        };
+        self.finish_state_change(&snapshot);
+        true
+    }
+
+    fn finish_state_change(&self, snapshot: &AgentTask) {
+        self.record_audit(snapshot);
+        // D-4：终态快照落盘（重启后仍能回查）。
+        self.tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .append(snapshot);
+        // B3：失败写入标记、成功立即清除 —— 否则一次拒绝会永久把设备标成不可调用。
+        let mut failures = self.last_failure.lock().unwrap_or_else(|e| e.into_inner());
+        match &snapshot.error {
+            Some(reason) => {
+                failures.insert(
+                    snapshot.target_node_id.clone(),
+                    FailureMark {
+                        reason: reason.clone(),
+                        at_ms: now_ms(),
+                    },
+                );
+            }
+            None => {
+                failures.remove(&snapshot.target_node_id);
+            }
+        }
+        drop(failures);
+        // 终态统一清掉未执行的参数原文（正常完成 / 失败 / 超时 / 离线 / 取消 / 熔断 / 拒绝），
+        // 避免 pending_args 随任务历史持续增长；排队中与待审批任务仍保留。
+        if snapshot.state.is_terminal() {
+            self.pending_args
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .append(&snapshot);
-            // B3：失败写入标记、成功立即清除 —— 否则一次拒绝会永久把设备标成不可调用。
-            let mut failures = self.last_failure.lock().unwrap_or_else(|e| e.into_inner());
-            match &snapshot.error {
-                Some(reason) => {
-                    failures.insert(
-                        snapshot.target_node_id.clone(),
-                        FailureMark {
-                            reason: reason.clone(),
-                            at_ms: now_ms(),
-                        },
-                    );
-                }
-                None => {
-                    failures.remove(&snapshot.target_node_id);
-                }
-            }
-            drop(failures);
-            // 终态统一清掉未执行的参数原文（正常完成 / 失败 / 超时 / 离线 / 取消 / 熔断 / 拒绝），
-            // 避免 pending_args 随任务历史持续增长；排队中与待审批任务仍保留。
-            if state.is_terminal() {
-                self.pending_args
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(task_id);
-            }
+                .remove(&snapshot.id);
         }
     }
 
@@ -851,53 +912,50 @@ impl NodeAgentControl {
     }
 
     async fn run_task(self: Arc<Self>, task_id: &str) {
-        // 1) 并发槽位（D-2：等待通知而不是 25ms 轮询；排队超时可配）。
+        // 1) 并发槽位：状态复查与槽位递增在同一临界区完成（固定锁顺序：先 running 后 tasks）。
+        //    只从 Queued 占槽：Cancelled/Denied/Timeout 等任何非排队态直接退出，绝不复活终态任务。
         let policy = self.policy_snapshot();
         let deadline = tokio::time::Instant::now()
             + Duration::from_millis(policy.queue_timeout_ms.clamp(1_000, 600_000));
         loop {
-            {
-                let running = *self.running.lock().unwrap_or_else(|e| e.into_inner());
-                if running < policy.max_concurrent {
-                    break;
-                }
-            }
-            // 用户取消 / 熔断时不要继续排队。
-            match self.task_snapshot(task_id) {
-                Ok(task) if task.state == AgentTaskState::Cancelled => return,
-                _ => {}
-            }
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                self.set_state(
-                    task_id,
-                    AgentTaskState::Timeout,
-                    Some(format!(
-                        "排队超时：并发槽位长期被占用（上限 {} ms）",
-                        policy.queue_timeout_ms
-                    )),
-                    None,
-                );
-                return;
-            }
-            // 先登记兴趣再复查，避免「检查之后、睡下之前」释放槽位而丢通知。
+            // 先登记兴趣再占槽检查，避免「检查之后、睡下之前」释放槽位而丢通知。
             let notified = self.slot_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            let max_concurrent = self.policy_snapshot().max_concurrent;
+            let mut acquired = false;
+            let mut aborted_state = false;
             {
-                let running = *self.running.lock().unwrap_or_else(|e| e.into_inner());
-                if running < policy.max_concurrent {
-                    continue;
+                let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+                let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+                match tasks.tasks.get_mut(task_id) {
+                    Some(task) if task.state == AgentTaskState::Queued => {
+                        if *running < max_concurrent {
+                            task.state = AgentTaskState::Running;
+                            task.started_at_ms = Some(now_ms());
+                            *running += 1;
+                            acquired = true;
+                        }
+                    }
+                    _ => aborted_state = true,
                 }
             }
-            if tokio::time::timeout(remaining, notified).await.is_err() {
-                // 超时前最后看一眼（通知与超时竞态兜底）。
-                let running = *self.running.lock().unwrap_or_else(|e| e.into_inner());
-                if running < policy.max_concurrent {
-                    continue;
-                }
-                self.set_state(
+            if acquired {
+                break;
+            }
+            if aborted_state {
+                self.aborts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(task_id);
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                // CAS 置超时：若此刻用户已 Deny/Cancel 则迁移失败，不覆盖终态。
+                self.transition_state(
                     task_id,
+                    Some(AgentTaskState::Queued),
                     AgentTaskState::Timeout,
                     Some(format!(
                         "排队超时：并发槽位长期被占用（上限 {} ms）",
@@ -905,28 +963,18 @@ impl NodeAgentControl {
                     )),
                     None,
                 );
+                self.aborts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(task_id);
                 return;
             }
+            let _ = tokio::time::timeout(remaining, notified).await;
         }
 
-        // 2) 占用槽位并标记运行中。
-        {
-            let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
-            *running += 1;
-        }
+        // 2) 槽位已在本轮临界区内占用并置 Running，交由 RAII 守卫托管。
         // 槽位由 RAII 守卫持有：任务在等待 / 调用期间被 cancel/fuse abort 丢弃 future 时也会释放。
         let slot_guard = SlotGuard(self.clone());
-        {
-            let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(task) = tasks.tasks.get_mut(task_id) {
-                if task.state == AgentTaskState::Cancelled {
-                    drop(tasks);
-                    return;
-                }
-                task.state = AgentTaskState::Running;
-                task.started_at_ms = Some(now_ms());
-            }
-        }
 
         let result = self.execute(task_id, &policy).await;
         drop(slot_guard);
@@ -938,7 +986,13 @@ impl NodeAgentControl {
         match result {
             Ok(()) => {}
             Err(error) => {
-                self.set_state(task_id, AgentTaskState::Failed, Some(error), None);
+                self.transition_state(
+                    task_id,
+                    Some(AgentTaskState::Running),
+                    AgentTaskState::Failed,
+                    Some(error),
+                    None,
+                );
             }
         }
     }
@@ -966,6 +1020,42 @@ impl NodeAgentControl {
 
         let mut attempt = 0u32;
         loop {
+            // 每轮重试前复查任务仍为 Running（用户取消/拒绝/熔断后不做幽灵重试）。
+            if self.task_snapshot_sync(task_id).map(|t| t.state).ok()
+                != Some(AgentTaskState::Running)
+            {
+                return Ok(());
+            }
+            // Phase 3：出站保护在调用超时计时**之外**申请 —— guard 拒绝（速率/并发/熔断）
+            // 属本地保护拦截，直接判 Failed 返回，绝不进入 200ms 重试放大。
+            let timeout = Duration::from_millis(task.timeout_ms);
+            let outcome = {
+                let _outbound_permit = match self.outbound.acquire(&target).await {
+                    Ok(permit) => permit,
+                    Err(error) => {
+                        self.transition_state(
+                            task_id,
+                            Some(AgentTaskState::Running),
+                            AgentTaskState::Failed,
+                            Some(format!("本地出站保护拦截：{error}")),
+                            None,
+                        );
+                        return Ok(());
+                    }
+                };
+                tokio::time::timeout(
+                    timeout,
+                    self.caller.call_with_context(
+                        &target,
+                        &tool,
+                        &args,
+                        Some(SCHEDULER_AGENT_ID),
+                        Some(timeout),
+                        Some(&remote_request_id(task_id)),
+                    ),
+                )
+                .await
+            };
             attempt += 1;
             {
                 let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
@@ -973,41 +1063,25 @@ impl NodeAgentControl {
                     record.attempts = attempt;
                 }
             }
-            let timeout = Duration::from_millis(task.timeout_ms);
-            let outcome = tokio::time::timeout(timeout, async {
-                // Phase 3：与 MCP 桥接共享同一出站保护（并发 / 速率 / 熔断）。
-                let _outbound_permit = match self.outbound.acquire(&target).await {
-                    Ok(permit) => permit,
-                    Err(error) => return CallOutcome::Failed(error),
-                };
-                // B-4：告诉被调方「这是调度器发起的调用」；B-10：把策略超时
-                // 透传给传输层（否则长超时会被传输层固定的 30s 截断）；
-                // D-3：远端 request_id 由任务 id 派生，取消 / 熔断时据此点名。
-                let outcome = self
-                    .caller
-                    .call_with_context(
-                        &target,
-                        &tool,
-                        &args,
-                        Some(SCHEDULER_AGENT_ID),
-                        Some(timeout),
-                        Some(&remote_request_id(task_id)),
-                    )
-                    .await;
-                match &outcome {
-                    CallOutcome::Ok(_) | CallOutcome::Denied(_) => {
-                        self.outbound.record_success(&target)
-                    }
-                    _ => self.outbound.record_failure(&target),
+            match &outcome {
+                Ok(CallOutcome::Ok(_)) => self.outbound.record_success(&target),
+                Ok(CallOutcome::Denied(_)) => {
+                    // 业务/授权拒绝不代表目标网络故障：既不记失败也不清已有熔断计数。
                 }
-                outcome
-            })
-            .await;
+                Ok(CallOutcome::Offline(_)) | Ok(CallOutcome::Failed(_)) => {
+                    self.outbound.record_failure(&target);
+                }
+                Err(_) => {
+                    self.outbound.record_failure(&target);
+                }
+            }
             match outcome {
                 Err(_) => {
-                    // 超时：不再重试（重试只会放大等待）。
-                    self.set_state(
+                    // 本地超时：向远端发 tools/cancel 停掉对端可能仍在跑的工具，且不重试。
+                    self.propagate_cancel(&target, task_id);
+                    self.transition_state(
                         task_id,
+                        Some(AgentTaskState::Running),
                         AgentTaskState::Timeout,
                         Some(format!("调用超时（{} ms）", task.timeout_ms)),
                         None,
@@ -1016,20 +1090,44 @@ impl NodeAgentControl {
                 }
                 Ok(CallOutcome::Ok(result)) => {
                     let summary = summarize_result(&result, 200);
-                    self.set_state(task_id, AgentTaskState::Done, None, Some(summary));
+                    self.transition_state(
+                        task_id,
+                        Some(AgentTaskState::Running),
+                        AgentTaskState::Done,
+                        None,
+                        Some(summary),
+                    );
                     return Ok(());
                 }
                 Ok(CallOutcome::Denied(reason)) => {
-                    self.set_state(task_id, AgentTaskState::Denied, Some(reason), None);
+                    self.transition_state(
+                        task_id,
+                        Some(AgentTaskState::Running),
+                        AgentTaskState::Denied,
+                        Some(reason),
+                        None,
+                    );
                     return Ok(());
                 }
                 Ok(CallOutcome::Offline(reason)) => {
-                    self.set_state(task_id, AgentTaskState::Offline, Some(reason), None);
+                    self.transition_state(
+                        task_id,
+                        Some(AgentTaskState::Running),
+                        AgentTaskState::Offline,
+                        Some(reason),
+                        None,
+                    );
                     return Ok(());
                 }
                 Ok(CallOutcome::Failed(reason)) => {
                     if attempt > policy.retries {
-                        self.set_state(task_id, AgentTaskState::Failed, Some(reason), None);
+                        self.transition_state(
+                            task_id,
+                            Some(AgentTaskState::Running),
+                            AgentTaskState::Failed,
+                            Some(reason),
+                            None,
+                        );
                         return Ok(());
                     }
                     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1070,7 +1168,7 @@ impl AgentControl for NodeAgentControl {
     async fn inventory(&self) -> Result<AgentInventory, AgentControlError> {
         let policy = self.policy_snapshot();
         let devices = self.caller.devices().await;
-        // Phase 3：跨机会话发现并发执行且各自 800ms 超时，避免一台离线设备
+        // Phase 3：跨机会话发现并发执行且各自 3s 超时，避免一台离线设备
         // 串行拖住整个设备列表。
         let mut discovery = tokio::task::JoinSet::new();
         for device in devices.iter().filter(|d| d.online) {
@@ -1078,7 +1176,7 @@ impl AgentControl for NodeAgentControl {
             let node_id = device.node_id.clone();
             discovery.spawn(async move {
                 let sessions = tokio::time::timeout(
-                    Duration::from_millis(800),
+                    Duration::from_millis(3_000),
                     caller.remote_sessions(&node_id),
                 )
                 .await
@@ -1193,7 +1291,7 @@ impl AgentControl for NodeAgentControl {
             policy,
             note: "设备与工具来自已签名描述符的能力宣告；可调用判定 = 在线 + 已宣告工具 + 未被远端拒绝。\
                    被调方的最终授权（agent_allowed_callers / 沙箱）只在真正调用时生效，拒绝会记录在任务与审计中。\
-                   本调度策略只约束本页创建的调度任务；MCP 客户端发起的跨机调用不受它约束，由被调方的授权策略与沙箱裁决。"
+                   并发、速率与日预算通过共享出站保护器同时约束调度任务与本机 MCP 桥的跨机调用；被调方的授权与沙箱在被调端独立裁决。"
                 .into(),
         })
     }
@@ -1207,6 +1305,12 @@ impl AgentControl for NodeAgentControl {
         persist_json(&self.policy_path, &policy)
             .map_err(|e| AgentControlError::Internal(format!("写入策略失败: {e}")))?;
         *self.policy.lock().unwrap_or_else(|e| e.into_inner()) = policy.clone();
+        // 出站并发 / 速率 / 日预算同步到与 MCP 桥共享的 OutboundGuard，立即热生效。
+        self.outbound.update_limits(
+            policy.max_concurrent,
+            policy.rate_limit_per_min,
+            policy.daily_budget,
+        );
         // D-2：并发上限可能被调大，唤醒排队等待者重新判定。
         self.slot_notify.notify_waiters();
         Ok(policy)
@@ -1291,13 +1395,20 @@ impl AgentControl for NodeAgentControl {
             }
             return Ok(task);
         }
-        if self.used_today() >= policy.daily_budget {
-            return Err(AgentControlError::Conflict(format!(
-                "已达到今日调用预算（{}），请在策略页调整后再试",
-                policy.daily_budget
-            )));
+        // 原子「检查并扣减 + 落盘」在单把 usage 锁内完成（消除并发 check-then-act 超预算）；
+        // 放在 check_rate 之前，避免被预算拒绝的请求污染每分钟速率窗口。
+        match self.try_consume_daily_budget(policy.daily_budget) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(AgentControlError::Conflict(format!(
+                    "已达到今日调用预算（{}），请在策略页调整后再试",
+                    policy.daily_budget
+                )));
+            }
+            Err(e) => return Err(e),
         }
         if !self.check_rate(policy.rate_limit_per_min) {
+            self.refund_daily_budget();
             return Err(AgentControlError::Conflict(format!(
                 "超过每分钟调用上限（{}）",
                 policy.rate_limit_per_min
@@ -1332,7 +1443,6 @@ impl AgentControl for NodeAgentControl {
             result_summary: None,
             error: None,
         };
-        self.bump_usage()?;
         {
             let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             tasks.insert(task.clone());
@@ -1358,55 +1468,74 @@ impl AgentControl for NodeAgentControl {
         action: AgentTaskAction,
         expected_state: Option<AgentTaskState>,
     ) -> Result<AgentTask, AgentControlError> {
-        let current = self.task_snapshot(task_id)?;
+        // 状态校验与改写放在同一个 tasks 锁临界区内，消除 check-then-act；
+        // abort / 远端取消 / spawn 等副作用释放锁后再做。
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(task) = tasks.tasks.get_mut(task_id) else {
+            return Err(AgentControlError::NotFound(format!(
+                "任务不存在: {task_id}"
+            )));
+        };
         if let Some(expected) = expected_state {
-            if current.state != expected {
+            if task.state != expected {
                 return Err(AgentControlError::Conflict(format!(
                     "任务状态已变化：期望 {expected:?}，当前 {:?}",
-                    current.state
+                    task.state
                 )));
             }
         }
         match action {
             AgentTaskAction::Approve => {
-                if current.state != AgentTaskState::AwaitingApproval {
+                if task.state != AgentTaskState::AwaitingApproval {
                     return Err(AgentControlError::Conflict(format!(
                         "只有待审批任务可以批准（当前 {:?}）",
-                        current.state
+                        task.state
                     )));
                 }
-                {
-                    let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(task) = tasks.tasks.get_mut(task_id) {
-                        task.state = AgentTaskState::Queued;
-                    }
-                }
+                task.state = AgentTaskState::Queued;
+                drop(tasks);
                 self.spawn_after_create(task_id);
             }
             AgentTaskAction::Deny => {
                 if !matches!(
-                    current.state,
+                    task.state,
                     AgentTaskState::AwaitingApproval | AgentTaskState::Queued
                 ) {
                     return Err(AgentControlError::Conflict(format!(
                         "只有待审批 / 排队任务可以拒绝（当前 {:?}）",
-                        current.state
+                        task.state
                     )));
                 }
-                self.set_state(
-                    task_id,
-                    AgentTaskState::Denied,
-                    Some("用户拒绝执行".into()),
-                    None,
-                );
+                task.state = AgentTaskState::Denied;
+                task.error = Some("用户拒绝执行".into());
+                task.finished_at_ms = Some(now_ms());
+                let snapshot = task.clone();
+                drop(tasks);
+                // 与 run_task 占槽临界区互斥：置为 Denied 后 run_task 绝不会再把它改成 Running；
+                // 同时中止可能存在的排队协程并通知远端取消（若已发出）。
+                if let Some(abort) = self
+                    .aborts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(task_id)
+                {
+                    abort.abort();
+                }
+                self.propagate_cancel(&snapshot.target_node_id, task_id);
+                self.finish_state_change(&snapshot);
             }
             AgentTaskAction::Cancel => {
-                if current.state.is_terminal() {
+                if task.state.is_terminal() {
                     return Err(AgentControlError::Conflict(format!(
                         "任务已结束（{:?}），无需取消",
-                        current.state
+                        task.state
                     )));
                 }
+                task.state = AgentTaskState::Cancelled;
+                task.error = Some("用户取消".into());
+                task.finished_at_ms = Some(now_ms());
+                let snapshot = task.clone();
+                drop(tasks);
                 if let Some(abort) = self
                     .aborts
                     .lock()
@@ -1417,13 +1546,8 @@ impl AgentControl for NodeAgentControl {
                 }
                 // D-3：本地 future 停了不等于远端停 —— 显式发 `tools/cancel`，
                 // 否则被调方的 shell_exec 仍会跑满 30s。
-                self.propagate_cancel(&current.target_node_id, task_id);
-                self.set_state(
-                    task_id,
-                    AgentTaskState::Cancelled,
-                    Some("用户取消".into()),
-                    None,
-                );
+                self.propagate_cancel(&snapshot.target_node_id, task_id);
+                self.finish_state_change(&snapshot);
             }
         }
         self.task_snapshot(task_id)
@@ -2726,6 +2850,194 @@ data_dir = "."
         assert!(
             control.tasks.lock().unwrap().tasks.is_empty(),
             "用量写盘失败时不应插入半成品任务"
+        );
+    }
+
+    /// 共享 OutboundGuard：启动加载与热更新策略都必须把 max_concurrent / rate_limit / daily_budget 同步进去。
+    #[test]
+    fn shared_outbound_guard_limits_sync_on_load_and_policy_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let initial = AgentPolicy {
+            max_concurrent: 3,
+            rate_limit_per_min: 77,
+            daily_budget: 9,
+            ..Default::default()
+        };
+        std::fs::write(
+            dir.path().join(SCHEDULE_POLICY_FILE),
+            serde_json::to_vec_pretty(&initial).unwrap(),
+        )
+        .unwrap();
+
+        let mut config: Config = toml::from_str(
+            r#"network_name = "agent-test"
+psk = "AGENT-TEST-PSK-DO-NOT-LEAK"
+listen = "127.0.0.1:51860"
+virtual_ipv4 = "10.99.0.1/24"
+data_dir = "."
+"#,
+        )
+        .unwrap();
+        config.data_dir = dir.path().to_path_buf();
+        let fake = Arc::new(FakeCall {
+            device: device(true, &[("fs_read", "read")]),
+            behaviors: Arc::new(Mutex::new(HashMap::new())),
+            seen_context: Mutex::new(Vec::new()),
+            cancels: Mutex::new(Vec::new()),
+        });
+        let audit = Arc::new(mobihop_agent::audit::AuditLog::new(
+            dir.path().join("audit.jsonl"),
+        ));
+        let guard = mobihop_agent::outbound_guard::OutboundGuard::with_limits(
+            8,
+            120,
+            5,
+            Duration::from_secs(30),
+        );
+        let control = NodeAgentControl::new_with_outbound_guard(
+            &config,
+            "self-node",
+            "0099887766554433",
+            fake,
+            audit,
+            guard.clone(),
+        );
+        assert_eq!(guard.max_concurrent(), 3, "构造时应加载磁盘策略并发上限");
+        assert_eq!(
+            guard.rate_limit_per_min(),
+            77,
+            "构造时应加载磁盘策略速率上限"
+        );
+
+        control
+            .update_policy(AgentPolicy {
+                max_concurrent: 4,
+                rate_limit_per_min: 55,
+                daily_budget: 3,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(guard.max_concurrent(), 4);
+        assert_eq!(guard.rate_limit_per_min(), 55);
+        for _ in 0..3 {
+            assert!(guard.check_daily_budget().is_ok());
+        }
+        assert!(
+            guard.check_daily_budget().is_err(),
+            "daily_budget=3 应同步到共享 guard（第 4 次拒绝）"
+        );
+    }
+
+    /// 排队任务被 Deny 后绝不能再被 run_task 改成 Running 执行。
+    #[tokio::test]
+    async fn denied_queued_task_is_never_executed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (control, _behaviors, fake) = scheduler_with_behaviors(
+            dir.path(),
+            device(true, &[("fs_read", "read")]),
+            &[("fs_read", FakeBehavior::Sleep(300))],
+        );
+        control
+            .update_policy(AgentPolicy {
+                max_concurrent: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        let first = control
+            .create_task(AgentTaskRequest {
+                target: "remote-win".into(),
+                tool: "fs_read".into(),
+                arguments: serde_json::json!({}),
+                timeout_ms: None,
+                confirm: true,
+            })
+            .await
+            .unwrap();
+        let second = control
+            .create_task(AgentTaskRequest {
+                target: "remote-win".into(),
+                tool: "fs_read".into(),
+                arguments: serde_json::json!({}),
+                timeout_ms: None,
+                confirm: true,
+            })
+            .await
+            .unwrap();
+        wait_state(
+            &control,
+            &first.id,
+            AgentTaskState::Running,
+            Duration::from_secs(3),
+        )
+        .await;
+        control
+            .task_action(&second.id, AgentTaskAction::Deny, None)
+            .await
+            .unwrap();
+        wait_state(
+            &control,
+            &first.id,
+            AgentTaskState::Done,
+            Duration::from_secs(3),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        assert_eq!(
+            control.task_snapshot(&second.id).unwrap().state,
+            AgentTaskState::Denied,
+            "被拒绝的排队任务不得复活为 Running/Done"
+        );
+        assert_eq!(
+            fake.seen_context.lock().unwrap().len(),
+            1,
+            "第二个任务绝不应发起远端调用"
+        );
+        assert_eq!(*control.running.lock().unwrap(), 0);
+    }
+
+    /// 调用外层超时后必须向远端传播一次 tools/cancel（request_id == task.id）。
+    #[tokio::test]
+    async fn timeout_propagates_remote_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let (control, _behaviors, fake) = scheduler_with_behaviors(
+            dir.path(),
+            device(true, &[("fs_read", "read")]),
+            &[("fs_read", FakeBehavior::Sleep(5_000))],
+        );
+        control
+            .update_policy(AgentPolicy {
+                timeout_ms: 100,
+                ..Default::default()
+            })
+            .unwrap();
+        let task = control
+            .create_task(AgentTaskRequest {
+                target: "remote-win".into(),
+                tool: "fs_read".into(),
+                arguments: serde_json::json!({}),
+                timeout_ms: None,
+                confirm: true,
+            })
+            .await
+            .unwrap();
+        wait_state(
+            &control,
+            &task.id,
+            AgentTaskState::Timeout,
+            Duration::from_secs(3),
+        )
+        .await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while fake.cancels.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let cancels = fake.cancels.lock().unwrap().clone();
+        assert!(
+            cancels
+                .iter()
+                .any(|(target, rid)| target == "aabbccddeeff0011" && rid == &task.id),
+            "超时后必须取消远端对应 request_id（== task.id）: {cancels:?}"
         );
     }
 }

@@ -12,8 +12,8 @@ use std::time::Duration;
 use mobihop_crypto::identity::IdentityKey;
 use mobihop_crypto::{sign_acl, verify_register};
 use mobihop_proto::{
-    AclAction, AclRule, AuditAction, AuditEvent, DeviceStatus, HeartbeatRequest, HeartbeatResponse,
-    NodeId, RegisterRequest, RegisterResponse, SignedAcl,
+    AclAction, AclEndpoint, AclProtocol, AclRule, AuditAction, AuditEvent, DeviceStatus,
+    HeartbeatRequest, HeartbeatResponse, NodeId, RegisterRequest, RegisterResponse, SignedAcl,
 };
 
 use crate::ipam::Ipam;
@@ -45,6 +45,9 @@ impl AclIssuer {
     /// 签发新版本 ACL（版本由 state.acl_version 单调递增）。
     ///
     /// P0-5：`peer_tags` 是控制面对设备标签的背书，随签名 ACL 一起下发。
+    ///
+    /// 签名失败返回 `Err(StoreError::AclSign)`，**不递增版本、不覆盖 `state.acl`**，
+    /// 由 `with_state` 回滚保证不留半写状态（绝不发布无有效签名的 ACL）。
     pub fn issue(
         &self,
         state: &mut ControlState,
@@ -53,10 +56,10 @@ impl AclIssuer {
         default_action: AclAction,
         peer_tags: Vec<mobihop_proto::PeerTags>,
         now_ms: u64,
-    ) -> SignedAcl {
-        state.acl_version = state.acl_version.saturating_add(1);
+    ) -> Result<SignedAcl, StoreError> {
+        let next_version = state.acl_version.saturating_add(1);
         let mut acl = SignedAcl {
-            version: state.acl_version,
+            version: next_version,
             network_id,
             issued_at_ms: now_ms,
             default_action,
@@ -67,11 +70,10 @@ impl AclIssuer {
             sig_version: None,
             raw_signed_bytes: None,
         };
-        if let Err(error) = sign_acl(&self.key, &mut acl) {
-            tracing::error!(%error, "签发 ACL 失败：本次 ACL 将不带有效签名");
-        }
+        sign_acl(&self.key, &mut acl).map_err(|e| StoreError::AclSign(e.to_string()))?;
+        state.acl_version = next_version;
         state.acl = Some(acl.clone());
-        acl
+        Ok(acl)
     }
 }
 
@@ -249,65 +251,41 @@ impl ControlService {
         let now = now_ms();
         let issuer = &self.issuer;
         let ipam = &self.ipam;
-        // P0-5：必须在 with_state 持锁之前读取标签，避免重入存储锁。
-        let peer_tags = self.endorsed_peer_tags();
         self.store.with_state(&mut |state| {
             // 先回收 IP（需要 &mut state），再取设备记录修改。
             ipam.release(state, node_id);
-            let record = state
-                .devices
-                .get_mut(&node_id.to_string())
-                .ok_or(StoreError::DeviceNotFound(node_id))?;
-            record.status = DeviceStatus::Revoked;
-            record.virtual_ipv4 = None;
-            record.virtual_ipv6 = None;
-            record.revoked_at_ms = Some(now);
-            Self::record_audit(state, actor, AuditAction::Revoke, Some(node_id), reason);
+            {
+                let record = state
+                    .devices
+                    .get_mut(&node_id.to_string())
+                    .ok_or(StoreError::DeviceNotFound(node_id))?;
+                record.status = DeviceStatus::Revoked;
+                record.virtual_ipv4 = None;
+                record.virtual_ipv6 = None;
+                record.revoked_at_ms = Some(now);
+            }
             // P1-5：吊销必须同步生成最高优先级 Deny 规则（双向），
             // 只靠节点自己看到 revoked 不够——其它成员继续与它互通就是绕过。
-            let mut rules = state
+            // 在 with_state 内基于最新状态合并全部 Revoked 设备的双向 Deny 并原子签发。
+            // 若从未发布过 ACL，节点原本处于直通（未安装 ACL）；吊销只应封禁被吊销节点，
+            // 不能顺手把全网其它节点间的通信切到 `default_action = Deny`。
+            // 吊销规则本身是显式 Deny，不依赖 default_action 即可命中（含 0x07 节点级门控）。
+            let (base_rules, default) = state
                 .acl
                 .as_ref()
-                .map(|a| a.rules.clone())
-                .unwrap_or_default();
-            rules.retain(|r| {
-                !(r.priority == 0
-                    && r.action == AclAction::Deny
-                    && (r.src == mobihop_proto::AclEndpoint::Node(node_id)
-                        || r.dst == mobihop_proto::AclEndpoint::Node(node_id)))
-            });
-            let deny_rule = |src: mobihop_proto::AclEndpoint, dst: mobihop_proto::AclEndpoint| {
-                mobihop_proto::AclRule {
-                    priority: 0,
-                    action: AclAction::Deny,
-                    src,
-                    dst,
-                    protocol: mobihop_proto::AclProtocol::Any,
-                    dst_port: None,
-                    src_tags: Vec::new(),
-                }
-            };
-            rules.insert(
-                0,
-                deny_rule(
-                    mobihop_proto::AclEndpoint::Node(node_id),
-                    mobihop_proto::AclEndpoint::Any,
-                ),
-            );
-            rules.insert(
-                1,
-                deny_rule(
-                    mobihop_proto::AclEndpoint::Any,
-                    mobihop_proto::AclEndpoint::Node(node_id),
-                ),
-            );
-            let default = state
-                .acl
-                .as_ref()
-                .map(|a| a.default_action)
-                .unwrap_or(AclAction::Deny);
+                .map(|a| (a.rules.clone(), a.default_action))
+                .unwrap_or((Vec::new(), AclAction::Allow));
+            let rules = merge_revocation_rules(state, base_rules);
+            let peer_tags = peer_tags_from_state(state);
             let network_id = self.network_id;
-            let _ = issuer.issue(state, network_id, rules, default, peer_tags.clone(), now);
+            let acl = issuer.issue(state, network_id, rules, default, peer_tags, now)?;
+            Self::record_audit(
+                state,
+                actor,
+                AuditAction::Revoke,
+                Some(node_id),
+                &format!("{reason}；已同步发布吊销 ACL v{}", acl.version),
+            );
             Ok(())
         })?;
         self.store
@@ -362,6 +340,9 @@ impl ControlService {
     }
 
     /// 发布新 ACL（版本单调递增 + 独立密钥签发 + 审计）。
+    ///
+    /// 当前处于 `Revoked` 状态的设备所对应的双向 `priority=0` 全协议无端口 Deny
+    /// 会在签发前自动合并到规则最前面，全量发布不会意外抹掉吊销封禁。
     pub fn publish_acl(
         &self,
         rules: Vec<AclRule>,
@@ -371,16 +352,11 @@ impl ControlService {
         let now = now_ms();
         let issuer = &self.issuer;
         let network_id = self.network_id;
-        let peer_tags = self.endorsed_peer_tags();
+        let mut published: Option<SignedAcl> = None;
         self.store.with_state(&mut |state| {
-            let acl = issuer.issue(
-                state,
-                network_id,
-                rules.clone(),
-                default_action,
-                peer_tags.clone(),
-                now,
-            );
+            let merged = merge_revocation_rules(state, rules.clone());
+            let peer_tags = peer_tags_from_state(state);
+            let acl = issuer.issue(state, network_id, merged, default_action, peer_tags, now)?;
             Self::record_audit(
                 state,
                 actor,
@@ -388,29 +364,111 @@ impl ControlService {
                 None,
                 &format!("发布 ACL v{}", acl.version),
             );
+            published = Some(acl);
             Ok(())
         })?;
-        Ok(self.current_acl().unwrap_or_else(|| SignedAcl {
-            version: 0,
-            network_id,
-            issued_at_ms: now,
-            default_action,
-            rules: Vec::new(),
-            peer_tags: Vec::new(),
-            issuer_pubkey: [0u8; 32],
-            signature: Vec::new(),
-            sig_version: None,
-            raw_signed_bytes: None,
-        }))
+        published.ok_or_else(|| {
+            ControlError::Store(StoreError::Corrupt("acl publish missing result".into()))
+        })
     }
 
     /// P0-5：设备标签变更后重签当前 ACL（版本递增），让节点尽快收到新的标签背书。
+    /// 尚未发布过任何 ACL 时只保留标签，不凭空创建默认拒绝策略（返回 `Ok(None)`）。
     pub fn republish_acl_for_tags(&self, actor: &str) -> Result<Option<SignedAcl>, ControlError> {
-        let Some(current) = self.current_acl() else {
-            return Ok(None);
-        };
-        let acl = self.publish_acl(current.rules, current.default_action, actor)?;
-        Ok(Some(acl))
+        let now = now_ms();
+        let issuer = &self.issuer;
+        let network_id = self.network_id;
+        let mut published: Option<SignedAcl> = None;
+        self.store.with_state(&mut |state| {
+            let Some((base_rules, default)) = state
+                .acl
+                .as_ref()
+                .map(|a| (a.rules.clone(), a.default_action))
+            else {
+                return Ok(());
+            };
+            let rules = merge_revocation_rules(state, base_rules);
+            let peer_tags = peer_tags_from_state(state);
+            let acl = issuer.issue(state, network_id, rules, default, peer_tags, now)?;
+            Self::record_audit(
+                state,
+                actor,
+                AuditAction::AclPublish,
+                None,
+                &format!("标签变更重签 ACL v{}", acl.version),
+            );
+            published = Some(acl);
+            Ok(())
+        })?;
+        Ok(published)
+    }
+
+    /// 原子地更新设备标签并在同一存储事务内重签当前 ACL（同时更新 `peer_tags` 背书）。
+    ///
+    /// - 校验标签数量（≤32）与单标签长度（trim 后 1–32 字符），非法返回 `BadRequest`（400）；
+    /// - 设备不存在返回 `DeviceNotFound`（404）；
+    /// - 标签写入 `ControlState::device_tags`（由 `SqliteStore` 在同一事务内落到 `device_meta.tags`），
+    ///   签名失败时整个闭包报错回滚，标签与 ACL 都不会半更新；
+    /// - 若从未发布过 ACL，只持久化标签、不新建默认拒绝 ACL（返回 `Ok(None)`）。
+    pub fn set_device_tags_and_publish(
+        &self,
+        node_id: NodeId,
+        tags: &[String],
+        actor: &str,
+    ) -> Result<Option<SignedAcl>, ControlError> {
+        if tags.len() > 32 {
+            return Err(ControlError::BadRequest("标签最多 32 个".into()));
+        }
+        let mut normalized = Vec::with_capacity(tags.len());
+        for t in tags {
+            let trimmed = t.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > 32 {
+                return Err(ControlError::BadRequest("标签需为 1–32 字符".into()));
+            }
+            normalized.push(trimmed.to_string());
+        }
+        let now = now_ms();
+        let issuer = &self.issuer;
+        let network_id = self.network_id;
+        let key = node_id.to_string();
+        let mut published: Option<SignedAcl> = None;
+        self.store.with_state(&mut |state| {
+            if !state.devices.contains_key(&key) {
+                return Err(StoreError::DeviceNotFound(node_id));
+            }
+            if normalized.is_empty() {
+                state.device_tags.remove(&key);
+            } else {
+                state.device_tags.insert(key.clone(), normalized.clone());
+            }
+            let Some((base_rules, default)) = state
+                .acl
+                .as_ref()
+                .map(|a| (a.rules.clone(), a.default_action))
+            else {
+                Self::record_audit(
+                    state,
+                    actor,
+                    AuditAction::AclPublish,
+                    Some(node_id),
+                    "更新设备标签背书（尚未发布 ACL）",
+                );
+                return Ok(());
+            };
+            let rules = merge_revocation_rules(state, base_rules);
+            let peer_tags = peer_tags_from_state(state);
+            let acl = issuer.issue(state, network_id, rules, default, peer_tags, now)?;
+            Self::record_audit(
+                state,
+                actor,
+                AuditAction::AclPublish,
+                Some(node_id),
+                &format!("更新设备标签并签发 ACL v{}（背书标签同步）", acl.version),
+            );
+            published = Some(acl);
+            Ok(())
+        })?;
+        Ok(published)
     }
 
     /// 当前 ACL（定向读取）。
@@ -457,6 +515,93 @@ pub struct HealthSnapshot {
     pub devices: usize,
     pub approved: usize,
     pub revoked: usize,
+}
+
+/// 当前所有处于 `Revoked` 状态的设备 NodeId（排序去重，输出确定性）。
+fn revoked_node_ids(state: &ControlState) -> Vec<NodeId> {
+    let mut ids: Vec<NodeId> = state
+        .devices
+        .values()
+        .filter(|d| d.status == DeviceStatus::Revoked)
+        .map(|d| d.node_id)
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+fn revocation_deny_rule(src: AclEndpoint, dst: AclEndpoint) -> AclRule {
+    AclRule {
+        priority: 0,
+        action: AclAction::Deny,
+        src,
+        dst,
+        protocol: AclProtocol::Any,
+        dst_port: None,
+        src_tags: Vec::new(),
+    }
+}
+
+fn revocation_deny_rules(ids: &[NodeId]) -> Vec<AclRule> {
+    let mut out = Vec::with_capacity(ids.len() * 2);
+    for id in ids {
+        out.push(revocation_deny_rule(
+            AclEndpoint::Node(*id),
+            AclEndpoint::Any,
+        ));
+        out.push(revocation_deny_rule(
+            AclEndpoint::Any,
+            AclEndpoint::Node(*id),
+        ));
+    }
+    out
+}
+
+/// 判断规则是否是针对某台**当前已吊销**设备的规范物化吊销规则
+/// （`priority=0`、双向 `Any` Deny、无端口、无标签条件）。
+fn is_materialized_revocation_rule(rule: &AclRule, revoked: &[NodeId]) -> bool {
+    if rule.priority != 0
+        || rule.action != AclAction::Deny
+        || rule.protocol != AclProtocol::Any
+        || rule.dst_port.is_some()
+        || !rule.src_tags.is_empty()
+    {
+        return false;
+    }
+    revoked.iter().any(|id| {
+        (rule.src == AclEndpoint::Node(*id) && rule.dst == AclEndpoint::Any)
+            || (rule.src == AclEndpoint::Any && rule.dst == AclEndpoint::Node(*id))
+    })
+}
+
+/// 合并吊销封禁规则：移除当前 Revoked 设备的旧物化规则（幂等、不重复），
+/// 并把当前全部 Revoked 设备的双向 `priority=0` 全协议 Deny 放在规则列表**最前面**
+/// （即使管理员同 priority=0 写了宽松 Allow，吊销 Deny 仍优先命中）。
+///
+/// 不触碰非 Revoked 设备的任何规则（包括管理员手写的 priority=0 Deny）。
+fn merge_revocation_rules(state: &ControlState, rules: Vec<AclRule>) -> Vec<AclRule> {
+    let revoked = revoked_node_ids(state);
+    if revoked.is_empty() {
+        return rules;
+    }
+    let mut merged = revocation_deny_rules(&revoked);
+    merged.extend(
+        rules
+            .into_iter()
+            .filter(|r| !is_materialized_revocation_rule(r, &revoked)),
+    );
+    merged
+}
+
+/// 从 `ControlState::device_tags`（随 `with_state` 同事务读写，不另取存储锁）构造背书标签。
+fn peer_tags_from_state(state: &ControlState) -> Vec<mobihop_proto::PeerTags> {
+    crate::store::cleaned_device_tags(&state.device_tags)
+        .into_iter()
+        .filter_map(|(hex, tags)| {
+            let node_id = crate::store::parse_node_id_str(&hex)?;
+            Some(mobihop_proto::PeerTags { node_id, tags })
+        })
+        .collect()
 }
 
 fn now_ms() -> u64 {

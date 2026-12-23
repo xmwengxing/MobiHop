@@ -275,7 +275,12 @@ fn builtin_profile(id: &str) -> BuiltinProfile {
         "deepseek-harness" => BuiltinProfile {
             probe_candidates: vec![
                 vec!["dsh".into(), "--version".into()],
-                vec!["npx".into(), "@deepseek-ai/dsh".into(), "--version".into()],
+                vec![
+                    "npx".into(),
+                    "--no-install".into(),
+                    "@deepseek-ai/dsh".into(),
+                    "--version".into(),
+                ],
             ],
             tui_argv: Vec::new(), // 默认未随包提供 tui profile
             web_profile: Some(HarnessWebProfile {
@@ -1098,9 +1103,22 @@ async fn run_version_probe(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    for (k, v) in enriched_session_env(config, Some(executable)) {
-        command.env(k, v);
+    // Windows：扫描服务账户下的 `.cmd` 包装器时不弹出黑色控制台窗口。
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                                         // 先清空继承自守护进程的环境（避免把云密钥/凭据传给 npx 拉起的第三方包），
+                                         // 再注入 ENV_WHITELIST 白名单与运维显式配置的 session_env / 补齐 PATH、HOME。
+    command.env_clear();
+    let mut probe_env: BTreeMap<String, String> = BTreeMap::new();
+    for name in crate::process::ENV_WHITELIST {
+        if let Ok(value) = std::env::var(name) {
+            probe_env.insert((*name).to_string(), value);
+        }
     }
+    for (k, v) in enriched_session_env(config, Some(executable)) {
+        probe_env.insert(k, v);
+    }
+    command.envs(probe_env);
     match tokio::time::timeout(SCAN_CMD_TIMEOUT, command.output()).await {
         Ok(Ok(output)) if output.status.success() => {
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1205,14 +1223,27 @@ pub fn resolve_harness_argv(argv: &[String], harness_id: &str, config: &HostConf
                 return out;
             }
             if let Some(npx) = resolve_binary("npx", config) {
-                let mut fallback = vec![npx.display().to_string(), "@deepseek-ai/dsh".into()];
+                let mut fallback = vec![
+                    npx.display().to_string(),
+                    "--no-install".into(),
+                    "@deepseek-ai/dsh".into(),
+                ];
                 fallback.extend(out.into_iter().skip(1));
                 return fallback;
             }
-        } else if first == "npx" && out.get(1).map(String::as_str) == Some("@deepseek-ai/dsh") {
+        } else if first == "npx"
+            && (out.get(1).map(String::as_str) == Some("@deepseek-ai/dsh")
+                || (out.get(1).map(String::as_str) == Some("--no-install")
+                    && out.get(2).map(String::as_str) == Some("@deepseek-ai/dsh")))
+        {
             if let Some(bin) = resolve_binary("dsh", config) {
                 let mut direct = vec![bin.display().to_string()];
-                direct.extend(out.into_iter().skip(2));
+                let skip = if out.get(1).map(String::as_str) == Some("--no-install") {
+                    3
+                } else {
+                    2
+                };
+                direct.extend(out.into_iter().skip(skip));
                 return direct;
             }
         }
@@ -1264,66 +1295,77 @@ fn collect_user_search_dirs(config: &HostConfig) -> Vec<PathBuf> {
     deduped
 }
 
-/// 读取 Windows 用户级 / 系统级 PATH 注册表值（结果缓存一次，避免每次解析命令都起子进程）。
+/// 读取 Windows 用户级 / 系统级 PATH 注册表值。
+/// 使用 5 秒短 TTL 缓存而非永久 `OnceLock`：点击「重新扫描」或新装 CLI 后数秒内即可被发现，
+/// 同时避免并发解析每个 Harness 时反复拉起 `reg.exe` 子进程。
 #[cfg(windows)]
 fn windows_registry_path_dirs() -> Vec<PathBuf> {
     use std::os::windows::process::CommandExt;
-    use std::sync::OnceLock;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
 
-    static CACHE: OnceLock<Vec<PathBuf>> = OnceLock::new();
-    CACHE
-        .get_or_init(|| {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-            let absolute_reg = PathBuf::from(&system_root).join("System32").join("reg.exe");
-            let reg_program = if absolute_reg.is_file() {
-                absolute_reg
-            } else {
-                PathBuf::from("reg")
+    type RegistryPathCache = Mutex<Option<(Instant, Vec<PathBuf>)>>;
+    const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+    static CACHE: OnceLock<RegistryPathCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Some((at, dirs)) = cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if at.elapsed() < CACHE_TTL {
+            return dirs.clone();
+        }
+    }
+    let dirs = {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let absolute_reg = PathBuf::from(&system_root).join("System32").join("reg.exe");
+        let reg_program = if absolute_reg.is_file() {
+            absolute_reg
+        } else {
+            PathBuf::from("reg")
+        };
+        let mut out = Vec::new();
+        for (key, value) in [
+            (r"HKCU\Environment", "Path"),
+            (
+                r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+                "Path",
+            ),
+        ] {
+            let Ok(output) = std::process::Command::new(&reg_program)
+                .args(["query", key, "/v", value])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            else {
+                continue;
             };
-            let mut out = Vec::new();
-            for (key, value) in [
-                (r"HKCU\Environment", "Path"),
-                (
-                    r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
-                    "Path",
-                ),
-            ] {
-                let Ok(output) = std::process::Command::new(&reg_program)
-                    .args(["query", key, "/v", value])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output()
-                else {
+            if !output.status.success() {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&output.stdout);
+            // 输出形如：`    Path    REG_EXPAND_SZ    C:\foo;C:\bar`
+            for line in text.lines() {
+                let Some(pos) = line.find("REG_") else {
                     continue;
                 };
-                if !output.status.success() {
-                    continue;
-                }
-                let text = String::from_utf8_lossy(&output.stdout);
-                // 输出形如：`    Path    REG_EXPAND_SZ    C:\foo;C:\bar`
-                for line in text.lines() {
-                    let Some(pos) = line.find("REG_") else {
+                let raw = line[pos..]
+                    .split_once(char::is_whitespace)
+                    .map(|(_, rest)| rest.trim())
+                    .unwrap_or("");
+                for entry in raw.split(';') {
+                    let entry = entry.trim().trim_matches('"');
+                    if entry.is_empty() {
                         continue;
-                    };
-                    let raw = line[pos..]
-                        .split_once(char::is_whitespace)
-                        .map(|(_, rest)| rest.trim())
-                        .unwrap_or("");
-                    for entry in raw.split(';') {
-                        let entry = entry.trim().trim_matches('"');
-                        if entry.is_empty() {
-                            continue;
-                        }
-                        let expanded = expand_windows_env_vars(entry);
-                        if !expanded.is_empty() {
-                            out.push(PathBuf::from(expanded));
-                        }
+                    }
+                    let expanded = expand_windows_env_vars(entry);
+                    if !expanded.is_empty() {
+                        out.push(PathBuf::from(expanded));
                     }
                 }
             }
-            out
-        })
-        .clone()
+        }
+        out
+    };
+    *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), dirs.clone()));
+    dirs
 }
 
 #[cfg(not(windows))]
@@ -1550,6 +1592,18 @@ fn find_executable_in_path(candidate: &Path) -> Option<PathBuf> {
     }
 
     if candidate.is_file() {
+        // Unix 可执行位校验：同名但无执行权限的文件不是可执行 CLI。
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let executable = candidate
+                .metadata()
+                .map(|m| m.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false);
+            if !executable {
+                return None;
+            }
+        }
         return Some(candidate.to_path_buf());
     }
     None
@@ -1970,6 +2024,11 @@ mod tests {
         };
         let fake_path = bin_dir.join(fake_name);
         std::fs::write(&fake_path, "@echo 1.2.3\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
 
         let cfg = HostConfig::new("inst-bin", dir.path())
             .with_session_env("HOME", dir.path().display().to_string())
@@ -2164,6 +2223,25 @@ mod tests {
                 path.display()
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_binary_rejects_non_executable_files_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new("harness-exec-bit");
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let file = bin_dir.join("mhop-noexec-tool");
+        std::fs::write(&file, "#!/bin/sh\necho 1\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            find_executable_in_path(&file),
+            None,
+            "无 0o111 位不应判为可执行"
+        );
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(find_executable_in_path(&file), Some(file));
     }
 
     #[cfg(windows)]

@@ -62,9 +62,11 @@ impl PeerAdmissionGuard {
     /// 签发者吊销一台设备：先落盘（DeviceAdmission::revoke 持久化吊销列表），
     /// 再立即在本机踢出链路与会话。返回新的吊销列表供调用方广播。
     pub async fn revoke(&self, id: NodeId) -> anyhow::Result<RevocationList> {
-        let list = self.admission.revoke(id)?;
+        // DeviceAdmission::revoke 即使落盘失败也已在内存生效；这里无条件执行封禁，
+        // 再把落盘错误如实返回给调用方。
+        let res = self.admission.revoke(id);
         self.block_and_cut(id).await;
-        Ok(list)
+        res
     }
 
     /// 解除非密码学封禁（例如已批准的待审批设备）；密码学吊销设备返回 `false`。

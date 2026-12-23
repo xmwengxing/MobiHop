@@ -1,18 +1,19 @@
 //! Phase D：审批运行时的节点侧控制面适配（`GET/POST /api/v1/agent/approvals`）。
 //!
-//! 与远端智能体端点**共用同一个** [`ApprovalRuntime`]：
-//! - 端点执行工具前裁决，需审批时挂起并回 `PERMISSION_DENIED` + 审批 id；
-//! - 用户在控制台批准后，调用方重试一次即可放行（一次性）。
-//!
-//! 未配置 `agent-policy.json` 的节点**不注入**本适配器，审批端点返回 503，
-//! 而不是伪造一个空队列（那样会让用户误以为“策略已生效”）。
+//! 与远端智能体端点、信任模式审批**共用同一个常驻** [`ApprovalRuntime`]：
+//! - 支持挂起等待的调用在批准后通过 oneshot 立即唤醒并自动续执行；旧式调用批准后重试一次放行；
+//! - 本适配器在节点上**常驻挂载**，未配置 `agent-policy.json` 时 `policy_active=false`、
+//!   `policy()` 返回 `None`，本机控制台 gated 操作不自我拦截；首份策略保存即原子落盘并热开启；
+//! - 注入 `AuditLog` 后，审批决定、租约撤销与策略更新都会写入哈希链审计。
 
 use std::sync::Arc;
 
 use mhop_rpc::approvals::{
     ApprovalControl, ApprovalError, ApprovalLeaseView, ApprovalList, ApprovalView,
 };
+use mobihop_agent::audit::{AuditEntry, AuditLog};
 use mobihop_agent::authorization::{ApprovalRuntime, AuthorizationPolicy, PolicyError};
+use mobihop_agent::identity::Principal;
 
 /// 节点侧审批控制。
 pub struct LocalApprovalControl {
@@ -21,6 +22,10 @@ pub struct LocalApprovalControl {
     node_id: Option<mobihop_proto::NodeId>,
     /// E-5：策略文件路径（`agent-policy.json`；`None` = 只热替换不落盘）。
     policy_path: Option<std::path::PathBuf>,
+    /// 串行化 `update_policy` 的「写盘 + 内存替换」，避免并发保存后内存与磁盘不一致。
+    write_lock: std::sync::Mutex<()>,
+    /// 哈希链审计日志（注入后审批决定与租约变更写入防篡改链）。
+    audit: Option<Arc<AuditLog>>,
 }
 
 impl LocalApprovalControl {
@@ -29,6 +34,8 @@ impl LocalApprovalControl {
             runtime,
             node_id: None,
             policy_path: None,
+            write_lock: std::sync::Mutex::new(()),
+            audit: None,
         }
     }
 
@@ -42,6 +49,41 @@ impl LocalApprovalControl {
     pub fn with_policy_path(mut self, path: impl Into<std::path::PathBuf>) -> Self {
         self.policy_path = Some(path.into());
         self
+    }
+
+    /// 标记节点启动时是否实际存在并启用了 `agent-policy.json`（同步到 `ApprovalRuntime`）。
+    pub fn with_policy_configured(self, configured: bool) -> Self {
+        self.runtime.set_policy_enforced(configured);
+        self
+    }
+
+    /// 注入统一哈希链审计日志，审批/租约决定写入防篡改审计。
+    pub fn with_audit_log(mut self, audit: Arc<AuditLog>) -> Self {
+        self.audit = Some(audit);
+        self
+    }
+
+    fn record_audit(&self, action: &str, target: &str, outcome: &str, summary: String, by: &str) {
+        let Some(audit) = &self.audit else {
+            return;
+        };
+        let by_bounded: String = by.chars().take(64).collect();
+        audit.record(AuditEntry {
+            at_ms: now_ms(),
+            caller_node_id: self
+                .node_id
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "local".into()),
+            caller_alias: by_bounded.clone(),
+            tool_name: action.to_string(),
+            args_summary: format!("target={target}; {summary}"),
+            outcome: outcome.to_string(),
+            reason: None,
+            call_id: None,
+            session_id: None,
+            principal: Some(Principal::local_token(by_bounded)),
+            ..Default::default()
+        });
     }
 }
 
@@ -60,6 +102,43 @@ fn map_policy_error(e: PolicyError) -> ApprovalError {
     }
 }
 
+/// 唯一临时文件 + 0600（Unix）+ fsync + rename 原子替换策略文件。
+fn write_policy_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    static POLICY_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = path.with_extension(format!(
+        "json.tmp-{}-{}",
+        std::process::id(),
+        POLICY_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let result = (|| -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(unix)]
+        std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 #[async_trait::async_trait]
 impl ApprovalControl for LocalApprovalControl {
     fn approvals(&self, limit: usize) -> ApprovalList {
@@ -76,7 +155,7 @@ impl ApprovalControl for LocalApprovalControl {
             total: records.len(),
             approvals: records.iter().map(ApprovalView::from).collect(),
             leases,
-            policy_active: true,
+            policy_active: self.runtime.policy_enforced(),
             note: mhop_rpc::approvals::APPROVAL_NOTE.into(),
         }
     }
@@ -92,10 +171,35 @@ impl ApprovalControl for LocalApprovalControl {
         by: &str,
         lease_ms: Option<u64>,
     ) -> Result<ApprovalView, ApprovalError> {
-        self.runtime
+        let view = self
+            .runtime
             .decide_with_lease(id, approve, by, lease_ms, now_ms())
             .map(|record| ApprovalView::from(&record))
-            .map_err(map_policy_error)
+            .map_err(map_policy_error)?;
+        let lease_note = if approve && view.state == "approved" {
+            match lease_ms.filter(|ms| *ms > 0) {
+                Some(ms) if !self.runtime.forbid_persistent_leases() => {
+                    format!(
+                        "; leaseGrantedMs={}",
+                        ms.min(mobihop_agent::authorization::MAX_LEASE_MS)
+                    )
+                }
+                _ => "; leaseGranted=false".to_string(),
+            }
+        } else {
+            String::new()
+        };
+        self.record_audit(
+            "approval.decide",
+            &view.target,
+            if approve { "allowed" } else { "denied" },
+            format!(
+                "approvalId={}; approve={approve}{lease_note}; callerDevice={}",
+                view.id, view.caller_device
+            ),
+            by,
+        );
+        Ok(view)
     }
 
     fn leases(&self) -> Vec<ApprovalLeaseView> {
@@ -107,11 +211,29 @@ impl ApprovalControl for LocalApprovalControl {
     }
 
     fn revoke_lease(&self, id: &str) -> Result<bool, ApprovalError> {
-        Ok(self.runtime.revoke_lease(id, now_ms()))
+        let removed = self.runtime.revoke_lease(id, now_ms());
+        if removed {
+            self.record_audit(
+                "approval.revoke_lease",
+                id,
+                "allowed",
+                "revokeLease=true".to_string(),
+                "local-console",
+            );
+        }
+        Ok(removed)
     }
 
     fn policy(&self) -> Option<AuthorizationPolicy> {
-        Some(self.runtime.policy())
+        if self.runtime.policy_enforced() {
+            Some(self.runtime.policy())
+        } else {
+            None
+        }
+    }
+
+    fn policy_enforced(&self) -> bool {
+        self.runtime.policy_enforced()
     }
 
     /// E-5：原子写盘 + 热替换（落盘失败时运行态不变）。
@@ -122,26 +244,31 @@ impl ApprovalControl for LocalApprovalControl {
         policy
             .validate()
             .map_err(|e| ApprovalError::Invalid(e.to_string()))?;
-        if let Some(path) = &self.policy_path {
-            let text = serde_json::to_string_pretty(&policy)
-                .map_err(|e| ApprovalError::Invalid(format!("序列化策略失败: {e}")))?;
-            static POLICY_TMP_SEQ: std::sync::atomic::AtomicU64 =
-                std::sync::atomic::AtomicU64::new(0);
-            let tmp = path.with_extension(format!(
-                "json.tmp-{}-{}",
-                std::process::id(),
-                POLICY_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            ));
-            if let Err(e) = std::fs::write(&tmp, text.as_bytes()) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(ApprovalError::Invalid(format!("写入策略文件失败: {e}")));
+        {
+            let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(path) = &self.policy_path {
+                let mut text = serde_json::to_string_pretty(&policy)
+                    .map_err(|e| ApprovalError::Invalid(format!("序列化策略失败: {e}")))?;
+                text.push('\n');
+                write_policy_atomic(path, text.as_bytes())
+                    .map_err(|e| ApprovalError::Invalid(format!("写入策略文件失败: {e}")))?;
             }
-            if let Err(e) = std::fs::rename(&tmp, path) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(ApprovalError::Invalid(format!("替换策略文件失败: {e}")));
-            }
+            self.runtime.replace_policy(policy.clone());
+            // 首份策略保存即开启策略执行（单一事实源在 ApprovalRuntime）。
+            self.runtime.set_policy_enforced(true);
         }
-        self.runtime.replace_policy(policy.clone());
+        self.record_audit(
+            "policy.update",
+            "agent-policy.json",
+            "allowed",
+            format!(
+                "policyName={}; version={}; rules={}",
+                policy.name,
+                policy.version,
+                policy.rules.len()
+            ),
+            "local-console",
+        );
         Ok(policy)
     }
 
@@ -150,6 +277,10 @@ impl ApprovalControl for LocalApprovalControl {
     /// 与插件桥（`PluginHostApproval`）同口径：动作按 `admin` 处理，
     /// `allow_admin_without_approval = true` 时本机 Bearer 直接放行。
     fn authorize_gated(&self, operation: &str, detail: &str) -> Result<(), ApprovalError> {
+        // §4.2 本机控制台（Local Bearer）不自拦：未配置 `agent-policy.json` 时不进审批队列。
+        if !self.runtime.policy_enforced() {
+            return Ok(());
+        }
         use mobihop_agent::authorization::{AuthAction, AuthorizationContext, RuntimeDecision};
         use mobihop_agent::identity::{AgentPrincipal, ResourcePrincipal};
 
@@ -432,5 +563,63 @@ mod tests {
             .iter()
             .any(|a| a.id == id && a.state == "consumed"));
         let _ = rt;
+    }
+
+    #[test]
+    fn unconfigured_policy_does_not_self_block_local_console_and_first_save_enables_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent-policy.json");
+        let rt = Arc::new(ApprovalRuntime::new(AuthorizationPolicy::default()));
+        let control = LocalApprovalControl::new(rt.clone())
+            .with_policy_path(&path)
+            .with_policy_configured(false);
+        assert!(!control.policy_enforced());
+        assert!(control.policy().is_none());
+        assert!(!control.approvals(10).policy_active);
+        assert!(control
+            .authorize_gated("host.session.create", "local")
+            .is_ok());
+
+        let next = AuthorizationPolicy {
+            name: "first".into(),
+            allow_admin_without_approval: true,
+            ..Default::default()
+        };
+        control.update_policy(next).expect("首份策略保存应成功");
+        assert!(rt.policy_enforced());
+        assert!(control.policy().is_some());
+        assert!(control.approvals(10).policy_active);
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn decisions_and_leases_write_into_hash_chain_audit_when_attached() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(AuditLog::new(dir.path().join("audit.jsonl")));
+        log.record(AuditEntry {
+            at_ms: now_ms(),
+            caller_node_id: "local".into(),
+            tool_name: "seed".into(),
+            outcome: "done".into(),
+            ..Default::default()
+        });
+        let rt = runtime();
+        let control = LocalApprovalControl::new(rt.clone()).with_audit_log(log.clone());
+        let RuntimeDecision::Pending { approval_id } = rt.authorize(&ctx()) else {
+            panic!("应挂起");
+        };
+        let view = control
+            .decide_with_lease(&approval_id, true, "ops", Some(60_000))
+            .unwrap();
+        assert_eq!(view.state, "approved");
+        assert_eq!(control.leases().len(), 1);
+        assert!(control.revoke_lease(&control.leases()[0].id).unwrap());
+        let report = log.verify().unwrap();
+        assert!(report.ok, "审计哈希链必须完整: {report:?}");
+        let (entries, _) = log.read_tail(10);
+        assert!(entries.iter().any(|e| e.tool_name == "approval.decide"));
+        assert!(entries
+            .iter()
+            .any(|e| e.tool_name == "approval.revoke_lease"));
     }
 }

@@ -13,6 +13,8 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import { RefreshCw, ShieldBan } from 'lucide-react';
+import { fetchStatus } from '../api/client';
+import { useApi } from '../hooks/useApi';
 import { useDeviceAdmission, type DeviceAdmissionController } from '../hooks/useDeviceAdmission';
 import { usePeersOverview } from '../hooks/usePeersOverview';
 import { useI18n, type MessageParams } from '../i18n';
@@ -26,6 +28,7 @@ export function DeviceRevocationCard({ admission: shared }: { admission?: Device
   const own = useDeviceAdmission(shared === undefined);
   const admission = shared ?? own;
   const peers = usePeersOverview();
+  const statusQuery = useApi(() => fetchStatus());
   const [confirm, confirmDialog] = useConfirm();
   const [target, setTarget] = useState('');
   const [localError, setLocalError] = useState<string | null>(null);
@@ -35,9 +38,9 @@ export function DeviceRevocationCard({ admission: shared }: { admission?: Device
   const canRevoke = admission.canWrite && isIssuer && !admission.pending;
   const revoked = useMemo(() => new Set(info?.revoked ?? []), [info?.revoked]);
   const candidates = useMemo(() => {
-    const local = peers.localPeer?.nodeId;
+    const local = statusQuery.data?.nodeId ?? peers.localPeer?.nodeId;
     return peers.peers.filter((peer) => peer.nodeId !== local && !revoked.has(peer.nodeId));
-  }, [peers.peers, peers.localPeer, revoked]);
+  }, [peers.peers, peers.localPeer, statusQuery.data?.nodeId, revoked]);
 
   useEffect(() => {
     // 目标对端下线/被移出网络/已吊销时清理失效选择。
@@ -57,9 +60,11 @@ export function DeviceRevocationCard({ admission: shared }: { admission?: Device
       return;
     }
     setLocalError(null);
+    const targetPeer = candidates.find((peer) => peer.nodeId === nodeId);
+    const targetName = targetPeer ? (targetPeer.alias || targetPeer.hostname || targetPeer.nodeId) : nodeId;
     const ok = await confirm({
-      title: ta('deviceRevoke.confirmTitle'),
-      message: ta('deviceRevoke.confirmMessage'),
+      title: locale === 'zh-CN' ? `确认吊销设备「${targetName}」？` : `Revoke device "${targetName}"?`,
+      message: `${ta('deviceRevoke.confirmMessage')}\nNodeId: ${nodeId}`,
       detail: ta('deviceRevoke.confirmDetail'),
       confirmText: ta('deviceRevoke.confirmText'),
       tone: 'danger',

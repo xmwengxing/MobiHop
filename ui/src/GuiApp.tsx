@@ -71,7 +71,7 @@ export default function GuiApp() {
     <a href="#quick-content" className="console-skip" onClick={(event) => { event.preventDefault(); main.current?.focus(); }}>{t('common.skipToContent')}</a>
     <div className="console-gui" data-desktop={shellInfo() !== null}>
       <WindowResizeHandles />
-      <AppHeader surface="gui" status={socket.status} approvalCount={approvalInbox.pending.length} />
+      <AppHeader surface="gui" status={socket.status} approvalCount={approvalInbox.pending.length} approvalInbox={approvalInbox} />
       <main className="console-gui-main" id="quick-content" tabIndex={-1} ref={main}>
         <BackendOfflineBanner status={backend} className="mb-3" onOpenToken={() => setTokenOpen(true)} onOpenLogs={() => { location.hash = 'logs-runtime'; }} />
         <h1 tabIndex={-1} className="mb-2 w-fit text-[19px] font-semibold">{label}</h1>

@@ -1935,7 +1935,8 @@ export type AuditOutcome =
   | 'denied'
   | 'done'
   | 'pending-approval'
-  | 'error';
+  | 'error'
+  | 'forwarded';
 
 /** `GET /api/v1/agent/audit` 响应体。 */
 export interface AuditLogResponse {

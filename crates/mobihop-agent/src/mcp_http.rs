@@ -201,6 +201,16 @@ fn check_session(
     Ok(id)
 }
 
+/// 会话过期/未知/伪造的统一响应：带机器可读的失效头且不带 JSON-RPC 体，
+/// 便于附着客户端识别「会话失效」并自动重新 initialize，而不误判为业务错误。
+fn session_invalid_response() -> Response {
+    let mut response = (StatusCode::BAD_REQUEST, "MCP session invalid or expired").into_response();
+    response
+        .headers_mut()
+        .insert("x-mcp-session-invalid", HeaderValue::from_static("true"));
+    response
+}
+
 pub async fn post_rpc(
     State(state): State<HttpState>,
     headers: HeaderMap,
@@ -252,15 +262,7 @@ async fn post_rpc_checked(
         Ok(version) => version,
         Err(status) => return (status, "不支持的 MCP-Protocol-Version").into_response(),
     };
-    let stateless = is_stateless(&headers, version);
-    let sid: Option<String> = if stateless {
-        None
-    } else {
-        match check_session(&state, &headers, true) {
-            Ok(id) => Some(id),
-            Err(status) => return status.into_response(),
-        }
-    };
+    // 先解析 JSON：畸形载荷与批量请求直接拒绝，绝不为其分配会话槽。
     let value: Value = match parse_message(&body) {
         Ok(value) => value,
         Err(error) => {
@@ -276,6 +278,23 @@ async fn post_rpc_checked(
         );
         return (StatusCode::BAD_REQUEST, Json(resp)).into_response();
     }
+    let stateless = is_stateless(&headers, version);
+    let sid: Option<String> = if stateless {
+        None
+    } else if headers.contains_key("mcp-session-id") {
+        match check_session(&state, &headers, false) {
+            Ok(id) => Some(id),
+            Err(_) => return session_invalid_response(),
+        }
+    } else if is_notification(&value) {
+        // 无会话头的通知不创建会话槽，避免被匿名通知刷满会话表。
+        None
+    } else {
+        match check_session(&state, &headers, true) {
+            Ok(id) => Some(id),
+            Err(_) => return session_invalid_response(),
+        }
+    };
     if is_notification(&value) {
         return finish(
             StatusCode::ACCEPTED.into_response(),
@@ -353,11 +372,22 @@ async fn sse_get(State(state): State<HttpState>, headers: HeaderMap) -> Response
     }
     let sid = match check_session(&state, &headers, false) {
         Ok(id) => id,
-        Err(status) => return status.into_response(),
+        Err(_) => return session_invalid_response(),
     };
-    let heartbeat = stream::once(async {
-        Ok::<_, std::convert::Infallible>(Event::default().comment("keep-alive"))
-    });
+    // 每 15s 周期发送注释心跳，防止中间代理/浏览器因长时间空闲断开 SSE。
+    let heartbeat = stream::unfold(
+        tokio::time::interval_at(
+            tokio::time::Instant::now() + std::time::Duration::from_secs(15),
+            std::time::Duration::from_secs(15),
+        ),
+        |mut interval| async move {
+            interval.tick().await;
+            Some((
+                Ok::<_, std::convert::Infallible>(Event::default().comment("keep-alive")),
+                interval,
+            ))
+        },
+    );
     // P0-14①：把订阅接收器作为 unfold 状态持有，不再每次 `resubscribe()`（会丢事件）；
     // 多个无限流用 `select` 并发合并（`.chain()` 会串行等待，`agent_events` 永不可达）。
     let changes_rx = state.bridge.subscribe_list_changed();
@@ -714,6 +744,80 @@ mod tests {
                 .map(str::trim)
                 .collect::<Vec<_>>(),
             vec![r#"{"jsonrpc":"2.0","id":1}"#]
+        );
+    }
+
+    #[test]
+    fn expired_session_returns_marker_and_anonymous_traffic_allocates_no_slots() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let state = state();
+        let sessions = new_sessions();
+
+        // 畸形 JSON 与匿名通知不创建会话槽。
+        let bad = rt.block_on(handle_authenticated_with_sessions(
+            state.bridge.clone(),
+            &HeaderMap::new(),
+            "not json",
+            &sessions,
+        ));
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        let notif = rt.block_on(handle_authenticated_with_sessions(
+            state.bridge.clone(),
+            &HeaderMap::new(),
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            &sessions,
+        ));
+        assert_eq!(notif.status(), StatusCode::ACCEPTED);
+        assert!(sessions.lock().unwrap().is_empty());
+
+        // 建立会话后强制过期：带旧 sid 的 POST 与 GET SSE 都返回带 x-mcp-session-invalid 的非 JSON 400。
+        let init = rt.block_on(handle_authenticated_with_sessions(
+            state.bridge.clone(),
+            &HeaderMap::new(),
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+            &sessions,
+        ));
+        let sid = init
+            .headers()
+            .get("mcp-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        sessions.lock().unwrap().insert(sid.clone(), 1);
+
+        let mut headers = HeaderMap::new();
+        headers.insert("mcp-session-id", sid.parse().unwrap());
+        let stale_post = rt.block_on(handle_authenticated_with_sessions(
+            state.bridge.clone(),
+            &headers,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            &sessions,
+        ));
+        assert_eq!(stale_post.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            stale_post
+                .headers()
+                .get("x-mcp-session-invalid")
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+        assert!(stale_post
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .starts_with("text/plain"));
+
+        sessions.lock().unwrap().insert(sid.clone(), 1);
+        let stale_sse = rt.block_on(sse_get(State(state), headers));
+        assert_eq!(stale_sse.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            stale_sse
+                .headers()
+                .get("x-mcp-session-invalid")
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
         );
     }
 }

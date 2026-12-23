@@ -28,7 +28,6 @@ export function AclSimulatorCard() {
   const [protocol, setProtocol] = useState<string>('tcp');
   const [destPort, setDestPort] = useState('22');
   const [sourceNode, setSourceNode] = useState('');
-  const [sourceTags, setSourceTags] = useState('');
   const [result, setResult] = useState<AclSimResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -37,11 +36,8 @@ export function AclSimulatorCard() {
     setBusy(true);
     setError(null);
     try {
-      const tags = sourceTags
-        .split(',')
-        .map((t) => t.trim())
-        .filter(Boolean);
-      const port = destPort.trim() === '' ? undefined : Number(destPort);
+      const hasPortProtocol = protocol === 'tcp' || protocol === 'udp';
+      const port = !hasPortProtocol || destPort.trim() === '' ? undefined : Number(destPort);
       if (port !== undefined && (!Number.isInteger(port) || port < 0 || port > 65535)) {
         throw new Error(ta('aclSim.badPort'));
       }
@@ -51,7 +47,6 @@ export function AclSimulatorCard() {
         protocol,
         destPort: port,
         sourceNode: sourceNode.trim() || undefined,
-        sourceTags: tags.length > 0 ? tags : undefined,
       });
       setResult(res);
     } catch (e) {
@@ -98,7 +93,11 @@ export function AclSimulatorCard() {
         <Field label={ta('aclSim.protocol')}>
           <select
             value={protocol}
-            onChange={(e) => setProtocol(e.target.value)}
+            onChange={(e) => {
+              const next = e.target.value;
+              setProtocol(next);
+              if (next !== 'tcp' && next !== 'udp') setDestPort('');
+            }}
             className="w-full rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-100"
           >
             {PROTOCOLS.map((p) => (
@@ -112,8 +111,10 @@ export function AclSimulatorCard() {
           <input
             value={destPort}
             onChange={(e) => setDestPort(e.target.value)}
+            disabled={protocol !== 'tcp' && protocol !== 'udp'}
+            placeholder={protocol !== 'tcp' && protocol !== 'udp' ? (locale === 'zh-CN' ? '仅 tcp/udp' : 'tcp/udp only') : undefined}
             inputMode="numeric"
-            className="w-full rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-100"
+            className="w-full rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-100 disabled:opacity-50"
           />
         </Field>
         <Field label={ta('aclSim.srcNode')}>
@@ -125,12 +126,11 @@ export function AclSimulatorCard() {
           />
         </Field>
         <Field label={ta('aclSim.srcTags')}>
-          <input
-            value={sourceTags}
-            onChange={(e) => setSourceTags(e.target.value)}
-            placeholder="admin,ops"
-            className="w-full rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-100 placeholder:text-slate-600"
-          />
+          <p className="text-[11px] leading-4 text-slate-400">
+            {locale === 'zh-CN'
+              ? '按签名 ACL 的 peer_tags 背书标签裁决（填源 NodeId 匹配），不采信手填自报标签。'
+              : 'Uses peer_tags endorsed in the signed ACL (set source NodeId); self-reported tags are ignored.'}
+          </p>
         </Field>
       </div>
 

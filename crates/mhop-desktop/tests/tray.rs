@@ -65,6 +65,10 @@ fn approval_event_sets_pending_approval() {
         command: "test".into(),
         at_ms: 1,
         state: "pending".into(),
+        caller_device: None,
+        caller_agent: None,
+        target: None,
+        expires_at_ms: None,
     })
     .unwrap();
     link.apply(serde_json::from_str(&wire).unwrap());

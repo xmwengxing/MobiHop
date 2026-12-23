@@ -393,6 +393,245 @@ impl FileConfigStore {
         self.capabilities = applier;
         self
     }
+
+    /// 同步刷新入站调用方白名单与组网信任模式热句柄（`apply_live_and_record` 与 `set_sandbox` 共用）。
+    fn refresh_trust_and_callers(&self, cfg: &Config) {
+        #[cfg(feature = "agent")]
+        {
+            if let Some(handle) = &self.callers {
+                let mut ids = Vec::with_capacity(cfg.agent_allowed_callers.len());
+                for raw in &cfg.agent_allowed_callers {
+                    if let Ok(id) = crate::config::parse_node_id(raw) {
+                        ids.push(id);
+                    }
+                }
+                handle.replace(ids);
+            }
+            if let Some(trust) = &self.trust {
+                trust.replace(mobihop_agent::trust::trust_settings_from_config(
+                    cfg.mesh_trust_mode.as_deref(),
+                    &cfg.agent_trusted_devices,
+                    &cfg.agent_allowed_callers,
+                    cfg.data_dir.join("agent-policy.json").exists(),
+                    cfg.control_issuer_pubkey.is_some() || cfg.trusted_issuer_pubkey.is_some(),
+                ));
+            }
+        }
+        #[cfg(not(feature = "agent"))]
+        let _ = cfg;
+    }
+
+    /// 沙箱配置写入（带乐观锁）：`expected_revision` 为 `Some` 时与当前磁盘配置 revision 不一致即拒绝。
+    ///
+    /// 供控制 API 在传入 `revision` / `expectedRevision` 时调用；trait 默认 `set_sandbox` 传 `None`。
+    pub fn set_sandbox_with_revision(
+        &self,
+        cfg: mhop_rpc::SandboxConfig,
+        expected_revision: Option<&str>,
+    ) -> Result<mhop_rpc::SandboxConfig, ConfigStoreError> {
+        self.set_sandbox_inner(cfg, expected_revision)
+    }
+
+    fn set_sandbox_inner(
+        &self,
+        cfg: mhop_rpc::SandboxConfig,
+        expected_revision: Option<&str>,
+    ) -> Result<mhop_rpc::SandboxConfig, ConfigStoreError> {
+        #[cfg(feature = "agent")]
+        {
+            let sandbox = self
+                .sandbox
+                .as_ref()
+                .ok_or_else(|| ConfigStoreError::Unavailable("未接入入站工具执行器".into()))?;
+            let _guard = self.lock();
+            let (old, current) = self.current()?;
+            if let Some(expected) = expected_revision {
+                let actual = revision_of(&old);
+                if actual != expected {
+                    return Err(ConfigStoreError::Conflict(format!(
+                        "沙箱配置已被并发修改：期望 revision {expected}，当前为 {actual}，请刷新后重试"
+                    )));
+                }
+            }
+            let mut dirs = Vec::new();
+            let mut readonly = Vec::new();
+            for d in &cfg.allowed_dirs {
+                if d.path.trim().is_empty()
+                    || d.path.contains('\0')
+                    || dirs.contains(&d.path)
+                    || (!Path::new(&d.path).is_absolute()
+                        && !current.agent_allowed_dirs.contains(&d.path))
+                {
+                    return Err(ConfigStoreError::Invalid(
+                        "目录须是非空、不重复的绝对路径".into(),
+                    ));
+                }
+                match d.mode.as_str() {
+                    "read-only" => readonly.push(d.path.clone()),
+                    "read-write" => (),
+                    _ => return Err(ConfigStoreError::Invalid("未知目录模式".into())),
+                }
+                dirs.push(d.path.clone());
+            }
+            let baseline = mobihop_agent::sandbox::default_deny_list();
+            let mut blocked = Vec::new();
+            for command in cfg.blocked_commands {
+                let command = command.trim().to_owned();
+                if command.is_empty() {
+                    return Err(ConfigStoreError::Invalid("命令禁令不得为空".into()));
+                }
+                if !baseline.contains(&command) && !blocked.contains(&command) {
+                    blocked.push(command);
+                }
+            }
+            let allowed_callers: Option<Vec<String>> = match &cfg.allowed_callers {
+                Some(list) => {
+                    let mut normalized = Vec::with_capacity(list.len());
+                    for raw in list {
+                        let trimmed = raw.trim();
+                        crate::config::parse_node_id(trimmed).map_err(|e| {
+                            ConfigStoreError::Invalid(format!(
+                                "调用方 NodeId 非法（{trimmed}）: {e}"
+                            ))
+                        })?;
+                        if !normalized.iter().any(|kept| kept == trimmed) {
+                            normalized.push(trimmed.to_string());
+                        }
+                    }
+                    Some(normalized)
+                }
+                None => None,
+            };
+            let command_read_only = cfg.command_read_only;
+            let command_allow_list: Option<Vec<String>> = match &cfg.command_allow_list {
+                Some(list) => {
+                    let mut normalized = Vec::with_capacity(list.len());
+                    for raw in list {
+                        let trimmed = raw.trim().to_string();
+                        if trimmed.is_empty() {
+                            return Err(ConfigStoreError::Invalid("命令白名单条目不得为空".into()));
+                        }
+                        if !normalized.contains(&trimmed) {
+                            normalized.push(trimmed);
+                        }
+                    }
+                    Some(normalized)
+                }
+                None => None,
+            };
+            let mut value: Value = toml::from_str(&old)
+                .map_err(|_| ConfigStoreError::Unavailable("当前配置不是合法 TOML".into()))?;
+            let table = value
+                .as_table_mut()
+                .ok_or_else(|| ConfigStoreError::Unavailable("配置根节点不是表".into()))?;
+            for (key, strings) in [
+                ("agent_allowed_dirs", dirs),
+                ("agent_read_only_dirs", readonly),
+                ("agent_blocked_commands", blocked),
+            ] {
+                if strings.is_empty() {
+                    table.remove(key);
+                } else {
+                    table.insert(
+                        key.into(),
+                        Value::Array(strings.into_iter().map(Value::String).collect()),
+                    );
+                }
+            }
+            if let Some(list) = allowed_callers {
+                if list.is_empty() {
+                    table.remove("agent_allowed_callers");
+                } else {
+                    table.insert(
+                        "agent_allowed_callers".into(),
+                        Value::Array(list.into_iter().map(Value::String).collect()),
+                    );
+                }
+            }
+            if let Some(read_only) = command_read_only {
+                table.insert("agent_read_only_commands".into(), Value::Boolean(read_only));
+            }
+            if let Some(list) = command_allow_list {
+                if list.is_empty() {
+                    table.remove("agent_command_allow_list");
+                } else {
+                    table.insert(
+                        "agent_command_allow_list".into(),
+                        Value::Array(list.into_iter().map(Value::String).collect()),
+                    );
+                }
+            }
+            // B-7 / D-6：内置工具暴露开关。
+            // false = 只移除内置四件套，保留已有插件等非内置工具声明（绝不删除整个 agent_capabilities
+            // 回到「自动宣告内置四件套」）；true = 在内置之外保留非内置工具并补齐四件套。
+            if let Some(advertise) = cfg.advertise_builtin_tools {
+                let alias = current.agent_self_alias(
+                    self.node_id
+                        .map(|id| id.to_string())
+                        .as_deref()
+                        .unwrap_or_default(),
+                );
+                let mut caps = current
+                    .agent_capabilities
+                    .clone()
+                    .unwrap_or_else(|| builtin_capability_descriptor(&alias));
+                caps.node_alias = alias;
+                if advertise {
+                    for (name, description, permission) in BUILTIN_AGENT_TOOLS {
+                        if !caps.exposed_tools.iter().any(|t| t.name == name) {
+                            caps.exposed_tools.push(mobihop_proto::ExposedTool::new(
+                                name,
+                                description,
+                                permission,
+                            ));
+                        }
+                    }
+                } else {
+                    caps.exposed_tools.retain(|t| {
+                        !BUILTIN_AGENT_TOOLS
+                            .iter()
+                            .any(|(name, _, _)| t.name == *name)
+                    });
+                }
+                table.insert("agent_capabilities".into(), capability_to_toml(&caps));
+            }
+            let text = toml::to_string_pretty(&value)
+                .map_err(|_| ConfigStoreError::Internal("序列化配置失败".into()))?;
+            let next: Config = toml::from_str(&text)
+                .map_err(|_| ConfigStoreError::Invalid("沙箱配置无效".into()))?;
+            next.validate_static()
+                .map_err(|_| ConfigStoreError::Invalid("节点配置校验失败".into()))?;
+            if old != text {
+                self.commit_text(&old, &text)?;
+                self.audit(
+                    "agent:sandbox",
+                    Some(&revision_of(&old)),
+                    Some(&revision_of(&text)),
+                );
+            }
+            let policy = sandbox_policy(&next);
+            let response = sandbox_view(
+                &policy,
+                &next,
+                self.node_id.map(|id| id.to_string()).as_deref(),
+            );
+            sandbox.replace(policy);
+            self.refresh_trust_and_callers(&next);
+            if cfg.advertise_builtin_tools.is_some() {
+                if let Some(applier) = &self.capabilities {
+                    applier(next.agent_capabilities.clone());
+                }
+            }
+            Ok(response)
+        }
+        #[cfg(not(feature = "agent"))]
+        {
+            let _ = (cfg, expected_revision);
+            Err(ConfigStoreError::Unavailable(
+                "本次构建未编入智能体工具执行器".into(),
+            ))
+        }
+    }
     /// 注入邻居地址视图，用于邀请时的虚拟 IP 分配。
     pub fn with_peer_addresses(mut self, peers: Arc<dyn crate::live::PeerAddresses>) -> Self {
         self.peers = Some(peers);
@@ -519,6 +758,7 @@ impl FileConfigStore {
     fn field_label(key: &str) -> &'static str {
         match key {
             "networkName" => "网络名",
+            "trustedIssuerPubkey" => "签发者信任锚点",
             "psk" => "入网凭据",
             "seeds" => "Seed 列表",
             "relays" => "中继",
@@ -548,6 +788,8 @@ impl FileConfigStore {
     /// 写入本身已经成功；热加载失败**不回滚磁盘配置**（重启后依然能生效），
     /// 但必须在返回值里如实告知，不能默默当做成功。
     fn apply_live_and_record(&self, old: &Config, new: &Config) -> NodeConfigApplyInfo {
+        // 统一刷新入站白名单与组网信任模式热句柄（apply / rollback / 档案切换 / join 都走这里）。
+        self.refresh_trust_and_callers(new);
         let mut live_fields: Vec<String> = Vec::new();
         let mut restart_fields: Vec<String> = Vec::new();
         let sandbox_changed = old.agent_allowed_dirs != new.agent_allowed_dirs
@@ -568,8 +810,14 @@ impl FileConfigStore {
         if old.network_name != new.network_name {
             live_fields.push("networkName".into());
         }
+        if old.trusted_issuer_pubkey != new.trusted_issuer_pubkey {
+            live_fields.push("trustedIssuerPubkey".into());
+        }
         if old.psk != new.psk {
             live_fields.push("psk".into());
+        }
+        if old.agent_allowed_callers != new.agent_allowed_callers {
+            live_fields.push("agentAllowedCallers".into());
         }
         if !same_seeds(old, new) {
             live_fields.push("seeds".into());
@@ -623,10 +871,6 @@ impl FileConfigStore {
                     || old.gateway_lan_interface != new.gateway_lan_interface
                     || old.advertise_subnets != new.advertise_subnets,
                 "gateway",
-            ),
-            (
-                old.agent_allowed_callers != new.agent_allowed_callers,
-                "agentAllowedCallers",
             ),
             // D-P1-03：Agent 会话环境在 Host 运行时初始化时注入，改动需重启。
             (
@@ -735,6 +979,9 @@ impl FileConfigStore {
                 keys.push("agentSandbox".into());
             }
         }
+        // `refresh_trust_and_callers` 已同步刷新 TrustState 与 LiveCallers：
+        // 即使没有任何 live applier 字段，`agentAllowedCallers` 也已在运行中生效，不能误报需重启。
+        restart_fields.retain(|f| f != "agentAllowedCallers");
         let info = NodeConfigApplyInfo {
             applied_live,
             requires_restart: !restart_fields.is_empty(),
@@ -783,7 +1030,16 @@ impl FileConfigStore {
             return Err(ConfigStoreError::Invalid(join_issues(&issues)));
         }
 
+        let previous_network = table
+            .get("network_name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
         let network_name = update.network_name.trim();
+        if previous_network != network_name {
+            // 手工改网络名意味着可能切到另一个网络：旧网络的签发者锚点不得带过去。
+            table.remove("trusted_issuer_pubkey");
+        }
         let listen = update.listen.trim();
         let node_alias = normalize_optional(update.node_alias.as_deref());
         let explicit_v4 = normalize_optional(update.virtual_ipv4.as_deref());
@@ -1681,21 +1937,27 @@ fn sandbox_view(
 ) -> mhop_rpc::SandboxConfig {
     let baseline = mobihop_agent::sandbox::default_deny_list();
     let self_alias = config.agent_self_alias(node_id.unwrap_or_default());
-    // B-7：对外宣告的工具 = 显式 `agent_capabilities`，否则是自动宣告的内置四件套。
+    // B-7 / D-6：`capabilities_explicit` 在 UI 绑定为「显式宣告内置四件套工具」开关的开关状态
+    // （AgentMeshHubView.tsx 直接把它当 role=switch 的 ON/OFF 读）。因此这里表示
+    // 「内置工具当前是否对外暴露」，而 `advertised_tools` 是实际对外宣告的全部工具。
     let (advertised_tools, capabilities_explicit) = match &config.agent_capabilities {
-        Some(caps) => (
-            caps.exposed_tools
+        Some(caps) => {
+            let tools: Vec<String> = caps
+                .exposed_tools
                 .iter()
                 .map(|tool| tool.name.clone())
-                .collect::<Vec<_>>(),
-            true,
-        ),
+                .collect();
+            let builtin_on = BUILTIN_AGENT_TOOLS
+                .iter()
+                .any(|(name, _, _)| tools.iter().any(|t| t == name));
+            (tools, builtin_on)
+        }
         None => (
             BUILTIN_AGENT_TOOLS
                 .iter()
                 .map(|(name, _, _)| (*name).to_string())
                 .collect::<Vec<_>>(),
-            false,
+            true,
         ),
     };
     mhop_rpc::SandboxConfig {
@@ -1931,201 +2193,15 @@ impl NodeConfigStore for FileConfigStore {
         &self,
         cfg: mhop_rpc::SandboxConfig,
     ) -> Result<mhop_rpc::SandboxConfig, ConfigStoreError> {
-        #[cfg(feature = "agent")]
-        {
-            let sandbox = self
-                .sandbox
-                .as_ref()
-                .ok_or_else(|| ConfigStoreError::Unavailable("未接入入站工具执行器".into()))?;
-            let _guard = self.lock();
-            let (old, current) = self.current()?;
-            let mut dirs = Vec::new();
-            let mut readonly = Vec::new();
-            for d in &cfg.allowed_dirs {
-                if d.path.trim().is_empty()
-                    || d.path.contains('\0')
-                    || dirs.contains(&d.path)
-                    || (!Path::new(&d.path).is_absolute()
-                        && !current.agent_allowed_dirs.contains(&d.path))
-                {
-                    return Err(ConfigStoreError::Invalid(
-                        "目录须是非空、不重复的绝对路径".into(),
-                    ));
-                }
-                match d.mode.as_str() {
-                    "read-only" => readonly.push(d.path.clone()),
-                    "read-write" => (),
-                    _ => return Err(ConfigStoreError::Invalid("未知目录模式".into())),
-                }
-                dirs.push(d.path.clone());
-            }
-            // 内置禁令（最小构建没有 Agent 沙箱：留空即可，函数会在开头提前返回）。
-            #[cfg(feature = "agent")]
-            let baseline = mobihop_agent::sandbox::default_deny_list();
-            #[cfg(not(feature = "agent"))]
-            let baseline: Vec<String> = Vec::new();
-            let mut blocked = Vec::new();
-            for command in cfg.blocked_commands {
-                let command = command.trim().to_owned();
-                if command.is_empty() {
-                    return Err(ConfigStoreError::Invalid("命令禁令不得为空".into()));
-                }
-                if !baseline.contains(&command) && !blocked.contains(&command) {
-                    blocked.push(command);
-                }
-            }
-            // B-6：调用方白名单（None = 保持原值；空数组 = 拒绝一切）。
-            let allowed_callers: Option<Vec<String>> = match &cfg.allowed_callers {
-                Some(list) => {
-                    let mut normalized = Vec::with_capacity(list.len());
-                    for raw in list {
-                        let trimmed = raw.trim();
-                        crate::config::parse_node_id(trimmed).map_err(|e| {
-                            ConfigStoreError::Invalid(format!(
-                                "调用方 NodeId 非法（{trimmed}）: {e}"
-                            ))
-                        })?;
-                        if !normalized.iter().any(|kept| kept == trimmed) {
-                            normalized.push(trimmed.to_string());
-                        }
-                    }
-                    Some(normalized)
-                }
-                None => None,
-            };
-            // B-5：命令策略（None = 保持原值）。
-            let command_read_only = cfg.command_read_only;
-            let command_allow_list: Option<Vec<String>> = match &cfg.command_allow_list {
-                Some(list) => {
-                    let mut normalized = Vec::with_capacity(list.len());
-                    for raw in list {
-                        let trimmed = raw.trim().to_string();
-                        if trimmed.is_empty() {
-                            return Err(ConfigStoreError::Invalid("命令白名单条目不得为空".into()));
-                        }
-                        if !normalized.contains(&trimmed) {
-                            normalized.push(trimmed);
-                        }
-                    }
-                    Some(normalized)
-                }
-                None => None,
-            };
-            let mut value: Value = toml::from_str(&old)
-                .map_err(|_| ConfigStoreError::Unavailable("当前配置不是合法 TOML".into()))?;
-            let table = value
-                .as_table_mut()
-                .ok_or_else(|| ConfigStoreError::Unavailable("配置根节点不是表".into()))?;
-            for (key, strings) in [
-                ("agent_allowed_dirs", dirs),
-                ("agent_read_only_dirs", readonly),
-                ("agent_blocked_commands", blocked),
-            ] {
-                if strings.is_empty() {
-                    table.remove(key);
-                } else {
-                    table.insert(
-                        key.into(),
-                        Value::Array(strings.into_iter().map(Value::String).collect()),
-                    );
-                }
-            }
-            if let Some(list) = allowed_callers.clone() {
-                if list.is_empty() {
-                    table.remove("agent_allowed_callers");
-                } else {
-                    table.insert(
-                        "agent_allowed_callers".into(),
-                        Value::Array(list.into_iter().map(Value::String).collect()),
-                    );
-                }
-            }
-            if let Some(read_only) = command_read_only {
-                table.insert("agent_read_only_commands".into(), Value::Boolean(read_only));
-            }
-            if let Some(list) = command_allow_list.clone() {
-                if list.is_empty() {
-                    table.remove("agent_command_allow_list");
-                } else {
-                    table.insert(
-                        "agent_command_allow_list".into(),
-                        Value::Array(list.into_iter().map(Value::String).collect()),
-                    );
-                }
-            }
-            // B-7：显式宣告内置四件套（true = 写入；false = 删除，回到自动宣告）。
-            if let Some(advertise) = cfg.advertise_builtin_tools {
-                if advertise {
-                    let alias = current.agent_self_alias(
-                        self.node_id
-                            .map(|id| id.to_string())
-                            .as_deref()
-                            .unwrap_or_default(),
-                    );
-                    let caps = builtin_capability_descriptor(&alias);
-                    table.insert("agent_capabilities".into(), capability_to_toml(&caps));
-                } else {
-                    table.remove("agent_capabilities");
-                }
-            }
-            let text = toml::to_string_pretty(&value)
-                .map_err(|_| ConfigStoreError::Internal("序列化配置失败".into()))?;
-            let next: Config = toml::from_str(&text)
-                .map_err(|_| ConfigStoreError::Invalid("沙箱配置无效".into()))?;
-            next.validate_static()
-                .map_err(|_| ConfigStoreError::Invalid("节点配置校验失败".into()))?;
-            if old != text {
-                self.commit_text(&old, &text)?;
-                self.audit(
-                    "agent:sandbox",
-                    Some(&revision_of(&old)),
-                    Some(&revision_of(&text)),
-                );
-            }
-            let policy = sandbox_policy(&next);
-            let response = sandbox_view(
-                &policy,
-                &next,
-                self.node_id.map(|id| id.to_string()).as_deref(),
-            );
-            sandbox.replace(policy);
-            // B-6：白名单热生效（未注入句柄时写盘成功，但下次重启才生效）。
-            if let (Some(handle), Some(list)) = (&self.callers, &allowed_callers) {
-                let mut ids = Vec::with_capacity(list.len());
-                for raw in list {
-                    if let Ok(id) = crate::config::parse_node_id(raw) {
-                        ids.push(id);
-                    }
-                }
-                handle.replace(ids);
-            }
-            // Phase 2：白名单/信任相关配置变化后同步刷新信任模式热句柄（保留迁移规则）。
-            #[cfg(feature = "agent")]
-            if let Some(trust) = &self.trust {
-                trust.replace(mobihop_agent::trust::trust_settings_from_config(
-                    next.mesh_trust_mode.as_deref(),
-                    &next.agent_trusted_devices,
-                    &next.agent_allowed_callers,
-                    next.data_dir.join("agent-policy.json").exists(),
-                    next.control_issuer_pubkey.is_some() || next.trusted_issuer_pubkey.is_some(),
-                ));
-            }
-            // B-7：能力宣告热生效（未注入入口时写盘成功，下次重启才对外生效）。
-            if cfg.advertise_builtin_tools.is_some() {
-                if let Some(applier) = &self.capabilities {
-                    applier(next.agent_capabilities.clone());
-                }
-            }
-            Ok(response)
-        }
-        // 最小构建：没有入站执行器 ⇒ 明确拒绝，并把真实原因带回调用方。
-        #[cfg(not(feature = "agent"))]
-        {
-            let _ = cfg;
-            Err(ConfigStoreError::Unavailable(
-                "本次构建未编入智能体工具执行器".into(),
-            ))
-        }
+        self.set_sandbox_inner(cfg, None)
+    }
+
+    fn set_sandbox_with_revision(
+        &self,
+        cfg: mhop_rpc::SandboxConfig,
+        expected_revision: Option<&str>,
+    ) -> Result<mhop_rpc::SandboxConfig, ConfigStoreError> {
+        FileConfigStore::set_sandbox_with_revision(self, cfg, expected_revision)
     }
 
     fn read(&self) -> Result<NodeConfigSnapshot, ConfigStoreError> {
@@ -2610,9 +2686,26 @@ impl NodeConfigStore for FileConfigStore {
         }
 
         self.commit_text(&old_text, &new_text)?;
+        // 同步档案里的网络签发者锚点：非临时入网也登记/更新对应档案的 trusted_issuer_pubkey，
+        // 确保之后切走再切回该网络时锚点随档案恢复，且不会串到其它网络档案。
+        if temporary.is_none() {
+            match crate::profiles::ensure_profile_for_current(&mut profile_file, &new_config, &host)
+            {
+                Ok(_) => {
+                    if let Err(e) = profile_store.save(&profile_file) {
+                        tracing::warn!(error = %e, "入网后同步档案信任锚失败（node.toml 已保存）");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "入网后登记网络档案失败（不影响已保存的 node.toml）");
+                }
+            }
+        }
         let apply = self.apply_live_and_record(&old_config, &new_config);
         if let Some(temp) = temporary {
-            profile_store.save(&profile_file)?;
+            if let Err(e) = profile_store.save(&profile_file) {
+                tracing::warn!(error = %e, "保存临时入网档案失败（node.toml 已保存）");
+            }
             self.audit("join:temporary", None, Some(&temp.id));
         }
         self.audit(
@@ -2661,13 +2754,44 @@ impl NodeConfigStore for FileConfigStore {
             }
             None => (None, ttl_secs.unwrap_or(crate::invite::INVITE_TTL_SECS)),
         };
-        let invite = crate::invite::build_node_invite_with_options(
+        let mut invite = crate::invite::build_node_invite_with_options(
             &config,
             &used,
             session_id.as_deref(),
             ttl,
         )
         .map_err(ConfigStoreError::Unavailable)?;
+        // 被邀请方（配置了 trusted_issuer_pubkey 的非创建者节点）生成的邀请，
+        // 其签发者锚点必须是网络创建者而非本机本地自生成的 issuer.key；
+        // invite.rs 不在写集内无法改内部 payload 构造，这里统一校正 URI 里的 issuer 字段。
+        let effective_issuer = config
+            .trusted_issuer_pubkey
+            .as_deref()
+            .and_then(crate::config::parse_issuer_pubkey_hex)
+            .or_else(|| {
+                crate::device_admission::load_issuer(&config.data_dir)
+                    .map(|k| k.public().to_bytes())
+            })
+            .map(|bytes| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        if let Some(expected_issuer) = effective_issuer {
+            if let Some(encoded) = invite.uri.strip_prefix("mobihop://join/v1/") {
+                use base64::Engine as _;
+                if let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded)
+                {
+                    if let Ok(mut obj) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        if let Some(map) = obj.as_object_mut() {
+                            map.insert("issuer".into(), serde_json::Value::String(expected_issuer));
+                            if let Ok(json) = serde_json::to_vec(&obj) {
+                                invite.uri = format!(
+                                    "mobihop://join/v1/{}",
+                                    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json)
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // 只记录“生成过凭据链接”，不记录 URI / PSK / Seed 详情。
         self.audit("invite", None, None);
         Ok(invite)
@@ -6036,7 +6160,7 @@ node_alias = "home-win11"
         assert_eq!(published.len(), 1);
         assert!(published[0].is_some());
 
-        // 关闭显式宣告：键被删除，回到自动宣告。
+        // 关闭内置四件套开关：只去掉内置四件套，保留 agent_capabilities（不回到自动宣告）。
         let cleared = h
             .store
             .set_sandbox(mhop_rpc::SandboxConfig {
@@ -6045,12 +6169,98 @@ node_alias = "home-win11"
             })
             .unwrap();
         assert!(!cleared.capabilities_explicit);
-        assert_eq!(cleared.advertised_tools.len(), 4, "自动宣告仍是内置四件套");
+        assert!(
+            cleared.advertised_tools.is_empty(),
+            "关闭后不得再宣告内置四件套: {:?}",
+            cleared.advertised_tools
+        );
         let text = fs::read_to_string(h.dir.path().join("node.toml")).unwrap();
         let parsed: Config = toml::from_str(&text).unwrap();
-        assert!(parsed.agent_capabilities.is_none());
+        let caps = parsed
+            .agent_capabilities
+            .expect("保留显式 agent_capabilities");
+        assert!(caps.exposed_tools.is_empty());
         assert_eq!(h.published.lock().unwrap().len(), 2);
-        assert!(h.published.lock().unwrap()[1].is_none());
+        let published_cleared = h.published.lock().unwrap()[1].clone();
+        assert!(published_cleared.is_some_and(|c| c.exposed_tools.is_empty()));
+    }
+
+    #[test]
+    fn advertise_builtin_tools_false_preserves_plugin_tools() {
+        let h = harness();
+        // 预置：内置四件套 + 一个插件工具。
+        let mut caps = builtin_capability_descriptor("home-win11");
+        caps.exposed_tools.push(mobihop_proto::ExposedTool::new(
+            "weather_query",
+            "插件天气查询",
+            mobihop_proto::ToolPermission::Read,
+        ));
+        let toml_value = capability_to_toml(&caps);
+        let mut doc: Value = toml::from_str(base_config()).unwrap();
+        doc.as_table_mut()
+            .unwrap()
+            .insert("agent_capabilities".into(), toml_value);
+        fs::write(
+            h.dir.path().join("node.toml"),
+            toml::to_string_pretty(&doc).unwrap(),
+        )
+        .unwrap();
+
+        let off = h
+            .store
+            .set_sandbox(mhop_rpc::SandboxConfig {
+                advertise_builtin_tools: Some(false),
+                ..empty_update()
+            })
+            .unwrap();
+        assert!(!off.capabilities_explicit);
+        assert_eq!(off.advertised_tools, vec!["weather_query".to_string()]);
+
+        let on = h
+            .store
+            .set_sandbox(mhop_rpc::SandboxConfig {
+                advertise_builtin_tools: Some(true),
+                ..empty_update()
+            })
+            .unwrap();
+        assert!(on.capabilities_explicit);
+        assert_eq!(on.advertised_tools.len(), 5);
+        assert!(on.advertised_tools.contains(&"weather_query".to_string()));
+    }
+
+    #[test]
+    fn set_sandbox_revision_conflict_is_rejected() {
+        let h = harness();
+        let path = h.dir.path().join("node.toml");
+        let before = fs::read_to_string(&path).unwrap();
+        let rev = revision_of(&before);
+
+        let stale = h.store.set_sandbox_with_revision(
+            mhop_rpc::SandboxConfig {
+                command_read_only: Some(true),
+                ..empty_update()
+            },
+            Some("deadbeef"),
+        );
+        assert!(
+            matches!(stale, Err(ConfigStoreError::Conflict(_))),
+            "{stale:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            before,
+            "冲突拒绝不得改盘"
+        );
+
+        let ok = h.store.set_sandbox_with_revision(
+            mhop_rpc::SandboxConfig {
+                command_read_only: Some(true),
+                ..empty_update()
+            },
+            Some(&rev),
+        );
+        assert!(ok.is_ok(), "匹配 revision 必须放行: {ok:?}");
+        assert_eq!(ok.unwrap().command_read_only, Some(true));
     }
 
     /// B-5 / B-6：读取视图如实回显命令策略、调用方白名单与有效别名。
@@ -6077,6 +6287,99 @@ node_alias = "home-win11"
         );
         assert_eq!(view.self_alias, "home-win11");
         assert_eq!(view.advertised_tools.len(), 4, "未显式配置时回显自动宣告");
-        assert!(!view.capabilities_explicit);
+        assert!(
+            view.capabilities_explicit,
+            "capabilities_explicit 绑定 UI 内置工具开关：默认自动宣告四件套即为开启"
+        );
+    }
+
+    #[test]
+    fn join_anchor_is_isolated_per_profile() {
+        let tmp_root = tempfile::tempdir().unwrap();
+        let dir = tmp_root.path().to_path_buf();
+        let src_data = dir.join("src-data");
+        fs::create_dir_all(&src_data).unwrap();
+        let issuer_key = crate::device_admission::load_or_generate_issuer(&src_data).unwrap();
+        let issuer_hex: String = issuer_key
+            .public()
+            .to_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        let sample_toml = "network_name = \"net-a\"\npsk = \"PSK-A-0123456789ABCDEF\"\nlisten = \"0.0.0.0:51820\"\nvirtual_ipv4 = \"10.77.0.1/24\"\ndata_dir = \".\"\n";
+        let mut src_config: Config = toml::from_str(sample_toml).unwrap();
+        src_config.data_dir = src_data.clone();
+        crate::keystore::load_or_generate(&src_data).unwrap();
+        let invite = crate::invite::build_node_invite(&src_config).unwrap();
+
+        let target_path = dir.join("target.toml");
+        fs::write(
+            &target_path,
+            format!(
+                "network_name = \"net-b\"\npsk = \"PSK-B-0123456789ABCDEF\"\nlisten = \"0.0.0.0:51820\"\nvirtual_ipv4 = \"10.88.0.2/24\"\ndata_dir = \"{}\"\n",
+                dir.display().to_string().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        let store = FileConfigStore::new(&target_path);
+        // 先为网络 B 建档案（B 无锚点）。
+        {
+            let (text, cfg_b) = store.current().unwrap();
+            assert!(text.contains("net-b"));
+            let store_p = store.profile_store();
+            let mut pf = store_p.load().unwrap();
+            crate::profiles::ensure_profile_for_current(&mut pf, &cfg_b, &[]).unwrap();
+            store_p.save(&pf).unwrap();
+        }
+
+        store
+            .join(&NodeJoinRequest {
+                link: invite.uri.clone(),
+                confirm: true,
+                virtual_ipv4: Some("10.77.0.9/24".into()),
+            })
+            .unwrap();
+        let joined: Config = toml::from_str(&fs::read_to_string(&target_path).unwrap()).unwrap();
+        assert_eq!(
+            joined.trusted_issuer_pubkey.as_deref(),
+            Some(issuer_hex.as_str())
+        );
+
+        // 切回 B：B 不带 A 的锚点。
+        let pf = store.profile_store().load().unwrap();
+        let b_profile = pf
+            .profiles
+            .iter()
+            .find(|p| p.network_name == "net-b")
+            .expect("B 档案存在");
+        assert!(b_profile.trusted_issuer_pubkey.is_none());
+        let b_toml = crate::profiles::activate_candidate(
+            &fs::read_to_string(&target_path).unwrap(),
+            b_profile,
+        )
+        .unwrap();
+        assert!(
+            !b_toml.contains("trusted_issuer_pubkey"),
+            "切到 B 不得残留 A 锚点: {b_toml}"
+        );
+
+        // 切回 A：A 的档案带回了正确锚点。
+        let a_profile = pf
+            .profiles
+            .iter()
+            .find(|p| p.network_name == joined.network_name)
+            .expect("A 档案存在");
+        assert_eq!(
+            a_profile.trusted_issuer_pubkey.as_deref(),
+            Some(issuer_hex.as_str())
+        );
+        let a_toml = crate::profiles::activate_candidate(&b_toml, a_profile).unwrap();
+        assert!(a_toml.contains(&format!("trusted_issuer_pubkey = \"{issuer_hex}\"")));
+
+        // 清空当前网络也不残留锚点。
+        let cleared = crate::profiles::clear_active_network_candidate(&a_toml).unwrap();
+        assert!(!cleared.contains("trusted_issuer_pubkey"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

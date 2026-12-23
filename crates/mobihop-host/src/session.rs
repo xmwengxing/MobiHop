@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -189,6 +190,9 @@ struct SessionEntry {
     view: Mutex<SessionView>,
     backend: Mutex<Option<Backend>>,
     output: broadcast::Sender<SessionOutput>,
+    /// 当前 `attach()` 且未 `detach()` 的终端客户端计数（原子可读，供 PTY DSR 应答探针
+    /// 在不形成 `SessionEntry -> PtySession -> closure -> SessionEntry` 循环引用下读取）。
+    attached_clients: Arc<AtomicUsize>,
     /// 终端回放（stdout+stderr 合并，交互式终端保持原语义）。
     scrollback: Mutex<VecDeque<u8>>,
     /// C-9：按流保存的回放，供协议客户端只读 stdout / 单独诊断 stderr。
@@ -206,16 +210,20 @@ impl SessionEntry {
         self.view.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    fn finish(&self, exit: Option<ProcessExit>) {
+    fn finish(&self, exit: Option<ProcessExit>) -> bool {
         let mut view = self.view.lock().unwrap_or_else(|e| e.into_inner());
         // 终态优先：用户 terminate 或 watchdog expire 已经落定的状态，
         // 不能被之后到达的退出通知改写成 `exited`（否则审计无法区分）。
-        if matches!(view.state, SessionState::Terminated | SessionState::Expired) {
-            return;
+        if matches!(
+            view.state,
+            SessionState::Terminated | SessionState::Expired | SessionState::Exited
+        ) {
+            return false;
         }
         view.state = SessionState::Exited;
         view.exit = exit;
         view.updated_at_ms = now_ms();
+        true
     }
 
     fn touch(&self) {
@@ -260,6 +268,9 @@ impl SessionEntry {
     }
 
     fn subscribe(&self) -> (Vec<u8>, broadcast::Receiver<SessionOutput>) {
+        // P1-9③：先拿 receiver 再读快照——两步之间到达的字节会在 rx 里，快照可能与之
+        // 重叠（终端重绘幂等），但绝不会产生既不在快照也没被 rx 收到的丢失空洞。
+        let rx = self.output.subscribe();
         let history = self
             .scrollback
             .lock()
@@ -267,15 +278,55 @@ impl SessionEntry {
             .iter()
             .copied()
             .collect();
-        (history, self.output.subscribe())
+        (history, rx)
+    }
+}
+
+/// 会话元数据落盘所需的共享状态（`Arc` 共享给 forwarder 任务，使自然退出后也能在
+/// 不捕获 `&SessionManager` 的前提下完成持久化）。
+struct SessionPersistShared {
+    state_path: PathBuf,
+    sessions: Mutex<HashMap<String, Arc<SessionEntry>>>,
+    persist_lock: Mutex<()>,
+}
+
+impl SessionPersistShared {
+    fn persist(&self) -> HostResult<()> {
+        // P1-8③：把「收集快照 + 写唯一 tmp + rename」整体放进同一把互斥锁串行化。
+        // 防止并发 A(旧快照) 晚于 B(新快照) rename 把磁盘回退成旧状态，也消除 Windows
+        // 下并发 rename 同一目标文件互相报错而触发 create() terminate 误杀会话的竞态。
+        let _guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sessions: Vec<SessionView> = {
+            let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            map.values().map(|entry| entry.view()).collect()
+        };
+        sessions.sort_by_key(|view| (view.created_at_ms, view.id.clone()));
+        let file = PersistedSessions {
+            version: 1,
+            sessions,
+        };
+        let json = serde_json::to_vec_pretty(&file)?;
+        static PERSIST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = PERSIST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = self
+            .state_path
+            .with_extension(format!("json.tmp-{}-{seq}", std::process::id()));
+        if let Err(err) = std::fs::write(&tmp, json) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        if let Err(err) = std::fs::rename(&tmp, &self.state_path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        Ok(())
     }
 }
 
 /// 会话管理器（进程内单例，由 `HostRuntime` 持有）。
 pub struct SessionManager {
     instance_id: String,
-    state_path: PathBuf,
-    sessions: Mutex<HashMap<String, Arc<SessionEntry>>>,
+    shared: Arc<SessionPersistShared>,
     max_sessions: usize,
 }
 
@@ -291,13 +342,34 @@ impl SessionManager {
             return Err(HostError::Invalid("instance_id 不能为空".into()));
         }
         std::fs::create_dir_all(data_dir)?;
+        let state_path = data_dir.join(SESSIONS_FILE);
+        let max_sessions = max_sessions.clamp(1, MAX_SESSIONS);
+        let restored = Self::read_restored_views(&state_path, max_sessions)?;
+        let mut map = HashMap::new();
+        for view in restored {
+            let (output, _) = broadcast::channel(OUTPUT_CHANNEL);
+            map.insert(
+                view.id.clone(),
+                Arc::new(SessionEntry {
+                    view: Mutex::new(view),
+                    backend: Mutex::new(None),
+                    output,
+                    attached_clients: Arc::new(AtomicUsize::new(0)),
+                    scrollback: Mutex::new(VecDeque::new()),
+                    stdout_scrollback: Mutex::new(VecDeque::new()),
+                    stderr_scrollback: Mutex::new(VecDeque::new()),
+                }),
+            );
+        }
         let manager = Self {
             instance_id,
-            state_path: data_dir.join(SESSIONS_FILE),
-            sessions: Mutex::new(HashMap::new()),
+            shared: Arc::new(SessionPersistShared {
+                state_path,
+                sessions: Mutex::new(map),
+                persist_lock: Mutex::new(()),
+            }),
             max_sessions: max_sessions.clamp(1, MAX_SESSIONS),
         };
-        manager.restore()?;
         Ok(manager)
     }
 
@@ -309,30 +381,29 @@ impl SessionManager {
         self.max_sessions
     }
 
-    fn restore(&self) -> HostResult<()> {
-        if !self.state_path.exists() {
-            return Ok(());
+    fn read_restored_views(state_path: &Path, max_sessions: usize) -> HostResult<Vec<SessionView>> {
+        if !state_path.exists() {
+            return Ok(Vec::new());
         }
-        let text = std::fs::read_to_string(&self.state_path)?;
+        let text = std::fs::read_to_string(state_path)?;
         let file: PersistedSessions = serde_json::from_str(&text).unwrap_or(PersistedSessions {
             version: 1,
             sessions: Vec::new(),
         });
-        let mut map = self.lock();
         // B6：恢复时按创建时间裁剪 —— 终态记录（重启后一律 `lost`）会无界堆积，
         // 既撑爆内存又占满会话上限。只保留最近 `max_sessions` 条。
         let mut restored = file.sessions;
         restored.sort_by_key(|view| (view.created_at_ms, view.id.clone()));
-        if restored.len() > self.max_sessions {
-            let excess = restored.len() - self.max_sessions;
+        if restored.len() > max_sessions {
+            let excess = restored.len() - max_sessions;
             tracing::info!(
                 dropped = excess,
-                kept = self.max_sessions,
+                kept = max_sessions,
                 "会话记录超出上限：恢复时丢弃最旧的终态记录"
             );
             restored.drain(0..excess);
         }
-        for mut view in restored {
+        for view in &mut restored {
             // 进程属于上一个 daemon 实例：一律标记 lost，不伪装存活。
             if view.state.is_active() {
                 view.state = SessionState::Lost;
@@ -341,24 +412,15 @@ impl SessionManager {
             view.pid = None;
             view.attached = 0;
             view.updated_at_ms = now_ms();
-            let (output, _) = broadcast::channel(OUTPUT_CHANNEL);
-            map.insert(
-                view.id.clone(),
-                Arc::new(SessionEntry {
-                    view: Mutex::new(view),
-                    backend: Mutex::new(None),
-                    output,
-                    scrollback: Mutex::new(VecDeque::new()),
-                    stdout_scrollback: Mutex::new(VecDeque::new()),
-                    stderr_scrollback: Mutex::new(VecDeque::new()),
-                }),
-            );
         }
-        Ok(())
+        Ok(restored)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<SessionEntry>>> {
-        self.sessions.lock().unwrap_or_else(|e| e.into_inner())
+        self.shared
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     fn entry(&self, id: &str) -> HostResult<Arc<SessionEntry>> {
@@ -369,22 +431,7 @@ impl SessionManager {
     }
 
     fn persist(&self) -> HostResult<()> {
-        let mut sessions: Vec<SessionView> =
-            self.lock().values().map(|entry| entry.view()).collect();
-        sessions.sort_by_key(|view| (view.created_at_ms, view.id.clone()));
-        let file = PersistedSessions {
-            version: 1,
-            sessions,
-        };
-        let json = serde_json::to_vec_pretty(&file)?;
-        static PERSIST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let seq = PERSIST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = self
-            .state_path
-            .with_extension(format!("json.tmp-{}-{seq}", std::process::id()));
-        std::fs::write(&tmp, json)?;
-        std::fs::rename(&tmp, &self.state_path)?;
-        Ok(())
+        self.shared.persist()
     }
 
     /// 创建会话（互斥：创建后端失败时不留半成品记录）。
@@ -476,6 +523,7 @@ impl SessionManager {
             view: Mutex::new(view.clone()),
             backend: Mutex::new(Some(backend)),
             output: output.clone(),
+            attached_clients: Arc::new(AtomicUsize::new(0)),
             scrollback: Mutex::new(VecDeque::new()),
             stdout_scrollback: Mutex::new(VecDeque::new()),
             stderr_scrollback: Mutex::new(VecDeque::new()),
@@ -484,6 +532,19 @@ impl SessionManager {
         {
             let mut map = self.lock();
             if map.len() >= self.max_sessions {
+                // 后端已启动但名额被并发 create 抢占：主动回收后端进程再返回，
+                // 避免 Pipe 后端（kill_on_drop=false）遗留孤儿进程。
+                if let Some(backend) = entry
+                    .backend
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    match backend {
+                        Backend::Pty(pty) => pty.kill(),
+                        Backend::Pipe(process) => process.kill(),
+                    }
+                }
                 return Err(HostError::Exhausted(format!(
                     "会话数已达上限（{}）：{} 个会话仍在运行，请先停止或删除",
                     self.max_sessions,
@@ -515,10 +576,18 @@ impl SessionManager {
                 // 把 backend 放回去（forwarder 通过 Arc 使用它）。
                 *entry.backend.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(Backend::Pty(pty.clone()));
+                // 注入「活跃终端客户端计数」探针：让 PTY 只在无人 attach 时由服务端
+                // 应答 DSR/DA，有活跃终端客户端时交给 xterm.js 应答（避免双 DSR）。
+                // 闭包只捕获独立的 AtomicUsize（不捕获 SessionEntry），无循环引用。
+                let attached_clients = entry.attached_clients.clone();
+                pty.set_client_count_probe(Arc::new(move || {
+                    attached_clients.load(Ordering::SeqCst)
+                }));
                 // 先订阅，再回放已产生的输出：broadcast 在没有接收者时会丢事件，
                 // 极短命命令（启动即退出）否则会整段丢掉 stdout。
                 let (history, mut rx) = pty.subscribe();
                 let entry = entry.clone();
+                let shared = self.shared.clone();
                 tokio::spawn(async move {
                     if !history.is_empty() {
                         entry.push_history(Stream::Stdout, &history);
@@ -537,12 +606,34 @@ impl SessionManager {
                                     abnormal: code != Some(0),
                                     at_ms: now_ms(),
                                 };
-                                entry.finish(Some(exit.clone()));
+                                // 释放后端强引用：PTY 子进程已退出，PtySession 在最后一个
+                                // 引用释放后关闭 writer 通道、回收写入线程与 master 句柄。
+                                entry
+                                    .backend
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .take();
+                                let changed = entry.finish(Some(exit.clone()));
                                 let _ = entry.output.send(SessionOutput::Exit(Some(exit)));
+                                if changed {
+                                    if let Err(err) = shared.persist() {
+                                        tracing::warn!(error = %err, "PTY 自然退出落盘失败");
+                                    }
+                                }
                                 break;
                             }
                             Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                            Err(_) => break,
+                            Err(_) => {
+                                entry
+                                    .backend
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .take();
+                                if entry.finish(None) {
+                                    let _ = shared.persist();
+                                }
+                                break;
+                            }
                         }
                     }
                 });
@@ -551,8 +642,9 @@ impl SessionManager {
                 *entry.backend.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(Backend::Pipe(process.clone()));
                 // C-9：stdout / stderr 分开发送；合并回放仅用于交互式终端展示。
-                let history = process.history();
+                // 先订阅再取历史快照：保证订阅与快照之间到达的输出不丢。
                 let mut rx = process.subscribe();
+                let history = process.history();
                 let out_entry = entry.clone();
                 tokio::spawn(async move {
                     for chunk in history {
@@ -578,10 +670,21 @@ impl SessionManager {
                 });
                 // 退出 → 状态 + 事件。
                 let exit_entry = entry.clone();
+                let shared = self.shared.clone();
                 tokio::spawn(async move {
                     if let Ok(exit) = process.wait_exit().await {
-                        exit_entry.finish(Some(exit.clone()));
+                        exit_entry
+                            .backend
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
+                        let changed = exit_entry.finish(Some(exit.clone()));
                         let _ = exit_entry.output.send(SessionOutput::Exit(Some(exit)));
+                        if changed {
+                            if let Err(err) = shared.persist() {
+                                tracing::warn!(error = %err, "管道进程自然退出落盘失败");
+                            }
+                        }
                     }
                 });
             }
@@ -619,6 +722,7 @@ impl SessionManager {
             view.updated_at_ms = now_ms();
             view.clone()
         };
+        entry.attached_clients.fetch_add(1, Ordering::SeqCst);
         self.persist()?;
         Ok(view)
     }
@@ -632,6 +736,18 @@ impl SessionManager {
             view.updated_at_ms = now_ms();
             view.clone()
         };
+        let mut prev = entry.attached_clients.load(Ordering::SeqCst);
+        while prev > 0 {
+            match entry.attached_clients.compare_exchange_weak(
+                prev,
+                prev - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(actual) => prev = actual,
+            }
+        }
         self.persist()?;
         Ok(view)
     }
@@ -639,6 +755,15 @@ impl SessionManager {
     /// 写终端 / stdin（租约由调用方先裁决）。
     pub async fn write_input(&self, id: &str, data: &[u8]) -> HostResult<()> {
         let entry = self.entry(id)?;
+        // P1-9④：Suspended 或已结束会话拒绝接收新输入（watchdog 的取消信号走
+        // `SessionManager::cancel` -> `pty.interrupt()` 专用通道，不经过这里）。
+        let state = entry.view().state;
+        if state != SessionState::Running {
+            return Err(HostError::Conflict(format!(
+                "会话处于 {} 状态，拒绝写入输入（仅 running 状态可写）",
+                state.as_str()
+            )));
+        }
         let backend = entry
             .backend
             .lock()
@@ -749,6 +874,13 @@ impl SessionManager {
     /// 调整终端尺寸（仅交互式会话）。
     pub fn resize(&self, id: &str, cols: u16, rows: u16) -> HostResult<()> {
         let entry = self.entry(id)?;
+        let state = entry.view().state;
+        if state != SessionState::Running {
+            return Err(HostError::Conflict(format!(
+                "会话处于 {} 状态，拒绝调整终端尺寸（仅 running 状态允许）",
+                state.as_str()
+            )));
+        }
         let backend = entry
             .backend
             .lock()
@@ -1289,5 +1421,157 @@ mod tests {
         let err = manager.create(&spec);
         assert!(err.is_err(), "落盘失败时 create 必须报错");
         assert!(manager.list().is_empty(), "失败创建不能留下会话记录");
+    }
+
+    #[test]
+    fn concurrent_persist_is_serialized_and_leaves_no_tmp_files() {
+        let dir = TempDir::new("session-persist-concurrent");
+        let manager = Arc::new(SessionManager::open("inst-pc", dir.path(), 32).unwrap());
+        let mut handles = Vec::new();
+        for i in 0..16 {
+            let m = manager.clone();
+            handles.push(std::thread::spawn(move || {
+                for j in 0..10 {
+                    m.persist().unwrap();
+                    if j % 3 == 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+                let _ = i;
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        // 并发结束后 json 文件完整可读。
+        let text = std::fs::read_to_string(dir.path().join(SESSIONS_FILE)).unwrap();
+        let parsed: PersistedSessions = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed.version, 1);
+        // 目录里除 SESSIONS_FILE 外不能残留任何 `.tmp-*` 临时文件。
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|name| name != SESSIONS_FILE)
+            .collect();
+        assert!(leftovers.is_empty(), "不应残留临时文件: {leftovers:?}");
+    }
+
+    #[tokio::test]
+    async fn natural_exit_persists_exited_state_and_releases_backend() {
+        let dir = TempDir::new("session-natural-exit-persist");
+        let manager = SessionManager::open("inst-ne", dir.path(), 8).unwrap();
+        let mut spec = echo_spec("shell");
+        spec.interaction = InteractionMode::Headless;
+        spec.cols = None;
+        spec.rows = None;
+        #[cfg(windows)]
+        {
+            spec.command.argv = vec!["cmd".into(), "/C".into(), "exit 7".into()];
+        }
+        #[cfg(not(windows))]
+        {
+            spec.command.argv = vec!["sh".into(), "-c".into(), "exit 7".into()];
+        }
+        let view = manager.create(&spec).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            let cur = manager.get(&view.id).unwrap();
+            if cur.state == SessionState::Exited {
+                assert_eq!(cur.exit.as_ref().and_then(|e| e.code), Some(7));
+                assert!(manager
+                    .entry(&view.id)
+                    .unwrap()
+                    .backend
+                    .lock()
+                    .unwrap()
+                    .is_none());
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "进程应在超时前自然退出"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        // 落盘文件立即反映 `exited`（重启恢复不会被误标为 lost，仍保留原退出码语义）。
+        let text = std::fs::read_to_string(dir.path().join(SESSIONS_FILE)).unwrap();
+        let parsed: PersistedSessions = serde_json::from_str(&text).unwrap();
+        let persisted = parsed
+            .sessions
+            .iter()
+            .find(|v| v.id == view.id)
+            .expect("自然退出记录必须已落盘");
+        assert_eq!(persisted.state, SessionState::Exited);
+        assert_eq!(persisted.exit.as_ref().and_then(|e| e.code), Some(7));
+    }
+
+    #[tokio::test]
+    async fn suspended_and_exited_sessions_reject_input_and_resize() {
+        let dir = TempDir::new("session-suspended-input");
+        let manager = SessionManager::open("inst-si", dir.path(), 8).unwrap();
+        let mut spec = echo_spec("shell");
+        spec.command.argv = if cfg!(windows) {
+            vec!["cmd".into(), "/K".into()]
+        } else {
+            vec!["sh".into(), "-i".into()]
+        };
+        let view = manager.create(&spec).unwrap();
+        // running 状态 resize 允许（PTY）。
+        assert!(manager.resize(&view.id, 100, 30).is_ok());
+        manager.suspend(&view.id).unwrap();
+        assert!(matches!(
+            manager.write_input(&view.id, b"echo bad\n").await,
+            Err(HostError::Conflict(_))
+        ));
+        assert!(matches!(
+            manager.resize(&view.id, 120, 40),
+            Err(HostError::Conflict(_))
+        ));
+        manager.resume(&view.id).unwrap();
+        assert!(manager.write_input(&view.id, b"echo ok\n").await.is_ok());
+        manager.terminate(&view.id).unwrap();
+        assert!(manager.write_input(&view.id, b"x").await.is_err());
+        assert!(manager.resize(&view.id, 80, 24).is_err());
+    }
+
+    #[tokio::test]
+    async fn interactive_session_double_dsr_and_subscribe_order() {
+        let dir = TempDir::new("session-subscribe-order");
+        let manager = SessionManager::open("inst-so", dir.path(), 8).unwrap();
+        let mut spec = echo_spec("shell");
+        spec.command.argv = if cfg!(windows) {
+            vec!["cmd".into(), "/K".into()]
+        } else {
+            vec!["sh".into(), "-i".into()]
+        };
+        let view = manager.create(&spec).unwrap();
+        // 先订阅再 attach：回放与后续实时事件之间不丢字节。
+        let (history, mut rx) = manager.subscribe(&view.id).unwrap();
+        manager.attach(&view.id).unwrap();
+        let mut got = String::from_utf8_lossy(&history).to_string();
+        manager
+            .write_input(&view.id, b"echo sub-ok\r")
+            .await
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !got.contains("sub-ok") && std::time::Instant::now() < deadline {
+            if let Ok(Ok(SessionOutput::Data(bytes))) =
+                tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
+            {
+                // attach 后服务端不再代答 DSR（交给客户端终端）：模拟 xterm.js 回报光标位置，
+                // 驱动 ConPTY 完成初始化并回显执行命令。
+                if bytes.windows(4).any(|w| w == b"\x1b[6n") {
+                    manager.write_input(&view.id, b"\x1b[1;1R").await.unwrap();
+                }
+                got.push_str(&String::from_utf8_lossy(&bytes));
+            }
+        }
+        assert!(
+            got.contains("sub-ok"),
+            "订阅后应收到实时输出，实际: {got:?}"
+        );
+        manager.detach(&view.id).unwrap();
+        manager.terminate(&view.id).unwrap();
     }
 }

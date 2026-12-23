@@ -39,6 +39,7 @@ import {
   openRemoteWebSession,
   remoteTerminalWsUrl,
   removeHostSession,
+  revokeRemoteWebSession,
   sessionAction,
   terminalWsUrl,
   webConsoleHolder,
@@ -113,7 +114,9 @@ export function GuiRemotePage() {
   const [harnesses, setHarnesses] = useState<HarnessView[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [listError, setListError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [lastExternalWeb, setLastExternalWeb] = useState<{ grantId?: string | null; label: string } | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [openTarget, setOpenTarget] = useState<OpenTarget | null>(null);
   const refreshInFlightRef = useRef(false);
@@ -136,7 +139,7 @@ export function GuiRemotePage() {
       else problems.push(describeHostError(harnessResult.reason, 'list'));
       if (peerResult.status === 'fulfilled') setRemotePeers(peerResult.value);
       else problems.push(describeHostError(peerResult.reason, 'list'));
-      setError(problems.length > 0 ? Array.from(new Set(problems)).join('；') : null);
+      setListError(problems.length > 0 ? Array.from(new Set(problems)).join('；') : null);
     } finally {
       refreshInFlightRef.current = false;
       setLoading(false);
@@ -279,7 +282,11 @@ export function GuiRemotePage() {
           targetPort: h.scan?.detectedWebPorts?.[0],
         });
         const ok = await openWebUiExternal(opened.url);
-        if (!ok) throw new Error(tPg('pg.guiRemote.openExternalFailed', undefined, locale));
+        if (!ok) {
+          if (opened.grantId) await revokeRemoteWebSession(opened.grantId).catch(() => undefined);
+          throw new Error(tPg('pg.guiRemote.openExternalFailed', undefined, locale));
+        }
+        setLastExternalWeb(opened.grantId ? { grantId: opened.grantId, label: h.label } : null);
         setNotice(tPg('pg.guiRemote.openedLocalWeb', { label: h.label }, locale));
       }
       void refresh(true);
@@ -318,7 +325,11 @@ export function GuiRemotePage() {
           targetPort: h.detectedWebPorts?.[0] ?? h.webPort ?? undefined,
         });
         const ok = await openWebUiExternal(opened.url);
-        if (!ok) throw new Error(tPg('pg.guiRemote.openExternalFailed', undefined, locale));
+        if (!ok) {
+          if (opened.grantId) await revokeRemoteWebSession(opened.grantId).catch(() => undefined);
+          throw new Error(tPg('pg.guiRemote.openExternalFailed', undefined, locale));
+        }
+        setLastExternalWeb(opened.grantId ? { grantId: opened.grantId, label: `${peerDisplayName(peer)} · ${h.label}` } : null);
         setNotice(tPg('pg.guiRemote.openedRemoteWeb', { device: peerDisplayName(peer), label: h.label }, locale));
       }
       void refresh(true);
@@ -358,7 +369,50 @@ export function GuiRemotePage() {
       </div>
       {mock ? <p role="status" className="rounded-lg border border-slate-700 bg-slate-950/40 px-3 py-2 text-xs text-slate-300">{tPg('pg.guiRemote.demoNotice', undefined, locale)}</p> : null}
       {error ? <p role="alert" className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">{error}</p> : null}
+      {listError ? (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+          <span className="min-w-0 flex-1">{listError}</span>
+          <button type="button" className={BTN} onClick={() => void refresh(false)}>
+            {locale === 'zh-CN' ? '重试加载' : 'Retry'}
+          </button>
+        </div>
+      ) : null}
       {notice ? <p role="status" className="rounded-lg border border-teal-800 bg-teal-950/40 px-3 py-2 text-xs text-teal-100">{notice}</p> : null}
+      {lastExternalWeb ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-cyan-500/30 bg-cyan-500/5 px-3 py-2 text-xs text-cyan-100">
+          <span className="min-w-0 flex-1">
+            {locale === 'zh-CN'
+              ? `已在系统浏览器打开 ${lastExternalWeb.label} 的 WebUI 授权（按 TTL 自动过期，也可立即撤销）。`
+              : `Opened ${lastExternalWeb.label} WebUI in system browser (expires by TTL or revoke now).`}
+          </span>
+          <span className="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              className={BTN_DANGER}
+              disabled={busyKey !== null}
+              onClick={() => {
+                const target = lastExternalWeb;
+                setLastExternalWeb(null);
+                if (target.grantId) {
+                  void revokeRemoteWebSession(target.grantId).then(() => {
+                    setNotice(locale === 'zh-CN' ? '已撤销该 WebUI 访问授权。' : 'WebUI access grant revoked.');
+                  });
+                }
+              }}
+            >
+              {locale === 'zh-CN' ? '关闭并撤销授权' : 'Revoke access'}
+            </button>
+            <button
+              type="button"
+              className={BTN}
+              aria-label={locale === 'zh-CN' ? '收起提示' : 'Dismiss'}
+              onClick={() => setLastExternalWeb(null)}
+            >
+              ×
+            </button>
+          </span>
+        </div>
+      ) : null}
 
       <Section title={tPg('pg.guiRemote.sessionsTitle', undefined, locale)} description={tPg('pg.guiRemote.sessionsDesc', undefined, locale)}>
         {!backend.online && !mock ? (
@@ -493,6 +547,7 @@ function GuiTerminalPane({ target, onBack, onTerminate }: {
   const [socket, setSocket] = useState<WebSocket | null>(null);
   const [status, setStatus] = useState<'connecting' | 'open' | 'closed' | 'error'>('connecting');
   const [writable, setWritable] = useState(true);
+  const [peerController, setPeerController] = useState<string | null>(null);
   const [readOnlyNotice, setReadOnlyNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [reconnectSeq, setReconnectSeq] = useState(0);
@@ -568,6 +623,8 @@ function GuiTerminalPane({ target, onBack, onTerminate }: {
   }, [target.scope, target.peer, target.sessionId, holder, reconnectSeq]);
 
   const handleFrame = useCallback((frame: TerminalFrame) => {
+    if (typeof frame.writable === 'boolean') setWritable(frame.writable);
+    if (typeof frame.controller === 'string' && frame.controller) setPeerController(frame.controller);
     if (frame.type === 'error' && frame.code === 'permission_denied') {
       setWritable(false);
       setReadOnlyNotice(tPg('pg.guiRemote.readOnlyConflict', undefined, localeRef.current));
@@ -621,7 +678,7 @@ function GuiTerminalPane({ target, onBack, onTerminate }: {
           <span className={`inline-flex rounded border px-1.5 py-0.5 text-[11px] ${writable ? 'border-cyan-500/40 bg-cyan-500/10 text-cyan-200' : 'border-amber-500/40 bg-amber-500/10 text-amber-200'}`}>
             {writable
               ? tPg('pg.guiRemote.controlHolding', undefined, locale)
-              : tPg('pg.guiRemote.readOnlyObserve', { holder: target.controller || tPg('pg.guiRemote.unknownHolder', undefined, locale) }, locale)}
+              : tPg('pg.guiRemote.readOnlyObserve', { holder: target.controller || peerController || tPg('pg.guiRemote.unknownHolder', undefined, locale) }, locale)}
           </span>
         </div>
       </div>

@@ -252,15 +252,21 @@ impl WebProxyManager {
                         match accepted {
                             Ok((stream, _)) => {
                                 let service = loop_service.clone();
+                                let mut conn_stop = stop_rx.clone();
                                 tokio::spawn(async move {
                                     let io = TokioIo::new(stream);
-                                    let _ = hyper::server::conn::http1::Builder::new()
+                                    let conn = hyper::server::conn::http1::Builder::new()
                                         .serve_connection(
                                             io,
                                             service_fn(move |req| handle_request(service.clone(), req)),
                                         )
-                                        .with_upgrades()
-                                        .await;
+                                        .with_upgrades();
+                                    tokio::pin!(conn);
+                                    // `stop()` 发出信号时立即关闭在途 SSE / WebSocket 连接，而不只是停止 accept。
+                                    tokio::select! {
+                                        _ = &mut conn => {}
+                                        _ = conn_stop.changed() => {}
+                                    }
                                 });
                             }
                             Err(err) => {
@@ -308,11 +314,13 @@ impl WebProxyManager {
             guard.take()
         };
         if let Some(handle) = handle {
+            let mut handle = handle;
             // 先等监听循环自己退出（listener 随之 drop）；超时才 abort。
-            if tokio::time::timeout(Duration::from_secs(2), handle)
+            if tokio::time::timeout(Duration::from_secs(2), &mut handle)
                 .await
                 .is_err()
             {
+                handle.abort();
                 tracing::warn!(id = %view.id, "反代监听任务未在 2s 内退出，已强制取消");
             }
         }
@@ -683,9 +691,33 @@ fn rewrite_url(
             text.to_string()
         }
     } else {
-        text.replacen(&target_prefix, &local_prefix, 1)
+        rewrite_local_location(text, &target_prefix, &local_prefix, &service.path_prefix())
     };
     HeaderValue::from_str(&rewritten)
+}
+
+/// 把直连能力前缀入口（`http://127.0.0.1:<port>/<token>/...`）收到的上游重定向
+/// 指回本反代入口：完整上游前缀替换为本机前缀，根相对路径补 `<token>` 前缀，
+/// 外部绝对地址与协议相对地址保持原语义（`//evil` 不拼前缀避免变成路径里的双斜杠）。
+fn rewrite_local_location(
+    text: &str,
+    target_prefix: &str,
+    local_prefix: &str,
+    path_prefix: &str,
+) -> String {
+    if text.starts_with(target_prefix) {
+        return text.replacen(target_prefix, local_prefix, 1);
+    }
+    if text.starts_with('/') && !text.starts_with("//") && !text.starts_with("/\\") {
+        if text == path_prefix
+            || text.starts_with(&format!("{path_prefix}/"))
+            || text.starts_with(&format!("{path_prefix}?"))
+        {
+            return text.to_string();
+        }
+        return format!("{path_prefix}{text}");
+    }
+    text.to_string()
 }
 
 /// 去掉 `Domain`，把 `Path` 归一到 `/`（否则浏览器不会把 Cookie 发给反代入口）。
@@ -763,4 +795,40 @@ pub async fn discover_common_loopback(timeout: Duration) -> Vec<u16> {
 /// 显式声明 `Method` 依赖（避免未使用告警；转发路径按字节复制）。
 pub fn supports_method(method: &Method) -> bool {
     !matches!(*method, Method::CONNECT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rewrite_local_location;
+
+    #[test]
+    fn root_relative_location_keeps_capability_prefix_for_direct_access() {
+        let target = "http://127.0.0.1:5173";
+        let local = "http://127.0.0.1:39001/0123456789abcdef0123456789abcdef";
+        let prefix = "/0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            rewrite_local_location("/login?token=abc", target, local, prefix),
+            format!("{prefix}/login?token=abc")
+        );
+        assert_eq!(
+            rewrite_local_location("/after", target, local, prefix),
+            format!("{prefix}/after")
+        );
+        assert_eq!(
+            rewrite_local_location("http://127.0.0.1:5173/dashboard", target, local, prefix),
+            format!("{local}/dashboard")
+        );
+        assert_eq!(
+            rewrite_local_location(&format!("{prefix}/x"), target, local, prefix),
+            format!("{prefix}/x")
+        );
+        assert_eq!(
+            rewrite_local_location("//other.example/x", target, local, prefix),
+            "//other.example/x"
+        );
+        assert_eq!(
+            rewrite_local_location("https://example.com/x", target, local, prefix),
+            "https://example.com/x"
+        );
+    }
 }

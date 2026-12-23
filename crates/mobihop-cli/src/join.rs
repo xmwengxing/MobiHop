@@ -130,6 +130,8 @@ struct InviteSource {
     #[serde(default)]
     data_dir: Option<String>,
     #[serde(default)]
+    trusted_issuer_pubkey: Option<String>,
+    #[serde(default)]
     relays: Vec<SourceRelay>,
     #[serde(default)]
     edge: Option<SourceEdge>,
@@ -575,11 +577,30 @@ pub fn build_invite_payload(opts: &InviteOpts) -> Result<JoinPayload> {
     } else {
         Some(now_secs().saturating_add(opts.ttl_seconds))
     };
-    let issuer_pubkey = src
+    // 签发者锚点优先级：配置里显式持久化的信任锚点 > 本地 issuer.key。
+    // dry-run 只读不生成 issuer.key，避免预览命令在磁盘留下密钥副作用。
+    let explicit_issuer = src
+        .trusted_issuer_pubkey
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|s| mobihop_node::config::parse_issuer_pubkey_hex(s).is_some())
+        .map(str::to_ascii_lowercase);
+    let key_issuer = src
         .data_dir
         .as_deref()
-        .filter(|d| !d.trim().is_empty())
-        .and_then(|dir| mobihop_node::device_admission::load_issuer(Path::new(dir)))
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .and_then(|dir| {
+            let path = Path::new(dir);
+            mobihop_node::device_admission::load_issuer(path).or_else(|| {
+                if !opts.dry_run {
+                    mobihop_node::device_admission::load_or_generate_issuer(path).ok()
+                } else {
+                    None
+                }
+            })
+        })
         .map(|key| {
             key.public()
                 .to_bytes()
@@ -587,6 +608,7 @@ pub fn build_invite_payload(opts: &InviteOpts) -> Result<JoinPayload> {
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>()
         });
+    let issuer_pubkey = explicit_issuer.or(key_issuer);
     let p = JoinPayload {
         v: JOIN_VERSION,
         network_name: src.network_name,

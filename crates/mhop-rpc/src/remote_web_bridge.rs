@@ -8,7 +8,8 @@
 //!    并归一 `Path=/`，Cookie 严格锁死在该次随机主机名 `rh-<128bit>.localhost` 内，
 //!    既不会发往 `127.0.0.1:19900` 控制面，也不会发往 `localhost` 或任何其他会话子域；
 //! 3. **完整继承 ADR-0018 硬化措施**：
-//!    - 强制 `Cache-Control: no-store`、`Referrer-Policy: no-referrer`、`Cross-Origin-Opener-Policy: same-origin`；
+//!    - 动态响应强制 `Cache-Control: no-store`（静态 JS/CSS/字体/图片/WASM 用 `private, max-age=3600`
+//!      避免大体积资源重开重下），强制 `Referrer-Policy: no-referrer`、`Cross-Origin-Opener-Policy: same-origin`；
 //!    - 拒绝 Service Worker 注册（`403` + 剥离 `Service-Worker-Allowed`）；
 //!    - 拒绝 `..` 路径穿越、拒绝授权主机名回显在路径/查询串中、阻断跳出上游源的重定向（`502`）；
 //!    - `sessionToken` 只在本机桥接 → 远端 Mesh Session 网关的加密隧道段附带，绝不进浏览器 URL；
@@ -111,7 +112,9 @@ struct RemoteWebGrant {
     token_expires_at_ms: AtomicU64,
     token_ttl_ms: AtomicU64,
     last_used_ms: AtomicU64,
-    last_renew_ms: AtomicU64,
+    /// 续签冷却截止时刻（Unix 毫秒）：成功 15s 冷却，失败/超时 30s 退避；
+    /// 续签开始即占位，配合 `renew_lock.try_lock()` 保证 single-flight 不排队。
+    renew_cooldown_until_ms: AtomicU64,
     renewer: Option<RemoteWebTokenRenewer>,
     renew_lock: AsyncMutex<()>,
     allow_host_only_cookies: bool,
@@ -136,61 +139,104 @@ impl RemoteWebGrant {
             .clone()
     }
 
-    /// 记录一次流量；若 Token 剩余寿命 <25% 且过去 5 分钟内有流量，则静默续签。
-    async fn on_traffic(&self) {
-        let now = now_ms();
-        let prev_used = self.last_used_ms.swap(now, Ordering::Relaxed);
-        self.maybe_renew_token(now, prev_used).await;
+    /// 记录一次真实业务流量（刷新最近活跃时间）。
+    fn note_traffic(&self) {
+        self.last_used_ms.store(now_ms(), Ordering::Relaxed);
     }
 
-    async fn maybe_renew_token(&self, now: u64, prev_used: u64) {
-        let Some(_) = self.renewer else { return };
-        if !self.live() {
+    /// SSE / WebSocket 长连接流式帧的活跃时间更新（5s 节流，避免每帧原子写）。
+    fn note_stream_activity(&self) {
+        let now = now_ms();
+        let last = self.last_used_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(last) >= 5_000 {
+            self.last_used_ms.store(now, Ordering::Relaxed);
+        }
+    }
+
+    /// 请求校验通过后记录活跃，并在后台异步触发一次续签检查（绝不阻塞当前请求）。
+    fn on_traffic(self: &Arc<Self>) {
+        self.note_traffic();
+        self.spawn_renew_check();
+    }
+
+    fn spawn_renew_check(self: &Arc<Self>) {
+        if self.renewer.is_none() || !self.live() {
             return;
         }
-        let recent = prev_used != 0 && now.saturating_sub(prev_used) <= 5 * 60 * 1000;
-        if !recent {
+        let grant = Arc::clone(self);
+        tokio::spawn(async move {
+            grant.check_recent_and_renew().await;
+        });
+    }
+
+    /// 检查过去 5 分钟内是否有活跃流量（**不刷新** `last_used_ms`），有则尝试静默续签。
+    /// 供后台周期任务与流量触发任务共用。
+    async fn check_recent_and_renew(&self) {
+        if self.renewer.is_none() || !self.live() {
             return;
         }
-        let token_exp = self.token_expires_at_ms.load(Ordering::Relaxed);
-        let ttl = self.token_ttl_ms.load(Ordering::Relaxed).max(1);
-        let remaining = token_exp.saturating_sub(now);
-        if remaining.saturating_mul(4) > ttl {
+        let now = now_ms();
+        let last_used = self.last_used_ms.load(Ordering::Relaxed);
+        if last_used == 0 || now.saturating_sub(last_used) > 5 * 60 * 1000 {
             return;
         }
-        // 避免并发请求同时续签 / 过于频繁续签。
-        if now.saturating_sub(self.last_renew_ms.load(Ordering::Relaxed)) < 15_000 {
-            return;
-        }
-        let _guard = self.renew_lock.lock().await;
-        let now2 = now_ms();
-        let token_exp = self.token_expires_at_ms.load(Ordering::Relaxed);
-        let ttl = self.token_ttl_ms.load(Ordering::Relaxed).max(1);
-        if token_exp.saturating_sub(now2).saturating_mul(4) > ttl
-            || now2.saturating_sub(self.last_renew_ms.load(Ordering::Relaxed)) < 15_000
-            || !self.live()
-        {
-            return;
-        }
+        self.maybe_renew_token(now).await;
+    }
+
+    async fn maybe_renew_token(&self, _now: u64) {
         let Some(renewer) = &self.renewer else {
             return;
         };
-        match renewer().await {
-            Ok((new_token, expires_in_ms)) => {
+        if !self.live() {
+            return;
+        }
+        // single-flight：已有续签在途时直接返回，不排队等待。
+        let Ok(_guard) = self.renew_lock.try_lock() else {
+            return;
+        };
+        let now2 = now_ms();
+        if now2 < self.renew_cooldown_until_ms.load(Ordering::Relaxed) {
+            return;
+        }
+        let token_exp = self.token_expires_at_ms.load(Ordering::Relaxed);
+        let ttl = self.token_ttl_ms.load(Ordering::Relaxed).max(1);
+        let remaining = token_exp.saturating_sub(now2);
+        if remaining.saturating_mul(4) > ttl || !self.live() {
+            return;
+        }
+        // 立即占位冷却窗口，防止并发/后续 tick 重复发起。
+        self.renew_cooldown_until_ms
+            .store(now2.saturating_add(15_000), Ordering::Relaxed);
+        match tokio::time::timeout(Duration::from_secs(20), renewer()).await {
+            Ok(Ok((new_token, expires_in_ms))) if !new_token.trim().is_empty() => {
                 let expires_in_ms = expires_in_ms.max(1);
-                let new_exp = now2.saturating_add(expires_in_ms);
+                let done_at = now_ms();
+                let new_exp = done_at.saturating_add(expires_in_ms);
                 *self.session_token.lock().unwrap_or_else(|e| e.into_inner()) = new_token;
                 self.token_expires_at_ms.store(new_exp, Ordering::Relaxed);
                 self.token_ttl_ms.store(expires_in_ms, Ordering::Relaxed);
-                self.last_renew_ms.store(now2, Ordering::Relaxed);
-                let grant_exp = now2.saturating_add(MAX_REMOTE_WEB_TTL_MS).min(new_exp);
+                self.renew_cooldown_until_ms
+                    .store(done_at.saturating_add(15_000), Ordering::Relaxed);
+                let grant_exp = done_at.saturating_add(MAX_REMOTE_WEB_TTL_MS).min(new_exp);
                 let current = self.expires_at_ms.load(Ordering::Relaxed);
                 if grant_exp > current {
                     self.expires_at_ms.store(grant_exp, Ordering::Relaxed);
                 }
             }
-            Err(err) => {
+            Ok(Ok(_)) => {
+                self.renew_cooldown_until_ms
+                    .store(now_ms().saturating_add(30_000), Ordering::Relaxed);
+                tracing::warn!(grant = %self.id, "远程 WebUI SessionToken 续签返回空令牌，30s 后重试");
+            }
+            Ok(Err(err)) => {
+                self.renew_cooldown_until_ms
+                    .store(now_ms().saturating_add(30_000), Ordering::Relaxed);
                 tracing::warn!(error = %err, grant = %self.id, "远程 WebUI SessionToken 自动续签失败");
+            }
+            Err(_) => {
+                self.renew_cooldown_until_ms
+                    .store(now_ms().saturating_add(30_000), Ordering::Relaxed);
+                tracing::warn!(grant = %self.id, "远程 WebUI SessionToken 自动续签超时（20s），30s 后重试");
             }
         }
     }
@@ -320,7 +366,7 @@ impl RemoteWebBridgeManager {
             token_expires_at_ms: AtomicU64::new(expires_at_ms),
             token_ttl_ms: AtomicU64::new(token_ttl_ms),
             last_used_ms: AtomicU64::new(0),
-            last_renew_ms: AtomicU64::new(0),
+            renew_cooldown_until_ms: AtomicU64::new(0),
             renewer: spec.renewer,
             renew_lock: AsyncMutex::new(()),
             allow_host_only_cookies: spec.allow_host_only_cookies,
@@ -337,7 +383,26 @@ impl RemoteWebBridgeManager {
                     "远程 WebUI 并发窗口已达上限（{MAX_REMOTE_WEB_GRANTS}），请先关闭部分窗口"
                 ));
             }
-            map.insert(label.clone(), grant);
+            map.insert(label.clone(), Arc::clone(&grant));
+        }
+
+        // 后台周期兜底续签（P2 续签重构）：每 25s 检查一次「过去 5 分钟内仍有真实流量
+        // 且 Token 剩余寿命 <25%」的授权；不依赖用户请求线程，也不因周期 tick 伪造活跃。
+        // SSE / WebSocket 纯下行或空闲流同样受保护（流帧活动也会刷新 `last_used_ms`）。
+        if grant.renewer.is_some() {
+            let periodic = Arc::clone(&grant);
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(25));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    if !periodic.live() {
+                        break;
+                    }
+                    periodic.check_recent_and_renew().await;
+                }
+            });
         }
 
         let origin = format!("http://{label}.localhost:{port}");
@@ -508,8 +573,6 @@ async fn handle_bridge_request(
             "远程 WebUI 授权已过期或已被撤销，请回到控制台重新打开",
         );
     };
-    // Phase 2：记录流量并在 Token 剩余寿命 <25% 时静默续签。
-    grant.on_traffic().await;
     if host_port != Some(state.port) {
         return deny(StatusCode::MISDIRECTED_REQUEST, "来源端口不匹配");
     }
@@ -543,6 +606,8 @@ async fn handle_bridge_request(
     let Some(permit) = Permit::acquire(&grant.active) else {
         return deny(StatusCode::TOO_MANY_REQUESTS, "该授权并发连接数已达上限");
     };
+    // 只在通过端口 / Origin / 路径 / Service-Worker 等安全校验后才记为真实活跃并后台触发续签。
+    grant.on_traffic();
 
     // 拼接目标路径；远程 Mesh 网关段附带内部 sessionToken（本地回环反代无需追加）。
     let upstream_path = if path == "/" {
@@ -612,26 +677,12 @@ async fn handle_bridge_request(
     let mut raw_req = format!(
         "{method} {upstream_path}{upstream_query} HTTP/1.1\r\nHost: {gw_host}\r\nConnection: close\r\n"
     );
+    let conn_named = crate::host_gateway::connection_named_headers(&headers);
     for (name, value) in &headers {
         let lc = name.as_str().to_ascii_lowercase();
-        if matches!(
-            lc.as_str(),
-            "host"
-                | "authorization"
-                | "referer"
-                | "origin"
-                | "connection"
-                | "keep-alive"
-                | "proxy-authenticate"
-                | "proxy-authorization"
-                | "te"
-                | "trailer"
-                | "transfer-encoding"
-                | "content-length"
-        ) {
-            continue;
-        }
-        if lc == "cookie" && !grant.allow_host_only_cookies {
+        if conn_named.contains(&lc)
+            || skip_bridge_request_header(&lc, grant.allow_host_only_cookies)
+        {
             continue;
         }
         if let Ok(v) = value.to_str() {
@@ -698,27 +749,37 @@ async fn handle_bridge_request(
             && v.split(',')
                 .any(|s| s.trim().eq_ignore_ascii_case("chunked"))
     });
+    let resp_conn_named: std::collections::HashSet<String> = resp_headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("connection"))
+        .flat_map(|(_, v)| v.split(','))
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
     let mut out_headers = HeaderMap::new();
     for (name, value) in resp_headers {
         let lc = name.to_ascii_lowercase();
-        if matches!(
-            lc.as_str(),
-            "connection"
-                | "keep-alive"
-                | "transfer-encoding"
-                | "trailer"
-                | "upgrade"
-                | "content-length"
-                | "set-cookie2"
-                | "refresh"
-                | "strict-transport-security"
-                | "clear-site-data"
-                | "referrer-policy"
-                | "cross-origin-opener-policy"
-                | "service-worker-allowed"
-                | "cache-control"
-                | "pragma"
-        ) {
+        if resp_conn_named.contains(&lc)
+            || matches!(
+                lc.as_str(),
+                "connection"
+                    | "keep-alive"
+                    | "transfer-encoding"
+                    | "trailer"
+                    | "upgrade"
+                    | "proxy-connection"
+                    | "content-length"
+                    | "set-cookie2"
+                    | "refresh"
+                    | "strict-transport-security"
+                    | "clear-site-data"
+                    | "referrer-policy"
+                    | "cross-origin-opener-policy"
+                    | "service-worker-allowed"
+                    | "cache-control"
+                    | "pragma"
+            )
+        {
             continue;
         }
         if lc == "set-cookie" {
@@ -759,53 +820,68 @@ async fn handle_bridge_request(
         HeaderName::from_static("cross-origin-opener-policy"),
         HeaderValue::from_static("same-origin"),
     );
-    out_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    let static_asset = out_headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(is_static_asset_content_type);
+    out_headers.insert(
+        header::CACHE_CONTROL,
+        if static_asset {
+            HeaderValue::from_static("private, max-age=3600")
+        } else {
+            HeaderValue::from_static("no-store")
+        },
+    );
 
     // 带撤销/到期守卫的流式体（SSE 与长响应撤销时立刻断开）。
     let body = if chunked {
         let decoder = ChunkedDecoder::new(stream, head_tail);
         Body::from_stream(futures_util::stream::unfold(
-            (decoder, stop, permit),
-            |(mut dec, mut stop, permit)| async move {
+            (decoder, stop, permit, grant),
+            |(mut dec, mut stop, permit, grant)| async move {
                 tokio::select! {
                     biased;
-                    _ = &mut stop => Some((
-                        Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "grant revoked")),
-                        (dec, stop, permit),
-                    )),
+                    _ = &mut stop => None,
                     chunk = dec.next_bytes() => match chunk {
                         Ok(None) => None,
-                        Err(e) => Some((Err(e), (dec, stop, permit))),
-                        Ok(Some(bytes)) => Some((Ok(bytes), (dec, stop, permit))),
+                        Err(e) => {
+                            dec.done = true;
+                            Some((Err(e), (dec, stop, permit, grant)))
+                        }
+                        Ok(Some(bytes)) => {
+                            grant.note_stream_activity();
+                            Some((Ok(bytes), (dec, stop, permit, grant)))
+                        }
                     }
                 }
             },
         ))
     } else {
         Body::from_stream(futures_util::stream::unfold(
-            (stream, Some(head_tail), stop, permit),
-            |(mut sock, mut pending, mut stop, permit)| async move {
+            (stream, Some(head_tail), stop, permit, grant),
+            |(mut sock, mut pending, mut stop, permit, grant)| async move {
                 if let Some(first) = pending.take() {
                     if !first.is_empty() {
+                        grant.note_stream_activity();
                         return Some((
                             Ok::<_, std::io::Error>(Bytes::from(first)),
-                            (sock, pending, stop, permit),
+                            (sock, pending, stop, permit, grant),
                         ));
                     }
                 }
                 let mut buf = [0u8; 8192];
                 tokio::select! {
                     biased;
-                    _ = &mut stop => Some((
-                        Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "grant revoked")),
-                        (sock, pending, stop, permit),
-                    )),
+                    _ = &mut stop => None,
                     res = sock.read(&mut buf) => match res {
                         Ok(0) | Err(_) => None,
-                        Ok(n) => Some((
-                            Ok(Bytes::copy_from_slice(&buf[..n])),
-                            (sock, pending, stop, permit),
-                        )),
+                        Ok(n) => {
+                            grant.note_stream_activity();
+                            Some((
+                                Ok(Bytes::copy_from_slice(&buf[..n])),
+                                (sock, pending, stop, permit, grant),
+                            ))
+                        }
                     }
                 }
             },
@@ -816,6 +892,52 @@ async fn handle_bridge_request(
     *resp.status_mut() = status;
     *resp.headers_mut() = out_headers;
     resp
+}
+
+/// 桥接出站请求头过滤（普通 HTTP 与 WS 握手共用，另由调用方叠加 WS 专属头跳过）。
+///
+/// 与 `host_gateway` 本地 `/gateway` 的口径对齐：隔离子域模式（`allow_host_only_cookies = true`，
+/// 如 DSH）放行应用自身的 `Authorization`（密码保护的 WebUI / Bearer 登录）与 `Cookie`；
+/// 非隔离模式仍剥离二者，绝不把控制面凭据透传给上游。
+fn skip_bridge_request_header(lc: &str, allow_host_only_cookies: bool) -> bool {
+    if lc == "cookie" || lc == "authorization" {
+        return !allow_host_only_cookies;
+    }
+    matches!(
+        lc,
+        "host"
+            | "referer"
+            | "origin"
+            | "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "content-length"
+            | "upgrade"
+            | "proxy-connection"
+    )
+}
+
+/// 判断 `Content-Type` 是否为可私有缓存的静态资源（JS / CSS / 字体 / 图片 / WASM）。
+fn is_static_asset_content_type(raw: &str) -> bool {
+    let essence = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    essence.starts_with("text/javascript")
+        || essence.starts_with("application/javascript")
+        || essence.starts_with("application/x-javascript")
+        || essence.starts_with("text/css")
+        || essence.starts_with("font/")
+        || essence.starts_with("application/font")
+        || essence.starts_with("application/vnd.ms-fontobject")
+        || essence.starts_with("image/")
+        || essence.starts_with("application/wasm")
 }
 
 fn rewrite_bridge_location(raw: &str, gateway_prefix: &str) -> Option<String> {
@@ -877,23 +999,16 @@ async fn ws_tunnel_guarded(
         let _ = client.close().await;
         return;
     };
+    let conn_named = crate::host_gateway::connection_named_headers(&client_headers);
     for (name, value) in &client_headers {
         let lc = name.as_str().to_ascii_lowercase();
-        if matches!(
-            lc.as_str(),
-            "host"
-                | "connection"
-                | "upgrade"
-                | "sec-websocket-key"
-                | "sec-websocket-version"
-                | "sec-websocket-extensions"
-                | "authorization"
-                | "referer"
-                | "origin"
-        ) {
-            continue;
-        }
-        if lc == "cookie" && !grant.allow_host_only_cookies {
+        if conn_named.contains(&lc)
+            || matches!(
+                lc.as_str(),
+                "sec-websocket-key" | "sec-websocket-version" | "sec-websocket-extensions"
+            )
+            || skip_bridge_request_header(&lc, grant.allow_host_only_cookies)
+        {
             continue;
         }
         req.headers_mut().append(name.clone(), value.clone());
@@ -929,6 +1044,7 @@ async fn ws_tunnel_guarded(
             incoming = cli_rx.next() => match incoming {
                 None | Some(Err(_)) => break,
                 Some(Ok(msg)) => {
+                    grant.note_stream_activity();
                     let ts = match msg {
                         Message::Text(t) => TsMessage::Text(t.to_string().into()),
                         Message::Binary(b) => TsMessage::Binary(b),
@@ -949,6 +1065,7 @@ async fn ws_tunnel_guarded(
             incoming = up_rx.next() => match incoming {
                 None | Some(Err(_)) => break,
                 Some(Ok(msg)) => {
+                    grant.note_stream_activity();
                     let out = match msg {
                         TsMessage::Text(t) => Message::Text(t.to_string().into()),
                         TsMessage::Binary(b) => Message::Binary(b),
@@ -1127,10 +1244,10 @@ impl ChunkedDecoder {
             return Ok(None);
         };
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        if size_hex.is_empty() {
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "empty chunk size",
+                "invalid or empty chunk size",
             ));
         }
         let size = usize::from_str_radix(size_hex, 16).map_err(|_| {
@@ -1148,7 +1265,10 @@ impl ChunkedDecoder {
         }
         if !self.ensure(size + 2).await? {
             self.done = true;
-            return Ok(None);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "chunked body truncated mid-chunk",
+            ));
         }
         if &self.buf[size..size + 2] != b"\r\n" {
             return Err(std::io::Error::new(
@@ -1245,5 +1365,87 @@ mod tests {
             rewrite_bridge_location("//evil.example.com", "/mesh/webproxies/wp-1/gateway"),
             None
         );
+    }
+
+    #[test]
+    fn bridge_header_filter_authorization_depends_on_cookie_isolation_mode() {
+        // 隔离子域模式（DSH 等）：放行应用自身 Authorization 与 Cookie，仍剥离逐跳/代理凭据头。
+        assert!(!skip_bridge_request_header("authorization", true));
+        assert!(!skip_bridge_request_header("cookie", true));
+        // 非隔离模式：严格剥离 Authorization 与 Cookie。
+        assert!(skip_bridge_request_header("authorization", false));
+        assert!(skip_bridge_request_header("cookie", false));
+        for always_skip in [
+            "host",
+            "proxy-authorization",
+            "proxy-authenticate",
+            "connection",
+            "proxy-connection",
+            "upgrade",
+            "te",
+            "trailer",
+            "transfer-encoding",
+            "content-length",
+            "origin",
+            "referer",
+        ] {
+            assert!(
+                skip_bridge_request_header(always_skip, true)
+                    && skip_bridge_request_header(always_skip, false),
+                "{always_skip} 两种模式都必须剥离"
+            );
+        }
+        assert!(!skip_bridge_request_header("x-request-id", false));
+    }
+
+    #[test]
+    fn static_asset_cache_policy_only_matches_static_content_types() {
+        for ok in [
+            "text/javascript; charset=utf-8",
+            "application/javascript",
+            "text/css",
+            "font/woff2",
+            "image/svg+xml",
+            "application/wasm",
+        ] {
+            assert!(is_static_asset_content_type(ok), "{ok}");
+        }
+        for dynamic in [
+            "text/html; charset=utf-8",
+            "application/json",
+            "text/event-stream",
+            "text/plain",
+        ] {
+            assert!(!is_static_asset_content_type(dynamic), "{dynamic}");
+        }
+    }
+
+    #[tokio::test]
+    async fn chunked_decoder_errors_on_mid_chunk_eof_and_plus_sign_size() {
+        // 声明 8 字节，只发 3 字节后关闭：必须返回 UnexpectedEof，绝不能当成正常流结束。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, b"8\r\nabc").await;
+        });
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut decoder = ChunkedDecoder::new(stream, Vec::new());
+        let error = decoder.next_bytes().await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof, "{error}");
+        server.await.unwrap();
+
+        // `+10` 不是合法 RFC 7230 chunk-size：必须 InvalidData 拒绝。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, b"+10\r\n").await;
+        });
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut decoder = ChunkedDecoder::new(stream, Vec::new());
+        let error = decoder.next_bytes().await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+        server.await.unwrap();
     }
 }

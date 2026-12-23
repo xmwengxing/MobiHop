@@ -11,8 +11,9 @@
 //! - 连接的是 `127.0.0.1:<port>` **IP 字面量**，不做 DNS 解析 → 无 DNS rebinding。
 //! - 只有已登记的反代 id 可访问；不存在 = 404（不泄露是否别处存在）。
 //! - **会话归属**：创建时绑定；会话不匹配或未登记归属时拒绝网关请求。
-//! - **凭据不外泄（ISS-P1-01④）**：转发上游的查询串**剔除** `token` /
-//!   `sessionToken`（这两个只用于网关自身鉴权，绝不进上游服务的访问日志）。
+//! - **凭据不外泄（ISS-P1-01④）**：转发上游的查询串**剔除** `sessionToken`；
+//!   本地控制面网关默认同时剔除 `token`，但当 `token` 并非有效控制面摘要
+//!   （而是上游 WebUI 自身的登录参数，如 `/?token=...`）时保留给上游。
 //! - 每次访问写审计事件。
 //!
 //! 传输（ISS-P1-01①/②）：
@@ -87,11 +88,25 @@ async fn gateway_inner(
     request: Request,
 ) -> Result<Response, ApiError> {
     let headers = request.headers().clone();
-    // 1) 控制面 Bearer：可选。显式携带则必须有效（WS 握手允许 query 摘要）。
-    let has_bearer = headers.contains_key(header::AUTHORIZATION) || query.token.is_some();
-    if has_bearer {
+    // 1) 控制面 Bearer：可选。显式携带 Authorization 头时必须有效；
+    // 若同时带有合法 `sessionToken` 且 query `token` 并非有效控制面摘要，则把 `token`
+    // 视为上游业务参数（如 DSH 的 `/?token=...` 登录参数）保留给上游，不误判 401。
+    let has_auth_header = headers.contains_key(header::AUTHORIZATION);
+    let session_token_present = query
+        .session_token
+        .as_deref()
+        .is_some_and(|s| !s.is_empty());
+    let mut token_is_upstream_param = false;
+    if has_auth_header {
         authorize(&state, &headers, query.token.as_deref())?;
+    } else if let Some(qt) = query.token.as_deref() {
+        if session_token_present && authorize(&state, &headers, Some(qt)).is_err() {
+            token_is_upstream_param = true;
+        } else {
+            authorize(&state, &headers, Some(qt))?;
+        }
     }
+    let strip_control_token = !token_is_upstream_param;
 
     // 2) Session Token：必须含 web_proxy 权限且绑定会话。
     let session_token = query
@@ -109,6 +124,7 @@ async fn gateway_inner(
         session_token,
         request,
         false,
+        strip_control_token,
         None,
         Some(Arc::new(
             move |claims: &mobihop_host::SessionTokenClaims, proxy_id: &str, outcome: &str| {
@@ -280,6 +296,7 @@ pub(crate) async fn forward_with_session_token(
     session_token: &str,
     request: Request,
     forward_cookies: bool,
+    strip_control_token: bool,
     expected_device: Option<&str>,
     on_audit: Option<Arc<dyn Fn(&mobihop_host::SessionTokenClaims, &str, &str) + Send + Sync>>,
 ) -> Result<Response, ApiError> {
@@ -314,7 +331,13 @@ pub(crate) async fn forward_with_session_token(
     );
     // ISS-P1-01④ + ADR-0025：剔除网关自身凭据；本地控制面网关同时剔除 `token` 与 `sessionToken`，
     // Mesh Session 网关不接受控制面 `?token=`，仅剔除 `sessionToken`，保留上游自身 `?token=...`（如 DSH 启动令牌）。
-    let sanitized_query = sanitize_query(uri.query(), !forward_cookies);
+    let sanitized_query = sanitize_query(uri.query(), !forward_cookies && strip_control_token);
+    let local_gateway_base = if forward_cookies {
+        None
+    } else {
+        let enc_id = percent_encoding::utf8_percent_encode(&id, percent_encoding::NON_ALPHANUMERIC);
+        Some(format!("/api/v1/host/webproxies/{enc_id}/gateway"))
+    };
     let ctx = GatewayContext {
         addr,
         upstream_path,
@@ -358,9 +381,10 @@ pub(crate) async fn forward_with_session_token(
         "{} {}{} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
         method, ctx.upstream_path, ctx.sanitized_query, ctx.addr
     );
+    let conn_named = connection_named_headers(&headers);
     for (name, value) in headers.iter() {
         let name_lc = name.as_str().to_ascii_lowercase();
-        if skip_forward_request_header(&name_lc, forward_cookies) {
+        if conn_named.contains(&name_lc) || skip_forward_request_header(&name_lc, forward_cookies) {
             continue;
         }
         if let Ok(v) = value.to_str() {
@@ -393,9 +417,15 @@ pub(crate) async fn forward_with_session_token(
     .await
     .map_err(|_| ApiError::Unavailable("转发请求头超时".into()))?
     .map_err(|e| ApiError::Unavailable(format!("转发请求失败: {e}")))?;
-    forward_request_body(&mut stream, body, framing)
-        .await
-        .map_err(|e| ApiError::BadRequest(e.describe()))?;
+    if let Err(e) = forward_request_body(&mut stream, body, framing).await {
+        let status = match &e {
+            BodyForwardError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            BodyForwardError::Mismatch { .. } => StatusCode::BAD_REQUEST,
+            BodyForwardError::Timeout => StatusCode::GATEWAY_TIMEOUT,
+            BodyForwardError::Io(_) => StatusCode::BAD_GATEWAY,
+        };
+        return Ok((status, e.describe()).into_response());
+    }
 
     // 8) 读响应头（最大 64 KiB）。
     let head = read_head(&mut stream).await?;
@@ -410,17 +440,31 @@ pub(crate) async fn forward_with_session_token(
                 .any(|s| s.trim().eq_ignore_ascii_case("chunked"))
     });
     let mut out_headers = HeaderMap::new();
+    let resp_conn_named = {
+        let mut hm = HeaderMap::new();
+        for (k, v) in &resp_headers {
+            if k.eq_ignore_ascii_case("connection") {
+                if let Ok(hv) = HeaderValue::from_str(v) {
+                    hm.append(header::CONNECTION, hv);
+                }
+            }
+        }
+        connection_named_headers(&hm)
+    };
     for (name, value) in resp_headers {
         let n = name.to_ascii_lowercase();
-        if matches!(
-            n.as_str(),
-            "connection"
-                | "keep-alive"
-                | "transfer-encoding"
-                | "trailer"
-                | "upgrade"
-                | "content-length"
-        ) {
+        if resp_conn_named.contains(&n)
+            || matches!(
+                n.as_str(),
+                "connection"
+                    | "keep-alive"
+                    | "transfer-encoding"
+                    | "trailer"
+                    | "upgrade"
+                    | "content-length"
+                    | "proxy-connection"
+            )
+        {
             continue;
         }
         // P0-11③：本地 `/gateway`（forward_cookies=false）严格剥离 Set-Cookie，防止向
@@ -437,9 +481,13 @@ pub(crate) async fn forward_with_session_token(
         }
         // P0-11①：剥离 webproxy 内部能力前缀与回环地址，避免 `/<32hex>` 泄漏到浏览器/404。
         if n == "location" || n == "content-location" {
-            if let Some(rewritten) =
-                rewrite_gateway_location(&value, &gateway_loopback, &internal_prefix)
-            {
+            if let Some(rewritten) = rewrite_gateway_location(
+                &value,
+                &gateway_loopback,
+                &internal_prefix,
+                local_gateway_base.as_deref(),
+                session_token,
+            ) {
                 if let (Ok(hn), Ok(hv)) = (
                     HeaderName::from_bytes(name.as_bytes()),
                     HeaderValue::from_str(&rewritten),
@@ -503,13 +551,19 @@ fn rewrite_gateway_location(
     raw: &str,
     loopback_addr: &str,
     internal_prefix: &str,
+    local_gateway_base: Option<&str>,
+    session_token: &str,
 ) -> Option<String> {
     let val = raw.trim();
     if val.contains('\\') || val.chars().any(char::is_control) {
         return None;
     }
     let port = loopback_addr.rsplit_once(':').map(|(_, p)| p).unwrap_or("");
-    let rest = if let Some(after) = val.strip_prefix("http://") {
+    let after_scheme = val
+        .strip_prefix("http://")
+        .map(|s| ("http://", s))
+        .or_else(|| val.strip_prefix("https://").map(|s| ("https://", s)));
+    let rest = if let Some((_scheme, after)) = after_scheme {
         let (authority, rest) = match after.find(['/', '?', '#']) {
             Some(pos) => (&after[..pos], &after[pos..]),
             None => (after, "/"),
@@ -525,6 +579,10 @@ fn rewrite_gateway_location(
     } else if val.starts_with("//") {
         return None;
     } else {
+        let head = val.split(['/', '?', '#']).next().unwrap_or("");
+        if head.contains(':') {
+            return None;
+        }
         val.to_string()
     };
     let stripped = if rest == internal_prefix {
@@ -538,10 +596,48 @@ fn rewrite_gateway_location(
     } else {
         rest.clone()
     };
-    let out = if stripped.is_empty() || stripped.starts_with(['?', '#']) {
-        format!("/{stripped}")
+    let split_idx = stripped.find(['?', '#']).unwrap_or(stripped.len());
+    let (raw_path, tail) = stripped.split_at(split_idx);
+    let path_norm = if raw_path.is_empty() {
+        String::new()
     } else {
-        stripped
+        format!("/{}", raw_path.trim_start_matches('/'))
+    };
+    let out = if let Some(base) = local_gateway_base {
+        let base = base.trim_end_matches('/');
+        let mut target = format!("{base}{path_norm}");
+        let (query_part, frag_part) = match tail.split_once('#') {
+            Some((q, f)) => (q.strip_prefix('?').unwrap_or(q), format!("#{f}")),
+            None => (tail.strip_prefix('?').unwrap_or(""), String::new()),
+        };
+        // 上游 Location 自带的 sessionToken 参数不保留（统一由下方追加当前有效 token，避免重复）。
+        let filtered_query = query_part
+            .split('&')
+            .filter(|pair| {
+                !pair.is_empty()
+                    && !pair
+                        .split('=')
+                        .next()
+                        .unwrap_or("")
+                        .eq_ignore_ascii_case("sessionToken")
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+        let encoded_session = percent_encoding::utf8_percent_encode(
+            session_token,
+            percent_encoding::NON_ALPHANUMERIC,
+        );
+        if filtered_query.is_empty() {
+            target.push_str(&format!("?sessionToken={encoded_session}"));
+        } else {
+            target.push_str(&format!("?{filtered_query}&sessionToken={encoded_session}"));
+        }
+        target.push_str(&frag_part);
+        target
+    } else if path_norm.is_empty() {
+        format!("/{tail}")
+    } else {
+        format!("{path_norm}{tail}")
     };
     if out.starts_with("//") || out.contains('\\') {
         return None;
@@ -615,7 +711,25 @@ fn skip_forward_request_header(name_lc: &str, forward_cookies: bool) -> bool {
             | "trailer"
             | "transfer-encoding"
             | "content-length"
+            | "upgrade"
+            | "proxy-connection"
     )
+}
+
+/// RFC 9110 §7.6.1：收集 `Connection` 头值里列出的自定义逐跳头字段名（小写）。
+pub(crate) fn connection_named_headers(headers: &HeaderMap) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    for value in headers.get_all(header::CONNECTION).iter() {
+        if let Ok(text) = value.to_str() {
+            for token in text.split(',') {
+                let name = token.trim().to_ascii_lowercase();
+                if !name.is_empty() {
+                    out.insert(name);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// 剔除查询串中的网关凭据参数（大小写不敏感），保留其它参数原样（ISS-P1-01④ / ADR-0025）。
@@ -667,17 +781,21 @@ async fn ws_bridge(
     };
     // 转发客户端握手里的应用层头，使用与 HTTP 相同的凭据过滤规则，
     // 跳过 hop-by-hop 与由 tungstenite 自己生成的 Upgrade/Sec-WebSocket-Key。
+    let conn_named = connection_named_headers(&client_headers);
     for (name, value) in &client_headers {
         let lc = name.as_str().to_ascii_lowercase();
-        if matches!(
-            lc.as_str(),
-            "host"
-                | "connection"
-                | "upgrade"
-                | "sec-websocket-key"
-                | "sec-websocket-version"
-                | "sec-websocket-extensions"
-        ) || skip_forward_request_header(&lc, forward_cookies)
+        if conn_named.contains(&lc)
+            || matches!(
+                lc.as_str(),
+                "host"
+                    | "connection"
+                    | "upgrade"
+                    | "proxy-connection"
+                    | "sec-websocket-key"
+                    | "sec-websocket-version"
+                    | "sec-websocket-extensions"
+            )
+            || skip_forward_request_header(&lc, forward_cookies)
         {
             continue;
         }
@@ -966,6 +1084,12 @@ impl ChunkedDecoder {
                     self.buf.drain(..2);
                     let text = String::from_utf8_lossy(&line);
                     let size_part = text.split(';').next().unwrap_or("").trim();
+                    if size_part.is_empty() || !size_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("非法 chunk 长度: {size_part:?}"),
+                        ));
+                    }
                     let size = u64::from_str_radix(size_part, 16).map_err(|_| {
                         std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
@@ -1079,24 +1203,108 @@ mod p0_11_tests {
             rewrite_gateway_location(
                 &format!("http://127.0.0.1:45678{prefix}/chat?ok=1"),
                 addr,
-                prefix
+                prefix,
+                None,
+                "",
             ),
             Some("/chat?ok=1".to_string())
         );
         assert_eq!(
-            rewrite_gateway_location(&format!("http://localhost:45678{prefix}"), addr, prefix),
+            rewrite_gateway_location(
+                &format!("http://localhost:45678{prefix}"),
+                addr,
+                prefix,
+                None,
+                "",
+            ),
             Some("/".to_string())
+        );
+        assert_eq!(
+            rewrite_gateway_location("chat", addr, prefix, None, ""),
+            Some("/chat".to_string())
         );
         // 外部重定向保持原样（由上层桥接策略判断）。
         assert_eq!(
-            rewrite_gateway_location("https://example.com/x", addr, prefix),
+            rewrite_gateway_location("https://example.com/x", addr, prefix, None, ""),
             Some("https://example.com/x".to_string())
         );
         // 非 http 的双斜杠/反斜杠被拒绝。
         assert_eq!(
-            rewrite_gateway_location("//evil.example", addr, prefix),
+            rewrite_gateway_location("//evil.example", addr, prefix, None, ""),
             None
         );
+        assert_eq!(
+            rewrite_gateway_location("javascript:alert(1)", addr, prefix, None, ""),
+            None
+        );
+    }
+
+    #[test]
+    fn local_gateway_location_wraps_into_gateway_base_and_encodes_session_token() {
+        let prefix = "/abcdef0123456789abcdef0123456789";
+        let addr = "127.0.0.1:45678";
+        let base = "/api/v1/host/webproxies/wp-1/gateway";
+        assert_eq!(
+            rewrite_gateway_location(
+                &format!("http://127.0.0.1:45678{prefix}/chat?a=1"),
+                addr,
+                prefix,
+                Some(base),
+                "tok +/=",
+            ),
+            Some(
+                "/api/v1/host/webproxies/wp-1/gateway/chat?a=1&sessionToken=tok%20%2B%2F%3D"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            rewrite_gateway_location("chat", addr, prefix, Some(base), "st"),
+            Some("/api/v1/host/webproxies/wp-1/gateway/chat?sessionToken=st".to_string())
+        );
+        assert_eq!(
+            rewrite_gateway_location(
+                &format!("{prefix}/next?sessionToken=old&x=2"),
+                addr,
+                prefix,
+                Some(base),
+                "new",
+            ),
+            Some("/api/v1/host/webproxies/wp-1/gateway/next?x=2&sessionToken=new".to_string())
+        );
+        assert_eq!(
+            rewrite_gateway_location("javascript:alert(1)", addr, prefix, Some(base), "st"),
+            None
+        );
+        assert_eq!(
+            rewrite_gateway_location("//evil.example/x", addr, prefix, Some(base), "st"),
+            None
+        );
+    }
+
+    #[test]
+    fn connection_named_headers_and_cl_te_smuggling_guard() {
+        let mut hm = HeaderMap::new();
+        hm.append(
+            header::CONNECTION,
+            HeaderValue::from_static("Keep-Alive, X-Hop"),
+        );
+        hm.append(header::CONNECTION, HeaderValue::from_static("x-other"));
+        hm.insert("x-hop", HeaderValue::from_static("secret-hop"));
+        hm.insert("x-other", HeaderValue::from_static("1"));
+        hm.insert("x-end-to-end", HeaderValue::from_static("keep"));
+        let named = connection_named_headers(&hm);
+        assert!(named.contains("keep-alive"));
+        assert!(named.contains("x-hop"));
+        assert!(named.contains("x-other"));
+        assert!(!named.contains("x-end-to-end"));
+
+        let mut smuggle = HeaderMap::new();
+        smuggle.insert(header::CONTENT_LENGTH, HeaderValue::from_static("5"));
+        smuggle.insert(
+            header::TRANSFER_ENCODING,
+            HeaderValue::from_static("chunked"),
+        );
+        assert!(request_body_framing(&smuggle, &Method::POST).is_err());
     }
 
     /// P0-11③：Set-Cookie 清洗为 host-only（去 Domain/Secure，Path=/）。

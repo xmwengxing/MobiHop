@@ -98,6 +98,9 @@ async fn main() -> anyhow::Result<()> {
             cookie_secure: !insecure_cookie,
         },
     )?;
+    // 必须在 `bootstrap_admin` 之前判断库内是否原本无账号（它会创建 must_change=1 的管理员，
+    // 之后 `user_count` 恒 > 0，导致原先 `bootstrap_only` 恒为 false）。
+    let had_no_users = auth.user_count()? == 0;
     if let Some((user, path)) = mobihop_control::auth::bootstrap_admin(&auth, &data_dir)? {
         tracing::warn!(
             user = %user,
@@ -105,11 +108,9 @@ async fn main() -> anyhow::Result<()> {
             "控制台尚无管理员：已生成一次性口令（首次登录后必须改密，改密后请删除该文件）"
         );
     }
-    let bootstrap_only = auth.user_count()? == 0;
+    let bootstrap_only = had_no_users || auth.bootstrap_required()?;
     if bootstrap_only {
-        tracing::warn!("控制台无可用账号：仅允许本机回环访问");
-    } else if auth.bootstrap_required()? {
-        tracing::warn!("控制台仍处于首次引导改密状态（must_change=1）：请尽快登录并修改初始口令");
+        tracing::warn!("控制台处于首启引导状态：完成初始口令修改前，受保护接口仅允许本机回环访问");
     }
 
     let console_store = Arc::new(ConsoleStore::open(

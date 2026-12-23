@@ -17,7 +17,7 @@ import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import { useI18n, type MessageParams } from '../i18n';
 import { tAgents, type AgentsMessageKey } from '../i18n/agents';
-import { Osc52Parser } from '../api/osc52';
+import { Osc52Parser, createClipboardWriteQueue } from '../api/osc52';
 
 export interface TerminalFrame {
   type: 'open' | 'data' | 'input' | 'resize' | 'close' | 'heartbeat' | 'error';
@@ -27,6 +27,9 @@ export interface TerminalFrame {
   exitCode?: number;
   code?: string;
   message?: string;
+  /** 可选：服务端在 open 帧或状态帧下发的当前连接写权限 / 控制权持有者。 */
+  writable?: boolean;
+  controller?: string | null;
 }
 
 function decodeBase64(value: string): Uint8Array {
@@ -142,6 +145,8 @@ export function TerminalViewer({ socket, writable, className, onFrame, onHandle 
     },
     [showClipboardNotice],
   );
+  const clipboardWriterRef = useRef(copyFromTerminal);
+  clipboardWriterRef.current = copyFromTerminal;
 
   /** 按容器真实尺寸 fit，并仅在 cols/rows 变化（或 force）时向服务端发 resize 帧。 */
   const fitAndSync = useCallback((force = false) => {
@@ -205,9 +210,16 @@ export function TerminalViewer({ socket, writable, className, onFrame, onHandle 
     termRef.current = term;
     fitRef.current = fit;
 
-    // 仅在终端内部确实还能朝当前方向滚动时消费滚轮；滚到顶/底后释放给外层页面。
+    // alt-screen（全屏 TUI，无 scrollback）且未开启鼠标上报时返回 false：
+    // xterm 在调用 preventDefault/stopPropagation 之前直接跳过滚轮处理，让事件自然冒泡并触发浏览器原生外层页面滚动。
+    term.attachCustomWheelEventHandler(() => {
+      return !(term.buffer.active.type === 'alternate' && term.modes.mouseTrackingMode === 'none');
+    });
+    // 主缓冲区：xterm 先处理自身 scrollback（内部手动更新 scrollTop），冒泡到 host 时若终端已消费则阻止外层页面跟滚；
+    // 滚到顶/底释放给外层页面滚动。
     const onWheel = (event: WheelEvent) => {
       if (event.defaultPrevented) return;
+      if (term.buffer.active.type === 'alternate' && term.modes.mouseTrackingMode === 'none') return;
       const scroller = host.querySelector('.xterm-viewport') as HTMLElement | null;
       if (!scroller || scroller.scrollHeight <= scroller.clientHeight + 1) {
         // 没有滚动内容时不拦截，避免终端吞掉外层页面滚动。
@@ -247,7 +259,7 @@ export function TerminalViewer({ socket, writable, className, onFrame, onHandle 
     }
 
     return () => {
-      host.removeEventListener('wheel', onWheel);
+      host.removeEventListener('wheel', onWheel, { capture: false });
       observer?.disconnect();
       if (rafRef.current != null) {
         cancelAnimationFrame(rafRef.current);
@@ -303,6 +315,7 @@ export function TerminalViewer({ socket, writable, className, onFrame, onHandle 
   useEffect(() => {
     if (!socket) return;
     const term = termRef.current;
+    const enqueueCopy = createClipboardWriteQueue((text) => clipboardWriterRef.current(text));
     const onMessage = (event: MessageEvent<string>) => {
       // 忽略已被替换的旧 socket 迟到消息（重连时避免把上一连接的状态写进终端）。
       if (socketRef.current !== socket) return;
@@ -334,7 +347,7 @@ export function TerminalViewer({ socket, writable, className, onFrame, onHandle 
           const decoded = decoderRef.current.decode(decodeBase64(frame.data), { stream: true });
           const parsed = oscParserRef.current.feed(decoded);
           if (parsed.visible) term.write(parsed.visible);
-          for (const text of parsed.copies) void copyFromTerminal(text);
+          for (const text of parsed.copies) enqueueCopy(text);
           break;
         }
         case 'close':
@@ -358,18 +371,25 @@ export function TerminalViewer({ socket, writable, className, onFrame, onHandle 
     return () => socket.removeEventListener('message', onMessage);
   }, [socket, scheduleFit, copyFromTerminal]);
 
-  const shortcuts: Array<{ key: string; labelKey: AgentsMessageKey; data: string }> = [
+  const shortcuts: Array<{ key: string; labelKey: AgentsMessageKey; data: string; cursor?: 'up' | 'down' }> = [
     { key: 'esc', labelKey: 'terminal.scEsc', data: '\x1b' },
     { key: 'ctrl-c', labelKey: 'terminal.scCtrlC', data: '\x03' },
     { key: 'tab', labelKey: 'terminal.scTab', data: '\t' },
-    { key: 'up', labelKey: 'terminal.scUp', data: '\x1b[A' },
-    { key: 'down', labelKey: 'terminal.scDown', data: '\x1b[B' },
+    { key: 'up', labelKey: 'terminal.scUp', data: '\x1b[A', cursor: 'up' },
+    { key: 'down', labelKey: 'terminal.scDown', data: '\x1b[B', cursor: 'down' },
     { key: 'yes', labelKey: 'terminal.scYes', data: 'y\r' },
     { key: 'no', labelKey: 'terminal.scNo', data: 'n\r' },
   ];
 
-  function sendShortcut(data: string) {
+  function sendShortcut(item: { data: string; cursor?: 'up' | 'down' }) {
     if (!writable) return;
+    let data = item.data;
+    if (item.cursor) {
+      const appCursor = termRef.current?.modes.applicationCursorKeysMode ?? false;
+      data = item.cursor === 'up'
+        ? (appCursor ? '\x1bOA' : '\x1b[A')
+        : (appCursor ? '\x1bOB' : '\x1b[B');
+    }
     handleRef.current?.sendInput(data);
     termRef.current?.focus();
   }
@@ -398,7 +418,7 @@ export function TerminalViewer({ socket, writable, className, onFrame, onHandle 
                 key={item.key}
                 type="button"
                 disabled={!writable}
-                onClick={() => sendShortcut(item.data)}
+                onClick={() => sendShortcut(item)}
                 className="min-w-10 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-200 hover:border-cyan-500/60 disabled:opacity-40"
                 title={ta(item.labelKey)}
               >

@@ -176,8 +176,8 @@ pub struct SandboxConfig {
     pub capabilities_explicit: bool,
     /// B-7：显式宣告内置四件套（`None` = 保持原值）。
     ///
-    /// `Some(true)` = 把内置四件套写进 `agent_capabilities`（可继续在 TOML 里细化）；
-    /// `Some(false)` = 删除显式宣告，回到自动宣告。
+    /// `Some(true)` = 开启内置工具对外宣告（保留插件工具）；
+    /// `Some(false)` = 关闭内置工具对外宣告（保留插件工具，不回退自动宣告四件套）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advertise_builtin_tools: Option<bool>,
 }
@@ -329,6 +329,18 @@ pub enum WsEvent {
         /// 区分开，会把已处理的审批继续显示成待办）。旧服务端不发该字段 ⇒ `pending`。
         #[serde(default = "default_approval_state")]
         state: String,
+        /// 发起调用的设备（可选；旧服务端/旧调用方缺省时不序列化）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_device: Option<String>,
+        /// 发起调用的 Agent 标识（可选）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_agent: Option<String>,
+        /// 目标资源与动作摘要（可选）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        /// 审批过期时间（Unix 毫秒，可选）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at_ms: Option<u64>,
     },
     /// 节点上下线变更。
     PeerState { node_id: String, up: bool },

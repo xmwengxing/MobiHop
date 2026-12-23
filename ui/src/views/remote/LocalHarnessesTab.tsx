@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import { discoverMcpClients, fetchTrust } from '../../api/client';
 import { isMockEnabled } from '../../api/config';
+import { subscribeRefresh } from '../../api/fallback';
 import {
   createHarness,
   deleteHarness,
@@ -39,6 +40,7 @@ import {
 } from '../../api/remoteAgent';
 import type { McpDetectedClient, TrustView } from '../../api/types';
 import { Modal, Section, StateBanner, useConfirm } from '../../components';
+import { useCapabilities } from '../../hooks/useCapabilities';
 import { useI18n, type MessageParams } from '../../i18n';
 import { tAgents, type AgentsMessageKey } from '../../i18n/agents';
 
@@ -87,6 +89,7 @@ export function LocalHarnessesTab({
   const { locale } = useI18n();
   const ta = (key: AgentsMessageKey, params?: MessageParams) => tAgents(key, params, locale);
   const [confirm, confirmDialog] = useConfirm();
+  const canWriteShare = useCapabilities().canWrite('remote.agent');
   const [harnesses, setHarnesses] = useState<HarnessView[]>([]);
   const [workspaceRoots, setWorkspaceRoots] = useState<string[]>([]);
   const [resolvedHome, setResolvedHome] = useState<string | null>(null);
@@ -171,6 +174,18 @@ export function LocalHarnessesTab({
       .catch(() => setTrust(null));
   }, [loadDirectory, loadMcp]);
 
+  useEffect(
+    () =>
+      subscribeRefresh(() => {
+        void loadDirectory(false);
+        void loadMcp();
+        void fetchTrust()
+          .then((value) => setTrust(value))
+          .catch(() => setTrust(null));
+      }),
+    [loadDirectory, loadMcp],
+  );
+
   const sortedHarnesses = useMemo(() => {
     const score = (h: HarnessView) => {
       if (h.kind !== 'builtin') return 0;
@@ -246,14 +261,28 @@ export function LocalHarnessesTab({
 
   /** 一次把已就绪条目全部设为同网共享（即时生效，可整体撤销）。 */
   async function shareAllReady() {
-    if (shareableUnshared.length === 0) return;
+    if (!canWriteShare) return;
+    const targets = shareableUnshared.filter((h) => h.shareScope !== 'mesh_shared');
+    if (targets.length === 0) return;
+    const names = targets.map((h) => h.label).join('、');
+    const ok = await confirm({
+      title: locale === 'zh-CN' ? `将 ${targets.length} 个智能体设为同网共享？` : `Share ${targets.length} agents with the mesh?`,
+      message: `${locale === 'zh-CN' ? '将共享以下本机智能体' : 'The following local agents will be shared'}: ${names}`,
+      detail: locale === 'zh-CN'
+        ? '影响：组网内其他已入网设备将能发现并按各自信任模式/白名单调用这些智能体（仍受被调方沙箱与审批约束）。完成后可在页面顶部点击「撤销」整体恢复。'
+        : 'Impact: other paired devices on the mesh will discover and (subject to trust mode, allowlist, and sandbox) invoke these agents. You can undo the whole batch from the banner afterwards.',
+      confirmText: locale === 'zh-CN' ? '确认全部共享' : 'Share all',
+      tone: 'primary',
+    });
+    if (!ok) return;
     setSharingAll(true);
     setError(null);
     setNotice(null);
     const undoEntries: Array<{ id: string; previous: ShareScope; label: string }> = [];
     let done = 0;
     try {
-      for (const harness of shareableUnshared) {
+      for (const harness of targets) {
+        if (harness.shareScope === 'mesh_shared') continue;
         const previous = harness.shareScope;
         const updated = await updateHarness(harness.id, { shareScope: 'mesh_shared' });
         undoEntries.push({ id: updated.id, previous, label: updated.label });
@@ -274,6 +303,7 @@ export function LocalHarnessesTab({
   }
 
   async function toggleShare(harness: HarnessView) {
+    if (!canWriteShare) return;
     const next: ShareScope = harness.shareScope === 'mesh_shared' ? 'local_only' : 'mesh_shared';
     const previous = harness.shareScope;
     setBusyId(harness.id);
@@ -443,7 +473,7 @@ export function LocalHarnessesTab({
 
             <button
               type="button"
-              disabled={busy || isMockEnabled()}
+              disabled={!canWriteShare || busy || isMockEnabled()}
               onClick={() => void toggleShare(harness)}
               aria-pressed={isShared}
               className={`inline-flex min-h-10 items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors disabled:opacity-50 ${
@@ -601,7 +631,7 @@ export function LocalHarnessesTab({
               <button
                 type="button"
                 onClick={() => void shareAllReady()}
-                disabled={scanning || sharingAll || busyId !== null || isMockEnabled()}
+                disabled={!canWriteShare || scanning || sharingAll || busyId !== null || isMockEnabled()}
                 className="console-button"
                 title={ta('harness.shareAllTitleAttr')}
               >
@@ -669,7 +699,7 @@ export function LocalHarnessesTab({
               <button
                 type="button"
                 onClick={() => void undoShare()}
-                disabled={busyId !== null || sharingAll}
+                disabled={!canWriteShare || busyId !== null || sharingAll}
                 className="rounded border border-emerald-400/50 px-2 py-0.5 text-[11px] text-emerald-100 hover:bg-emerald-500/20 disabled:opacity-40"
               >
                 {ta('harness.shareUndo')}
@@ -879,31 +909,39 @@ export function LocalHarnessesTab({
               {ta('common.cancel')}
             </button>
             <button
-              type="button"
+              type="submit"
+              form="harness-edit-ws-form"
               className="console-button console-primary"
               disabled={editBusy}
-              onClick={() => void handleSaveWorkspace()}
             >
               {editBusy ? ta('common.saving') : ta('common.save')}
             </button>
           </>
         }
       >
-        <label className="block space-y-1.5 text-sm">
-          <span className="text-xs text-slate-300">{ta('harness.editWorkspaceField')}</span>
-          <input
-            type="text"
-            className="console-input w-full font-mono"
-            placeholder={workspaceRoots[0] ?? ta('harness.editWorkspacePlaceholder')}
-            value={editWorkspace}
-            onChange={(e) => setEditWorkspace(e.target.value)}
-          />
-          {workspaceRoots.length > 0 ? (
-            <span className="block text-xs text-slate-400">
-              {ta('harness.editRootsHint', { roots: workspaceRoots.join(', ') })}
-            </span>
-          ) : null}
-        </label>
+        <form
+          id="harness-edit-ws-form"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!editBusy) void handleSaveWorkspace();
+          }}
+        >
+          <label className="block space-y-1.5 text-sm">
+            <span className="text-xs text-slate-300">{ta('harness.editWorkspaceField')}</span>
+            <input
+              type="text"
+              className="console-input w-full font-mono"
+              placeholder={workspaceRoots[0] ?? ta('harness.editWorkspacePlaceholder')}
+              value={editWorkspace}
+              onChange={(e) => setEditWorkspace(e.target.value)}
+            />
+            {workspaceRoots.length > 0 ? (
+              <span className="block text-xs text-slate-400">
+                {ta('harness.editRootsHint', { roots: workspaceRoots.join(', ') })}
+              </span>
+            ) : null}
+          </label>
+        </form>
       </Modal>
 
       {confirmDialog}

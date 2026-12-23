@@ -408,3 +408,128 @@ fn ipv6_extension_headers_and_icmpv6_are_parsed() {
     assert_eq!(m.protocol, AclProtocol::Icmp);
     assert_eq!(m.src_port, None);
 }
+
+#[test]
+fn ipv4_proto_58_is_other_not_icmp() {
+    let p58 = ipv4([10, 0, 0, 1], [10, 0, 0, 2], 58, 0, 0);
+    let m = parse_packet(&p58).unwrap();
+    assert_eq!(m.protocol, AclProtocol::Other, "IPv4 协议号 58 不是 ICMPv6");
+    assert!(!m.is_non_first_fragment);
+
+    let p1 = ipv4([10, 0, 0, 1], [10, 0, 0, 2], 1, 0, 0);
+    assert_eq!(parse_packet(&p1).unwrap().protocol, AclProtocol::Icmp);
+}
+
+#[test]
+fn non_first_fragments_fail_closed_even_with_allow_defaults() {
+    let issuer = IdentityKey::generate();
+    let mut allow_all = allow_tcp(443);
+    allow_all.protocol = AclProtocol::Any;
+    allow_all.dst_port = None;
+    let mut allow_other = allow_tcp(443);
+    allow_other.protocol = AclProtocol::Other;
+    allow_other.dst_port = None;
+    let policy = acl(
+        &issuer,
+        [7u8; 32],
+        1,
+        AclAction::Allow,
+        vec![allow_all, allow_other],
+    );
+    let engine = AclEngine::install(policy, &issuer.public(), &[7u8; 32], None).unwrap();
+
+    // IPv4 非首片（offset=2）即使策略全放行也必须 Deny。
+    let mut v4_frag = ipv4([10, 0, 0, 1], [10, 0, 0, 2], 6, 1234, 443);
+    v4_frag[6..8].copy_from_slice(&0x0002u16.to_be_bytes());
+    let m = parse_packet(&v4_frag).unwrap();
+    assert!(m.is_non_first_fragment);
+    assert_eq!(m.dst_port, None);
+    assert_eq!(engine.check(&v4_frag, nid(1), nid(2)), AclDecision::Deny);
+
+    // 对照：IPv4 首片（MF=1, offset=0）端口正常解析，命中 Any-Allow 已知协议放行。
+    let mut v4_first = ipv4([10, 0, 0, 1], [10, 0, 0, 2], 6, 1234, 443);
+    v4_first[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
+    let mf = parse_packet(&v4_first).unwrap();
+    assert!(!mf.is_non_first_fragment);
+    assert_eq!(mf.dst_port, Some(443));
+    assert_eq!(engine.check(&v4_first, nid(1), nid(2)), AclDecision::Allow);
+
+    // IPv6 非首片：载荷开头伪装成 Hop-by-Hop(0) + 超大扩展头长度，旧遍历会判 None（畸形）。
+    // 正确实现应在 Fragment 头处停止遍历并标记非首片，由 ACL fail-closed 拒绝。
+    let mut v6_frag_payload = Vec::new();
+    v6_frag_payload.push(6u8); // Fragment 后上层协议：TCP
+    v6_frag_payload.push(0u8);
+    v6_frag_payload.extend_from_slice(&(2u16 << 3).to_be_bytes()); // offset = 2
+    v6_frag_payload.extend_from_slice(&[0, 0, 0, 1]);
+    v6_frag_payload.extend_from_slice(&[0, 255]); // 若被误当扩展头：next=0, hdr_ext_len=255
+    v6_frag_payload.extend_from_slice(&[0u8; 32]);
+    let v6_frag = ipv6_with_payload(44, &v6_frag_payload);
+    let mv = parse_packet(&v6_frag).expect("非首片不得按扩展头链误解析为畸形");
+    assert!(mv.is_non_first_fragment);
+    assert_eq!(mv.protocol, AclProtocol::Tcp);
+    assert_eq!(mv.dst_port, None);
+    assert_eq!(engine.check(&v6_frag, nid(1), nid(2)), AclDecision::Deny);
+
+    // IPv6 非首片且 Fragment 声明 next=60（Destination Options），后续载荷不足 8B：
+    // 不得继续解析后续“扩展头”导致返回 None。
+    let mut short_payload = Vec::new();
+    short_payload.push(60u8);
+    short_payload.push(0u8);
+    short_payload.extend_from_slice(&0x0010u16.to_be_bytes()); // offset != 0
+    short_payload.extend_from_slice(&[0, 0, 0, 9]);
+    short_payload.extend_from_slice(&[0, 0, 0, 0]);
+    let pkt = ipv6_with_payload(44, &short_payload);
+    let ms = parse_packet(&pkt).expect("非首片后续字节是分片数据而非扩展头");
+    assert!(ms.is_non_first_fragment);
+    assert_eq!(ms.protocol, AclProtocol::Other);
+}
+
+#[test]
+fn any_deny_blocks_other_protocols_and_node_any_deny_gates_agent_rpc() {
+    let issuer = IdentityKey::generate();
+    let mut other_allow = allow_tcp(443);
+    other_allow.protocol = AclProtocol::Other;
+    other_allow.dst_port = None;
+    let any_deny = AclRule {
+        priority: 0,
+        action: AclAction::Deny,
+        src: AclEndpoint::Any,
+        dst: AclEndpoint::Any,
+        protocol: AclProtocol::Any,
+        dst_port: None,
+        src_tags: Vec::new(),
+    };
+    let policy = acl(
+        &issuer,
+        [7u8; 32],
+        1,
+        AclAction::Allow,
+        vec![other_allow, any_deny.clone()],
+    );
+    let engine = AclEngine::install(policy, &issuer.public(), &[7u8; 32], None).unwrap();
+    let gre = ipv4([10, 0, 0, 1], [10, 0, 0, 2], 47, 0, 0);
+    assert_eq!(engine.check(&gre, nid(1), nid(2)), AclDecision::Deny);
+
+    // 0x07 节点级门控：吊销双向 Deny 拦截 peer 的 0x07，但不影响其他 peer。
+    let mut src_deny = any_deny.clone();
+    src_deny.src = AclEndpoint::Node(nid(1));
+    src_deny.dst = AclEndpoint::Any;
+    let mut dst_deny = any_deny;
+    dst_deny.src = AclEndpoint::Any;
+    dst_deny.dst = AclEndpoint::Node(nid(1));
+    let policy2 = acl(
+        &issuer,
+        [7u8; 32],
+        2,
+        AclAction::Allow,
+        vec![src_deny, dst_deny],
+    );
+    let engine2 = AclEngine::install(policy2, &issuer.public(), &[7u8; 32], None).unwrap();
+    // src=Node(nid(1)) 拦截来自 nid(1) 的 0x07（无论本机是谁）。
+    assert!(!engine2.allows_agent_rpc(nid(1), nid(1)));
+    assert!(!engine2.allows_agent_rpc(nid(1), nid(2)));
+    // dst=Node(nid(1)) 拦截发往 nid(1) 的 0x07：本机是 nid(1) 时来自 nid(3) 也被拦。
+    assert!(!engine2.allows_agent_rpc(nid(3), nid(1)));
+    // 与两条规则都不相干的节点间 0x07 不受影响。
+    assert!(engine2.allows_agent_rpc(nid(3), nid(2)));
+}

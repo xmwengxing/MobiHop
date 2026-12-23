@@ -70,7 +70,7 @@ impl MeshTrustMode {
                 "已加密且未吊销的同网设备可直接访问显式共享的 Harness 与沙箱内只读工具；写入/命令执行默认仍受审批或沙箱保护。"
             }
             Self::TeamGoverned => {
-                "仅「可信设备名单」内的设备可访问；会话创建与写入/命令执行首次需要审批，可授予 15 分钟/30 分钟/本次会话时效租约。"
+                "仅「可信设备名单」内的设备可访问；会话创建与写入/命令执行首次需要审批，可授予时效租约（上限 4 小时）。"
             }
             Self::StrictZeroTrust => {
                 "仅显式白名单设备可访问；新建会话与写入/命令执行逐次强制审批（不自动授予长期租约）。"
@@ -320,16 +320,34 @@ pub struct ApprovalLease {
     pub expires_at_ms: u64,
     #[serde(default)]
     pub reason: Option<String>,
+    /// 绑定的调用参数摘要：`Some` 时要求请求参数摘要完全一致（防租约跨路径/参数复用）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params_digest: Option<String>,
 }
 
 impl ApprovalLease {
     /// 是否覆盖本次上下文（时间由调用方传入，便于测试确定性）。
+    ///
+    /// 注意：若租约绑定了 `params_digest` 而调用方未提供摘要，按**不匹配**处理（fail-closed）。
     pub fn matches(
         &self,
         device: &str,
         agent_id: &str,
         target: &str,
         action: &str,
+        now_ms: u64,
+    ) -> bool {
+        self.matches_digest(device, agent_id, target, action, None, now_ms)
+    }
+
+    /// 带参数摘要的完整匹配（供 `ApprovalRuntime::lease_matches` 调用）。
+    pub fn matches_digest(
+        &self,
+        device: &str,
+        agent_id: &str,
+        target: &str,
+        action: &str,
+        params_digest: Option<&str>,
         now_ms: u64,
     ) -> bool {
         if now_ms >= self.expires_at_ms {
@@ -343,17 +361,12 @@ impl ApprovalLease {
                 return false;
             }
         }
+        // 目标精确匹配或 `"*"`；不再让 `"session:*"` 跨 create/control/token/web 通配放大。
         if self.target != "*" && self.target != target {
-            // 会话级租约覆盖同一条远程会话工作流（创建/控制/令牌/WebUI 打开）。
-            let session_bundle = self.target == "session:*"
-                && matches!(
-                    target,
-                    "host.session.create"
-                        | "host.session.control"
-                        | "host.webproxy.open"
-                        | "host.tokens.request"
-                );
-            if !session_bundle {
+            return false;
+        }
+        if let Some(expected) = self.params_digest.as_deref() {
+            if params_digest != Some(expected) {
                 return false;
             }
         }
@@ -436,6 +449,7 @@ mod tests {
             granted_at_ms: 1000,
             expires_at_ms: 2000,
             reason: None,
+            params_digest: None,
         };
         assert!(lease.matches(&hex(2), "codex", "host.session.create", "admin", 1500));
         assert!(!lease.matches(&hex(2), "codex", "host.session.create", "admin", 2000));
@@ -443,5 +457,30 @@ mod tests {
         assert!(!lease.matches(&hex(2), "other", "host.session.create", "admin", 1500));
         assert!(!lease.matches(&hex(2), "codex", "host.session.control", "admin", 1500));
         assert!(!lease.matches(&hex(2), "codex", "host.session.create", "write", 1500));
+    }
+
+    #[test]
+    fn lease_does_not_bundle_session_targets_and_binds_params_digest() {
+        let mut lease = ApprovalLease {
+            id: "lease-legacy".into(),
+            caller_device: hex(2),
+            caller_agent: Some("codex".into()),
+            target: "session:*".into(),
+            action: "admin".into(),
+            granted_by: "console".into(),
+            granted_at_ms: 1000,
+            expires_at_ms: 5000,
+            reason: None,
+            params_digest: None,
+        };
+        // 历史遗留的 "session:*" 不再跨操作通配（仅精确等于 "session:*" 才命中）。
+        assert!(!lease.matches(&hex(2), "codex", "host.tokens.request", "admin", 1500));
+        assert!(!lease.matches(&hex(2), "codex", "host.session.create", "admin", 1500));
+
+        lease.target = "fs_write".into();
+        lease.params_digest = Some("abc123".into());
+        assert!(lease.matches_digest(&hex(2), "codex", "fs_write", "admin", Some("abc123"), 1500));
+        assert!(!lease.matches_digest(&hex(2), "codex", "fs_write", "admin", Some("def456"), 1500));
+        assert!(!lease.matches(&hex(2), "codex", "fs_write", "admin", 1500));
     }
 }

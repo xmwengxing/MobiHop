@@ -80,6 +80,9 @@ pub struct StoredProfile {
     /// 档案自带的固定连接 IP（手动边缘模式 `custom` 时必填）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_connect_ip: Option<String>,
+    /// ADR-0022 / P0-2：本档案网络签发者公钥（按档案隔离，切换档案时写回 `node.toml`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted_issuer_pubkey: Option<String>,
     /// 固定 UDP 监听端口（1024..=65535；可选）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listen_port: Option<u16>,
@@ -586,6 +589,7 @@ pub fn create_profile_with_node(
         edge_mode,
         edge_connect_ip_mode: connect_ip_mode,
         edge_connect_ip: connect_ip,
+        trusted_issuer_pubkey: None,
         listen_port: request.listen_port,
         temporary: false,
         restore_profile_id: None,
@@ -669,6 +673,7 @@ pub fn sync_active_profile(
 
     let changed = profile.network_name != new_config.network_name
         || profile.psk != new_config.psk
+        || profile.trusted_issuer_pubkey != new_config.trusted_issuer_pubkey
         || profile.virtual_ipv4 != next_ipv4
         || profile.virtual_ipv4_auto != new_config.virtual_ipv4_auto
         || profile.relays != next_relays
@@ -682,6 +687,7 @@ pub fn sync_active_profile(
     }
     profile.network_name = new_config.network_name.clone();
     profile.psk = new_config.psk.clone();
+    profile.trusted_issuer_pubkey = new_config.trusted_issuer_pubkey.clone();
     profile.virtual_ipv4 = next_ipv4;
     profile.virtual_ipv4_auto = new_config.virtual_ipv4_auto;
     profile.relays = next_relays;
@@ -983,7 +989,17 @@ pub fn update_profile(
             )));
         }
     }
+    let identity_changed = network_name
+        .as_deref()
+        .is_some_and(|n| n != file.profiles[index].network_name)
+        || new_psk
+            .as_deref()
+            .is_some_and(|p| p != file.profiles[index].psk);
     let profile = &mut file.profiles[index];
+    if identity_changed {
+        // 网络名或凭据改变意味着可能换了另一个网络，旧网络的签发者锚点不得沿用。
+        profile.trusted_issuer_pubkey = None;
+    }
     if let Some(name) = request.name.as_deref() {
         profile.name = name.trim().to_string();
     }
@@ -1169,6 +1185,22 @@ pub fn activate_candidate(
         "virtual_ipv4".into(),
         Value::String(profile.virtual_ipv4.clone()),
     );
+    match profile
+        .trusted_issuer_pubkey
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(issuer) => {
+            table.insert(
+                "trusted_issuer_pubkey".into(),
+                Value::String(issuer.to_string()),
+            );
+        }
+        None => {
+            table.remove("trusted_issuer_pubkey");
+        }
+    }
     if profile.virtual_ipv4_auto {
         table.insert("virtual_ipv4_auto".into(), Value::Boolean(true));
     } else {
@@ -1301,6 +1333,7 @@ pub fn clear_active_network_candidate(current_text: &str) -> Result<String, Conf
     );
     table.remove("virtual_ipv4_auto");
     table.remove("exit_node");
+    table.remove("trusted_issuer_pubkey");
     table.insert("seeds".into(), Value::Array(Vec::new()));
     table.insert("relays".into(), Value::Array(Vec::new()));
     toml::to_string_pretty(&value).map_err(|_| ConfigStoreError::Internal("序列化配置失败".into()))
@@ -1329,9 +1362,13 @@ pub fn ensure_profile_for_current(
 ) -> Result<StoredProfile, ConfigStoreError> {
     if let Some(existing) = file
         .profiles
-        .iter()
+        .iter_mut()
         .find(|p| p.network_name == config.network_name && p.psk == config.psk)
     {
+        if existing.trusted_issuer_pubkey != config.trusted_issuer_pubkey {
+            existing.trusted_issuer_pubkey = config.trusted_issuer_pubkey.clone();
+            existing.updated_at_ms = now_ms();
+        }
         return Ok(existing.clone());
     }
     let net = config.virtual_ipv4.ok_or_else(|| {
@@ -1399,6 +1436,7 @@ pub fn ensure_profile_for_current(
             .as_ref()
             .map(|e| storable_connect_ip_mode(e.resolved_connect_ip_mode()).to_string()),
         edge_connect_ip: config_connect_ip(config),
+        trusted_issuer_pubkey: config.trusted_issuer_pubkey.clone(),
         listen_port: None,
         temporary: false,
         restore_profile_id: None,
@@ -1477,6 +1515,7 @@ pub fn create_temporary_profile(
             .as_ref()
             .map(|e| storable_connect_ip_mode(e.resolved_connect_ip_mode()).to_string()),
         edge_connect_ip: config_connect_ip(config),
+        trusted_issuer_pubkey: config.trusted_issuer_pubkey.clone(),
         listen_port: None,
         temporary: true,
         restore_profile_id,
@@ -2405,6 +2444,7 @@ blind = true
                 edge_mode: None,
                 edge_connect_ip_mode: None,
                 edge_connect_ip: None,
+                trusted_issuer_pubkey: None,
                 listen_port: None,
                 temporary: false,
                 restore_profile_id: None,

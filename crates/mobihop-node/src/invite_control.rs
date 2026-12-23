@@ -247,7 +247,9 @@ impl NodeInviteControl for LocalInviteControl {
                 )));
             }
         } else {
-            self.router.unblock_peer(peer);
+            return Err(ConfigStoreError::Unavailable(
+                "统一准入守卫未就绪，拒绝解封（fail-closed，避免绕过密码学吊销）".into(),
+            ));
         }
         let session = self
             .invites
@@ -274,15 +276,10 @@ impl NodeInviteControl for LocalInviteControl {
         // 若 live apply 失败（运行态仍是旧密钥），保留拒绝名单，避免被断开的成员立刻回来。
         if result.applied {
             for peer in self.router.blocked_peers() {
-                // Phase 2：密码学吊销的设备不因轮换密钥而解封。
-                if self
-                    .admission_guard
-                    .as_ref()
-                    .is_some_and(|g| g.is_revoked(peer))
-                {
-                    continue;
+                // Phase 2：密码学吊销的设备不因轮换密钥而解封；无守卫时宁可不解封也不误放。
+                if let Some(guard) = &self.admission_guard {
+                    guard.unblock_if_not_revoked(peer);
                 }
-                self.router.unblock_peer(peer);
             }
         }
         result.revoked_sessions = result.revoked_sessions.saturating_add(revoked);

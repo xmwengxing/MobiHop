@@ -19,6 +19,10 @@ use crate::error::{HostError, HostResult};
 pub const DEFAULT_LEASE_TTL_MS: u64 = 60_000;
 /// 租约上限（10 分钟；防止长连接永久占位）。
 pub const MAX_LEASE_TTL_MS: u64 = 10 * 60 * 1000;
+/// 单会话观察者租约条目上限（防恶意多连接撑大内存）。
+pub const MAX_OBSERVERS_PER_SESSION: usize = 256;
+/// 单会话待处理控制权请求上限。
+pub const MAX_PENDING_PER_SESSION: usize = 256;
 /// `LEASE_BOUND` 的默认取消宽限期（先 cancel，再给受控进程 10 秒清理）。
 pub const DEFAULT_CANCEL_GRACE_MS: u64 = 10_000;
 /// ADR-0025（D4）：交互式 TUI 会话默认断线保活的最大运行时长上限（12 小时）。
@@ -117,6 +121,7 @@ pub struct LeaseView {
 struct PendingRequest {
     holder: String,
     conn_id: String,
+    expires_at_ms: u64,
 }
 
 #[derive(Debug, Default)]
@@ -172,12 +177,16 @@ impl ControlLeases {
             }
         }
         state.observers.retain(|_, expires| *expires > now_ms);
-        // P0-13：TTL 清理同步剔除已失联持有者的 pending 请求（避免幽灵请求残留）。
-        let controller_holder = state.controller.as_ref().map(|c| c.holder.clone());
-        state.pending.retain(|p| {
-            Some(&p.holder) == controller_holder.as_ref()
-                || state.observers.keys().any(|(h, _)| h == &p.holder)
-        });
+        // pending 请求有自己的 TTL，不要求请求方必须先成为 Observer（否则未 attach
+        // 或控制器尚未批准前的请求会被 250ms watchdog sweep 误删）。
+        state.pending.retain(|p| p.expires_at_ms > now_ms);
+    }
+
+    fn state_is_empty(state: &LeaseState) -> bool {
+        state.controller.is_none()
+            && state.observers.is_empty()
+            && state.pending.is_empty()
+            && state.expired.is_none()
     }
 
     /// 控制器租约是否匹配 `(holder, conn_id)`：空 conn_id 为 holder 级通配。
@@ -212,25 +221,103 @@ impl ControlLeases {
                 )))
             }
             _ => {
+                // 空 conn_id（旧 holder 级 claim）命中同 holder 已有连接级 controller 时，
+                // 保留其原 conn_id 仅续期，不覆写成 "" 制造通配多写者或导致 WS 释放不掉。
+                let effective_conn_id = if conn_id.is_empty() {
+                    state
+                        .controller
+                        .as_ref()
+                        .map(|c| c.conn_id.clone())
+                        .unwrap_or_default()
+                } else {
+                    conn_id.to_string()
+                };
                 let grant = LeaseGrant {
                     session_id: session_id.to_string(),
                     holder: holder.to_string(),
-                    conn_id: conn_id.to_string(),
+                    conn_id: effective_conn_id.clone(),
                     role: LeaseRole::Controller,
                     expires_at_ms: now_ms.saturating_add(self.ttl_ms),
                 };
                 state.controller = Some(grant.clone());
                 state.expired = None;
                 state.observers.retain(|(h, c), _| {
-                    !(h == holder && (conn_id.is_empty() || c.is_empty() || c == conn_id))
+                    !(h == holder
+                        && (effective_conn_id.is_empty()
+                            || c.is_empty()
+                            || c == &effective_conn_id))
                 });
                 state.pending.retain(|p| {
                     !(p.holder == holder
-                        && (conn_id.is_empty() || p.conn_id.is_empty() || p.conn_id == conn_id))
+                        && (effective_conn_id.is_empty()
+                            || p.conn_id.is_empty()
+                            || p.conn_id == effective_conn_id))
                 });
                 Ok(grant)
             }
         }
+    }
+
+    /// P0-13 重连接续：当前无有效 controller、或当前 controller 属于**同一 holder**
+    /// （同设备刷新页面/弱网重连的旧连接）时，直接把控制权交给 `(holder, conn_id)` 新连接；
+    /// 若 controller 是不同 holder 则返回 `Conflict`（不抢占他人控制权）。
+    ///
+    /// 供 WS 升级路径在 `claim_conn` 返回 Conflict 或首次建连时调用，避免「新连接先降级
+    /// Observer、旧连接后断开清空 controller、心跳又不重夺」导致刷新后永久只读。
+    pub fn reconnect_claim_conn(
+        &self,
+        session_id: &str,
+        holder: &str,
+        conn_id: &str,
+        now_ms: u64,
+    ) -> HostResult<LeaseGrant> {
+        validate(session_id, holder)?;
+        let mut map = self.lock();
+        let state = map.entry(session_id.to_string()).or_default();
+        Self::sweep(state, now_ms);
+        if let Some(current) = &state.controller {
+            if current.holder != holder {
+                return Err(HostError::Conflict(format!(
+                    "会话 {session_id} 已有控制器 {}（重连接续仅限同一 holder）",
+                    current.holder
+                )));
+            }
+        }
+        let grant = LeaseGrant {
+            session_id: session_id.to_string(),
+            holder: holder.to_string(),
+            conn_id: conn_id.to_string(),
+            role: LeaseRole::Controller,
+            expires_at_ms: now_ms.saturating_add(self.ttl_ms),
+        };
+        state.controller = Some(grant.clone());
+        state.expired = None;
+        if conn_id.is_empty() {
+            state.observers.retain(|(h, _), _| h != holder);
+            state.pending.retain(|p| p.holder != holder);
+        } else {
+            state
+                .observers
+                .remove(&(holder.to_string(), conn_id.to_string()));
+            state
+                .pending
+                .retain(|p| !(p.holder == holder && p.conn_id == conn_id));
+        }
+        Ok(grant)
+    }
+
+    /// 严格判定当前有效 controller 是否就是 `(holder, conn_id)` 这一条连接
+    /// （`conn_id` 精确相等，不做空串通配；供心跳续租判断是否归本连接持有）。
+    pub fn owns_conn(&self, session_id: &str, holder: &str, conn_id: &str, now_ms: u64) -> bool {
+        let mut map = self.lock();
+        let Some(state) = map.get_mut(session_id) else {
+            return false;
+        };
+        Self::sweep(state, now_ms);
+        state
+            .controller
+            .as_ref()
+            .is_some_and(|c| c.holder == holder && c.conn_id == conn_id)
     }
 
     /// 以只读观察者加入（Controller 也可以同时是观察者，但此时按 Controller 判定）。
@@ -255,10 +342,15 @@ impl ControlLeases {
                 return Ok(current.clone());
             }
         }
+        let key = (holder.to_string(), conn_id.to_string());
+        if !state.observers.contains_key(&key) && state.observers.len() >= MAX_OBSERVERS_PER_SESSION
+        {
+            return Err(HostError::Exhausted(format!(
+                "会话观察者租约数已达上限（{MAX_OBSERVERS_PER_SESSION}）"
+            )));
+        }
         let expires = now_ms.saturating_add(self.ttl_ms);
-        state
-            .observers
-            .insert((holder.to_string(), conn_id.to_string()), expires);
+        state.observers.insert(key, expires);
         Ok(LeaseGrant {
             session_id: session_id.to_string(),
             holder: holder.to_string(),
@@ -292,16 +384,25 @@ impl ControlLeases {
         {
             return Err(HostError::Conflict("已经是控制器".into()));
         }
-        if !state
+        let expires = now_ms.saturating_add(self.ttl_ms);
+        if let Some(existing) = state
             .pending
-            .iter()
-            .any(|p| p.holder == holder && p.conn_id == conn_id)
+            .iter_mut()
+            .find(|p| p.holder == holder && p.conn_id == conn_id)
         {
-            state.pending.push(PendingRequest {
-                holder: holder.to_string(),
-                conn_id: conn_id.to_string(),
-            });
+            existing.expires_at_ms = expires;
+            return Ok(());
         }
+        if state.pending.len() >= MAX_PENDING_PER_SESSION {
+            return Err(HostError::Exhausted(format!(
+                "会话控制权请求数已达上限（{MAX_PENDING_PER_SESSION}）"
+            )));
+        }
+        state.pending.push(PendingRequest {
+            holder: holder.to_string(),
+            conn_id: conn_id.to_string(),
+            expires_at_ms: expires,
+        });
         Ok(())
     }
 
@@ -329,12 +430,21 @@ impl ControlLeases {
                         now_ms.saturating_add(self.ttl_ms),
                     );
                 }
-                // 若 `to` 有连接级 pending 请求，继承其 conn_id（保持连接级精确语义）。
+                // 若 `to` 有连接级 pending 请求，继承其 conn_id（保持连接级精确语义）；
+                // 否则若 `to` 已有连接级 observer 条目，沿用其 conn_id 避免造出空串通配 grant。
                 let target_conn = state
                     .pending
                     .iter()
                     .find(|p| p.holder == to)
                     .map(|p| p.conn_id.clone())
+                    .filter(|c| !c.is_empty())
+                    .or_else(|| {
+                        state
+                            .observers
+                            .keys()
+                            .find(|(h, c)| h == to && !c.is_empty())
+                            .map(|(_, c)| c.clone())
+                    })
                     .unwrap_or_default();
                 let grant = LeaseGrant {
                     session_id: session_id.to_string(),
@@ -360,21 +470,30 @@ impl ControlLeases {
     }
 
     /// P0-13：只释放该 `(holder, conn_id)` 自己的租约，不影响同一 holder 的其它连接。
+    /// `conn_id` 为空（旧 HTTP `release`/`detach`）只释放同为 holder 级的租约，
+    /// 不清除正在使用的连接级 WS 控制器。
     pub fn release_conn(&self, session_id: &str, holder: &str, conn_id: &str) {
         let mut map = self.lock();
+        let mut remove_entry = false;
         if let Some(state) = map.get_mut(session_id) {
-            if state
-                .controller
-                .as_ref()
-                .is_some_and(|c| c.holder == holder && (conn_id.is_empty() || c.conn_id == conn_id))
-            {
+            let clears_controller = state.controller.as_ref().is_some_and(|c| {
+                if conn_id.is_empty() {
+                    c.holder == holder && c.conn_id.is_empty()
+                } else {
+                    c.holder == holder && c.conn_id == conn_id
+                }
+            });
+            if clears_controller {
                 state.controller = None;
                 state.expired = None;
             }
             if conn_id.is_empty() {
-                // 旧 holder 级释放：保留旧语义，清理该 holder 的全部观察者与请求。
-                state.observers.retain(|(h, _), _| h != holder);
-                state.pending.retain(|p| p.holder != holder);
+                state
+                    .observers
+                    .retain(|(h, c), _| !(h == holder && c.is_empty()));
+                state
+                    .pending
+                    .retain(|p| !(p.holder == holder && p.conn_id.is_empty()));
             } else {
                 state
                     .observers
@@ -383,6 +502,10 @@ impl ControlLeases {
                     .pending
                     .retain(|p| !(p.holder == holder && p.conn_id == conn_id));
             }
+            remove_entry = Self::state_is_empty(state);
+        }
+        if remove_entry {
+            map.remove(session_id);
         }
     }
 
@@ -400,7 +523,9 @@ impl ControlLeases {
         now_ms: u64,
     ) -> HostResult<()> {
         let mut map = self.lock();
-        let state = map.entry(session_id.to_string()).or_default();
+        let state = map
+            .get_mut(session_id)
+            .ok_or_else(|| HostError::Unauthorized("会话没有有效控制器，请先申请控制权".into()))?;
         Self::sweep(state, now_ms);
         match &state.controller {
             Some(current) if Self::controller_matches(current, holder, conn_id) => Ok(()),
@@ -422,7 +547,9 @@ impl ControlLeases {
         now_ms: u64,
     ) -> HostResult<LeaseRole> {
         let mut map = self.lock();
-        let state = map.entry(session_id.to_string()).or_default();
+        let state = map
+            .get_mut(session_id)
+            .ok_or_else(|| HostError::Unauthorized("没有该会话的读取租约（先 attach）".into()))?;
         Self::sweep(state, now_ms);
         if let Some(current) = &state.controller {
             if current.holder == holder {
@@ -446,7 +573,9 @@ impl ControlLeases {
         now_ms: u64,
     ) -> HostResult<LeaseRole> {
         let mut map = self.lock();
-        let state = map.entry(session_id.to_string()).or_default();
+        let state = map
+            .get_mut(session_id)
+            .ok_or_else(|| HostError::Unauthorized("没有该会话的读取租约（先 attach）".into()))?;
         Self::sweep(state, now_ms);
         if let Some(current) = &state.controller {
             if Self::controller_matches(current, holder, conn_id) {
@@ -473,13 +602,18 @@ impl ControlLeases {
         let mut map = self.lock();
         let mut touched = Vec::new();
         for (session, state) in map.iter_mut() {
-            let before = usize::from(state.controller.is_some()) + state.observers.len();
+            let before = usize::from(state.controller.is_some())
+                + state.observers.len()
+                + state.pending.len();
             Self::sweep(state, now_ms);
-            let after = usize::from(state.controller.is_some()) + state.observers.len();
+            let after = usize::from(state.controller.is_some())
+                + state.observers.len()
+                + state.pending.len();
             if before != after {
                 touched.push(session.clone());
             }
         }
+        map.retain(|_, state| !Self::state_is_empty(state));
         touched
     }
 
@@ -497,14 +631,17 @@ impl ControlLeases {
                 expired.push(grant);
             }
         }
+        map.retain(|_, state| !Self::state_is_empty(state));
         expired.sort_by_key(|grant| (grant.expires_at_ms, grant.session_id.clone()));
         expired
     }
 
-    /// 只读快照（UI / 端点展示）。
+    /// 只读快照（UI / 端点展示；不存在的会话返回空视图，不插入新条目）。
     pub fn view(&self, session_id: &str, now_ms: u64) -> LeaseView {
         let mut map = self.lock();
-        let state = map.entry(session_id.to_string()).or_default();
+        let Some(state) = map.get_mut(session_id) else {
+            return LeaseView::default();
+        };
         Self::sweep(state, now_ms);
         let mut pending: Vec<String> = Vec::new();
         for p in &state.pending {
@@ -689,5 +826,122 @@ mod tests {
         leases.observe("s1", "bob", 200).unwrap();
         leases.drop_session("s1");
         assert!(leases.authorize_read("s1", "bob", 300).is_err());
+    }
+
+    #[test]
+    fn reconnect_claim_conn_lets_same_holder_continue_and_rejects_other_holder() {
+        let leases = ControlLeases::new(60_000);
+        leases.claim_conn("s1", "alice", "old-conn", 100).unwrap();
+
+        // 同 holder 新连接刷新/重连：直接接续控制器，不降级只读。
+        let g = leases
+            .reconnect_claim_conn("s1", "alice", "new-conn", 110)
+            .unwrap();
+        assert_eq!(g.conn_id, "new-conn");
+        assert!(leases.owns_conn("s1", "alice", "new-conn", 120));
+        assert!(!leases.owns_conn("s1", "alice", "old-conn", 120));
+        assert!(leases
+            .authorize_input_conn("s1", "alice", "new-conn", 120)
+            .is_ok());
+
+        // 旧连接晚到的断开不能误释放新连接控制器。
+        leases.release_conn("s1", "alice", "old-conn");
+        assert!(leases.owns_conn("s1", "alice", "new-conn", 130));
+
+        // 不同 holder 不能通过 reconnect_claim_conn 抢占。
+        assert!(matches!(
+            leases.reconnect_claim_conn("s1", "bob", "bob-conn", 140),
+            Err(HostError::Conflict(_))
+        ));
+        assert!(leases.owns_conn("s1", "alice", "new-conn", 150));
+
+        // controller 过期后不同 holder 可以通过 reconnect_claim_conn 接管。
+        assert!(leases
+            .reconnect_claim_conn("s1", "bob", "bob-conn", 61_000)
+            .is_ok());
+    }
+
+    #[test]
+    fn owns_conn_requires_exact_conn_id_not_holder_wildcard() {
+        let leases = ControlLeases::new(60_000);
+        leases.claim("s1", "alice", 100).unwrap(); // holder 级 grant，conn_id = ""
+        assert!(!leases.owns_conn("s1", "alice", "ws-1", 200));
+        assert!(!leases.owns_conn("s1", "bob", "ws-1", 200));
+        leases.claim_conn("s1", "alice", "ws-1", 210).unwrap();
+        assert!(leases.owns_conn("s1", "alice", "ws-1", 220));
+        assert!(!leases.owns_conn("s1", "alice", "ws-2", 220));
+    }
+
+    #[test]
+    fn holder_level_claim_and_release_preserve_connection_level_controller() {
+        let leases = ControlLeases::new(60_000);
+        leases.claim_conn("s1", "alice", "ws-conn", 100).unwrap();
+
+        // 同 holder 的 HTTP holder 级 claim 只续期，不覆写为 conn_id="" 通配。
+        let renewed = leases.claim("s1", "alice", 150).unwrap();
+        assert_eq!(renewed.conn_id, "ws-conn");
+        assert!(leases.owns_conn("s1", "alice", "ws-conn", 160));
+        assert!(!leases.owns_conn("s1", "alice", "ws-other", 160));
+
+        // HTTP release/detach（空 conn_id）不清掉活跃连接级 WS 控制器。
+        leases.release("s1", "alice");
+        leases.release_conn("s1", "alice", "");
+        assert!(leases.owns_conn("s1", "alice", "ws-conn", 170));
+
+        // 连接级 release_conn 只释放精确匹配的连接。
+        leases
+            .claim_conn("s1", "alice", "ws-other", 180)
+            .unwrap_err();
+        leases.release_conn("s1", "alice", "ws-other");
+        assert!(leases.owns_conn("s1", "alice", "ws-conn", 190));
+        leases.release_conn("s1", "alice", "ws-conn");
+        assert!(!leases.owns_conn("s1", "alice", "ws-conn", 200));
+    }
+
+    #[test]
+    fn pending_requests_survive_without_observer_and_expire_by_ttl() {
+        let leases = ControlLeases::new(1_000);
+        leases.claim_conn("s1", "alice", "conn-a", 100).unwrap();
+        leases
+            .request_control_conn("s1", "bob", "conn-b", 150)
+            .unwrap();
+
+        // bob 未调用 observe，经过多轮 sweep/take_expired 后请求仍存在。
+        leases.sweep_expired(200);
+        leases.take_expired(300);
+        assert_eq!(leases.view("s1", 400).pending_requests, vec!["bob"]);
+
+        // grant_control 继承 pending 请求的 conn_id。
+        let grant = leases.grant_control("s1", "alice", "bob", 500).unwrap();
+        assert_eq!(grant.conn_id, "conn-b");
+        assert!(leases.owns_conn("s1", "bob", "conn-b", 500));
+
+        // 未处理的 pending 超过自身 TTL 后被清理。
+        leases
+            .request_control_conn("s2", "carol", "conn-c", 1_000)
+            .unwrap();
+        leases.sweep_expired(1_999);
+        assert_eq!(leases.view("s2", 1_999).pending_requests, vec!["carol"]);
+        leases.sweep_expired(2_001);
+        assert!(leases.view("s2", 2_001).pending_requests.is_empty());
+        // s1 的过期控制器需先由 watchdog 通过 take_expired 取走（记录失联事件）。
+        leases.take_expired(2_001);
+        assert!(leases.lock().is_empty(), "全空 LeaseState 必须从 map 移除");
+    }
+
+    #[test]
+    fn read_and_auth_queries_do_not_insert_missing_sessions() {
+        let leases = ControlLeases::new(1_000);
+        assert!(leases.view("missing-1", 100).controller.is_none());
+        assert!(leases.authorize_input("missing-2", "alice", 100).is_err());
+        assert!(leases
+            .authorize_input_conn("missing-3", "alice", "c1", 100)
+            .is_err());
+        assert!(leases.authorize_read("missing-4", "alice", 100).is_err());
+        assert!(leases
+            .authorize_read_conn("missing-5", "alice", "c1", 100)
+            .is_err());
+        assert!(!leases.owns_conn("missing-6", "alice", "c1", 100));
+        assert!(leases.lock().is_empty());
     }
 }

@@ -606,7 +606,9 @@ pub(crate) fn snapshot_for_platform(platform: &str) -> CapabilitySnapshot {
         "agent.approvals",
     ] {
         if let Some(feature) = features.get_mut(id) {
-            feature.surfaces.push("gui".to_string());
+            if !feature.surfaces.iter().any(|s| s == "gui") {
+                feature.surfaces.push("gui".to_string());
+            }
         }
     }
 
@@ -624,7 +626,9 @@ pub(crate) fn snapshot_for_platform(platform: &str) -> CapabilitySnapshot {
     // 快速面板的「远程会话」页可直接打开本机/远端会话终端与审批通知，
     // 因此该能力同时挂到 `gui`，否则通知里的批准/拒绝按钮会被误置灰。
     if let Some(feature) = features.get_mut("remote.agent") {
-        feature.surfaces.push("gui".to_string());
+        if !feature.surfaces.iter().any(|s| s == "gui") {
+            feature.surfaces.push("gui".to_string());
+        }
     }
 
     // Phase G1 只交付端点与库；Phase 7 把同一组能力以 Host Function

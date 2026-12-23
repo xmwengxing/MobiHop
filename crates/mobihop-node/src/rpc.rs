@@ -1547,8 +1547,16 @@ fn create_hardened_pipe(
 
     // SDDL：D:P 禁用继承；SYSTEM / Administrators / 当前交互用户 SID 完全访问。
     let mut sddl = String::from("D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+    let mut added_sids = std::collections::HashSet::new();
     if let Some(sid) = crate::keystore::current_user_sid() {
-        sddl.push_str(&format!("(A;;GA;;;{sid})"));
+        if added_sids.insert(sid.clone()) {
+            sddl.push_str(&format!("(A;;GA;;;{sid})"));
+        }
+    }
+    if let Some(sid) = crate::keystore::interactive_user_sid() {
+        if added_sids.insert(sid.clone()) {
+            sddl.push_str(&format!("(A;;GA;;;{sid})"));
+        }
     }
     let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
     let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();

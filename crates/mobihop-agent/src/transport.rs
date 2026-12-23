@@ -108,6 +108,17 @@ fn error_codes_internal() -> i64 {
     crate::mcp::error_codes::INTERNAL_ERROR
 }
 
+/// 把本地 RPC 等待预算的一半（夹在 5s..=55s）作为远端审批等待上限下发，
+/// 使远端在本地超时前结束挂起审批并回明确错误帧。
+fn insert_wait_approval(params: &mut Value, timeout: Duration) {
+    let budget_ms = timeout.as_millis().min(u64::MAX as u128) as u64;
+    let wait_ms = (budget_ms / 2).clamp(5_000, 55_000);
+    if let Some(obj) = params.as_object_mut() {
+        obj.entry("waitApprovalMs".to_string())
+            .or_insert_with(|| Value::from(wait_ms));
+    }
+}
+
 /// 把一帧请求编码成若干条不超过数据面单帧上限的载荷（0x07 大参数支持）。
 ///
 /// 小请求原样一条；大请求拆成 `StreamChunk { data: {"mhReqFrag": base64} }`。
@@ -253,7 +264,7 @@ pub struct FrameRouter {
 struct RouterInner {
     inbox: std::sync::Mutex<Option<AgentInbox>>,
     /// 不同已认证对端可以合法地使用同一个 JSON-RPC ID。
-    parked: std::sync::Mutex<HashMap<ResponseKey, VecDeque<Bytes>>>,
+    parked: std::sync::Mutex<HashMap<ResponseKey, VecDeque<(Bytes, Instant)>>>,
     parked_total: AtomicUsize,
     notify: tokio::sync::Notify,
     /// drain 任务只允许启动一次。
@@ -290,6 +301,7 @@ impl FrameRouter {
     /// 惰性启动 drain 任务（需要在 async 上下文；`call_remote_*` 均是）。
     fn ensure_drain(&self) {
         self.inner.drain_task.get_or_init(|| {
+            const PARKED_TTL: Duration = Duration::from_secs(120);
             let mut rx = self
                 .inner
                 .inbox
@@ -298,6 +310,7 @@ impl FrameRouter {
                 .take()
                 .expect("OnceLock 初始化器独占入站接收端");
             let weak = Arc::downgrade(&self.inner);
+            let mut last_sweep = Instant::now();
             tokio::spawn(async move {
                 while let Some(inbound) = rx.recv().await {
                     let Some(inner) = weak.upgrade() else { break };
@@ -308,32 +321,41 @@ impl FrameRouter {
                         continue;
                     }
                     let id = (inbound.peer, parsed.request_id().clone());
+                    let now = Instant::now();
                     {
                         let mut parked = inner.parked.lock().unwrap_or_else(|e| e.into_inner());
+                        if now.duration_since(last_sweep) >= Duration::from_secs(1) {
+                            let mut removed = 0usize;
+                            parked.retain(|_, q| {
+                                while q
+                                    .front()
+                                    .is_some_and(|(_, at)| now.duration_since(*at) >= PARKED_TTL)
+                                {
+                                    q.pop_front();
+                                    removed += 1;
+                                }
+                                !q.is_empty()
+                            });
+                            if removed > 0 {
+                                inner.parked_total.fetch_sub(removed, Ordering::Relaxed);
+                            }
+                            last_sweep = now;
+                        }
                         let over_per_id = parked
                             .get(&id)
                             .is_some_and(|q| q.len() >= MAX_PARKED_PER_ID);
                         let over_total =
                             inner.parked_total.load(Ordering::Relaxed) >= MAX_PARKED_TOTAL;
-                        if over_per_id {
-                            if let Some(q) = parked.get_mut(&id) {
-                                q.pop_front();
-                                inner.parked_total.fetch_sub(1, Ordering::Relaxed);
-                            }
-                        } else if over_total {
-                            // 全局上限：丢弃最长队列的头部（最旧帧），保证有界。
-                            if let Some((_, q)) = parked
-                                .iter_mut()
-                                .max_by_key(|(_, q)| q.len())
-                                .filter(|(_, q)| !q.is_empty())
-                            {
-                                q.pop_front();
-                                inner.parked_total.fetch_sub(1, Ordering::Relaxed);
-                            }
+                        if over_per_id || over_total {
+                            // 满时拒收新到帧：pop_front 丢最老帧会丢掉 seq=0 前缀或先到分块，
+                            // 导致整组多片响应/请求永远无法重组。保留已到达的前缀更有价值。
+                            continue;
                         }
-                        parked.entry(id).or_default().push_back(inbound.payload);
+                        parked
+                            .entry(id)
+                            .or_default()
+                            .push_back((inbound.payload, now));
                         inner.parked_total.fetch_add(1, Ordering::Relaxed);
-                        parked.retain(|_, q| !q.is_empty());
                     }
                     inner.notify.notify_waiters();
                 }
@@ -349,8 +371,8 @@ impl FrameRouter {
     {
         let mut parked = self.inner.parked.lock().unwrap_or_else(|e| e.into_inner());
         let queue = parked.get_mut(key)?;
-        if let Some(idx) = queue.iter().position(predicate) {
-            let payload = queue.remove(idx)?;
+        if let Some(idx) = queue.iter().position(|(p, _)| predicate(p)) {
+            let (payload, _) = queue.remove(idx)?;
             self.inner.parked_total.fetch_sub(1, Ordering::Relaxed);
             if queue.is_empty() {
                 parked.remove(key);
@@ -358,6 +380,17 @@ impl FrameRouter {
             Some(payload)
         } else {
             None
+        }
+    }
+
+    /// 清理某请求残留的暂存帧（调用方超时/报错后不再有人消费它们）。
+    fn drop_parked(&self, key: &ResponseKey) {
+        let mut parked = self.inner.parked.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(queue) = parked.remove(key) {
+            let n = queue.len();
+            if n > 0 {
+                self.inner.parked_total.fetch_sub(n, Ordering::Relaxed);
+            }
         }
     }
 
@@ -474,6 +507,19 @@ impl FrameRouter {
     /// 先到、后到的帧走同一路径；末块先到时等齐 0..=末块，再交付完整结果。
     /// 分块若全部是回包片段（A-2），拼回原帧后以 [`Collected::Frame`] 返回。
     async fn collect(&self, key: &ResponseKey, timeout: Duration) -> Result<Collected, String> {
+        let result = self.collect_inner(key, timeout).await;
+        if result.is_err() {
+            // 超时或协议错误后不再有人消费该 id 的迟到分片：立即清掉，防占满全局暂存。
+            self.drop_parked(key);
+        }
+        result
+    }
+
+    async fn collect_inner(
+        &self,
+        key: &ResponseKey,
+        timeout: Duration,
+    ) -> Result<Collected, String> {
         self.ensure_drain();
         let deadline = Instant::now() + timeout;
         let mut chunks = BTreeMap::new();
@@ -630,10 +676,16 @@ pub struct WolCallError {
 
 impl DataPlaneTransport {
     /// 发送一帧请求；超过数据面单帧上限时自动按 0x07 请求分片编码（支持大参数）。
-    fn send_frame(&self, dst: NodeId, frame: &AgentRpcFrame) -> Result<(), String> {
+    async fn send_frame(&self, dst: NodeId, frame: &AgentRpcFrame) -> Result<(), String> {
         let payloads = encode_request_payloads(frame)?;
-        for payload in payloads {
-            self.sessions.agent_send_raw(dst, Bytes::from(payload))?;
+        for (index, payload) in payloads.into_iter().enumerate() {
+            // 队列满时背压等待（最多 5s），不再因队列满静默丢片导致整组请求永不完整。
+            self.sessions
+                .agent_send_raw_reliable(dst, payload, 5_000)
+                .await?;
+            if (index + 1) % 64 == 0 {
+                tokio::task::yield_now().await;
+            }
         }
         Ok(())
     }
@@ -654,10 +706,12 @@ impl DataPlaneTransport {
         })?;
         let request_id = format!("mh-wol-{}", next_request_id());
         let frame = AgentRpcFrame::request(request_id.clone(), method, Some(params));
-        self.send_frame(dst, &frame).map_err(|e| WolCallError {
-            code: crate::mcp::error_codes::TARGET_UNREACHABLE,
-            message: format!("发送远程开机请求失败: {e}"),
-        })?;
+        self.send_frame(dst, &frame)
+            .await
+            .map_err(|e| WolCallError {
+                code: crate::mcp::error_codes::TARGET_UNREACHABLE,
+                message: format!("发送远程开机请求失败: {e}"),
+            })?;
         let resp = self
             .await_response(dst, &request_id, self.timeout)
             .await
@@ -688,6 +742,7 @@ impl DataPlaneTransport {
         let request_id = format!("mh-sessions-{}", next_request_id());
         let frame = AgentRpcFrame::request(request_id.clone(), "sessions/list", None);
         self.send_frame(dst, &frame)
+            .await
             .map_err(|e| format!("编码会话目录帧失败: {e}"))?;
         let resp = self.await_response(dst, &request_id, self.timeout).await?;
         match resp {
@@ -713,6 +768,7 @@ impl DataPlaneTransport {
         let request_id = format!("mh-harnesses-{}", next_request_id());
         let frame = AgentRpcFrame::request(request_id.clone(), "harnesses/list", None);
         self.send_frame(dst, &frame)
+            .await
             .map_err(|e| format!("编码 Harness 目录请求帧失败: {e}"))?;
         let resp = self.await_response(dst, &request_id, self.timeout).await?;
         match resp {
@@ -740,8 +796,10 @@ impl DataPlaneTransport {
                 obj.insert("agent".into(), Value::String(agent.to_string()));
             }
         }
+        insert_wait_approval(&mut body, self.timeout);
         let frame = AgentRpcFrame::request(request_id.clone(), "sessions/create", Some(body));
         self.send_frame(dst, &frame)
+            .await
             .map_err(|e| format!("编码会话创建帧失败: {e}"))?;
         let resp = self.await_response(dst, &request_id, self.timeout).await?;
         match resp {
@@ -769,8 +827,10 @@ impl DataPlaneTransport {
                 obj.insert("agent".into(), Value::String(agent.to_string()));
             }
         }
+        insert_wait_approval(&mut body, self.timeout);
         let frame = AgentRpcFrame::request(request_id.clone(), "sessions/action", Some(body));
         self.send_frame(dst, &frame)
+            .await
             .map_err(|e| format!("编码会话动作帧失败: {e}"))?;
         let resp = self.await_response(dst, &request_id, self.timeout).await?;
         match resp {
@@ -798,8 +858,10 @@ impl DataPlaneTransport {
                 obj.insert("agent".into(), Value::String(agent.to_string()));
             }
         }
+        insert_wait_approval(&mut body, self.timeout.max(WEB_OPEN_TIMEOUT));
         let frame = AgentRpcFrame::request(request_id.clone(), "web/open", Some(body));
         self.send_frame(dst, &frame)
+            .await
             .map_err(|e| format!("编码 WebUI 打开帧失败: {e}"))?;
         let resp = self
             .await_response(dst, &request_id, self.timeout.max(WEB_OPEN_TIMEOUT))
@@ -824,6 +886,7 @@ impl DataPlaneTransport {
         let params = serde_json::json!({ "proxyId": proxy_id, "sessionId": session_id });
         let frame = AgentRpcFrame::request(request_id.clone(), "web/close", Some(params));
         self.send_frame(dst, &frame)
+            .await
             .map_err(|e| format!("编码 WebUI 关闭帧失败: {e}"))?;
         let resp = self.await_response(dst, &request_id, self.timeout).await?;
         match resp {
@@ -851,8 +914,10 @@ impl DataPlaneTransport {
         if let Some(agent) = agent_id {
             params["agent"] = Value::String(agent.to_string());
         }
+        insert_wait_approval(&mut params, self.timeout);
         let frame = AgentRpcFrame::request(request_id.clone(), "tokens/request", Some(params));
         self.send_frame(dst, &frame)
+            .await
             .map_err(|e| format!("编码令牌请求帧失败: {e}"))?;
         let resp = self.await_response(dst, &request_id, self.timeout).await?;
         match resp {
@@ -878,6 +943,7 @@ impl DataPlaneTransport {
             Some(serde_json::json!({ "callId": call_id })),
         );
         self.send_frame(dst, &frame)
+            .await
             .map_err(|e| format!("编码审计请求帧失败: {e}"))?;
         let resp = self.await_response(dst, &request_id, self.timeout).await?;
         match resp {
@@ -903,6 +969,7 @@ impl DataPlaneTransport {
         let request_id = format!("mh-schemas-{}", next_request_id());
         let frame = AgentRpcFrame::request(request_id.clone(), "tools/schemas", None);
         self.send_frame(dst, &frame)
+            .await
             .map_err(|e| format!("编码 schema 请求帧失败: {e}"))?;
         let resp = self.await_response(dst, &request_id, self.timeout).await?;
         match resp {
@@ -933,6 +1000,7 @@ impl DataPlaneTransport {
         let params = serde_json::json!({ "requestId": target_request_id });
         let frame = AgentRpcFrame::request(request_id.clone(), "tools/cancel", Some(params));
         self.send_frame(dst, &frame)
+            .await
             .map_err(|e| format!("编码取消帧失败: {e}"))?;
         let resp = self.await_response(dst, &request_id, self.timeout).await?;
         match resp {
@@ -947,8 +1015,8 @@ impl DataPlaneTransport {
 
     /// 异步版的单次调用。
     ///
-    /// D-P1-09：超时后有一次**自愈重试**（作废本地旧会话 → 重新握手 → 同
-    /// request_id 重发），避免「远端节点重启后必须重启发起侧才能恢复」。
+    /// 超时后**不盲重发、不作废会话**：请求可能已在远端执行，盲重发会双执行副作用工具；
+    /// 直接返回超时错误并记录通道遥测。
     pub async fn call_remote_async(
         &self,
         target_node_id: &str,
@@ -999,53 +1067,23 @@ impl DataPlaneTransport {
             params["agentCert"] = serde_json::to_value(cert).unwrap_or(Value::Null);
         }
         let timeout = ctx.timeout.unwrap_or(self.timeout);
+        insert_wait_approval(&mut params, timeout);
         let frame = AgentRpcFrame::request(request_id.clone(), "tools/call", Some(params.clone()));
         self.send_frame(dst, &frame)
+            .await
             .map_err(|e| format!("编码智能体帧失败: {e}"))?;
         let resp = match self.await_response(dst, &request_id, timeout).await {
             Ok(frame) => {
                 self.sessions.record_agent_success(dst);
                 frame
             }
-            Err(e) if e.contains("超时") => {
-                // D-P2-06：首次超时即记录智能体通道退化，确保遥测可见数据流异常。
-                self.sessions
-                    .record_agent_timeout(dst, "rpc_timeout_retrying");
-                // D-P1-09 自愈：远端节点重启后它那边的会话已清零，本地还握着旧
-                // 会话 ⇒ 帧被对端静默丢弃 ⇒ 只能等超时。作废本地旧会话后重发，
-                // 出站路径会自动重新握手，双方重新协商密钥即可恢复。
-                //
-                // 沿用同一 request_id，并打上 `mh_retry` 标记：远端只在**收到
-                // 标记过的重试**时才查幂等缓存，因此「远端已执行但回包丢失」的
-                // 场景不会重复执行副作用工具；而普通调用（哪怕 request_id 相同）
-                // 仍按原语义执行。
-                tracing::warn!(
-                    peer = %dst,
-                    request_id = %request_id,
-                    error = %e,
-                    "智能体调用超时：作废本地旧会话并重新握手后重试一次（D-P1-09 自愈）"
-                );
-                self.sessions.drop_session(dst).await;
-                let mut retry_params = params.clone();
-                retry_params[crate::remote::RETRY_FLAG] = Value::Bool(true);
-                let retry_frame =
-                    AgentRpcFrame::request(request_id.clone(), "tools/call", Some(retry_params));
-                self.send_frame(dst, &retry_frame)
-                    .map_err(|err| format!("编码智能体帧失败: {err}"))?;
-                match self.await_response(dst, &request_id, timeout).await {
-                    Ok(frame) => {
-                        self.sessions.record_agent_success(dst);
-                        frame
-                    }
-                    Err(err) => {
-                        self.sessions.record_agent_timeout(dst, "rpc_timeout");
-                        return Err(format!(
-                            "{e}（request_id={request_id} 重试后仍失败：{err}）"
-                        ));
-                    }
+            Err(e) => {
+                if e.contains("超时") {
+                    // D-P2-06：超时记录智能体通道退化；不做 mh_retry 盲重发（防双执行）。
+                    self.sessions.record_agent_timeout(dst, "rpc_timeout");
                 }
+                return Err(e);
             }
-            Err(e) => return Err(e),
         };
         match resp {
             AgentRpcFrame::Response(r) => Ok(RpcResponse {
@@ -1078,13 +1116,15 @@ impl DataPlaneTransport {
     ) -> Result<Vec<Value>, String> {
         let dst = parse_node_id(target_node_id)?;
         let request_id = format!("mh-{}", next_request_id());
-        let params = serde_json::json!({
+        let mut params = serde_json::json!({
             "name": tool_name,
             "arguments": args,
             "stream": true,
         });
+        insert_wait_approval(&mut params, self.timeout);
         let frame = AgentRpcFrame::request(request_id.clone(), "tools/call", Some(params.clone()));
         self.send_frame(dst, &frame)
+            .await
             .map_err(|e| format!("编码智能体帧失败: {e}"))?;
         match self
             .router
@@ -1098,38 +1138,12 @@ impl DataPlaneTransport {
                 self.sessions.record_agent_success(dst);
                 Ok(chunks)
             }
-            Err(e) if e.contains("超时") => {
-                self.sessions
-                    .record_agent_timeout(dst, "stream_timeout_retrying");
-                tracing::warn!(
-                    peer = %dst,
-                    request_id = %request_id,
-                    error = %e,
-                    "智能体流式调用超时：作废本地旧会话并重新握手后重试一次（D-P1-09 自愈）"
-                );
-                self.sessions.drop_session(dst).await;
-                let mut retry_params = params.clone();
-                retry_params[crate::remote::RETRY_FLAG] = Value::Bool(true);
-                let retry_frame =
-                    AgentRpcFrame::request(request_id.clone(), "tools/call", Some(retry_params));
-                self.send_frame(dst, &retry_frame)
-                    .map_err(|err| format!("编码智能体帧失败: {err}"))?;
-                match self
-                    .router
-                    .await_chunks(&(dst, StringOrNumber::Str(request_id)), self.timeout)
-                    .await
-                {
-                    Ok(chunks) => {
-                        self.sessions.record_agent_success(dst);
-                        Ok(chunks)
-                    }
-                    Err(err) => {
-                        self.sessions.record_agent_timeout(dst, "stream_timeout");
-                        Err(format!("{e}（重试后仍失败：{err}）"))
-                    }
+            Err(e) => {
+                if e.contains("超时") {
+                    self.sessions.record_agent_timeout(dst, "stream_timeout");
                 }
+                Err(e)
             }
-            Err(e) => Err(e),
         }
     }
 }
@@ -1542,5 +1556,59 @@ mod tests {
             Some(AgentRpcFrame::Error(e)) => assert!(e.message.contains("过大")),
             other => panic!("应返回错误帧，实际 {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn timed_out_collect_drops_residual_parked_chunks() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let router = FrameRouter::new(rx);
+        router.clone().ensure_drain();
+        // 只发第 0 片且非末片：永远凑不齐，最终等待超时。
+        let partial = AgentRpcFrame::chunk(
+            "mh-part".to_string(),
+            0,
+            false,
+            serde_json::json!({ FRAG_KEY: "AAAA" }),
+        );
+        let _ = tx.send(InboundAgentRpc {
+            peer: NodeId([1; 8]),
+            self_id: NodeId([9; 8]),
+            payload: Bytes::from(serde_json::to_vec(&partial).unwrap()),
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(router.total_parked(), 1);
+
+        let res = router
+            .collect(&key("mh-part"), Duration::from_millis(80))
+            .await;
+        assert!(res.is_err());
+        assert_eq!(router.total_parked(), 0, "超时后残留暂存分片必须清理");
+        assert!(router
+            .inner
+            .parked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty());
+
+        // drop_parked 同时清理队列并精确扣减全局计数。
+        let orphan_key = key("mh-orphan");
+        router
+            .inner
+            .parked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                orphan_key.clone(),
+                VecDeque::from([(Bytes::from_static(b"{}"), Instant::now())]),
+            );
+        router.inner.parked_total.fetch_add(1, Ordering::Relaxed);
+        router.drop_parked(&orphan_key);
+        assert_eq!(router.total_parked(), 0);
+        assert!(router
+            .inner
+            .parked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty());
     }
 }

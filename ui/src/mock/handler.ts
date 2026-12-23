@@ -728,6 +728,68 @@ const mockApprovals: ApprovalView[] = [
 
 let mockLeases: import('../api/types').ApprovalLeaseView[] = [];
 
+let mockRevocations: import('../api/types').RevocationInfo = {
+  version: 0,
+  issuerPubkey: '00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff',
+  revoked: [],
+  isIssuer: true,
+};
+
+const mockMcpConfigured = new Set<string>(['claude-code']);
+
+const MOCK_MCP_DETECT_SPECS: ReadonlyArray<{
+  id: string;
+  label: string;
+  path: string;
+  exists: boolean;
+  configFormat: string;
+}> = [
+  { id: 'claude-code', label: 'Claude Code', path: '/mock/home/.claude.json', exists: true, configFormat: 'json_mcp_servers' },
+  { id: 'cursor', label: 'Cursor', path: '/mock/home/.cursor/mcp.json', exists: true, configFormat: 'json_mcp_servers' },
+  { id: 'windsurf', label: 'Windsurf', path: '/mock/home/.codeium/windsurf/mcp_config.json', exists: false, configFormat: 'json_mcp_servers' },
+  { id: 'cline', label: 'Cline', path: '/mock/home/cline_mcp_settings.json', exists: false, configFormat: 'json_mcp_servers' },
+  { id: 'opencode', label: 'OpenCode', path: '/mock/home/.config/opencode/opencode.json', exists: true, configFormat: 'json_opencode_mcp' },
+  { id: 'codex', label: 'Codex', path: '/mock/home/.codex/config.toml', exists: true, configFormat: 'toml_mcp_servers' },
+  { id: 'gemini-cli', label: 'Gemini CLI', path: '/mock/home/.gemini/settings.json', exists: false, configFormat: 'json_mcp_servers' },
+  { id: 'qwen-code', label: 'Qwen Code', path: '/mock/home/.qwen/settings.json', exists: false, configFormat: 'json_mcp_servers' },
+];
+
+function mockMcpPathFor(id: string): string {
+  return MOCK_MCP_DETECT_SPECS.find((spec) => spec.id === id)?.path ?? `/mock/home/.mcp/${id}.json`;
+}
+
+let mockAuthorizationPolicy: import('../api/types').AuthorizationPolicy = {
+  name: 'mock-agent-policy',
+  version: 1,
+  default_action: 'deny',
+  rules: [
+    {
+      id: 'allow-read-fs',
+      caller_agent: null,
+      caller_device: null,
+      target: '*',
+      action: 'read',
+      effect: 'allow',
+      requires_approval: false,
+      required_tags: [],
+      priority: 10,
+    },
+    {
+      id: 'execute-needs-approval',
+      caller_agent: null,
+      caller_device: null,
+      target: '*',
+      action: 'execute',
+      effect: 'allow',
+      requires_approval: true,
+      required_tags: [],
+      priority: 20,
+    },
+  ],
+  require_dual_signature: false,
+  allow_admin_without_approval: false,
+};
+
 let mockTrust: TrustView = {
   mode: 'personal_mutual',
   label: '个人同网互信',
@@ -1848,6 +1910,253 @@ export async function handleMockRequest(path: string, init: RequestInit): Promis
     }
   }
 
+  // Phase 6 / P2-5：MCP 客户端发现、注入与移除（Mock 只改内存集合，不触碰真实配置文件）。
+  if (method === 'GET' && clean === '/api/v1/agent/mcp-clients') {
+    return {
+      home: '/mock/home',
+      clients: MOCK_MCP_DETECT_SPECS.map((spec) => ({
+        id: spec.id,
+        label: spec.label,
+        path: spec.path,
+        exists: spec.exists || mockMcpConfigured.has(spec.id),
+        configured: mockMcpConfigured.has(spec.id),
+        injectable: true,
+        configFormat: spec.configFormat,
+        note: null,
+        error: null,
+      })),
+      note: 'Mock：模拟发现本机 MCP 客户端配置（不读写真实文件）。',
+    };
+  }
+  if (clean.startsWith('/api/v1/agent/mcp-clients/')) {
+    const rest = clean.slice('/api/v1/agent/mcp-clients/'.length);
+    const slash = rest.lastIndexOf('/');
+    const clientId = decodeURIComponent(slash >= 0 ? rest.slice(0, slash) : rest);
+    const action = slash >= 0 ? rest.slice(slash + 1) : '';
+    const spec = MOCK_MCP_DETECT_SPECS.find((item) => item.id === clientId);
+    if (!spec || (action !== 'inject' && action !== 'entry')) {
+      throw new ApiError(`未知 MCP 客户端或操作：${clientId}/${action}`, 400);
+    }
+    if (method === 'POST' && action === 'inject') {
+      const body = await parseBody<{ confirm?: boolean }>(init);
+      if (!body?.confirm) throw new ApiError('写入客户端配置文件必须显式确认（confirm=true）', 400);
+      const already = mockMcpConfigured.has(clientId);
+      mockMcpConfigured.add(clientId);
+      const path = mockMcpPathFor(clientId);
+      return {
+        outcome: already ? 'unchanged' : spec.exists ? 'updated' : 'created',
+        path,
+        backup: already ? null : `${path}.bak`,
+      };
+    }
+    if (method === 'DELETE' && action === 'entry') {
+      const body = await parseBody<{ confirm?: boolean }>(init);
+      if (!body?.confirm) throw new ApiError('修改客户端配置文件必须显式确认（confirm=true）', 400);
+      const had = mockMcpConfigured.delete(clientId);
+      const path = mockMcpPathFor(clientId);
+      return {
+        outcome: had ? 'removed' : 'unchanged',
+        path,
+        backup: had ? `${path}.bak` : null,
+      };
+    }
+  }
+  if (method === 'GET' && clean === '/api/v1/agent/mcp/clients') {
+    return {
+      clients: [
+        {
+          key: 'mock-mcp-session-1',
+          transport: 'http',
+          clientName: 'claude-code',
+          clientVersion: '1.0.0',
+          agent: 'claude',
+          connectedAtMs: Date.now() - 60_000,
+          lastSeenAtMs: Date.now(),
+          calls: 3,
+          listCalls: 1,
+        },
+      ],
+      note: 'Mock 只读观测：模拟 1 个已连接的 MCP 客户端会话（不含令牌或参数内容）。',
+    };
+  }
+
+  // Phase 6 / P2-5：体检、统计（含 byCaller）与 callId 时间线。
+  if (method === 'GET' && clean === '/api/v1/agent/health') {
+    return {
+      ok: true,
+      generatedAtMs: Date.now(),
+      checks: [
+        { id: 'mock-sandbox', status: 'ok', title: '沙箱策略', detail: 'Mock：沙箱配置可读，白名单目录已加载' },
+        {
+          id: 'mock-mcp-clients',
+          status: mockMcpConfigured.size > 0 ? 'ok' : 'warn',
+          title: 'MCP 客户端接入',
+          detail: `Mock：已配置 ${mockMcpConfigured.size} 个客户端`,
+          fix: mockMcpConfigured.size > 0 ? undefined : '在「接入 AI 客户端」页注入至少一个客户端',
+        },
+      ],
+      note: 'Mock 体检结果（演示数据，非真实设备探测）。',
+    };
+  }
+  if (method === 'GET' && clean === '/api/v1/agent/stats') {
+    const queryIdx = path.indexOf('?');
+    const rawWindow = queryIdx >= 0 ? new URLSearchParams(path.slice(queryIdx + 1)).get('window') : null;
+    const window = rawWindow === '1h' || rawWindow === '7d' ? rawWindow : '24h';
+    const entries = MOCK_AUDIT_LOG.filter((entry) => !['pending-approval'].includes(entry.outcome));
+    const bucketOf = (list: AuditEntry[]) => {
+      const timed = list.filter((entry) => typeof entry.durationMs === 'number');
+      const totalDurationMs = timed.reduce((sum, entry) => sum + (entry.durationMs ?? 0), 0);
+      return {
+        calls: list.length,
+        done: list.filter((entry) => entry.outcome === 'allowed' || entry.outcome === 'done' || entry.outcome === 'forwarded').length,
+        denied: list.filter((entry) => entry.outcome === 'denied').length,
+        failed: list.filter((entry) => entry.outcome === 'error').length,
+        timed: timed.length,
+        totalDurationMs,
+      };
+    };
+    const totals = bucketOf(entries);
+    const toolNames = Array.from(new Set(entries.map((entry) => entry.toolName)));
+    const aliases = Array.from(new Set(entries.map((entry) => entry.nodeAlias)));
+    return {
+      window,
+      generatedAtMs: Date.now(),
+      scanned: MOCK_AUDIT_LOG.length,
+      matched: entries.length,
+      skippedLines: 0,
+      truncated: false,
+      totals,
+      avgDurationMs: totals.timed > 0 ? Math.round(totals.totalDurationMs / totals.timed) : null,
+      byTool: toolNames.map((tool) => {
+        const bucket = bucketOf(entries.filter((entry) => entry.toolName === tool));
+        return { tool, ...bucket, avgDurationMs: bucket.timed > 0 ? Math.round(bucket.totalDurationMs / bucket.timed) : null };
+      }),
+      byCaller: aliases.map((alias) => {
+        const matchedEntries = entries.filter((entry) => entry.nodeAlias === alias);
+        const bucket = bucketOf(matchedEntries);
+        return {
+          nodeId: matchedEntries[0]?.callerNodeId ?? LOCAL_PEER.nodeId,
+          alias,
+          ...bucket,
+          avgDurationMs: bucket.timed > 0 ? Math.round(bucket.totalDurationMs / bucket.timed) : null,
+        };
+      }),
+      note: 'Mock 统计数据：按内置审计样例聚合，含 byTool 与 byCaller。',
+    };
+  }
+  if (method === 'GET' && clean.startsWith('/api/v1/agent/calls/')) {
+    const callId = decodeURIComponent(clean.slice('/api/v1/agent/calls/'.length));
+    const matched = MOCK_AUDIT_LOG.filter((entry) => entry.callId === callId);
+    return {
+      callId,
+      steps: matched.map((entry) => ({
+        atMs: entry.atMs,
+        role: entry.outcome === 'pending-approval' ? 'pending-approval' : entry.outcome === 'denied' ? 'denied' : 'local-execute',
+        nodeId: entry.callerNodeId ?? LOCAL_PEER.nodeId,
+        nodeAlias: entry.nodeAlias,
+        tool: entry.toolName,
+        outcome: entry.outcome,
+        durationMs: entry.durationMs ?? 0,
+        reason: entry.reason ?? undefined,
+      })),
+      remoteIncluded: false,
+      note: matched.length > 0 ? 'Mock 调用时间线（本机审计样例）' : 'Mock：未找到该 callId 的审计记录',
+    };
+  }
+
+  // Phase 4 / P2-5：授权策略读取、保存与同源模拟。
+  if (method === 'GET' && clean === '/api/v1/agent/authorization-policy') {
+    return {
+      enabled: true,
+      policy: structuredClone(mockAuthorizationPolicy),
+      creatable: false,
+      restartRequired: false,
+      policyPath: '/mock/mobihop/agent-policy.json',
+    };
+  }
+  if (method === 'PUT' && clean === '/api/v1/agent/authorization-policy') {
+    const body = await parseBody<{ policy?: import('../api/types').AuthorizationPolicy; confirm?: boolean }>(init);
+    if (!body?.confirm) throw new ApiError('写入授权策略必须显式确认（confirm=true）', 400);
+    if (!body.policy || !Array.isArray(body.policy.rules)) throw new ApiError('缺少有效 policy', 400);
+    mockAuthorizationPolicy = {
+      ...structuredClone(body.policy),
+      version: (mockAuthorizationPolicy.version ?? 1) + 1,
+    };
+    return {
+      ok: true,
+      policy: structuredClone(mockAuthorizationPolicy),
+      created: false,
+      restartRequired: false,
+      policyPath: '/mock/mobihop/agent-policy.json',
+    };
+  }
+  if (method === 'POST' && clean === '/api/v1/agent/authorization-policy/simulate') {
+    const body = await parseBody<{ callerDevice?: string; target?: string; action?: string }>(init);
+    if (!body?.callerDevice || !body.target || !body.action) {
+      throw new ApiError('callerDevice / target / action 必填', 400);
+    }
+    const targetMatches = (pattern: string, value: string) => {
+      if (pattern === '*') return true;
+      if (pattern.endsWith('*')) return value.startsWith(pattern.slice(0, -1));
+      return pattern === value;
+    };
+    const rules = [...mockAuthorizationPolicy.rules].sort((a, b) => a.priority - b.priority);
+    const candidatesList = rules.filter(
+      (rule) => (rule.action === body.action || (rule.action as string) === '*') && targetMatches(rule.target, body.target ?? ''),
+    );
+    const hit = candidatesList[0];
+    const defaultAction = mockAuthorizationPolicy.default_action;
+    const decision = hit
+      ? hit.effect === 'deny'
+        ? 'deny'
+        : hit.requires_approval
+          ? 'require-approval'
+          : 'allow'
+      : defaultAction;
+    return {
+      policyActive: true,
+      policyName: mockAuthorizationPolicy.name,
+      decision,
+      reason: hit ? `Mock：命中规则 ${hit.id}` : `Mock：无匹配规则，走默认动作 ${defaultAction}`,
+      matchedRule: hit
+        ? {
+            id: hit.id,
+            effect: hit.effect,
+            requiresApproval: hit.requires_approval,
+            priority: hit.priority,
+            target: hit.target,
+            action: hit.action,
+          }
+        : null,
+      candidates: candidatesList.length,
+      comparedRules: rules.length,
+      defaultAction,
+      note: 'Mock 模拟裁决（字段与后端 AgentPolicySimResponse 一致，不写入真实审批）。',
+    };
+  }
+
+  // ADR-0022 / P2-5：设备吊销账本读取与吊销。
+  if (method === 'GET' && clean === '/api/v1/node/devices/revocations') {
+    return { ...mockRevocations, revoked: [...mockRevocations.revoked].sort() };
+  }
+  if (method === 'POST' && clean === '/api/v1/node/devices/revoke') {
+    const body = await parseBody<{ nodeId?: string; confirm?: boolean }>(init);
+    if (!body?.confirm) throw new ApiError('吊销设备必须显式确认（confirm=true）', 400);
+    const nodeId = body.nodeId?.trim() ?? '';
+    if (!/^[0-9a-fA-F]{16}$/.test(nodeId)) throw new ApiError('nodeId 必须是 16 位十六进制', 400);
+    if (nodeId === LOCAL_PEER.nodeId) throw new ApiError('不能吊销本机节点', 400);
+    const normalized = nodeId.toLowerCase();
+    if (!mockRevocations.revoked.includes(normalized)) {
+      mockRevocations = { ...mockRevocations, version: mockRevocations.version + 1, revoked: [...mockRevocations.revoked, normalized] };
+    }
+    return {
+      nodeId: normalized,
+      version: mockRevocations.version,
+      enforced: true,
+      message: `Mock：已吊销 ${normalized}（仅内存模拟，不扩散到真实网络）`,
+    };
+  }
+
   switch (`${method} ${clean}`) {
     case 'GET /api/v1/peers': {
       const peers: PeersResponse = { peers: [LOCAL_PEER, ...state.peers] };
@@ -2829,7 +3138,7 @@ export async function handleMockRequest(path: string, init: RequestInit): Promis
         }
         return task;
       });
-      const result: AgentFuseResult = { ok: true, aborted };
+      const result: AgentFuseResult = { ok: true, aborted, mcpCallsAborted: 0 };
       return result;
     }
 

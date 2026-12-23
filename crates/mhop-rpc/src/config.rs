@@ -435,6 +435,16 @@ pub trait NodeConfigStore: Send + Sync {
         ))
     }
 
+    /// 带乐观锁 revision 的沙箱保存：默认忽略 `expected_revision` 委托 `set_sandbox`，
+    /// 支持配置 revision 的后端覆写（冲突返回 `ConfigStoreError::Conflict` → HTTP 409）。
+    fn set_sandbox_with_revision(
+        &self,
+        cfg: crate::SandboxConfig,
+        _expected_revision: Option<&str>,
+    ) -> Result<crate::SandboxConfig, ConfigStoreError> {
+        self.set_sandbox(cfg)
+    }
+
     /// 只校验候选更新，不写盘、不改运行态。
     fn validate(&self, update: &NodeConfigUpdate)
         -> Result<NodeConfigValidation, ConfigStoreError>;

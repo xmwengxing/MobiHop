@@ -125,9 +125,10 @@ pub enum AclAction {
 /// **`Other` 的语义（P5.1 收紧，安全审查发现 #7）**：
 /// - IP 头里的协议号若不是 TCP(6)/UDP(17)/ICMP(1)（例如 GRE=47、ESP=50、OSPF=89、SCTP=132），
 ///   一律解析为 [`AclProtocol::Other`]，**而不再被当作 `Any`**。
-/// - `Any` 规则**只匹配已知协议**（Tcp/Udp/Icmp）；要放行未知协议必须**显式**写
+/// - `Any` **Allow** 规则只匹配已知协议（Tcp/Udp/Icmp）；要放行未知协议必须**显式**写
 ///   `protocol = Other`。这样「只允许 TCP 443 + 默认拒绝」的策略不会因一条
-///   `Any`-Allow 规则被 GRE 封装绕过。
+///   `Any`-Allow 规则被 GRE 封装绕过；而 `Any` **Deny** 规则覆盖包括 `Other` 在内的全部协议，
+///   确保吊销/封禁 Deny 能阻断 GRE/ESP 等其它协议流量。
 /// - **兼容性**：旧节点解码到 `Other` 会反序列化失败 ⇒ 整份 ACL 被拒绝安装（fail-closed）。
 ///   因此下发了含 `Other` 的策略后，需确认节点版本已升级（滚动升级期请避免混用）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,7 +137,8 @@ pub enum AclProtocol {
     Tcp,
     Udp,
     Icmp,
-    /// 未知/其他 L4 协议（GRE/ESP/OSPF/SCTP…）。**`Any` 不匹配它**，需显式允许。
+    /// 未知/其他 L4 协议（GRE/ESP/OSPF/SCTP…）。`Any` **Allow** 不匹配它（需显式允许），
+    /// `Any` **Deny** 覆盖它。
     Other,
 }
 
@@ -159,11 +161,11 @@ pub struct AclRule {
     pub protocol: AclProtocol,
     /// 目的端口（TCP/UDP）；None 表示任意端口。
     pub dst_port: Option<u16>,
-    /// P5.1：**源节点标签**要求（`NodeDescriptor.tags` 的子集匹配）。
+    /// 源节点标签要求（匹配签名 ACL 内 `SignedAcl::peer_tags` 背书标签的子集）。
     ///
-    /// 语义：本规则只匹配「描述符里**同时带齐**这些标签」的对端；空数组 = 不限标签。
-    /// 标签来自对端**签名描述符**（Gossip 传播、Ed25519 验证），因此不可由对端在
-    /// 数据包里自称；标签匹配按 ASCII 大小写不敏感比较（`admin` == `Admin`）。
+    /// 语义：本规则只匹配「在签名 ACL 的 `peer_tags` 中**被签发者背书包齐**这些标签」的对端；空数组 = 不限标签。
+    /// 标签的信任根是**签发者（控制面）签名的 `SignedAcl.peer_tags`**（ASCII 大小写不敏感比较），
+    /// 不采信对端在 `NodeDescriptor.tags` 中自签自报的标签（P0-5）。
     ///
     /// **兼容性**：空数组时该键完全不出现 ⇒ 与加字段前的 MessagePack 编码**逐字节一致**，
     /// 旧节点照常验签；`default` 让旧 ACL 能被新代码解析。一旦非空，旧节点会因未知键

@@ -5,6 +5,8 @@
 //! - 只接受「验签通过 + `network_id` 匹配 + version 严格递增」的 [`SignedAcl`]；
 //! - 从解密后的 IP 包解析源/目的 IP、L4 协议与端口（只读头部，不做完整协议栈）；
 //! - 规则按 `priority` 升序，首条命中即裁决；无命中走 `default_action`；
+//!   `Deny` 规则的 `protocol = Any` 覆盖全部 L4 协议（含 `Other`），`Allow` 的 `Any`
+//!   仅匹配已知协议（Tcp/Udp/Icmp）；已安装 ACL 时非首片分片 fail-closed 拒绝；
 //! - **没有安装 ACL 时直通**（M0–M6 兼容），一旦安装则真实丢弃 Deny 包并计数，
 //!   绝不是「只在界面展示」。
 //!
@@ -114,16 +116,30 @@ pub struct PacketMeta {
     pub protocol: AclProtocol,
     pub src_port: Option<u16>,
     pub dst_port: Option<u16>,
+    /// 是否为 IPv4 / IPv6 非首片分片（fragment offset != 0）。
+    /// 非首片不含完整 L4 端口，`AclEngine` 裁决时 fail-closed 拒绝。
+    pub is_non_first_fragment: bool,
 }
 
-/// 协议号 → [`AclProtocol`]。
+/// IPv4 协议号 → [`AclProtocol`]。
 ///
 /// **P5.1 收紧（安全审查发现 #7）**：未知协议号（GRE=47、ESP=50、OSPF=89 等）
 /// 映射为 [`AclProtocol::Other`] 而**不是** [`AclProtocol::Any`]，使 `Any` 规则不会
 /// 意外放行它们；放行未知协议必须显式写 `protocol = Other`。
+/// IPv4 中 ICMP 是 1（58 不是 IPv4 ICMP，归为 `Other`）。
 fn protocol_from_v4(n: u8) -> AclProtocol {
     match n {
-        1 | 58 => AclProtocol::Icmp,
+        1 => AclProtocol::Icmp,
+        6 => AclProtocol::Tcp,
+        17 => AclProtocol::Udp,
+        _ => AclProtocol::Other,
+    }
+}
+
+/// IPv6 上层协议号 → [`AclProtocol`]（ICMPv6 = 58 映射为 `Icmp`）。
+fn protocol_from_v6(n: u8) -> AclProtocol {
+    match n {
+        58 => AclProtocol::Icmp,
         6 => AclProtocol::Tcp,
         17 => AclProtocol::Udp,
         _ => AclProtocol::Other,
@@ -177,6 +193,7 @@ pub fn parse_packet(packet: &[u8]) -> Option<PacketMeta> {
                 protocol,
                 src_port,
                 dst_port,
+                is_non_first_fragment,
             })
         }
         6 => {
@@ -214,11 +231,15 @@ pub fn parse_packet(packet: &[u8]) -> Option<PacketMeta> {
                             return None;
                         }
                         let frag = u16::from_be_bytes([packet[offset + 2], packet[offset + 3]]);
-                        if (frag >> 3) != 0 {
-                            non_first_fragment = true;
-                        }
                         next = packet[offset];
                         offset += 8;
+                        if (frag >> 3) != 0 {
+                            // 非首分片：后续字节是分片载荷而非扩展头链，必须停止遍历，
+                            // 不能把载荷字节误当扩展头长度导致误判畸形丢包。
+                            // `next` 取 Fragment 头声明的上层协议，端口不可知保持 None。
+                            non_first_fragment = true;
+                            break;
+                        }
                     }
                     // Authentication Header(51)：length 以 32-bit 字计且不含首 8 字节
                     51 => {
@@ -236,7 +257,7 @@ pub fn parse_packet(packet: &[u8]) -> Option<PacketMeta> {
                 }
                 ext_count += 1;
             }
-            let protocol = protocol_from_v4(next);
+            let protocol = protocol_from_v6(next);
             let (src_port, dst_port) =
                 if !non_first_fragment && packet.len() >= offset + 4 && has_l4_ports(protocol) {
                     (
@@ -252,6 +273,7 @@ pub fn parse_packet(packet: &[u8]) -> Option<PacketMeta> {
                 protocol,
                 src_port,
                 dst_port,
+                is_non_first_fragment: non_first_fragment,
             })
         }
         _ => None,
@@ -289,6 +311,42 @@ fn endpoint_matches(endpoint: &AclEndpoint, ip: IpAddr, node: NodeId) -> bool {
     }
 }
 
+fn tags_match(rule_tags: &[String], peer_tags: &[String]) -> bool {
+    rule_tags.is_empty()
+        || rule_tags
+            .iter()
+            .all(|want| peer_tags.iter().any(|have| have.eq_ignore_ascii_case(want)))
+}
+
+/// 从签名 ACL 的 `peer_tags` 构建签发者背书的标签表（小写规范化、去空、去重）。
+/// `AclEngine::from_verified`（运行时）与 `simulate`（模拟器）共用同一构造函数，保证同源。
+fn build_endorsed_tags(
+    entries: &[mobihop_proto::PeerTags],
+) -> std::collections::HashMap<NodeId, Vec<String>> {
+    let mut map: std::collections::HashMap<NodeId, Vec<String>> = std::collections::HashMap::new();
+    for entry in entries {
+        let slot = map.entry(entry.node_id).or_default();
+        for tag in &entry.tags {
+            let lowered = tag.trim().to_ascii_lowercase();
+            if !lowered.is_empty() && !slot.contains(&lowered) {
+                slot.push(lowered);
+            }
+        }
+    }
+    map.retain(|_, tags| !tags.is_empty());
+    map
+}
+
+/// 节点级（0x07）规则端点判定：只按 `Any` 或 `Node(id)` 匹配（CIDR 为 L3 概念，
+/// 不在 `allows_agent_rpc` 中作为节点级规则拦截 0x07）。
+fn endpoint_matches_node(endpoint: &AclEndpoint, node: NodeId) -> bool {
+    match endpoint {
+        AclEndpoint::Any => true,
+        AclEndpoint::Node(id) => *id == node,
+        AclEndpoint::CidrV4 { .. } | AclEndpoint::CidrV6 { .. } => false,
+    }
+}
+
 fn rule_matches(
     rule: &AclRule,
     packet: &PacketMeta,
@@ -296,10 +354,13 @@ fn rule_matches(
     self_id: NodeId,
     peer_tags: &[String],
 ) -> bool {
-    // P5.1 收紧：`Any` **只匹配已知协议**（Tcp/Udp/Icmp）；未知协议必须显式 `Other`。
-    // 这样「Any-Allow」不会再顺带放行 GRE/ESP/OSPF 等未知协议（安全审查发现 #7）。
+    // P5.1 收紧：`Any` 的 **Allow** 规则只匹配已知协议（Tcp/Udp/Icmp），未知协议须显式 `Other`，
+    // 避免「Any-Allow」顺带放行 GRE/ESP/OSPF（安全审查发现 #7）。
+    // **Deny** 规则的 `Any` 覆盖包括 `Other` 在内的全部协议，确保吊销/封禁 Deny 能拦住 GRE/ESP 等。
     let protocol_ok = match rule.protocol {
-        AclProtocol::Any => !matches!(packet.protocol, AclProtocol::Other),
+        AclProtocol::Any => {
+            rule.action == AclAction::Deny || !matches!(packet.protocol, AclProtocol::Other)
+        }
         p => p == packet.protocol,
     };
     if !protocol_ok {
@@ -310,15 +371,8 @@ fn rule_matches(
             return false;
         }
     }
-    // P5.1：标签维度 —— 规则要求的标签必须**全部**出现在对端签名描述符里。
-    // 标签未经数据包传递，只能来自对端签名描述符（Ed25519 验证、Gossip 传播），
-    // 所以对端无法在包里"自称"自己是 `admin`。
-    if !rule.src_tags.is_empty()
-        && !rule
-            .src_tags
-            .iter()
-            .all(|want| peer_tags.iter().any(|have| have.eq_ignore_ascii_case(want)))
-    {
+    // P0-5：`src_tags` 只匹配签发者背书的标签（调用方传入 endorsed_tags），不采信自报标签。
+    if !tags_match(&rule.src_tags, peer_tags) {
         return false;
     }
     endpoint_matches(&rule.src, packet.src, peer)
@@ -425,18 +479,7 @@ impl AclEngine {
         let mut rules = acl.rules.clone();
         rules.sort_by_key(|r| r.priority);
         // P0-5：只采信控制面在签名 ACL 里背书的标签（规范化小写；同一设备多条取并集）。
-        let mut endorsed_tags: std::collections::HashMap<NodeId, Vec<String>> =
-            std::collections::HashMap::new();
-        for entry in &acl.peer_tags {
-            let slot = endorsed_tags.entry(entry.node_id).or_default();
-            for tag in &entry.tags {
-                let lowered = tag.to_ascii_lowercase();
-                if !lowered.is_empty() && !slot.contains(&lowered) {
-                    slot.push(lowered);
-                }
-            }
-        }
-        endorsed_tags.retain(|_, tags| !tags.is_empty());
+        let endorsed_tags = build_endorsed_tags(&acl.peer_tags);
         Self {
             acl,
             rules,
@@ -477,7 +520,7 @@ impl AclEngine {
     }
 
     /// 带**源节点标签**的裁决：`peer_tags` 必须来自控制面签名背书的 `SignedAcl::peer_tags`
-    /// （或策略模拟器显式入参）；未背书时传空切片 ⇒ 带 `src_tags` 的规则一律不命中（fail-closed）。
+    /// （常规调用请走 `check`）；未背书时传空切片 ⇒ 带 `src_tags` 的规则一律不命中（fail-closed）。
     pub fn check_with_tags(
         &self,
         packet: &[u8],
@@ -489,6 +532,13 @@ impl AclEngine {
             self.denied.fetch_add(1, Ordering::Relaxed);
             return AclDecision::Deny; // 畸形包一律不放行
         };
+        // P1-6 fail-closed：ACL 已安装且生效时，非首片分片（fragment offset != 0）不含完整 L4 端口，
+        // 不能被无端口的 Allow 规则或 `default_action = Allow` 静默放行。
+        // 未安装 ACL 时不调用本方法（数据面直通），因此不影响无 ACL 的 P2P 分片转发。
+        if meta.is_non_first_fragment {
+            self.denied.fetch_add(1, Ordering::Relaxed);
+            return AclDecision::Deny;
+        }
         let action = self
             .rules
             .iter()
@@ -507,6 +557,39 @@ impl AclEngine {
         }
     }
 
+    /// 0x07 节点级边界：L3/L4 ACL 管 `0x04` 全部协议；`0x07 AgentRpcStream` 额外受
+    /// **节点级无端口 Deny 规则**与 `PeerAdmissionGuard` 约束。
+    ///
+    /// 判定规则（仅看 `protocol = Any` 且 `dst_port` 为 `None`、端点为 `Any`/`Node`、标签匹配的
+    /// 节点级规则，按 `priority` 首条命中）：
+    /// - 首条命中的是 `Deny` ⇒ 返回 `false`（拒绝该对端入站 0x07）；
+    /// - 首条命中的是 `Allow` ⇒ 返回 `true`（不拦截，与 L3/L4 首命中语义一致）；
+    /// - 没有命中的节点级规则（例如只有 `Deny Tcp:22` 端口规则、`protocol = Other` 规则或 CIDR 规则）
+    ///   ⇒ 返回 `true`，绝不把端口 Deny 误拦到 0x07，也不因 `default_action = Deny` 误杀智能体通道。
+    ///
+    /// 拒绝时累加引擎 `denied` 计数，便于控制台观测到被拦截的 0x07。
+    pub fn allows_agent_rpc(&self, peer: NodeId, self_id: NodeId) -> bool {
+        let tags = self.endorsed_tags(peer);
+        for rule in &self.rules {
+            if rule.protocol != AclProtocol::Any || rule.dst_port.is_some() {
+                continue;
+            }
+            if !endpoint_matches_node(&rule.src, peer) || !endpoint_matches_node(&rule.dst, self_id)
+            {
+                continue;
+            }
+            if !tags_match(&rule.src_tags, tags) {
+                continue;
+            }
+            if rule.action == AclAction::Deny {
+                self.denied.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            return true;
+        }
+        true
+    }
+
     pub fn stats(&self) -> (u64, u64) {
         (
             self.allowed.load(Ordering::Relaxed),
@@ -521,10 +604,10 @@ impl AclEngine {
 // Phase D：ACL 策略模拟（N6）
 // ---------------------------------------------------------------------------
 
-/// 模拟查询：**不构造真实数据包**，直接给出五元组与对端标签。
+/// 模拟查询：**不构造真实数据包**，直接给出五元组。
 ///
 /// 与真实裁决走**同一套** `rule_matches`（同一 `priority` 顺序、同一 `Any` 语义、
-/// 同一标签 fail-closed），因此模拟结论与数据面一致；区别只在于它不改计数器。
+/// 同一 `acl.peer_tags` 背书标签来源），因此模拟结论与数据面一致；区别只在于它不改计数器。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AclQuery {
     /// 对端节点 ID（匹配 `AclEndpoint::Node`）。`None` 时只按 IP 匹配 CIDR 规则。
@@ -534,7 +617,8 @@ pub struct AclQuery {
     pub dst: IpAddr,
     pub protocol: AclProtocol,
     pub dst_port: Option<u16>,
-    /// 对端签名描述符里的标签（`src_tags` 规则用）；空 = 带标签的规则一律不命中。
+    /// 兼容保留字段：`src_tags` 裁决已改为只采信 `SignedAcl::peer_tags` 中的背书标签
+    /// （与运行时 `AclEngine::check` 同源），此处的自报标签不再作为放行依据。
     pub peer_tags: Vec<String>,
     /// 本节点 ID（`dst_node` 语义）。
     pub self_id: NodeId,
@@ -580,21 +664,29 @@ impl AclSimulation {
     }
 }
 
-/// 按 priority 升序找出**第一条**命中规则；与 `AclEngine::check_with_tags` 同语义。
+/// 按 priority 升序找出**第一条**命中规则；与 `AclEngine::check` 同语义（含背书标签来源）。
 pub fn simulate(acl: &SignedAcl, query: &AclQuery) -> AclSimulation {
     let mut rules = acl.rules.clone();
     rules.sort_by_key(|r| r.priority);
     let peer = query.src_node.unwrap_or(NodeId([0; 8]));
+    let endorsed = build_endorsed_tags(&acl.peer_tags);
+    // 只使用签发者在 acl.peer_tags 中背书的标签，忽略 query.peer_tags 自报值。
+    // src_node 未指定时不把占位 NodeId 的标签当作真实来源标签（fail-closed）。
+    let tags: &[String] = match query.src_node {
+        Some(node) => endorsed.get(&node).map(Vec::as_slice).unwrap_or(&[]),
+        None => &[],
+    };
     let packet = PacketMeta {
         src: query.src,
         dst: query.dst,
         protocol: query.protocol,
         src_port: None,
         dst_port: query.dst_port,
+        is_non_first_fragment: false,
     };
 
     for (i, rule) in rules.iter().enumerate() {
-        if rule_matches(rule, &packet, peer, query.self_id, &query.peer_tags) {
+        if rule_matches(rule, &packet, peer, query.self_id, tags) {
             return AclSimulation {
                 action: match rule.action {
                     AclAction::Allow => AclDecision::Allow,
@@ -730,7 +822,7 @@ mod simulate_tests {
 
     #[test]
     fn tag_rules_are_fail_closed() {
-        let policy = acl(
+        let mut policy = acl(
             AclAction::Deny,
             vec![rule(
                 0,
@@ -740,14 +832,34 @@ mod simulate_tests {
                 &["admin"],
             )],
         );
+        let src = NodeId([1; 8]);
+        // 未背书：即使 query.peer_tags 自报 admin 也不能命中。
+        let mut forged_q = query(AclProtocol::Tcp);
+        forged_q.peer_tags = vec!["admin".into()];
+        assert_eq!(
+            simulate(&policy, &forged_q).action,
+            AclDecision::Deny,
+            "自报 sourceTags 不得生效"
+        );
+
+        // 背书后：不填 query.peer_tags 也能与运行时一样命中（大小写不敏感）。
+        policy.peer_tags = vec![mobihop_proto::PeerTags {
+            node_id: src,
+            tags: vec!["Admin".into()],
+        }];
+        let mut sim_q = query(AclProtocol::Tcp);
+        assert_eq!(simulate(&policy, &sim_q).action, AclDecision::Allow);
+
+        // 背书给另一台设备：本设备仍不命中。
+        sim_q.src_node = Some(NodeId([9; 8]));
+        assert_eq!(simulate(&policy, &sim_q).action, AclDecision::Deny);
+        // src_node 缺省时同样不命中标签规则。
+        sim_q.src_node = None;
+        assert_eq!(simulate(&policy, &sim_q).action, AclDecision::Deny);
+        policy.peer_tags.clear();
         let sim = simulate(&policy, &query(AclProtocol::Tcp));
         assert_eq!(sim.action, AclDecision::Deny, "缺标签必须不命中");
         assert!(sim.matched.is_none());
-
-        let mut q = query(AclProtocol::Tcp);
-        q.peer_tags = vec!["Admin".into()];
-        let sim = simulate(&policy, &q);
-        assert_eq!(sim.action, AclDecision::Allow, "标签匹配忽略大小写");
     }
 
     #[test]
@@ -779,5 +891,149 @@ mod simulate_tests {
         // 不给来源 NodeId 时，Node 规则按「不匹配」处理（fail-closed）。
         q.src_node = None;
         assert_eq!(simulate(&policy, &q).action, AclDecision::Deny);
+    }
+
+    #[test]
+    fn any_deny_covers_other_protocols_but_allow_does_not() {
+        // default Allow + 显式 Other Allow + Any Deny：GRE/ESP/SCTP 仍必须被 Any Deny 拦截。
+        let other_allow = rule(10, AclAction::Allow, AclProtocol::Other, None, &[]);
+        let any_deny = rule(0, AclAction::Deny, AclProtocol::Any, None, &[]);
+        let policy = acl(AclAction::Allow, vec![other_allow, any_deny]);
+        for proto in [
+            AclProtocol::Other,
+            AclProtocol::Tcp,
+            AclProtocol::Udp,
+            AclProtocol::Icmp,
+        ] {
+            assert_eq!(
+                simulate(&policy, &query(proto)).action,
+                AclDecision::Deny,
+                "Any Deny 必须覆盖 {proto:?}"
+            );
+        }
+        // 真实引擎路径：Any Deny 同样拦截 GRE（协议号 47，解析为 Other）。
+        let engine = AclEngine::from_verified(policy);
+        let mut gre = vec![0u8; 24];
+        gre[0] = 0x45;
+        gre[2..4].copy_from_slice(&24u16.to_be_bytes());
+        gre[9] = 47;
+        assert_eq!(
+            engine.check(&gre, NodeId([1; 8]), NodeId([2; 8])),
+            AclDecision::Deny
+        );
+
+        // 对照：只有 Any Allow（default Deny）时 Other 仍不放行。
+        let only_any_allow = acl(
+            AclAction::Deny,
+            vec![rule(0, AclAction::Allow, AclProtocol::Any, None, &[])],
+        );
+        assert_eq!(
+            simulate(&only_any_allow, &query(AclProtocol::Other)).action,
+            AclDecision::Deny
+        );
+    }
+
+    #[test]
+    fn simulate_tags_match_runtime_engine_check() {
+        let issuer = mobihop_crypto::identity::IdentityKey::generate();
+        let mut policy = acl(
+            AclAction::Deny,
+            vec![rule(
+                0,
+                AclAction::Allow,
+                AclProtocol::Tcp,
+                Some(22),
+                &["admin"],
+            )],
+        );
+        let src = NodeId([1; 8]);
+        policy.peer_tags = vec![mobihop_proto::PeerTags {
+            node_id: src,
+            tags: vec!["ADMIN".into()],
+        }];
+        mobihop_crypto::sign_acl(&issuer, &mut policy).unwrap();
+        let engine = AclEngine::install(policy.clone(), &issuer.public(), &[9; 32], None).unwrap();
+
+        // 20B IPv4 + 20B TCP，目的端口 22。
+        let mut pkt = vec![0u8; 40];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
+        pkt[9] = 6;
+        pkt[12..16].copy_from_slice(&[10, 127, 0, 2]);
+        pkt[16..20].copy_from_slice(&[10, 127, 0, 1]);
+        pkt[20..22].copy_from_slice(&1234u16.to_be_bytes());
+        pkt[22..24].copy_from_slice(&22u16.to_be_bytes());
+
+        let mut q = query(AclProtocol::Tcp);
+        assert_eq!(engine.check(&pkt, src, q.self_id), AclDecision::Allow);
+        assert_eq!(simulate(&policy, &q).action, AclDecision::Allow);
+
+        // 未背书设备 + 自报 sourceTags：运行时为 Deny，模拟器也必须 Deny。
+        let other = NodeId([3; 8]);
+        q.src_node = Some(other);
+        q.peer_tags = vec!["admin".into()];
+        assert_eq!(engine.check(&pkt, other, q.self_id), AclDecision::Deny);
+        assert_eq!(simulate(&policy, &q).action, AclDecision::Deny);
+    }
+
+    #[test]
+    fn allows_agent_rpc_only_applies_node_level_any_denies() {
+        let peer = NodeId([1; 8]);
+        let me = NodeId([2; 8]);
+
+        // 只有 TCP:22 Deny 或 protocol=Other Deny 或 default Deny：不影响 0x07。
+        let port_only = acl(
+            AclAction::Deny,
+            vec![
+                rule(1, AclAction::Deny, AclProtocol::Tcp, Some(22), &[]),
+                rule(2, AclAction::Deny, AclProtocol::Other, None, &[]),
+            ],
+        );
+        let e = AclEngine::from_verified(port_only);
+        assert!(e.allows_agent_rpc(peer, me));
+        assert_eq!(e.stats().1, 0);
+
+        // 吊销式 priority=0 双向 Any Deny：命中 src=Node(peer) 时拒绝 0x07 并计数。
+        let mut deny_src = rule(0, AclAction::Deny, AclProtocol::Any, None, &[]);
+        deny_src.src = AclEndpoint::Node(peer);
+        deny_src.dst = AclEndpoint::Any;
+        let mut deny_dst = rule(0, AclAction::Deny, AclProtocol::Any, None, &[]);
+        deny_dst.src = AclEndpoint::Any;
+        deny_dst.dst = AclEndpoint::Node(peer);
+        let e = AclEngine::from_verified(acl(AclAction::Allow, vec![deny_src.clone(), deny_dst]));
+        assert!(!e.allows_agent_rpc(peer, me));
+        assert!(!e.allows_agent_rpc(peer, NodeId([8; 8])));
+        assert!(e.allows_agent_rpc(NodeId([3; 8]), me));
+        assert_eq!(e.stats().1, 2);
+
+        // dst 绑定本机 self_id：只有发往本机的 Deny 才拦，其他 dst 不拦。
+        let mut dst_me = rule(0, AclAction::Deny, AclProtocol::Any, None, &[]);
+        dst_me.src = AclEndpoint::Any;
+        dst_me.dst = AclEndpoint::Node(me);
+        let e = AclEngine::from_verified(acl(AclAction::Allow, vec![dst_me]));
+        assert!(!e.allows_agent_rpc(peer, me));
+        assert!(e.allows_agent_rpc(peer, NodeId([9; 8])));
+
+        // CIDR Deny 不作为节点级规则误拦 0x07。
+        let mut cidr_deny = rule(0, AclAction::Deny, AclProtocol::Any, None, &[]);
+        cidr_deny.src = AclEndpoint::CidrV4 {
+            network: std::net::Ipv4Addr::new(10, 0, 0, 0),
+            prefix_len: 8,
+        };
+        let e = AclEngine::from_verified(acl(AclAction::Allow, vec![cidr_deny]));
+        assert!(e.allows_agent_rpc(peer, me));
+
+        // priority 首命中语义：更早的 Any Allow 优先于后续 Any Deny；反过来则先拒。
+        let allow_any = rule(0, AclAction::Allow, AclProtocol::Any, None, &[]);
+        let e = AclEngine::from_verified(acl(
+            AclAction::Allow,
+            vec![allow_any.clone(), deny_src.clone()],
+        ));
+        assert!(e.allows_agent_rpc(peer, me));
+        let mut allow_late = allow_any;
+        allow_late.priority = 10;
+        deny_src.priority = 1;
+        let e = AclEngine::from_verified(acl(AclAction::Allow, vec![allow_late, deny_src]));
+        assert!(!e.allows_agent_rpc(peer, me));
     }
 }

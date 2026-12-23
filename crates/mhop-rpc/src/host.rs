@@ -97,6 +97,9 @@ pub struct InputRequest {
 pub struct ResizeRequest {
     pub cols: u16,
     pub rows: u16,
+    /// 可选持有者标识：显式传入时额外校验其控制租约；缺省保留本机 Bearer 管理语义。
+    #[serde(default)]
+    pub holder: Option<String>,
 }
 
 /// E-3：ACP prompt 请求体。
@@ -1020,7 +1023,7 @@ async fn remove_session(
     let host = host(&state)?;
     match host.sessions().remove(&id) {
         Ok(()) => {
-            host.forget_session(&id);
+            host.cleanup_session_resources(&id).await;
             audit_op_timed(
                 &state,
                 "host.session.remove",
@@ -1147,7 +1150,7 @@ async fn session_action(
         }
         "terminate" => {
             let view = host.sessions().terminate(&id)?;
-            host.forget_session(&id);
+            host.cleanup_session_resources(&id).await;
             state.record_event(
                 EventKind::Agent,
                 Severity::Warn,
@@ -1216,6 +1219,16 @@ async fn session_resize(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     authorize(&state, &headers, None)?;
     let host = host(&state)?;
+    // 本机 Bearer 管理端点：未显式传 holder 时保持本机管理语义（与既有 REST 调用兼容）；
+    // 传入 holder 时与 session_input 一致校验其写租约。
+    if let Some(holder) = body
+        .holder
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    {
+        host.leases().authorize_input(&id, holder, now_ms())?;
+    }
     host.sessions().resize(&id, body.cols, body.rows)?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -1465,8 +1478,24 @@ async fn unrevoke_session_tokens(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     authorize(&state, &headers, None)?;
+    let started = Instant::now();
     let host = host(&state)?;
     let removed = host.unrevoke_session_tokens(&id);
+    audit_op_timed(
+        &state,
+        "host.session.tokens.unrevoke",
+        "done",
+        Some(&id),
+        bearer_principal(),
+        Some(format!("changed={removed}")),
+        started,
+    );
+    state.record_event(
+        EventKind::Agent,
+        Severity::Info,
+        format!("会话 {id} 的 Session Token 签发撤销已解除（changed={removed}）"),
+        None,
+    );
     Ok(Json(
         serde_json::json!({ "ok": true, "sessionId": id, "revoked": false, "changed": removed }),
     ))
@@ -1479,16 +1508,31 @@ async fn revoke_token_nonce(
     Json(body): Json<RevokeTokenRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     authorize(&state, &headers, None)?;
+    let started = Instant::now();
     let host = host(&state)?;
     let nonce = body.nonce.trim();
     if nonce.is_empty() {
         return Err(ApiError::BadRequest("nonce 不能为空".into()));
     }
+    if nonce.len() > 128 {
+        return Err(ApiError::BadRequest("nonce 长度不能超过 128 字符".into()));
+    }
     host.revoke_token_nonce(nonce);
+    let digest = crate::auth::token_digest(nonce);
+    let short_digest = digest.get(..12).unwrap_or(&digest).to_string();
+    audit_op_timed(
+        &state,
+        "host.token.revoke_nonce",
+        "done",
+        None,
+        bearer_principal(),
+        Some(format!("nonce_sha256_prefix={short_digest}")),
+        started,
+    );
     state.record_event(
         EventKind::Agent,
         Severity::Warn,
-        format!("Session Token（nonce={nonce}）已撤销"),
+        format!("Session Token（nonce 摘要前缀={short_digest}）已撤销"),
         None,
     );
     Ok(Json(
@@ -1554,9 +1598,27 @@ async fn terminal_ws(
     })
 }
 
+/// 终端连接级租约与 attach 计数的 RAII 守卫：无论正常退出、提前 `?` 返回还是任务被取消，
+/// Drop 时都只释放本 `(holder, conn_id)` 自己的租约并 detach 一次。
+struct TerminalLeaseGuard {
+    host: Arc<HostRuntime>,
+    session_id: String,
+    holder: String,
+    conn_id: String,
+}
+
+impl Drop for TerminalLeaseGuard {
+    fn drop(&mut self) {
+        self.host
+            .leases()
+            .release_conn(&self.session_id, &self.holder, &self.conn_id);
+        let _ = self.host.sessions().detach(&self.session_id);
+    }
+}
+
 /// 供本地终端 WS 与 Mesh Session 网关共用的 PTY WebSocket 升级入口。
 ///
-/// - 令牌含 `terminal_write` 时尝试自动 `claim`；若已有其他控制者则温和降级为 `observe`（只读）；
+/// - 令牌含 `terminal_write` 时优先重连接续 `reconnect_claim_conn`（同 holder 直接接续）；若已有其他设备控制者则温和降级为 `observe`（只读）；
 /// - 成功拿到控制权且会话处于 `Suspended`（D4 断线保活挂起态）时自动 `resume`；
 /// - 终端连接存活期间每 15s 心跳自动续租，避免长会话 60s 后控制权过期。
 pub(crate) fn upgrade_terminal_ws<F>(
@@ -1580,16 +1642,25 @@ where
     );
     let view = host.sessions().get(&id)?;
     host.sessions().attach(&id)?;
+    let lease_guard = TerminalLeaseGuard {
+        host: Arc::clone(&host),
+        session_id: id.clone(),
+        holder: holder.clone(),
+        conn_id: conn_id.clone(),
+    };
     let now = now_ms();
     if claims.permissions.contains(&HostPermission::TerminalWrite) {
-        match host.leases().claim_conn(&id, &holder, &conn_id, now) {
+        match host
+            .leases()
+            .reconnect_claim_conn(&id, &holder, &conn_id, now)
+        {
             Ok(_) => {
                 if view.state == SessionState::Suspended {
                     let _ = host.sessions().resume(&id);
                 }
             }
             Err(mobihop_host::HostError::Conflict(_)) => {
-                // 另一台设备（或同一设备的另一连接）正在控制：温和降级为只读观察者。
+                // 另一台设备正在控制：温和降级为只读观察者。
                 host.leases().observe_conn(&id, &holder, &conn_id, now)?;
             }
             Err(err) => return Err(err.into()),
@@ -1603,7 +1674,17 @@ where
     let rows = view.rows.unwrap_or(mobihop_host::pty::DEFAULT_ROWS);
     Ok(ws.on_upgrade(move |socket| {
         terminal_loop(
-            socket, host, id, holder, conn_id, claims, history, receiver, cols, rows,
+            socket,
+            host,
+            id,
+            holder,
+            conn_id,
+            claims,
+            history,
+            receiver,
+            cols,
+            rows,
+            lease_guard,
         )
     }))
 }
@@ -1627,7 +1708,9 @@ async fn terminal_loop(
     mut receiver: tokio::sync::broadcast::Receiver<SessionOutput>,
     cols: u16,
     rows: u16,
+    lease_guard: TerminalLeaseGuard,
 ) {
+    let _lease_guard = lease_guard;
     let open = PtyFrame::Open {
         session_id: session_id.clone(),
         cols,
@@ -1638,7 +1721,6 @@ async fn terminal_loop(
         .await
         .is_err()
     {
-        release(&host, &session_id, &holder, &conn_id);
         return;
     }
     if !history.is_empty()
@@ -1647,7 +1729,6 @@ async fn terminal_loop(
             .await
             .is_err()
     {
-        release(&host, &session_id, &holder, &conn_id);
         return;
     }
 
@@ -1660,7 +1741,6 @@ async fn terminal_loop(
     if !state.is_active() {
         let frame = PtyFrame::Close { exit_code: None };
         let _ = socket.send(Message::Text(frame.to_json().into())).await;
-        release(&host, &session_id, &holder, &conn_id);
         return;
     }
 
@@ -1679,12 +1759,20 @@ async fn terminal_loop(
                     let _ = socket.send(Message::Text(frame.to_json().into())).await;
                     break;
                 }
-                // 存活的终端控制者随 15s 心跳幂等续租，防止 60s 后无故失锁。
-                if claims.permits(HostPermission::TerminalWrite)
-                    && host.leases().view(&session_id, now).controller.as_deref()
-                        == Some(holder.as_str())
-                {
-                    let _ = host.leases().claim_conn(&session_id, &holder, &conn_id, now);
+                // 存活的终端控制者随 15s 心跳幂等续租，防止 60s 后无故失锁：
+                // 只严格续本连接 (holder, conn_id) 的租约（绝不抢同 holder 的新连接）；
+                // 若当前会话没有控制器（旧连接断开/租约过期），本连接自动恢复控制权。
+                if claims.permits(HostPermission::TerminalWrite) {
+                    if host
+                        .leases()
+                        .owns_conn(&session_id, &holder, &conn_id, now)
+                    {
+                        let _ = host.leases().claim_conn(&session_id, &holder, &conn_id, now);
+                    } else if host.leases().view(&session_id, now).controller.is_none() {
+                        let _ = host
+                            .leases()
+                            .reconnect_claim_conn(&session_id, &holder, &conn_id, now);
+                    }
                 }
                 let frame = PtyFrame::Heartbeat { at_ms: now };
                 if socket.send(Message::Text(frame.to_json().into())).await.is_err() {
@@ -1744,13 +1832,6 @@ async fn terminal_loop(
             }
         }
     }
-    release(&host, &session_id, &holder, &conn_id);
-}
-
-fn release(host: &HostRuntime, session_id: &str, holder: &str, conn_id: &str) {
-    // P0-13：只释放当前连接自己的租约（同一 holder 的其它连接不受影响）。
-    host.leases().release_conn(session_id, holder, conn_id);
-    let _ = host.sessions().detach(session_id);
 }
 
 async fn handle_terminal_frame(
@@ -1803,6 +1884,12 @@ async fn handle_terminal_frame(
                     "permission_denied",
                     "该 Session Token 没有 terminal_write 权限（只读观察者不能调整终端尺寸）",
                 ));
+            }
+            if let Err(err) =
+                host.leases()
+                    .authorize_input_conn(session_id, holder, conn_id, now_ms())
+            {
+                return Some(PtyFrame::error("permission_denied", err.to_string()));
             }
             // 同尺寸重复 resize 直接幂等忽略，避免重复 SIGWINCH 触发 TUI 反复重绘抖动。
             if host
@@ -1952,6 +2039,7 @@ impl LossCause {
 
 /// 看门狗主循环：每轮检查过期租约与超时任务。
 pub(crate) async fn lease_watchdog_loop(state: Arc<ApiState>) {
+    let mut last_idle_sweep: Option<Instant> = None;
     loop {
         tokio::time::sleep(Duration::from_millis(LEASE_WATCHDOG_TICK_MS)).await;
         let Ok(host) = state.host_runtime() else {
@@ -1985,6 +2073,21 @@ pub(crate) async fn lease_watchdog_loop(state: Arc<ApiState>) {
                 grant.session_id,
                 LossCause::LeaseExpired,
             ));
+        }
+        // 周期回收空闲 WebProxy（P1-8②）：30s 节流一次，避免每个 tick 扫描/停止。
+        if last_idle_sweep.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+            let stopped = host
+                .stop_idle_webproxies(mobihop_host::webproxy::IDLE_TIMEOUT_MS)
+                .await;
+            if !stopped.is_empty() {
+                state.record_event(
+                    EventKind::Agent,
+                    Severity::Info,
+                    format!("已回收 {} 个长期空闲的 Web 反代", stopped.len()),
+                    None,
+                );
+            }
+            last_idle_sweep = Some(Instant::now());
         }
     }
 }
@@ -2163,6 +2266,8 @@ async fn enforce_loss(state: Arc<ApiState>, session_id: String, cause: LossCause
     } else {
         "host.session.process_terminated"
     };
+    // 终止/过期后完整回收会话资源（ACP 条目、归属本会话的反代、租约与 Session Token）。
+    host.cleanup_session_resources(&session_id).await;
     audit_op(
         &state,
         action,

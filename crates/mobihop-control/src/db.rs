@@ -30,6 +30,15 @@ fn db_err(e: rusqlite::Error) -> StoreError {
     StoreError::Corrupt(format!("sqlite: {e}"))
 }
 
+/// 解析 `device_meta.tags` JSON：trim、去空字符串、非法 JSON 降级为空表。
+fn parse_meta_tags(raw: &str) -> Vec<String> {
+    let tags: Vec<String> = serde_json::from_str(raw).unwrap_or_default();
+    tags.into_iter()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
 /// 取得互斥锁（中毒后继续使用：数据在 SQLite 里，进程内 panic 不该让服务永久不可用）。
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -326,6 +335,25 @@ impl SqliteStore {
             .map_err(db_err)?
             .max(0) as u64;
 
+        let mut tag_stmt = conn
+            .prepare("SELECT node_id, tags FROM device_meta")
+            .map_err(db_err)?;
+        let tag_rows = tag_stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                ))
+            })
+            .map_err(db_err)?;
+        for row in tag_rows {
+            let (node_id, raw_tags) = row.map_err(db_err)?;
+            let tags = parse_meta_tags(&raw_tags);
+            if !tags.is_empty() {
+                state.device_tags.insert(node_id, tags);
+            }
+        }
+
         state.audit = load_audit(conn, 10_000)?;
         Ok(state)
     }
@@ -379,13 +407,7 @@ impl ControlStore for SqliteStore {
         // 先把当前状态读进内存，交给业务闭包完成校验与修改，成功后再在单个 SQLite 事务内落盘。
         let mut state = Self::load_state_from_conn(&conn)?;
         let snapshot = state.clone();
-        match f(&mut state) {
-            Ok(()) => {}
-            Err(e) => {
-                let _ = snapshot;
-                return Err(e);
-            }
-        }
+        f(&mut state)?;
         let tx = conn.transaction().map_err(db_err)?;
         // 设备：只处理有变化的部分（BTreeMap 比较，避免每次心跳全量重写）。
         for (key, record) in &state.devices {
@@ -435,6 +457,31 @@ impl ControlStore for SqliteStore {
         for event in state.audit.iter().skip(snapshot.audit.len()) {
             insert_audit(&tx, event)?;
         }
+        // 设备标签：在同一 SQLite 事务内把差量写入 `device_meta.tags`，与 ACL 版本同事务提交。
+        // 清标签用 upsert `tags = '[]'` 而非 DELETE，保留同一行的 alias/notes/blocked。
+        // 注意：持锁期间不可另调 `self.device_tags()`（会重入 `self.conn` 的 Mutex 死锁），故直接用内存差量。
+        for (key, tags) in &state.device_tags {
+            if state.devices.contains_key(key) && snapshot.device_tags.get(key) != Some(tags) {
+                let json =
+                    serde_json::to_string(tags).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+                tx.execute(
+                    "INSERT INTO device_meta (node_id, tags) VALUES (?1, ?2) \
+                     ON CONFLICT(node_id) DO UPDATE SET tags = excluded.tags",
+                    params![key, json],
+                )
+                .map_err(db_err)?;
+            }
+        }
+        for key in snapshot.device_tags.keys() {
+            if !state.device_tags.contains_key(key) && state.devices.contains_key(key) {
+                tx.execute(
+                    "INSERT INTO device_meta (node_id, tags) VALUES (?1, '[]') \
+                     ON CONFLICT(node_id) DO UPDATE SET tags = '[]'",
+                    params![key],
+                )
+                .map_err(db_err)?;
+            }
+        }
         tx.commit().map_err(db_err)?;
         Ok(())
     }
@@ -465,12 +512,7 @@ impl ControlStore for SqliteStore {
         };
         let mut out = Vec::new();
         for row in rows.flatten() {
-            let tags: Vec<String> = serde_json::from_str(&row.1).unwrap_or_default();
-            let tags: Vec<String> = tags
-                .into_iter()
-                .map(|t| t.trim().to_string())
-                .filter(|t| !t.is_empty())
-                .collect();
+            let tags = parse_meta_tags(&row.1);
             if !tags.is_empty() {
                 out.push((row.0, tags));
             }
@@ -650,6 +692,74 @@ mod tests {
         let state = store.state();
         assert_eq!(state.audit.len(), 3);
         assert_eq!(state.audit[2].detail, "e2");
+    }
+
+    #[test]
+    fn device_tags_sync_in_with_state_preserves_meta_and_rolls_back() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let key = "0011223344556677";
+        store
+            .with_state(&mut |state| {
+                state
+                    .devices
+                    .insert(key.into(), rec(key, DeviceStatus::Approved));
+                state
+                    .device_tags
+                    .insert(key.into(), vec!["admin".into(), "prod".into()]);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            store.device_tags(),
+            vec![(key.to_string(), vec!["admin".into(), "prod".into()])]
+        );
+
+        // 模拟控制台写入了 alias / notes / blocked。
+        {
+            let conn = lock(&store.conn);
+            conn.execute(
+                "UPDATE device_meta SET alias = 'a1', notes = 'n1', blocked = 1 WHERE node_id = ?1",
+                params![key],
+            )
+            .unwrap();
+        }
+
+        // 更新再清空 tags：alias / notes / blocked 必须保留，行不能被删。
+        store
+            .with_state(&mut |state| {
+                state.device_tags.insert(key.into(), vec!["guest".into()]);
+                Ok(())
+            })
+            .unwrap();
+        store
+            .with_state(&mut |state| {
+                state.device_tags.clear();
+                Ok(())
+            })
+            .unwrap();
+        assert!(store.device_tags().is_empty());
+        assert!(store.state().device_tags.is_empty());
+        {
+            let conn = lock(&store.conn);
+            let row: (String, String, i64) = conn
+                .query_row(
+                    "SELECT COALESCE(alias, ''), COALESCE(notes, ''), blocked \
+                     FROM device_meta WHERE node_id = ?1",
+                    params![key],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(row, ("a1".into(), "n1".into(), 1));
+        }
+
+        // 闭包失败：标签变更必须整体回滚。
+        let err = store.with_state(&mut |state| {
+            state.device_tags.insert(key.into(), vec!["evil".into()]);
+            Err(StoreError::Corrupt("boom".into()))
+        });
+        assert!(err.is_err());
+        assert!(store.device_tags().is_empty());
+        assert!(store.state().device_tags.is_empty());
     }
 
     #[test]

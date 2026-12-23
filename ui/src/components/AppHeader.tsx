@@ -1,11 +1,15 @@
+import { useState } from 'react';
 import { Bell, ExternalLink, Menu, Search } from 'lucide-react';
 import { isMockEnabled } from '../api/config';
 import { shellInfo } from '../desktop/shell';
 import { useBackendStatus } from '../hooks/useBackendStatus';
 import { useCapabilities } from '../hooks/useCapabilities';
 import type { SocketStatus } from '../hooks/useWebSocket';
-import { useI18n } from '../i18n';
+import { useI18n, type MessageParams } from '../i18n';
+import { tAgents, type AgentsMessageKey } from '../i18n/agents';
+import { ApprovalQuickList, type ApprovalInbox } from './ApprovalNotifier';
 import { BrandLockup, BrandMarkSmall } from './Brand';
+import { Modal } from './Modal';
 import { RefreshButton } from './RefreshButton';
 import { SurfaceLink } from './SurfaceLink';
 import { useWindowDrag, WindowControls } from './WindowChrome';
@@ -27,10 +31,14 @@ interface AppHeaderProps {
   onMenu?: () => void;
   onSearch?: () => void;
   approvalCount?: number;
+  approvalInbox?: ApprovalInbox;
+  onOpenApprovals?: () => void;
 }
 
-export function AppHeader({ surface, status, breadcrumb, onMenu, onSearch, approvalCount = 0 }: AppHeaderProps) {
-  const { t } = useI18n();
+export function AppHeader({ surface, status, breadcrumb, onMenu, onSearch, approvalCount = 0, approvalInbox, onOpenApprovals }: AppHeaderProps) {
+  const { t, locale } = useI18n();
+  const ta = (key: AgentsMessageKey, params?: MessageParams) => tAgents(key, params, locale);
+  const [approvalsOpen, setApprovalsOpen] = useState(false);
   const shell = shellInfo();
   const caps = useCapabilities();
   const version = caps.data?.version && caps.data.version !== 'dev' ? caps.data.version : null;
@@ -52,7 +60,8 @@ export function AppHeader({ surface, status, breadcrumb, onMenu, onSearch, appro
         ? 'common.stream.closed'
         : 'common.stream.reconnecting',
   );
-  return <header {...drag} className={`console-topbar ${gui ? 'console-topbar-gui' : ''}`}>
+  return <>
+  <header {...drag} className={`console-topbar ${gui ? 'console-topbar-gui' : ''}`}>
     {gui ? <ConsoleBrand label={t('common.surface.gui')} /> : <>
       <button type="button" className="console-button console-mobile-menu" onClick={onMenu} aria-haspopup="dialog">
         <Menu size={16} aria-hidden="true" /> {t('common.header.menu')}
@@ -68,19 +77,33 @@ export function AppHeader({ surface, status, breadcrumb, onMenu, onSearch, appro
     </span>
     {gui ? <RefreshButton /> : null}
     {approvalCount > 0 ? (
-      gui ? (
-        <SurfaceLink surface="webui" to="security-approvals" className="console-button relative" aria-label={`${approvalCount}`}>
-          <Bell size={15} aria-hidden="true" />
-          <span className="absolute -right-1 -top-1 min-w-4 rounded-full bg-amber-500 px-1 text-center text-[10px] font-semibold text-slate-950">{approvalCount}</span>
-        </SurfaceLink>
-      ) : (
-        <a href="#security-approvals" className="console-button relative" aria-label={`${approvalCount}`}>
-          <Bell size={15} aria-hidden="true" />
-          <span className="absolute -right-1 -top-1 min-w-4 rounded-full bg-amber-500 px-1 text-center text-[10px] font-semibold text-slate-950">{approvalCount}</span>
-        </a>
-      )
+      <button
+        type="button"
+        className="console-button relative"
+        onClick={() => {
+          if (onOpenApprovals) onOpenApprovals();
+          else setApprovalsOpen(true);
+        }}
+        aria-haspopup="dialog"
+        aria-label={`${ta('notifier.title')}：${ta('notifier.bellLabel', { count: approvalCount })}`}
+        title={ta('notifier.bellLabel', { count: approvalCount })}
+      >
+        <Bell size={15} aria-hidden="true" />
+        <span className="absolute -right-1 -top-1 min-w-4 rounded-full bg-amber-500 px-1 text-center text-[10px] font-semibold text-slate-950">{approvalCount}</span>
+      </button>
     ) : null}
     {gui ? <SurfaceLink surface="webui" className="console-button"><ExternalLink size={15} aria-hidden="true" />{t('common.surface.openWebui')}</SurfaceLink> : null}
     {shell?.frameless ? <WindowControls mode={gui ? 'panel' : 'full'} /> : null}
   </header>;
+  <Modal
+    open={approvalsOpen && Boolean(approvalInbox)}
+    onClose={() => setApprovalsOpen(false)}
+    title={ta('notifier.quickApproveTitle')}
+    size={gui ? 'sm' : 'md'}
+  >
+    {approvalInbox ? (
+      <ApprovalQuickList inbox={approvalInbox} surface={surface} onNavigate={() => setApprovalsOpen(false)} />
+    ) : null}
+  </Modal>
+  </>;
 }

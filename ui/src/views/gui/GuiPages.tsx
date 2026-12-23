@@ -331,8 +331,18 @@ export function GuiAgentsPage({ socket }: SocketProps) {
   }
   const list = backend.online && !inventory.error ? inventory.data?.devices : null;
   const taskList = backend.online && !tasks.error ? tasks.data?.tasks : null;
+  // socket.approvals 新事件在前：按 requestId 取首次出现（最新状态）且 state === 'pending' 的条目去重计数。
+  const seenApprovalIds = new Set<string>();
+  let pendingWsApprovals = 0;
+  if (backend.online) {
+    for (const item of socket.approvals) {
+      if (seenApprovalIds.has(item.requestId)) continue;
+      seenApprovalIds.add(item.requestId);
+      if (item.state === 'pending') pendingWsApprovals += 1;
+    }
+  }
   const pendingCount = (taskList?.filter(({ state }) => state === 'awaiting_approval').length ?? 0)
-    + (backend.online ? socket.approvals.length : 0);
+    + pendingWsApprovals;
   return <div className="space-y-3">
     <Section title={tPg('pg.gui.agents.devicesTitle', undefined, locale)}>
       {list?.length ? <ul className="divide-y divide-slate-700 text-sm">{list.map((device) => <li key={device.nodeId} className="break-all py-2">

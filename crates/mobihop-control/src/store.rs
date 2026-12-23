@@ -40,6 +40,8 @@ pub enum StoreError {
     Io(#[from] std::io::Error),
     #[error("state corrupt: {0}")]
     Corrupt(String),
+    #[error("acl signing failed: {0}")]
+    AclSign(String),
 }
 
 /// 设备记录。
@@ -107,6 +109,28 @@ pub struct ControlState {
     /// 已分配的 IPv4（字符串键便于 JSON 稳定序列化）。
     pub ipv4_allocations: BTreeMap<String, String>,
     pub ipv6_allocations: BTreeMap<String, String>,
+    /// P0-5：管理员分配的设备标签（`node_id` hex → tags），用于 ACL 背书。
+    /// `default` 兼容旧 `state.json`（无该字段时为空表）。
+    #[serde(default)]
+    pub device_tags: BTreeMap<String, Vec<String>>,
+}
+
+/// 规范化标签表快照：trim、去空项、跳过空标签设备（与 SQLite `device_tags` 口径一致）。
+pub(crate) fn cleaned_device_tags(
+    map: &BTreeMap<String, Vec<String>>,
+) -> Vec<(String, Vec<String>)> {
+    let mut out = Vec::new();
+    for (node_id, tags) in map {
+        let tags: Vec<String> = tags
+            .iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if !tags.is_empty() {
+            out.push((node_id.clone(), tags));
+        }
+    }
+    out
 }
 
 /// 控制面存储接口（SQL 后端的接缝）。
@@ -181,6 +205,11 @@ impl ControlStore for MemoryStore {
             }
         }
     }
+
+    fn device_tags(&self) -> Vec<(String, Vec<String>)> {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        cleaned_device_tags(&state.device_tags)
+    }
 }
 
 /// 文件持久化实现（原子落盘：tmp + rename；损坏拒绝不静默重置）。
@@ -243,6 +272,11 @@ impl ControlStore for FileStore {
             }
         }
     }
+
+    fn device_tags(&self) -> Vec<(String, Vec<String>)> {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        cleaned_device_tags(&state.device_tags)
+    }
 }
 
 /// 便捷别名：共享存储句柄。
@@ -269,7 +303,9 @@ pub(crate) fn owner_of(state: &ControlState, ip: Ipv4Addr) -> Option<NodeId> {
 
 /// 解析 NodeId 字符串（16 位十六进制）。
 pub(crate) fn parse_node_id_str(hex: &str) -> Option<NodeId> {
-    if hex.len() != 16 {
+    // 必须先校验全 ASCII hex digit：仅查 `len() == 16` 时多字节 UTF-8 字符会落在切片边界中间导致 panic，
+    // `from_str_radix` 还会接受 `+1` 之类非 hex 写法。
+    if hex.len() != 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let mut out = [0u8; 8];
@@ -277,4 +313,80 @@ pub(crate) fn parse_node_id_str(hex: &str) -> Option<NodeId> {
         *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
     }
     Some(NodeId(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_node_id_str_rejects_non_ascii_and_non_hex_without_panic() {
+        // 5 个「中」（15B）+ 1 个 ASCII（1B）= 16 字节，但第 2 字节落在 UTF-8 字符内部。
+        let s1 = format!("{}a", "中".repeat(5));
+        assert_eq!(s1.len(), 16);
+        assert!(parse_node_id_str(&s1).is_none());
+
+        // 8 个「é」（16B）：按 2 字节切片恰好落在字符边界，但也不是 ASCII hex。
+        let s2 = "é".repeat(8);
+        assert_eq!(s2.len(), 16);
+        assert!(parse_node_id_str(&s2).is_none());
+
+        // `from_str_radix` 接受前导 `+`，这里必须拒绝。
+        assert!(parse_node_id_str("+122334455667788").is_none());
+        assert!(parse_node_id_str("001122334455667").is_none());
+        assert!(parse_node_id_str("001122334455667788").is_none());
+    }
+
+    #[test]
+    fn parse_node_id_str_accepts_valid_hex_case_insensitively() {
+        let lower = parse_node_id_str("00112233445566aa").unwrap();
+        let upper = parse_node_id_str("00112233445566AA").unwrap();
+        assert_eq!(lower, upper);
+        assert_eq!(
+            parse_node_id_str("AABBCCDDEEFF0011").unwrap(),
+            parse_node_id_str("aabbccddeeff0011").unwrap()
+        );
+    }
+
+    #[test]
+    fn memory_and_file_stores_persist_device_tags() {
+        let mem = MemoryStore::new();
+        mem.with_state(&mut |s| {
+            s.device_tags
+                .insert("0011223344556677".into(), vec![" admin ".into(), "".into()]);
+            s.device_tags.insert("aabbccddeeff0011".into(), Vec::new());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            mem.device_tags(),
+            vec![("0011223344556677".into(), vec!["admin".into()])]
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "mh-store-tags-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        {
+            let fs = FileStore::open(&path).unwrap();
+            fs.with_state(&mut |s| {
+                s.device_tags
+                    .insert("0011223344556677".into(), vec!["prod".into()]);
+                Ok(())
+            })
+            .unwrap();
+        }
+        let reopened = FileStore::open(&path).unwrap();
+        assert_eq!(
+            reopened.device_tags(),
+            vec![("0011223344556677".into(), vec!["prod".into()])]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -356,6 +356,7 @@ async fn mesh_webproxy_inner(
         session_token,
         request,
         true,
+        true,
         Some(&expected_device),
         Some(Arc::new(
             move |claims: &SessionTokenClaims, proxy_id: &str, outcome: &str| {

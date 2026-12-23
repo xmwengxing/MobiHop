@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import ts from 'typescript';
 import { GUI_VIEWS, WEB_ROUTES, WEB_VIEWS, findWebFeatures, parseGuiRoute, parseWebRoute, webPageInfo } from '../src/navigation.ts';
@@ -300,7 +303,7 @@ test('远程智能体 会话可清理：已结束会话有删除入口与批量�
   assert.match(view, /isFinishedSession\(session\)/);
 });
 
-test('两层策略模型的适用范围与「批准后需重试」必须写在界面上', () => {
+test('两层策略模型的适用范围与「批准后自动继续执行」口径必须写在界面上', () => {
   const hub = readWithZh('src/views/AgentMeshHubView.tsx');
   assert.doesNotMatch(read('src/views/AgentMeshHubView.tsx'), /\*\*只约束|\*\*不受本页约束|\*\*被调方/, '策略提示不得把 markdown 加粗原样显示');
   assert.match(hub, /只约束在本页/);
@@ -309,8 +312,9 @@ test('两层策略模型的适用范围与「批准后需重试」必须写在�
   // B-3（决策 D1）：调度策略只管本页创建的任务，MCP 客户端调用由被调方策略裁决。
   assert.match(hub, /只约束在本页/);
   assert.match(hub, /MCP 客户端/);
-  // B-8（U3）：批准不会自动执行。
-  assert.match(card, /重试一次/);
+  // D3：挂起等待期间批准由后端唤醒自动继续执行，仅超时转持久化队列的需重新发起。
+  assert.match(card, /自动继续执行/);
+  assert.doesNotMatch(card, /批准不会自动执行|批准后不会自动执行/);
 });
 
 test('沙箱页只保留目录、命令策略与吸顶保存栏；调用方白名单与对外宣告已移出', () => {
@@ -449,10 +453,15 @@ test('入网审批只在完整控制台出现，且如实声明「本机闸门�
   assert.match(cardZh, /本机闸门/);
   assert.match(cardZh, /仍可与/);
   assert.match(cardZh, /不替代吊销|按设备吊销/);
-  // 专业操作只进 WebUI：快速面板不得出现该入口。
+  // 专业操作只进 WebUI：快速面板不得出现该入口；WebUI 唯一写入口收口在「安全 → 访问与 ACL」。
   const gui = read('src/GuiApp.tsx') + read('src/views/gui/GuiPages.tsx');
   assert.doesNotMatch(gui, /DeviceApprovalCard|入网审批/);
-  assert.match(read('src/components/NetworkProfiles.tsx'), /gui \? null : <DeviceApprovalCard admission=\{deviceAdmission\} \/>/);
+  const network = read('src/components/NetworkProfiles.tsx');
+  assert.doesNotMatch(network, /<DeviceApprovalCard|<DeviceRevocationCard/);
+  assert.match(network, /#security-access/);
+  const security = read('src/views/webui/SecurityView.tsx');
+  assert.match(security, /<DeviceApprovalCard admission=\{admission\} \/>/);
+  assert.match(security, /<DeviceRevocationCard admission=\{admission\} \/>/);
   // 客户端端点必须在契约白名单里，否则 SPA 回退会把 HTML 当 JSON。
   const client = read('src/api/client.ts');
   for (const endpoint of [
@@ -991,16 +1000,19 @@ test('Phase 4 安全前端：信任/本机 ACL、审批租约与全局通知、�
   const queue = read('src/components/ApprovalQueueCard.tsx');
   assert.match(queue, /15 \* 60 \* 1000/);
   assert.match(queue, /30 \* 60 \* 1000/);
-  assert.match(queue, /8 \* 60 \* 60 \* 1000/);
+  assert.match(queue, /120 \* 60 \* 1000/);
+  assert.doesNotMatch(queue, /8 \* 60 \* 60 \* 1000/, '后端 MAX_LEASE_MS 已收紧且租约不随浏览器会话结束失效，不得再写 8h 本次会话');
   assert.match(queue, /revokeApprovalLease/);
   assert.match(queue, /setInterval\(\(\) => \{/, '审批队列需要轮询兜底');
   const notifier = read('src/components/ApprovalNotifier.tsx');
   assert.match(notifier, /POLL_MS = 4_000/);
   assert.match(notifier, /latestWsKey/);
+  assert.match(notifier, /strict_zero_trust/);
   assert.match(read('src/App.tsx'), /<ApprovalNotifier inbox=\{approvalInbox\} surface="webui" \/>/);
   assert.match(read('src/GuiApp.tsx'), /<ApprovalNotifier inbox=\{approvalInbox\} surface="gui" \/>/);
   const network = read('src/components/NetworkProfiles.tsx');
-  assert.match(network, /useDeviceAdmission\(surface !== 'gui' && tab === 'invites'\)/, '两张准入卡片应共享同一份轮询状态');
+  assert.doesNotMatch(network, /<DeviceApprovalCard|<DeviceRevocationCard/, '网络页不再双挂准入卡片，避免与安全管理页双写');
+  assert.match(security, /useDeviceAdmission\(tab === 'access'\)/, '安全页两张准入卡片应共享同一份轮询状态');
   const revoke = read('src/components/DeviceRevocationCard.tsx');
   assert.match(revoke, /candidates\.some\(\(peer\) => peer\.nodeId === nodeId\)/);
   const input = read('src/components/DeviceRevocationCard.tsx');
@@ -1010,7 +1022,7 @@ test('Phase 4 安全前端：信任/本机 ACL、审批租约与全局通知、�
     assert.match(audit, new RegExp(key.replace('.', '\\.')), `审计页缺少筛选/分页 ${key}`);
   }
   assert.match(read('src/api/types.ts'), /principal\?: AuditPrincipal \| null/);
-  assert.match(audit, /#agents-tasks&callId=/);
+  assert.match(audit, /#agents-diagnose&callId=/, 'callId 时间线卡片挂载在 #agents-diagnose 页签，深链应跳到该页签');
   assert.match(read('src/components/AgentOpsCards.tsx'), /readTimelineHashParams\(\)/);
   assert.match(read('../crates/mhop-rpc/src/server.rs'), /"principal": entry\.principal/, '审计接口需要返回调用主体供按智能体筛选');
 });
@@ -1028,9 +1040,10 @@ test('Phase 5 远程智能体与快速面板前端重构：2 页签、直启/安
   assert.match(remote, /customWorkspace/);
   assert.doesNotMatch(remote, /window\.open\(/);
   assert.match(remote, /openWebUiExternal\(/);
-  assert.match(remote, /sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads allow-modals"/);
+  assert.match(remote, /sandbox="allow-scripts allow-same-origin allow-forms allow-downloads allow-popups"/);
   assert.match(remote, /referrerPolicy="no-referrer"/);
-  assert.match(remote, /allow="clipboard-read; clipboard-write; fullscreen"/);
+  assert.match(remote, /allow="clipboard-write; fullscreen"/);
+  assert.doesNotMatch(remote, /allow-modals|clipboard-read/);
   assert.match(remote, /refreshInFlightRef/);
   assert.match(remote, /Promise\.allSettled\(/);
   assert.match(remote, /err instanceof HostApiError && err\.status === 409/);
@@ -1068,7 +1081,8 @@ test('Phase 5 远程智能体与快速面板前端重构：2 页签、直启/安
   assert.doesNotMatch(guiRemote, /window\.open\(/);
   assert.match(guiRemote, /err instanceof HostApiError && err\.status === 409/);
   assert.match(guiRemote, /buildRemoteWorkspaceHash\(target\.peer, target\.sessionId\)/);
-  assert.doesNotMatch(guiRemote, /grantsRef|revokeRemoteWebSession/);
+  assert.doesNotMatch(guiRemote, /grantsRef/, '快速面板不再用 grantsRef 在切页/卸载时批量撤销授权');
+  assert.match(guiRemote, /revokeRemoteWebSession/, '仅在外链打开失败回滚或用户显式关闭授权时撤销');
   assert.match(guiRemote, /defaultWorkspace/);
   assert.match(guiRemote, /detectedWebPorts/);
   const remoteTauri = read('../crates/mhop-desktop/src/rd_window.rs');
@@ -1155,4 +1169,161 @@ test('Phase 6 智能体协同重构：4 页签、Schema 表单、出站保护抽
   assert.match(read('../crates/mhop-rpc/src/mcp_clients.rs'), /remove_codex_toml/);
   assert.match(read('../crates/mobihop-agent/src/mcp.rs'), /pub async fn abort_remote_calls/);
   assert.match(read('../crates/mhop-rpc/src/model.rs'), /mcp_calls_aborted/);
+});
+
+test('canonicalWebHash 规范化旧别名并保留深链参数', async () => {
+  const { canonicalWebHash, parseWebRoute } = await import('../src/navigation.ts');
+  assert.equal(canonicalWebHash('#agents-policy'), '#agents-tasks&drawer=outbound');
+  assert.equal(canonicalWebHash('#agents-policy&targetNodeId=abcd'), '#agents-tasks&targetNodeId=abcd&drawer=outbound');
+  assert.equal(canonicalWebHash('#remote-approvals'), '#security-approvals');
+  assert.equal(canonicalWebHash('#agents-tasks&drawer=outbound'), null);
+  assert.equal(parseWebRoute(canonicalWebHash('#agents-policy')).fragment, 'agents-tasks');
+});
+
+test('P2-5 真实 Mock 与 CONTRACT_ENDPOINTS 契约：新增与重构端点不再落入未实现分支', async () => {
+  // 用 Node 原生 resolve hook 让 mock/handler.ts 中省略扩展名的相对 TS 导入可被直接加载；
+  // 加载完成后立刻注销 hook，不影响同进程其它测试。
+  const hook = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if ((specifier.startsWith('./') || specifier.startsWith('../')) && !/\.[a-z0-9]+$/i.test(specifier)) {
+        const base = new URL(specifier, context.parentURL);
+        if (existsSync(fileURLToPath(new URL(`${base.href}.ts`)))) {
+          return nextResolve(`${specifier}.ts`, context);
+        }
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+  let client;
+  let handleMockRequest;
+  try {
+    client = await import('../src/api/client.ts');
+    ({ handleMockRequest } = await import('../src/mock/handler.ts'));
+  } finally {
+    hook.deregister();
+  }
+
+  // 1) 显式 Mock 模式下走完整 client.ts 导出函数 → handleMockRequest 闭环（真实解析 URL/方法/请求体/返回结构）。
+  const storage = new Map([['mhop.mock', '1']]);
+  const prevLocalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: { getItem: (k) => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, String(v)), removeItem: (k) => storage.delete(k) },
+  });
+  client.registerMockHandler(handleMockRequest);
+  try {
+    const trust = await client.fetchTrust();
+    assert.equal(typeof trust.mode, 'string');
+    assert.ok(Array.isArray(trust.modes) && trust.modes.length === 3);
+    const savedTrust = await client.saveTrust({ mode: 'team_governed' });
+    assert.equal(savedTrust.mode, 'team_governed');
+
+    const acl = await client.fetchLocalAcl();
+    assert.equal(typeof acl.installed, 'boolean');
+    assert.ok(Array.isArray(acl.rules));
+    await client.saveLocalAcl({ defaultAction: 'deny', rules: [] });
+    await client.clearLocalAcl();
+
+    const chain = await client.verifyAuditHashChain();
+    assert.equal(typeof chain.ok, 'boolean');
+    await assert.rejects(client.exportSignedAudit(), /签名|私钥/);
+
+    const leases = await client.fetchApprovalLeases();
+    assert.ok(Array.isArray(leases.leases));
+    await client.revokeApprovalLease('lease-nonexistent');
+
+    const disc = await client.discoverMcpClients();
+    assert.ok(Array.isArray(disc.clients) && disc.clients.length >= 8);
+    const claude = disc.clients.find((c) => c.id === 'claude-code');
+    assert.ok(claude && typeof claude.configured === 'boolean');
+    const inj = await client.injectMcpClient('cursor');
+    assert.ok(typeof inj.outcome === 'string' && typeof inj.path === 'string');
+    const removed = await client.removeMcpClient('claude-code');
+    assert.equal(removed.outcome, 'removed');
+    assert.equal(typeof removed.path, 'string');
+
+    const sessions = await client.fetchMcpClients();
+    assert.ok(Array.isArray(sessions.clients));
+
+    const health = await client.fetchAgentHealth();
+    assert.ok(Array.isArray(health.checks) && typeof health.ok === 'boolean');
+    const stats = await client.fetchAgentStats('24h');
+    assert.ok(Array.isArray(stats.byTool) && Array.isArray(stats.byCaller));
+    assert.ok(stats.byCaller.length > 0, 'stats mock 必须包含非空 byCaller');
+    assert.ok(typeof stats.byCaller[0].nodeId === 'string');
+
+    const timeline = await client.fetchAgentCallTimeline('41');
+    assert.equal(timeline.callId, '41');
+    assert.ok(Array.isArray(timeline.steps) && timeline.steps.length > 0);
+
+    const pol = await client.fetchAuthorizationPolicy();
+    assert.equal(pol.enabled, true);
+    assert.ok(pol.policy && Array.isArray(pol.policy.rules));
+    const polSaved = await client.saveAuthorizationPolicy(pol.policy);
+    assert.equal(polSaved.ok, true);
+    assert.equal(typeof polSaved.restartRequired, 'boolean');
+    const sim = await client.simulateAgentPolicy({ callerDevice: '0011223344556677', target: 'fs_read', action: 'read' });
+    assert.ok(['allow', 'deny', 'require-approval'].includes(sim.decision));
+    assert.ok(sim.matchedRule === null || typeof sim.matchedRule.requiresApproval === 'boolean');
+
+    const rev = await client.fetchDeviceRevocations();
+    assert.ok(Array.isArray(rev.revoked) && typeof rev.isIssuer === 'boolean');
+    const revoked = await client.revokeDevice('0123456789abcdef');
+    assert.equal(revoked.nodeId, '0123456789abcdef');
+    assert.equal(typeof revoked.version, 'number');
+    assert.equal(typeof revoked.message, 'string');
+
+    const devices = await client.fetchDeviceApprovals();
+    assert.ok(Array.isArray(devices.entries) && typeof devices.pending === 'number');
+    const inv = await client.fetchAgentInventory();
+    assert.ok(Array.isArray(inv.devices));
+    const pols = await client.fetchAgentPolicy();
+    assert.ok(pols && typeof pols === 'object');
+    const tasks = await client.fetchAgentTasks(10);
+    assert.ok(Array.isArray(tasks.tasks));
+  } finally {
+    if (prevLocalStorage) Object.defineProperty(globalThis, 'localStorage', prevLocalStorage);
+    else delete globalThis.localStorage;
+  }
+
+  // 2) 非 Mock 模式下后端 SPA 回退返回 HTML 时，CONTRACT_ENDPOINTS 必须把 GET 请求识别为已知契约端点未实现（404 not_implemented）。
+  const storageReal = new Map([['mhop.mock', '0']]);
+  const prevLs2 = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const prevFetch = globalThis.fetch;
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: { getItem: (k) => storageReal.get(k) ?? null, setItem() {}, removeItem() {} },
+  });
+  globalThis.fetch = async () => new Response('<!doctype html><html><body>spa</body></html>', {
+    status: 200,
+    headers: { 'content-type': 'text/html; charset=utf-8' },
+  });
+  try {
+    const readCalls = [
+      () => client.fetchTrust(),
+      () => client.fetchLocalAcl(),
+      () => client.verifyAuditHashChain(),
+      () => client.exportSignedAudit(),
+      () => client.fetchApprovalLeases(),
+      () => client.fetchApprovals(10),
+      () => client.fetchAgentHealth(),
+      () => client.fetchAgentStats('24h'),
+      () => client.fetchAgentCallTimeline('41'),
+      () => client.fetchMcpClients(),
+      () => client.discoverMcpClients(),
+      () => client.fetchAgentInventory(),
+      () => client.fetchAgentPolicy(),
+      () => client.fetchAgentTasks(10),
+      () => client.fetchDeviceRevocations(),
+      () => client.fetchDeviceApprovals(),
+      () => client.fetchAuthorizationPolicy(),
+    ];
+    for (const call of readCalls) {
+      await assert.rejects(call, (err) => err?.code === 'not_implemented' && err?.status === 404, '已知契约 GET 端点必须命中 CONTRACT_ENDPOINTS 前缀');
+    }
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevLs2) Object.defineProperty(globalThis, 'localStorage', prevLs2);
+    else delete globalThis.localStorage;
+  }
 });

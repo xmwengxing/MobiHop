@@ -1450,8 +1450,10 @@ impl Config {
             }
         }
         if let Some(raw) = &self.trusted_issuer_pubkey {
-            if !raw.trim().is_empty() && parse_issuer_pubkey_hex(raw).is_none() {
-                anyhow::bail!("trusted_issuer_pubkey 必须是 64 位十六进制（32 字节 Ed25519 公钥）");
+            if parse_issuer_pubkey_hex(raw).is_none() {
+                anyhow::bail!(
+                    "trusted_issuer_pubkey 必须是非空的 64 位十六进制（32 字节 Ed25519 公钥）；未配置时请省略该字段，不允许空串静默回退自签"
+                );
             }
         }
         if let Some(timeout) = self.stun_probe_timeout_ms {

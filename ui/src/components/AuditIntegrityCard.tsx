@@ -3,9 +3,9 @@
  */
 
 import { useState } from 'react';
-import { BadgeCheck, Download, ShieldAlert } from 'lucide-react';
+import { BadgeCheck, Download, FileJson, ShieldAlert } from 'lucide-react';
 import { exportSignedAudit, verifyAuditHashChain } from '../api/client';
-import type { AuditChainReport } from '../api/types';
+import type { AuditChainReport, AuditExportBundle } from '../api/types';
 import { useI18n, type MessageParams } from '../i18n';
 import { tAgents, type AgentsMessageKey } from '../i18n/agents';
 import { Section } from './Section';
@@ -14,10 +14,29 @@ function messageOf(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+function triggerDownload(filename: string, blob: Blob) {
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function bundleNames(filename: string): { logName: string; manifestName: string } {
+  const stem = filename.replace(/\.bundle\.json$/i, '').replace(/\.json$/i, '') || 'agent-audit-export';
+  const logName = `${stem}.jsonl`;
+  // 与后端 audit_export.rs 的 manifest_path(out) 命名约定一致：<out>.manifest.json
+  return { logName, manifestName: `${logName}.manifest.json` };
+}
+
 export function AuditIntegrityCard() {
   const { locale } = useI18n();
   const ta = (key: AgentsMessageKey, params?: MessageParams) => tAgents(key, params, locale);
   const [report, setReport] = useState<AuditChainReport | null>(null);
+  const [bundle, setBundle] = useState<AuditExportBundle | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [verifying, setVerifying] = useState(false);
@@ -37,25 +56,32 @@ export function AuditIntegrityCard() {
     }
   }
 
+  function downloadLog(current: AuditExportBundle) {
+    // 后端签名的正是 auditLog 原始字节：必须逐字节写入 .jsonl，不能再套一层 JSON。
+    triggerDownload(
+      bundleNames(current.filename).logName,
+      new Blob([current.auditLog], { type: 'application/x-ndjson;charset=utf-8' }),
+    );
+  }
+
+  function downloadManifest(current: AuditExportBundle) {
+    triggerDownload(
+      bundleNames(current.filename).manifestName,
+      new Blob([JSON.stringify(current.manifest, null, 2)], { type: 'application/json;charset=utf-8' }),
+    );
+  }
+
   async function exportBundle() {
     setExporting(true);
     setError(null);
     setNotice(null);
     try {
-      const bundle = await exportSignedAudit();
-      const blob = new Blob([JSON.stringify(bundle, null, 2)], {
-        type: 'application/json;charset=utf-8',
-      });
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement('a');
-      anchor.href = url;
-      anchor.download = bundle.filename || 'agent-audit.bundle.json';
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-      URL.revokeObjectURL(url);
-      setNotice(`${ta('auditIntegrity.exported')}: ${bundle.filename}`);
+      const next = await exportSignedAudit();
+      setBundle(next);
+      downloadLog(next);
+      setNotice(`${ta('auditIntegrity.exported')}: ${bundleNames(next.filename).logName}`);
     } catch (e) {
+      setBundle(null);
       setError(`${ta('auditIntegrity.exportFailed')}：${messageOf(e)}`);
     } finally {
       setExporting(false);
@@ -100,7 +126,31 @@ export function AuditIntegrityCard() {
           {notice}
         </p>
       ) : null}
-      {!report && !error ? <p className="text-xs text-slate-500">{ta('auditIntegrity.empty')}</p> : null}
+      {bundle ? (
+        <div className="mb-3 space-y-2 rounded-md border border-slate-700/70 bg-slate-900/40 p-3 text-xs">
+          <p className="text-slate-300">
+            {locale === 'zh-CN'
+              ? '签名导出包含两个文件：被签名的原始审计日志（.jsonl）与携带公钥/签名的旁路清单（.manifest.json）。验签时请传入这两个原始文件，缺一不可：'
+              : 'A signed export consists of two files: the signed raw audit log (.jsonl) and its sidecar manifest (.manifest.json). Pass both original files to verification:'}
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <button type="button" className="console-button" onClick={() => downloadLog(bundle)}>
+              <Download aria-hidden="true" className="h-3.5 w-3.5" />
+              {locale === 'zh-CN' ? '下载审计日志 (.jsonl)' : 'Download audit log (.jsonl)'}
+            </button>
+            <button type="button" className="console-button" onClick={() => downloadManifest(bundle)}>
+              <FileJson aria-hidden="true" className="h-3.5 w-3.5" />
+              {locale === 'zh-CN' ? '下载签名清单 (.manifest.json)' : 'Download manifest (.manifest.json)'}
+            </button>
+          </div>
+          <p className="break-all font-mono text-[11px] text-slate-500">
+            {bundleNames(bundle.filename).logName}
+            {' + '}
+            {bundleNames(bundle.filename).manifestName}
+          </p>
+        </div>
+      ) : null}
+      {!report && !error && !bundle ? <p className="text-xs text-slate-500">{ta('auditIntegrity.empty')}</p> : null}
       {report ? (
         <div className="space-y-2">
           <p

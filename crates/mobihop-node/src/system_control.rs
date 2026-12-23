@@ -33,6 +33,7 @@ pub struct LocalSystemControl {
     runtime_action_lock: Mutex<()>,
     restarting: AtomicBool,
     audit_path: PathBuf,
+    admission_halt: Option<Arc<crate::node::AdmissionHaltState>>,
 }
 
 impl LocalSystemControl {
@@ -56,7 +57,19 @@ impl LocalSystemControl {
             runtime_action_lock: Mutex::new(()),
             restarting: AtomicBool::new(false),
             audit_path,
+            admission_halt: None,
         })
+    }
+
+    /// 注入准入安全锁定状态：吊销或准入 fail-closed 时拒绝「启动」重新打开数据面。
+    pub fn with_admission_halt(
+        mut self: Arc<Self>,
+        halt: Arc<crate::node::AdmissionHaltState>,
+    ) -> Arc<Self> {
+        if let Some(inner) = Arc::get_mut(&mut self) {
+            inner.admission_halt = Some(halt);
+        }
+        self
     }
 
     fn supports_restart(&self) -> bool {
@@ -201,6 +214,11 @@ impl NodeSystemControl for LocalSystemControl {
                 if !configured {
                     return Err(SystemError::Unsupported(
                         "尚未加入任何网络：请先在面板创建网络或粘贴邀请链接".into(),
+                    ));
+                }
+                if self.admission_halt.as_ref().is_some_and(|h| h.is_halted()) {
+                    return Err(SystemError::Conflict(
+                        "设备处于控制面吊销或准入安全锁定状态，数据面保持关闭".into(),
                     ));
                 }
                 self.router.set_dataplane_enabled(true);
@@ -601,6 +619,20 @@ data_dir = "{}"
         let err = control.runtime_action(RuntimeAction::Restart).unwrap_err();
         assert!(matches!(err, SystemError::Unsupported(_)));
         assert!(router.dataplane_enabled(), "拒绝重启时不应暂停现有数据面");
+    }
+
+    #[tokio::test]
+    async fn admission_halt_blocks_runtime_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let (control, router) = test_control(dir.path());
+        let halt = Arc::new(crate::node::AdmissionHaltState::default());
+        halt.control_revoked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let control = control.with_admission_halt(halt);
+        router.set_dataplane_enabled(false);
+        let err = control.runtime_action(RuntimeAction::Start).unwrap_err();
+        assert!(matches!(err, SystemError::Conflict(_)), "{err:?}");
+        assert!(!router.dataplane_enabled(), "准入锁定时不得重开数据面");
     }
 
     #[tokio::test]

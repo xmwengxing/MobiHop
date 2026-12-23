@@ -108,6 +108,7 @@ pub struct TaskHandle {
     supervisor: tokio::task::JoinHandle<()>,
     current: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
     stopped: Arc<std::sync::atomic::AtomicBool>,
+    stop_notify: Arc<tokio::sync::Notify>,
     health: TaskHealth,
     name: String,
 }
@@ -117,6 +118,9 @@ impl TaskHandle {
     pub fn abort(&self) {
         self.stopped
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        // 立即唤醒可能正处于退避 sleep 的监督器，不必等退避结束才退出。
+        self.stop_notify.notify_one();
+        self.health.clear_degraded(&self.name);
         if let Some(handle) = self
             .current
             .lock()
@@ -172,6 +176,8 @@ impl TaskGuard {
         let current_for_task = current.clone();
         let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stopped_for_task = stopped.clone();
+        let stop_notify = Arc::new(tokio::sync::Notify::new());
+        let stop_notify_for_task = stop_notify.clone();
 
         let supervisor = tokio::spawn(async move {
             let mut attempts = 0u32;
@@ -214,7 +220,10 @@ impl TaskGuard {
 
                 let base = 100u64.saturating_mul(1u64 << attempts.min(6));
                 let jitter = (attempts as u64 * 37) % 75;
-                tokio::time::sleep(Duration::from_millis(base + jitter)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(base + jitter)) => {},
+                    _ = stop_notify_for_task.notified() => { break; }
+                }
             }
         });
 
@@ -222,6 +231,7 @@ impl TaskGuard {
             supervisor,
             current,
             stopped,
+            stop_notify,
             health: self.health.clone(),
             name: self.name.clone(),
         }
@@ -324,5 +334,28 @@ mod tests {
         health.clear_degraded("ghost");
         assert!(!health.is_degraded());
         assert_eq!(health.reason(), None);
+    }
+
+    #[tokio::test]
+    async fn abort_wakes_backoff_immediately_and_clears_degraded() {
+        let health = TaskHealth::new();
+        let guard = TaskGuard::new("backoff-task", health.clone());
+        let handle = guard.spawn(|| async {});
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !health.is_degraded() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("立即退出的任务应进入降级退避");
+        let restarts_at_abort = health.restarts();
+        handle.abort();
+        assert!(!health.is_degraded(), "主动停止必须清除本任务残留降级");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            health.restarts(),
+            restarts_at_abort,
+            "abort 唤醒退避后监督器不得再重启任务"
+        );
     }
 }

@@ -12,21 +12,46 @@
  *   界面必须说明，避免用户以为按标签写的规则已生效。
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Plus, RefreshCw, Save, ShieldQuestion, Trash2 } from 'lucide-react';
 import { fetchAuthorizationPolicy, saveAuthorizationPolicy } from '../api/client';
 import type { AuthAction, AuthDefaultAction, AuthEffect, AuthorizationPolicy, AuthorizationRule } from '../api/types';
 import { Section } from './Section';
 import { useCapabilities } from '../hooks/useCapabilities';
+import { useUnsavedChanges } from '../hooks/useUnsavedChanges';
 import { useI18n, type MessageParams } from '../i18n';
 import { tAgents, type AgentsMessageKey } from '../i18n/agents';
 import { useConfirm } from './Modal';
 
 const ACTIONS: AuthAction[] = ['read', 'write', 'execute', 'admin', 'manage'];
 
-function emptyRule(index: number): AuthorizationRule {
+type DraftRule = { uid: string; rule: AuthorizationRule };
+type PolicyDraft = Omit<AuthorizationPolicy, 'rules'> & { rules: DraftRule[] };
+
+function newUid(): string {
+  return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `u-${Math.random().toString(36).slice(2)}-${Date.now()}`;
+}
+
+function nextRuleId(rules: DraftRule[]): string {
+  const used = new Set(rules.map((r) => r.rule.id));
+  let n = rules.length + 1;
+  while (used.has(`rule-${n}`)) n += 1;
+  return `rule-${n}`;
+}
+
+function toDraft(p: AuthorizationPolicy): PolicyDraft {
+  return { ...p, rules: p.rules.map((rule) => ({ uid: newUid(), rule: { ...rule } })) };
+}
+
+function toPlain(draft: PolicyDraft): AuthorizationPolicy {
+  return { ...draft, rules: draft.rules.map(({ rule }) => ({ ...rule })) };
+}
+
+function makeEmptyRule(rules: DraftRule[]): AuthorizationRule {
   return {
-    id: `rule-${index + 1}`,
+    id: nextRuleId(rules),
     caller_agent: null,
     caller_device: null,
     target: '*',
@@ -43,41 +68,95 @@ export function AuthorizationPolicyCard() {
   const ta = (key: AgentsMessageKey, params?: MessageParams) => tAgents(key, params, locale);
   const canWrite = useCapabilities().canWrite('agent.approvals');
   const [confirm, confirmDialog] = useConfirm();
-  const [policy, setPolicy] = useState<AuthorizationPolicy | null>(null);
+  const [policy, setPolicy] = useState<PolicyDraft | null>(null);
+  const [baseline, setBaseline] = useState<string>('');
   const [enabled, setEnabled] = useState(true);
   const [policyPath, setPolicyPath] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
+  const dirty = useMemo(
+    () => Boolean(policy && JSON.stringify(toPlain(policy)) !== baseline),
+    [policy, baseline],
+  );
+  useUnsavedChanges(dirty || busy);
+
+  const applyLoaded = useCallback((result: { policy: AuthorizationPolicy | null; enabled: boolean; policyPath?: string | null }) => {
+    if (!result.policy) {
+      setPolicy(null);
+      setBaseline('');
+      setEnabled(result.enabled);
+      setPolicyPath(result.policyPath ?? null);
+      return;
+    }
+    const next = toDraft(result.policy);
+    setPolicy(next);
+    setBaseline(JSON.stringify(toPlain(next)));
+    setEnabled(result.enabled);
+    setPolicyPath(result.policyPath ?? null);
+  }, []);
+
+  const load = useCallback(async (force = false) => {
+    if (!force && dirty) {
+      const ok = await confirm({
+        title: locale === 'zh-CN' ? '放弃未保存的策略修改？' : 'Discard unsaved policy changes?',
+        message: locale === 'zh-CN'
+          ? '重新加载会用服务器上的策略覆盖当前未保存的规则编辑。'
+          : 'Reloading replaces your unsaved rule edits with the policy on the server.',
+        confirmText: locale === 'zh-CN' ? '放弃并重新加载' : 'Discard and reload',
+        tone: 'danger',
+      });
+      if (!ok) return;
+    }
     setError(null);
     try {
       const result = await fetchAuthorizationPolicy();
-      setPolicy(result.policy);
-      setEnabled(result.enabled);
-      setPolicyPath(result.policyPath ?? null);
+      applyLoaded(result);
     } catch (e) {
       setPolicy(null);
       setEnabled(false);
       setError(e instanceof Error ? e.message : String(e));
     }
-  }, []);
+  }, [applyLoaded, confirm, dirty, locale]);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    let cancelled = false;
+    void fetchAuthorizationPolicy()
+      .then((result) => {
+        if (!cancelled) applyLoaded(result);
+      })
+      .catch((e: unknown) => {
+        if (cancelled) return;
+        setPolicy(null);
+        setEnabled(false);
+        setError(e instanceof Error ? e.message : String(e));
+      });
+    return () => { cancelled = true; };
+  }, [applyLoaded]);
 
   const patchRule = (index: number, patch: Partial<AuthorizationRule>) => {
     setPolicy((current) =>
       current
-        ? { ...current, rules: current.rules.map((rule, i) => (i === index ? { ...rule, ...patch } : rule)) }
+        ? {
+            ...current,
+            rules: current.rules.map((entry, i) =>
+              i === index ? { ...entry, rule: { ...entry.rule, ...patch } } : entry,
+            ),
+          }
         : current,
     );
   };
 
   const save = async () => {
     if (!policy || !canWrite || busy) return;
+    const plain = toPlain(policy);
+    for (const rule of plain.rules) {
+      if (!rule.id.trim() || !rule.target.trim()) {
+        setError(locale === 'zh-CN' ? '每条规则的 id 与目标都不能为空。' : 'Every rule requires a non-empty id and target.');
+        return;
+      }
+    }
     if (
       !(await confirm({
         title: enabled ? ta('authPolicy.confirmEditTitle') : ta('authPolicy.confirmCreateTitle'),
@@ -89,9 +168,16 @@ export function AuthorizationPolicyCard() {
     }
     setBusy(true);
     setNotice(null);
+    setError(null);
     try {
-      const saved = await saveAuthorizationPolicy(policy);
-      setPolicy(saved.policy);
+      const saved = await saveAuthorizationPolicy(plain);
+      const nextRules = saved.policy.rules.map((rule, i) => ({
+        uid: policy.rules[i]?.uid ?? newUid(),
+        rule: { ...rule },
+      }));
+      const next: PolicyDraft = { ...saved.policy, rules: nextRules };
+      setPolicy(next);
+      setBaseline(JSON.stringify(toPlain(next)));
       if (saved.restartRequired) {
         setEnabled(false);
         setNotice(
@@ -104,7 +190,7 @@ export function AuthorizationPolicyCard() {
         setNotice(ta('authPolicy.savedLive'));
       }
     } catch (e) {
-      setNotice(ta('authPolicy.saveFailed', { error: e instanceof Error ? e.message : String(e) }));
+      setError(ta('authPolicy.saveFailed', { error: e instanceof Error ? e.message : String(e) }));
     } finally {
       setBusy(false);
     }
@@ -145,7 +231,7 @@ export function AuthorizationPolicyCard() {
       ) : null}
 
       {error ? (
-        <p className="mt-2 rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+        <p role="alert" className="mt-2 rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
           {error}
         </p>
       ) : null}
@@ -201,8 +287,8 @@ export function AuthorizationPolicyCard() {
                 {ta('authPolicy.emptyRules')}
               </p>
             ) : null}
-            {policy.rules.map((rule, index) => (
-              <div key={`${rule.id}-${index}`} className="rounded border border-slate-800 bg-slate-950/40 p-2.5">
+            {policy.rules.map(({ uid, rule }, index) => (
+              <div key={uid} className="rounded border border-slate-800 bg-slate-950/40 p-2.5">
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-6">
                   <input
                     value={rule.id}
@@ -245,7 +331,7 @@ export function AuthorizationPolicyCard() {
                     <Trash2 aria-hidden="true" className="h-4 w-4" />
                   </button>
                 </div>
-                <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-3">
+                <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-4">
                   <input
                     value={rule.caller_agent ?? ''}
                     onChange={(e) => patchRule(index, { caller_agent: e.target.value || null })}
@@ -260,6 +346,16 @@ export function AuthorizationPolicyCard() {
                     aria-label={ta('authPolicy.callerDeviceAria')}
                     className="rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-200"
                   />
+                  <label className="flex items-center gap-1.5 text-slate-300">
+                    <span className="shrink-0 text-[11px] text-slate-400">{ta('aclLocal.priority')}</span>
+                    <input
+                      type="number"
+                      value={Number.isFinite(rule.priority) ? rule.priority : 0}
+                      onChange={(e) => patchRule(index, { priority: Number.isFinite(Number(e.target.value)) ? Number(e.target.value) : 0 })}
+                      aria-label={ta('aclLocal.priority')}
+                      className="w-full min-w-0 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-200"
+                    />
+                  </label>
                   <label className="flex items-center gap-2 text-slate-300">
                     <input
                       type="checkbox"
@@ -273,7 +369,7 @@ export function AuthorizationPolicyCard() {
             ))}
             <button
               type="button"
-              onClick={() => setPolicy({ ...policy, rules: [...policy.rules, emptyRule(policy.rules.length)] })}
+              onClick={() => setPolicy({ ...policy, rules: [...policy.rules, { uid: newUid(), rule: makeEmptyRule(policy.rules) }] })}
               className="inline-flex items-center gap-1.5 rounded border border-slate-700 px-2.5 py-1.5 text-slate-200 hover:border-cyan-500/50"
             >
               <Plus aria-hidden="true" className="h-3.5 w-3.5" />{ta('authPolicy.addRule')}

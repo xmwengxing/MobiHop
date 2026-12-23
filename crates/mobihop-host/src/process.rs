@@ -192,6 +192,9 @@ impl ProcessSpec {
         .stderr(Stdio::piped());
         // 不随句柄 drop 杀进程：会话与客户端解耦，进程只能由显式 terminate 结束。
         cmd.kill_on_drop(false);
+        // Unix：独立进程组（pgid == pid），终止时按组发送信号避免孙进程成为孤儿。
+        #[cfg(unix)]
+        cmd.process_group(0);
         cmd
     }
 }
@@ -388,8 +391,9 @@ impl ManagedProcess {
         }
     }
 
-    /// 立即强杀。
+    /// 立即强杀（同步执行整棵进程树终止后才返回，保证调用方随后看到的终态对应已终止进程）。
     pub fn kill(&self) {
+        force_kill_tree_now(self.pid);
         let _ = self.stop.try_send(StopSignal::Force);
     }
 }
@@ -467,13 +471,15 @@ async fn supervise(
                 match signal {
                     Some(StopSignal::Graceful(grace_ms)) => {
                         terminate_gracefully(pid);
-                        deadline = Some(
-                            tokio::time::Instant::now()
-                                + Duration::from_millis(grace_ms.max(1)),
-                        );
+                        let now = tokio::time::Instant::now();
+                        let grace = Duration::from_millis(grace_ms.max(1));
+                        deadline = Some(now.checked_add(grace).unwrap_or_else(|| {
+                            now.checked_add(Duration::from_secs(24 * 60 * 60))
+                                .unwrap_or(now)
+                        }));
                     }
                     Some(StopSignal::Force) | None => {
-                        force_kill_tree(pid);
+                        force_kill_tree(pid).await;
                         let _ = child.start_kill();
                         deadline = None;
                         force_sent = true;
@@ -482,7 +488,7 @@ async fn supervise(
             }
             _ = deadline_fut => {
                 // 宽限期到，升级为强杀；继续等退出状态。
-                force_kill_tree(pid);
+                force_kill_tree(pid).await;
                 let _ = child.start_kill();
                 deadline = None;
                 force_sent = true;
@@ -491,13 +497,8 @@ async fn supervise(
     }
 }
 
-/// 强杀整棵受控进程树。
-///
-/// Windows 的 `TerminateProcess` 只杀直接子进程，`cmd /C ping ...` 里的
-/// `ping` 会变成孤儿继续跑（Phase 5 真机验收实测：会话 state=expired、
-/// 直接 pid 已消失，但 PING.EXE 仍存活）。因此这里先 `taskkill /T /F`
-/// 连坐整棵树，再 `child.start_kill()` 兜底；Unix 由 `start_kill` 负责。
-fn force_kill_tree(pid: u32) {
+/// 同步执行整树强杀（供显式 `kill()` / 终止路径调用，确保返回时进程树已终止）。
+fn force_kill_tree_now(pid: u32) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -514,19 +515,55 @@ fn force_kill_tree(pid: u32) {
             .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .status();
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        // SAFETY: 子进程已通过 process_group(0) 成为独立进程组组长（pgid == pid）；
+        // 负 pid 向整个进程组发送 SIGKILL，孙进程一并终止。失败（组已退出）忽略。
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+        unsafe {
+            libc::kill(pid as i32, libc::SIGKILL);
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
     }
 }
 
-/// Unix：`SIGTERM`；其他平台没有等价的可发送信号，交给宽限期后的强杀。
+/// 强杀整棵受控进程树（Unix 杀进程组；Windows `taskkill /T /F`）。
+///
+/// Windows 的 `TerminateProcess` 只杀直接子进程，`cmd /C ping ...` 里的
+/// `ping` 会变成孤儿继续跑（Phase 5 真机验收实测：会话 state=expired、
+/// 直接 pid 已消失，但 PING.EXE 仍存活）。因此 Windows 先 `taskkill /T /F`
+/// 连坐整棵树，再 `child.start_kill()` 兜底；监视器后台超时路径把同步
+/// `taskkill` 放入 `spawn_blocking` 避免阻塞 Tokio worker（P1-9⑤）。
+async fn force_kill_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        let joined = tokio::task::spawn_blocking(move || force_kill_tree_now(pid)).await;
+        if let Err(err) = joined {
+            tracing::warn!(pid, error = %err, "taskkill spawn_blocking 任务异常退出");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        force_kill_tree_now(pid);
+    }
+}
+
+/// Unix：向独立进程组发送 `SIGTERM`；其他平台没有等价的可发送信号，交给宽限期后的强杀。
 fn terminate_gracefully(pid: u32) {
     #[cfg(unix)]
     {
-        // SAFETY: 只向自己创建的子进程发送 SIGTERM；失败（进程已退出）忽略。
-        unsafe {
-            libc::kill(pid as i32, libc::SIGTERM);
+        // SAFETY: 子进程已由 process_group(0) 置于 pgid == pid 的进程组；负 pid 发给整组。
+        let rc = unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
+        if rc != 0 {
+            // 兜底：组不存在时退化为只发给直接子进程。
+            unsafe {
+                libc::kill(pid as i32, libc::SIGTERM);
+            }
         }
     }
     #[cfg(not(unix))]

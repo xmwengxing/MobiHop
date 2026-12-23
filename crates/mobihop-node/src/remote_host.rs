@@ -49,6 +49,15 @@ fn now_ms() -> u64 {
 pub struct NodeHarnessHost {
     runtime: Arc<HostRuntime>,
     mesh_gateway_port: Arc<AtomicU16>,
+    /// 远端创建的会话归属（`session_id` -> 创建者 `caller_node_id`）。
+    /// 用于阻止同网陌生设备对本机会话或他人会话自助 `claim` 抢占控制权。
+    session_owners: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    /// WebUI 反代使用引用集合（key = `session_id` / 外部反代 `owner_id`，value = 持有引用的调用方集合）。
+    /// 任一调用方关闭只移除自身引用，仍有其它引用时绝不误杀共享反代。
+    web_refs:
+        std::sync::Mutex<std::collections::HashMap<String, std::collections::HashSet<String>>>,
+    /// 额外禁止作为回环反代目标的端口（本机控制 API 实际监听端口等）。
+    extra_blocked_ports: std::collections::BTreeSet<u16>,
 }
 
 #[cfg(feature = "agent")]
@@ -57,12 +66,120 @@ impl NodeHarnessHost {
         Self {
             runtime,
             mesh_gateway_port,
+            session_owners: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            web_refs: std::sync::Mutex::new(std::collections::HashMap::new()),
+            extra_blocked_ports: std::collections::BTreeSet::new(),
         }
+    }
+
+    /// 注入本机控制 API 等额外禁止反代的端口（SSRF 黑名单）。
+    pub fn with_extra_blocked_ports(mut self, ports: impl IntoIterator<Item = u16>) -> Self {
+        self.extra_blocked_ports.extend(ports);
+        self
+    }
+
+    /// 注入与 `NodeRemoteTokenIssuer` 共享的远端会话创建者表。
+    pub fn with_shared_session_owners(
+        mut self,
+        owners: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    ) -> Self {
+        self.session_owners = owners;
+        self
     }
 
     fn active_gateway_port(&self) -> Option<u16> {
         let port = self.mesh_gateway_port.load(Ordering::Relaxed);
         (port != 0).then_some(port)
+    }
+
+    /// 判断端口是否为禁止代理的本机敏感端口（即便落在 harness `default_ports` 内也拒绝）。
+    fn is_forbidden_web_port(&self, port: u16) -> bool {
+        if port == 0 || port == 19900 {
+            // 19900 为默认控制 API 端口，即使配置改走也永远屏蔽回落。
+            return true;
+        }
+        if self.extra_blocked_ports.contains(&port) {
+            return true;
+        }
+        if self.active_gateway_port() == Some(port) {
+            return true;
+        }
+        self.runtime
+            .webproxies()
+            .list()
+            .iter()
+            .any(|p| p.port == port)
+    }
+
+    /// 校验并规范化回环目标 URL：`localhost` 先解析确认全部为回环地址，再改写为 IP 字面量
+    /// （绝不把 `"localhost"` 字符串交给 WebProxy 在连接时再次解析，防 hosts/DNS 重绑定）。
+    fn normalize_loopback_target(
+        &self,
+        raw: &str,
+        allowed_ports: &[u16],
+        label: &str,
+        enforce_allowlist: bool,
+    ) -> Result<String, String> {
+        let port =
+            parse_loopback_http_port(raw).map_err(|e| format!("{label} 目标地址不受允许: {e}"))?;
+        if self.is_forbidden_web_port(port) {
+            return Err(format!(
+                "{label} 目标端口 {port} 属于本机控制面 / 网关 / 反代保留端口，禁止代理"
+            ));
+        }
+        if enforce_allowlist && (allowed_ports.is_empty() || !allowed_ports.contains(&port)) {
+            return Err(format!(
+                "{label} 目标端口 {port} 不在允许的默认端口白名单内"
+            ));
+        }
+        let trimmed = raw.trim();
+        let authority = trimmed
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or(trimmed)
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("");
+        let host = if let Some(after) = authority.strip_prefix('[') {
+            after.split_once(']').map(|(h, _)| h).unwrap_or(after)
+        } else {
+            authority.split(':').next().unwrap_or(authority)
+        };
+        let host_lower = host.to_ascii_lowercase();
+        let literal_host = if host_lower == "localhost" {
+            use std::net::ToSocketAddrs;
+            let addrs: Vec<std::net::SocketAddr> = (host, port)
+                .to_socket_addrs()
+                .map_err(|e| format!("{label} localhost 解析失败，拒绝代理: {e}"))?
+                .collect();
+            if addrs.is_empty() || !addrs.iter().all(|a| a.ip().is_loopback()) {
+                return Err(format!(
+                    "{label} localhost 解析结果包含非回环地址，拒绝代理"
+                ));
+            }
+            if addrs.iter().any(|a| a.is_ipv4()) {
+                "127.0.0.1".to_string()
+            } else {
+                "[::1]".to_string()
+            }
+        } else if host_lower.contains(':') {
+            "[::1]".to_string()
+        } else if host_lower.parse::<std::net::Ipv4Addr>().is_ok() {
+            "127.0.0.1".to_string()
+        } else {
+            return Err(format!("{label} 目标主机不是本机回环字面量"));
+        };
+        // WebProxy 仅支持 http 目标：统一输出 http + 回环 IP 字面量 URL。
+        Ok(format!("http://{literal_host}:{port}"))
+    }
+
+    fn add_web_ref(&self, key: &str, caller_node_id: &str) {
+        self.web_refs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key.to_string())
+            .or_default()
+            .insert(caller_node_id.to_string());
     }
 }
 
@@ -193,6 +310,10 @@ impl RemoteHarnessHost for NodeHarnessHost {
             .runtime
             .leases()
             .claim(&view.id, caller_node_id, now_ms());
+        self.session_owners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(view.id.clone(), caller_node_id.to_string());
 
         Ok(RemoteCreatedSession {
             session: session_view_to_summary(view),
@@ -215,8 +336,44 @@ impl RemoteHarnessHost for NodeHarnessHost {
         let _ = &params.holder;
         let now = now_ms();
         let id = params.session_id.as_str();
+        // P0-3：远端会话操作严格限定于 MeshShared 会话；非共享或已禁用 Harness 一律拒绝。
+        let session_view = self.runtime.sessions().get(id).map_err(|e| e.to_string())?;
+        let allowed_providers = self.runtime.config().allowed_providers.clone();
+        let harness = self
+            .runtime
+            .harnesses()
+            .get(&session_view.provider, &allowed_providers)
+            .ok_or_else(|| {
+                format!(
+                    "会话所属智能体 `{}` 不在本机白名单内",
+                    session_view.provider
+                )
+            })?;
+        if !harness.enabled || !harness.allowed || harness.share_scope != ShareScope::MeshShared {
+            return Err(format!(
+                "智能体 `{}` 未开启组网共享（或非本机白名单），拒绝远端会话操作",
+                harness.id
+            ));
+        }
+        let owner = self
+            .session_owners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned();
+        let controller = self.runtime.leases().view(id, now).controller;
+        // claim：仅会话创建者（租约过期后可收回）或当前控制器本人（幂等）可申请/获取控制权；
+        // 无 `session_owners` 记录的本机控制台会话只允许当前控制器幂等 claim，陌生远端不能自助抢占。
+        let check_claim_allowed = || -> Result<(), String> {
+            if controller.as_deref() == Some(holder) || owner.as_deref() == Some(holder) {
+                Ok(())
+            } else {
+                Err("仅会话创建者或当前控制器可申请/获取会话控制权".to_string())
+            }
+        };
         let view = match params.action.as_str() {
             "claim" => {
+                check_claim_allowed()?;
                 self.runtime
                     .leases()
                     .claim(id, holder, now)
@@ -239,6 +396,9 @@ impl RemoteHarnessHost for NodeHarnessHost {
                 self.runtime.sessions().get(id).map_err(|e| e.to_string())?
             }
             "request-control" => {
+                if owner.as_deref() != Some(holder) && controller.as_deref() != Some(holder) {
+                    return Err("非会话创建者/控制器不能向该会话请求控制权".to_string());
+                }
                 self.runtime
                     .leases()
                     .request_control(id, holder, now)
@@ -252,6 +412,15 @@ impl RemoteHarnessHost for NodeHarnessHost {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| "grant-control 缺少目标持有者 to".to_string())?;
+                // 仅当前控制器本人可转移；目标只能是会话创建者（归还给归属方）或控制器自己。
+                if controller.as_deref() != Some(holder) {
+                    return Err("仅当前会话控制器可以授予控制权".to_string());
+                }
+                if to != holder && owner.as_deref() != Some(to) {
+                    return Err(
+                        "grant-control 只能把控制权交还给会话创建者，拒绝转给第三方".to_string()
+                    );
+                }
                 self.runtime
                     .leases()
                     .grant_control(id, holder, to, now)
@@ -286,6 +455,14 @@ impl RemoteHarnessHost for NodeHarnessHost {
                 self.runtime.forget_session(id);
                 // 托管 WebUI 会话终止后同步回收其绑定反代，避免孤儿监听与端口泄漏。
                 self.stop_owned_proxies(id);
+                self.session_owners
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(id);
+                self.web_refs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(id);
                 view
             }
             other => return Err(format!("不支持的远程会话动作 `{other}`")),
@@ -295,7 +472,7 @@ impl RemoteHarnessHost for NodeHarnessHost {
 
     fn open_web(
         &self,
-        _caller_node_id: &str,
+        caller_node_id: &str,
         params: &RemoteWebOpenParams,
     ) -> Result<RemoteWebOpened, String> {
         let allowed = self.runtime.config().allowed_providers.as_slice();
@@ -351,24 +528,22 @@ impl RemoteHarnessHost for NodeHarnessHost {
                     session_token_expires_in_ms: None,
                 });
             }
-            // P0-3（SSRF）：Tunnel 反代目标必须是回环地址，且端口落在 harness 默认端口白名单内。
-            // 自定义 ExternalWeb 没有内置 web_profile，其白名单即本机管理员在 harness 里配置的
-            // 唯一回环 URL 端口（仍严格校验 loopback + 端口匹配，不能借此代理任意端口）。
-            let allowed_ports = if allowed_ports.is_empty() {
-                parse_url_port(&ext.url)
-                    .map(|port| vec![port])
-                    .ok_or_else(|| {
-                        format!("外部 WebUI `{}` 配置的 URL 缺少有效端口", harness.label)
-                    })?
+            // P0-3（SSRF）：Tunnel 反代目标必须是回环地址字面量，且端口受白名单约束：
+            // - 配置了 `default_ports`：严格按 `default_ports` 校验；
+            // - 未配置 `default_ports`（自定义 ExternalWeb）：目标 URL 本身即管理员配置的 `ext.url`，
+            //   端口天然等于 `ext.url` 端口（不会引入第二个端口），同时仍强制过黑名单
+            //   （控制 API / 网关 / 已登记反代监听端口一律拒绝）与回环字面量化。
+            let target = if allowed_ports.is_empty() {
+                self.normalize_loopback_target(&ext.url, &[], "外部 WebUI", false)?
             } else {
-                allowed_ports
+                self.normalize_loopback_target(&ext.url, &allowed_ports, "外部 WebUI", true)?
             };
-            validate_loopback_web_target(&ext.url, &allowed_ports, "外部 WebUI")?;
             let gw_port = self.active_gateway_port().ok_or_else(|| {
                 "本节点 Mesh Session 网关未启动，无法建立 WebUI 安全隧道".to_string()
             })?;
             let owner_id = format!("extweb:{}", harness.id);
-            let proxy = ensure_loopback_proxy(&self.runtime, &ext.url, &harness.label, &owner_id)?;
+            let proxy = ensure_loopback_proxy(&self.runtime, &target, &harness.label, &owner_id)?;
+            self.add_web_ref(&owner_id, caller_node_id);
             return Ok(RemoteWebOpened {
                 access_mode: "tunnel".into(),
                 session_id: owner_id,
@@ -396,9 +571,15 @@ impl RemoteHarnessHost for NodeHarnessHost {
                     harness.label
                 ));
             }
-            let target = format!("http://127.0.0.1:{port}");
+            let target = self.normalize_loopback_target(
+                &format!("http://127.0.0.1:{port}"),
+                &allowed_ports,
+                "远程 WebUI",
+                true,
+            )?;
             let owner_id = format!("extweb:{}:{port}", harness.id);
             let proxy = ensure_loopback_proxy(&self.runtime, &target, &harness.label, &owner_id)?;
+            self.add_web_ref(&owner_id, caller_node_id);
             return Ok(RemoteWebOpened {
                 access_mode: "tunnel".into(),
                 session_id: owner_id,
@@ -436,6 +617,7 @@ impl RemoteHarnessHost for NodeHarnessHost {
         if let Some((existing, proxy)) =
             self.reusable_web_session(&harness.id, workspace.as_deref())
         {
+            self.add_web_ref(&existing.id, caller_node_id);
             return Ok(RemoteWebOpened {
                 access_mode: "tunnel".into(),
                 session_id: existing.id,
@@ -522,12 +704,20 @@ impl RemoteHarnessHost for NodeHarnessHost {
             )
         })?;
 
-        let proxy = ensure_loopback_proxy(
-            &self.runtime,
+        // 托管 WebUI 捕获到的可能是动态端口（不在 default_ports 内），允许捕获端口自身，
+        // 但仍强制回环校验、localhost 字面量化与控制面/网关/反代监听端口黑名单。
+        let target = self.normalize_loopback_target(
             &captured.target_origin,
-            &harness.label,
-            &view.id,
+            &fallback_ports,
+            "托管 WebUI",
+            false,
         )?;
+        let proxy = ensure_loopback_proxy(&self.runtime, &target, &harness.label, &view.id)?;
+        self.session_owners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(view.id.clone(), caller_node_id.to_string());
+        self.add_web_ref(&view.id, caller_node_id);
         cleanup.armed = false;
         Ok(RemoteWebOpened {
             access_mode: "tunnel".into(),
@@ -544,7 +734,7 @@ impl RemoteHarnessHost for NodeHarnessHost {
 
     fn close_web(
         &self,
-        _caller_node_id: &str,
+        caller_node_id: &str,
         params: &mobihop_agent::remote::RemoteWebCloseParams,
     ) -> Result<(), String> {
         let proxies = self.runtime.webproxies();
@@ -559,6 +749,40 @@ impl RemoteHarnessHost for NodeHarnessHost {
                 "反代 {} 不属于会话 {}",
                 params.proxy_id, params.session_id
             ));
+        }
+        // 引用计数与归属校验：只释放调用方自己的引用；仍有其它引用时绝不停止共享反代。
+        let ref_key = params.session_id.clone();
+        {
+            let mut refs_map = self.web_refs.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(refs) = refs_map.get_mut(&ref_key) {
+                if !refs.contains(caller_node_id) {
+                    if !refs.is_empty() {
+                        return Err("非本人打开的远程反代引用，拒绝关闭".to_string());
+                    }
+                } else {
+                    refs.remove(caller_node_id);
+                }
+                if !refs.is_empty() {
+                    return Ok(());
+                }
+                refs_map.remove(&ref_key);
+            } else {
+                // 无远端引用记录：本机控制台自行打开的反代不允许远端误关；
+                // 远端创建的托管会话也只允许其创建者关闭。
+                let owners = self
+                    .session_owners
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                match owners.get(&params.session_id) {
+                    Some(owner) if owner == caller_node_id => {}
+                    Some(_) => {
+                        return Err("非本人创建的远程会话反代，拒绝关闭".to_string());
+                    }
+                    None => {
+                        return Err("该反代非远端打开，拒绝远端关闭本机反代".to_string());
+                    }
+                }
+            }
         }
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(proxies.stop(&params.proxy_id))
@@ -681,7 +905,7 @@ fn parse_loopback_http_port(raw: &str) -> Result<u16, String> {
 
 /// P0-3（SSRF 防护）：受远端触发的 WebUI 反代目标必须是本机回环 HTTP(S) URL，
 /// 且端口必须落在 harness 的默认端口白名单内（白名单为空 ⇒ 拒绝，fail-closed）。
-#[cfg(any(feature = "agent", test))]
+#[cfg(test)]
 fn validate_loopback_web_target(
     target: &str,
     allowed_ports: &[u16],
@@ -704,13 +928,21 @@ fn ensure_loopback_proxy(
     label: &str,
     owner_session_id: &str,
 ) -> Result<mobihop_host::WebProxyView, String> {
+    let normalized = |s: &str| s.trim().trim_end_matches('/').to_string();
     if let Some(existing) = runtime
         .webproxies()
         .list()
         .into_iter()
         .find(|p| p.owner_session_id.as_deref() == Some(owner_session_id))
     {
-        return Ok(existing);
+        if normalized(&existing.target) == normalized(target) {
+            return Ok(existing);
+        }
+        // 同一 owner 目标已变化：先停掉指向旧目标的反代，避免复用错目标。
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(runtime.webproxies().stop(&existing.id))
+        })
+        .map_err(|e| format!("回收目标已过期的本机回环反代失败: {e}"))?;
     }
     let spec = mobihop_host::WebProxySpec {
         target: target.to_string(),

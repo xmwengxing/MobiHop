@@ -8,7 +8,6 @@ import { PROFILE_COLORS, PROFILE_ICONS, profileIcon } from '../data/profileIcons
 import { useApi } from '../hooks/useApi';
 import { useBackendStatus } from '../hooks/useBackendStatus';
 import { useCapabilities } from '../hooks/useCapabilities';
-import { useDeviceAdmission } from '../hooks/useDeviceAdmission';
 import { useNetworkProfiles } from '../hooks/useNetworkProfiles';
 import { useNodeRuntime } from '../hooks/useNodeRuntime';
 import { CopyText } from './CopyText';
@@ -20,8 +19,6 @@ import { StateBanner } from './StateBanner';
 import { SurfaceLink } from './SurfaceLink';
 import { NetworkKeyRotation, TemporaryAssistBanner } from './TemporaryAssistCard';
 import { TemporaryInviteCard } from './TemporaryInviteCard';
-import { DeviceRevocationCard } from './DeviceRevocationCard';
-import { DeviceApprovalCard } from './DeviceApprovalCard';
 import { useI18n } from '../i18n';
 import type { MessageParams } from '../i18n/core';
 import { tNet, type NetworkKey } from '../i18n/network';
@@ -519,8 +516,6 @@ export function NetworkPanel({ surface, tab = 'overview', blocked = false, openC
   const mutation = useRef(false);
   const createRequested = useRef(false);
   const runtime = useNodeRuntime();
-  // Phase 4：吊销与入网审批共享同一份轮询状态，避免两张卡片各发 2 个请求 / 8s。
-  const deviceAdmission = useDeviceAdmission(surface !== 'gui' && tab === 'invites');
   const config = configQuery.error || !backend.online ? null : configQuery.data;
   // 目录读取失败/后端离线时保留上次成功的目录（useApi 不清旧数据）：
   // 创建/切换网络触发控制面重启的窗口里，列表应留着并提示「切换中」，
@@ -909,10 +904,19 @@ export function NetworkPanel({ surface, tab = 'overview', blocked = false, openC
         </Section>
       </div>
       {gui ? null : <NetworkKeyRotation configured={ready && !blocked && !restarting && !pendingRestart} />}
-      {/* ADR-0022：按设备吊销只进完整 WebUI（专业开关纪律；快速面板不重复入口）。 */}
-      {gui ? null : <DeviceRevocationCard admission={deviceAdmission} />}
-      {/* P1-2：入网审批队列只进完整 WebUI（专业开关纪律；快速面板不重复入口）。 */}
-      {gui ? null : <DeviceApprovalCard admission={deviceAdmission} />}
+      {/* 准入审批与密码学吊销唯一写入口已收归「安全 → 访问与 ACL」，此处仅留入口指引（杜绝双写）。 */}
+      {gui ? null : (
+        <Section
+          title={locale === 'zh-CN' ? '设备准入与密码学吊销' : 'Device Admission & Revocation'}
+          description={locale === 'zh-CN'
+            ? '准入策略切换、待批准新设备审批与按设备吊销已统一移至安全中心管理，避免两处修改互相覆盖。'
+            : 'Admission policy, device approvals, and cryptographic revocation are now managed in Security to avoid duplicate write entry points.'}
+        >
+          <a href="#security-access" className="console-link">
+            {locale === 'zh-CN' ? '前往「安全 → 访问与 ACL」管理设备准入与吊销 →' : 'Manage device admission & revocation in Security → Access & ACL →'}
+          </a>
+        </Section>
+      )}
       {pendingRestart && !restarting ? restart : null}
     </> : null}
 

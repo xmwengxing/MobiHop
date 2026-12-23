@@ -8,9 +8,9 @@
  * 未启用策略的节点返回 503：卡片如实显示「未启用授权策略」，不渲染空队列冒充可用。
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, RefreshCw, ShieldQuestion, TimerReset, X } from 'lucide-react';
-import { decideApproval, fetchApprovals, revokeApprovalLease } from '../api/client';
+import { decideApproval, fetchApprovals, fetchTrust, revokeApprovalLease } from '../api/client';
 import type { ApprovalList, ApprovalStateView } from '../api/types';
 import { Section } from './Section';
 import { useConfirm } from './Modal';
@@ -18,11 +18,12 @@ import { useCapabilities } from '../hooks/useCapabilities';
 import { useI18n, type MessageParams } from '../i18n';
 import { tAgents, type AgentsMessageKey } from '../i18n/agents';
 
-const LEASE_OPTIONS: { id: 'once' | '15' | '30' | 'session'; ms?: number }[] = [
+// 后端 MAX_LEASE_MS 已收紧为 4h，且固定时长租约不随浏览器会话结束失效；档位文案必须如实反映时长。
+const LEASE_OPTIONS: { id: 'once' | '15' | '30' | '120'; ms?: number }[] = [
   { id: 'once' },
   { id: '15', ms: 15 * 60 * 1000 },
   { id: '30', ms: 30 * 60 * 1000 },
-  { id: 'session', ms: 8 * 60 * 60 * 1000 },
+  { id: '120', ms: 120 * 60 * 1000 },
 ];
 
 const STATE_META: Record<ApprovalStateView, { labelKey: AgentsMessageKey; className: string }> = {
@@ -56,38 +57,63 @@ export function ApprovalQueueCard() {
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
-  const [leaseChoice, setLeaseChoice] = useState<'once' | '15' | '30' | 'session'>('once');
+  const [leaseChoice, setLeaseChoice] = useState<'once' | '15' | '30' | '120'>('once');
+  const [trustMode, setTrustMode] = useState<string | null>(null);
+  const strictOnceOnly = trustMode === 'strict_zero_trust';
   const [confirm, confirmDialog] = useConfirm();
+  const inFlightRef = useRef(false);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+  const load = useCallback(async (quiet = false) => {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
+    if (!quiet) setLoading(true);
     try {
-      setData(await fetchApprovals(50));
+      const next = await fetchApprovals(50);
+      setData(next);
+      setError(null);
     } catch (e) {
-      setData(null);
       setError(e instanceof Error ? e.message : String(e));
     } finally {
+      inFlightRef.current = false;
       setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    void load();
+    void load(false);
+    void fetchTrust()
+      .then((view) => setTrustMode(view.mode))
+      .catch(() => setTrustMode(null));
     const timer = window.setInterval(() => {
-      if (!document.hidden) void load();
+      if (!document.hidden) void load(true);
     }, 5_000);
     return () => window.clearInterval(timer);
   }, [load]);
 
   async function decide(id: string, approve: boolean) {
     if (!canWrite || busyId || loading) return;
+    const targetItem = data?.approvals.find((item) => item.id === id);
+    if (approve) {
+      const effectiveChoice = strictOnceOnly ? 'once' : leaseChoice;
+      const leaseLabel = LEASE_OPTIONS.find((item) => item.id === effectiveChoice)?.id ?? 'once';
+      const ok = await confirm({
+        title: locale === 'zh-CN' ? '批准这条远端请求？' : 'Approve this remote request?',
+        message: targetItem
+          ? `${targetItem.target} · ${targetItem.action}（${targetItem.callerAgent} @ ${targetItem.callerDevice}）`
+          : id,
+        detail: locale === 'zh-CN'
+          ? `授权范围：${leaseLabel === 'once' ? (strictOnceOnly ? '仅放行一次（严格零信任模式强制一次性批准）' : '仅放行一次') : leaseLabel === '120' ? '2 小时固定租约（到期自动失效）' : `${leaseLabel} 分钟固定租约`}。${targetItem?.paramsDigest ? `参数摘要：${targetItem.paramsDigest}` : ''}挂起等待中的调用批准后自动继续执行，请确认目标与调用方身份可信。`
+          : `Grant scope: ${leaseLabel === 'once' ? 'once only' : leaseLabel === '120' ? '2-hour fixed lease' : `${leaseLabel}-minute fixed lease`}. Suspended calls resume automatically once approved. ${targetItem?.paramsDigest ? `Digest: ${targetItem.paramsDigest}` : ''}Confirm the caller and target are trusted.`,
+        confirmText: ta('common.approve'),
+      });
+      if (!ok) return;
+    }
     setBusyId(id);
     setError(null);
     try {
-      const leaseMs = LEASE_OPTIONS.find((item) => item.id === leaseChoice)?.ms;
+      const leaseMs = strictOnceOnly ? undefined : LEASE_OPTIONS.find((item) => item.id === leaseChoice)?.ms;
       await decideApproval(id, approve, 'webui', leaseMs);
-      await load();
+      await load(true);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -97,9 +123,11 @@ export function ApprovalQueueCard() {
 
   async function revokeLease(id: string) {
     if (!canWrite || busyId) return;
+    const lease = data?.leases?.find((item) => item.id === id);
     const ok = await confirm({
       title: ta('approval.revokeLease'),
-      message: id,
+      message: lease ? `${lease.callerAgent ? `${lease.callerAgent} @ ` : ''}${lease.callerDevice} → ${lease.target} · ${lease.action}` : id,
+      detail: `${ta('approval.idMeta', { agent: lease?.callerAgent ?? '-', device: lease?.callerDevice ?? '-', id })}`,
       confirmText: ta('approval.revokeLease'),
       tone: 'danger',
     });
@@ -108,7 +136,7 @@ export function ApprovalQueueCard() {
     setError(null);
     try {
       await revokeApprovalLease(id);
-      await load();
+      await load(true);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -147,12 +175,14 @@ export function ApprovalQueueCard() {
         </p>
       )}
 
-      {/* B-8（U3）：批准后不会自动执行 —— 调用方必须重试一次，界面必须说清楚。 */}
+      {/* D3：挂起等待中的请求在批准后立即唤醒续执行；只有超时落盘的请求才需重新发起。 */}
       <p className="mt-2 rounded-md border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-[11px] leading-relaxed text-amber-200/90">
-        {ta('approval.retryLead')}<strong>{ta('approval.retryStrong1')}</strong>{ta('approval.retryMid')}<strong>{ta('approval.retryStrong2')}</strong>{ta('approval.retryEnd')}
+        {locale === 'zh-CN'
+          ? '挂起等待期间批准将自动继续执行；仅超时转持久化队列的需重新发起。对端批准后请留意顶栏通知；本地批准即写入租约，后续同目标同动作调用在租约期内免审。'
+          : 'Requests suspended while waiting resume automatically once approved; only requests that timed out into the persisted queue need to be submitted again. Approvals here also write a lease so matching follow-up calls skip re-approval until expiry.'}
       </p>
 
-      {!error && data && (
+      {data && (
         <>
           <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-400">
             <span className="inline-flex items-center gap-1">
@@ -161,21 +191,27 @@ export function ApprovalQueueCard() {
             </span>
             <span>{ta('approval.totalCount', { count: data.total })}</span>
             <span>{data.policyActive ? ta('approval.policyActive') : ta('approval.policyInactive')}</span>
-            <label className="ml-auto inline-flex items-center gap-1.5 text-[11px] text-slate-400">
-              <TimerReset aria-hidden="true" className="h-3.5 w-3.5" />
-              {ta('approval.leaseSelect')}
-              <select
-                value={leaseChoice}
-                onChange={(event) => setLeaseChoice(event.target.value as typeof leaseChoice)}
-                disabled={!canWrite}
-                className="rounded border border-slate-700 bg-slate-900 px-1.5 py-1 text-[11px] text-slate-200 disabled:opacity-60"
-              >
-                <option value="once">{ta('approval.leaseOnce')}</option>
-                <option value="15">{ta('approval.lease15')}</option>
-                <option value="30">{ta('approval.lease30')}</option>
-                <option value="session">{ta('approval.leaseSession')}</option>
-              </select>
-            </label>
+            {strictOnceOnly ? (
+              <span className="ml-auto text-[11px] text-slate-400">
+                {locale === 'zh-CN' ? '严格零信任模式：仅批准一次' : 'Strict zero-trust: approve once only'}
+              </span>
+            ) : (
+              <label className="ml-auto inline-flex items-center gap-1.5 text-[11px] text-slate-400">
+                <TimerReset aria-hidden="true" className="h-3.5 w-3.5" />
+                {ta('approval.leaseSelect')}
+                <select
+                  value={leaseChoice}
+                  onChange={(event) => setLeaseChoice(event.target.value as typeof leaseChoice)}
+                  disabled={!canWrite}
+                  className="rounded border border-slate-700 bg-slate-900 px-1.5 py-1 text-[11px] text-slate-200 disabled:opacity-60"
+                >
+                  <option value="once">{ta('approval.leaseOnce')}</option>
+                  <option value="15">{ta('approval.lease15')}</option>
+                  <option value="30">{ta('approval.lease30')}</option>
+                  <option value="120">{locale === 'zh-CN' ? '2 小时' : '2 hours'}</option>
+                </select>
+              </label>
+            )}
           </div>
 
           {data.approvals.length === 0 ? (

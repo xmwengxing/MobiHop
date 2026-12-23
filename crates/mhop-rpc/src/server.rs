@@ -13,7 +13,9 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
+#[cfg(feature = "agent")]
+use axum::extract::DefaultBodyLimit;
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, post, put};
@@ -4239,10 +4241,18 @@ async fn get_sandbox(
     ))
 }
 
+/// 沙箱保存可选乐观锁参数（`?revision=` 或 `?expectedRevision=`；不传保持旧行为）。
+#[derive(Debug, Deserialize)]
+struct SandboxRevisionQuery {
+    #[serde(default, alias = "expectedRevision")]
+    revision: Option<String>,
+}
+
 /// 沙箱配置更新。
 async fn put_sandbox(
     State(state): State<Arc<ApiState>>,
     headers: axum::http::HeaderMap,
+    Query(rev_q): Query<SandboxRevisionQuery>,
     Json(cfg): Json<SandboxConfig>,
 ) -> Result<Json<SandboxConfig>, ApiError> {
     authorize(&state, &headers, None)?;
@@ -4257,9 +4267,11 @@ async fn put_sandbox(
     }
     let store = state.config_store()?;
     Ok(Json(
-        tokio::task::spawn_blocking(move || store.set_sandbox(cfg))
-            .await
-            .map_err(|_| ApiError::Internal("保存沙箱任务失败".into()))??,
+        tokio::task::spawn_blocking(move || {
+            store.set_sandbox_with_revision(cfg, rev_q.revision.as_deref())
+        })
+        .await
+        .map_err(|_| ApiError::Internal("保存沙箱任务失败".into()))??,
     ))
 }
 
@@ -4340,8 +4352,11 @@ async fn mcp_config(
 ) -> Result<Json<McpConfig>, ApiError> {
     authorize(&state, &headers, None)?;
     let client = q.client.as_deref().unwrap_or("claude-code");
-    let (args, note) = mcp_bridge_args(&state);
-    let command = mcp_bridge_command();
+    if crate::mcp_clients::find_target(client).is_none() {
+        return Err(ApiError::BadRequest(format!("未知客户端: {client}")));
+    }
+    let (args, note) = mcp_bridge_args(&state).map_err(ApiError::Conflict)?;
+    let command = mcp_bridge_command().map_err(ApiError::Conflict)?;
     let (config, format) = crate::mcp_clients::render_snippet(client, &command, &args)
         .map_err(ApiError::BadRequest)?;
     Ok(Json(McpConfig {
@@ -4351,36 +4366,65 @@ async fn mcp_config(
     }))
 }
 
-/// MCP 客户端启动的桥接命令：优先当前可执行文件绝对路径，避免 PATH 找不到 `mobihop`。
-fn mcp_bridge_command() -> String {
-    std::env::current_exe()
-        .ok()
-        .map(|p| p.display().to_string())
-        .filter(|p| !p.is_empty())
-        .unwrap_or_else(|| "mobihop".to_string())
+/// 校验并提取 MCP 桥接可执行文件路径（纯函数便于单测）。
+///
+/// 只接受文件主名为 `mobihop`（Windows 下 `mobihop.exe` 的 stem 即 `mobihop`）的可执行文件；
+/// 若当前宿主不是 `mobihop` CLI（例如测试 harness、桌面壳或第三方嵌入进程），**失败关闭**，
+/// 绝不把无 `mcp-bridge` 子命令的 exe 绝对路径写进用户客户端配置。
+fn mcp_bridge_command_for_exe(exe: Option<std::path::PathBuf>) -> Result<String, String> {
+    let path =
+        exe.ok_or_else(|| "无法定位当前进程可执行文件路径，拒绝生成/注入 MCP 桥命令".to_string())?;
+    let is_mobihop = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().eq_ignore_ascii_case("mobihop"))
+        .unwrap_or(false);
+    if !is_mobihop {
+        return Err(format!(
+            "当前进程可执行文件（{}）不是 mobihop CLI（不支持 mcp-bridge 子命令），拒绝生成/注入 MCP 配置",
+            path.display()
+        ));
+    }
+    let text = path.display().to_string();
+    if text.trim().is_empty() {
+        return Err("mobihop 可执行文件路径为空，拒绝生成 MCP 配置".into());
+    }
+    Ok(text)
 }
 
-/// 生成 `mobihop mcp-bridge [--config <path>]` 参数列表与可选提示。
+fn mcp_bridge_command() -> Result<String, String> {
+    mcp_bridge_command_for_exe(std::env::current_exe().ok())
+}
+
+/// 生成 `mobihop mcp-bridge --config <path>` 参数列表（纯函数便于单测）。
 ///
-/// 片段与一键注入共用这一份，保证「复制粘贴」与「自动写入」不会漂移。
-fn mcp_bridge_args(state: &ApiState) -> (Vec<String>, Option<String>) {
+/// `config_path` 缺失或为空时返回 `Err`：缺少 `--config` 的桥接进程没有数据面配置，
+/// 注入客户端后只会产生一个无法工作的 MCP server。
+fn mcp_bridge_args_for(
+    config_path: Option<String>,
+) -> Result<(Vec<String>, Option<String>), String> {
+    let path = config_path
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| {
+            "无法定位节点配置文件（config_path 为空），拒绝生成/注入缺少 --config 的 MCP 桥（否则桥接进程无数据面）"
+                .to_string()
+        })?;
+    Ok((
+        vec!["mcp-bridge".to_string(), "--config".to_string(), path],
+        None,
+    ))
+}
+
+/// 生成 `mobihop mcp-bridge --config <path>` 参数列表与可选提示。
+///
+/// 片段与一键注入共用这一份（含失败关闭条件），保证「复制粘贴」与「自动写入」不会漂移。
+fn mcp_bridge_args(state: &ApiState) -> Result<(Vec<String>, Option<String>), String> {
     let config_path = state
         .system
         .get()
         .and_then(|s| s.system_info().ok())
         .and_then(|info| info.config_path);
-    let mut args = vec!["mcp-bridge".to_string()];
-    let note = match &config_path {
-        Some(path) => {
-            args.push("--config".into());
-            args.push(path.clone());
-            None
-        }
-        None => Some(
-            "当前节点未暴露启动配置路径：片段缺少 --config，桥接器只能使用默认配置".to_string(),
-        ),
-    };
-    (args, note)
+    mcp_bridge_args_for(config_path)
 }
 
 /// 解析用于 MCP 客户端发现/注入的用户主目录（优先取节点 `HostConfig.session_env` 的 `agent_home`）。
@@ -4403,7 +4447,10 @@ async fn agent_mcp_client_discovery(
             "无法解析家目录（HOME / USERPROFILE 都未设置）".into(),
         ));
     };
-    let clients = crate::mcp_clients::detect(&home);
+    let detect_home = home.clone();
+    let clients = tokio::task::spawn_blocking(move || crate::mcp_clients::detect(&detect_home))
+        .await
+        .map_err(|e| ApiError::Internal(format!("MCP 客户端探测任务失败: {e}")))?;
     Ok(Json(serde_json::json!({
         "home": home.display().to_string(),
         "clients": clients,
@@ -4430,13 +4477,25 @@ async fn agent_mcp_client_inject(
             "无法解析家目录（HOME / USERPROFILE 都未设置）".into(),
         ));
     };
-    let (args, _note) = mcp_bridge_args(&state);
+    // 先校验客户端合法性（未知/不可注入返回 400），再校验桥命令与 --config 是否具备（否则 409）。
+    let target = crate::mcp_clients::find_target(&client)
+        .ok_or_else(|| ApiError::BadRequest(format!("未知客户端：{client}")))?;
+    if !target.injectable {
+        return Err(ApiError::BadRequest(format!(
+            "{} 的配置路径不固定，不支持一键注入，请手动粘贴片段",
+            target.label
+        )));
+    }
+    let (args, _note) = mcp_bridge_args(&state).map_err(ApiError::Conflict)?;
     let entry = serde_json::json!({
-        "command": mcp_bridge_command(),
+        "command": mcp_bridge_command().map_err(ApiError::Conflict)?,
         "args": args,
     });
     let outcome =
-        crate::mcp_clients::inject(&home, &client, &entry).map_err(ApiError::BadRequest)?;
+        tokio::task::spawn_blocking(move || crate::mcp_clients::inject(&home, &client, &entry))
+            .await
+            .map_err(|e| ApiError::Internal(format!("MCP 配置注入任务失败: {e}")))?
+            .map_err(ApiError::BadRequest)?;
     state.record_event(
         crate::events::EventKind::Config,
         crate::events::Severity::Warn,
@@ -4467,7 +4526,10 @@ async fn agent_mcp_client_remove(
             "无法解析家目录（HOME / USERPROFILE 都未设置）".into(),
         ));
     };
-    let outcome = crate::mcp_clients::remove(&home, &client).map_err(ApiError::BadRequest)?;
+    let outcome = tokio::task::spawn_blocking(move || crate::mcp_clients::remove(&home, &client))
+        .await
+        .map_err(|e| ApiError::Internal(format!("MCP 配置移除任务失败: {e}")))?
+        .map_err(ApiError::BadRequest)?;
     if outcome.outcome == "removed" {
         state.record_event(
             crate::events::EventKind::Config,
@@ -4495,29 +4557,33 @@ async fn get_authorization_policy(
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     authorize(&state, &headers, None)?;
-    let policy = state.approvals.get().and_then(|control| control.policy());
+    let control = state.approvals.get();
+    let policy = control.and_then(|control| control.policy());
+    let enabled = control
+        .map(|c| c.policy_enforced())
+        .unwrap_or(policy.is_some());
     let policy_path = state
         .agent_policy_path
         .get()
         .map(|p| p.display().to_string());
     Ok(Json(serde_json::json!({
-        "enabled": policy.is_some(),
+        "enabled": enabled,
         "policy": policy.clone().unwrap_or_else(|| {
             mobihop_agent::authorization::AuthorizationPolicy::default()
         }),
         "creatable": policy.is_none() && policy_path.is_some(),
         "policyPath": policy_path,
-        // 未启用时明确告知：保存只是写盘，必须重启节点才生效。
-        "restartRequired": policy.is_none(),
+        // 挂载了 ApprovalControl 的节点保存即热生效；仅未挂载控制后端的纯写盘 fallback 需重启。
+        "restartRequired": if control.is_some() { false } else { policy.is_none() },
     })))
 }
 
 /// E-5：`PUT /api/v1/agent/authorization-policy` —— 写入并**热加载**授权策略。
 ///
-/// - 策略已启用：原子写盘 + 热替换（失败时运行态不变），立即生效。
-/// - 策略**未启用**（首份）：只写盘并返回 `restartRequired: true` —— 入站端点的授权
-///   运行时是启动时构造的，无法热加；**绝不**让"控制台有策略、远端调用却不设闸门"
-///   这种假安全感出现。必须显式 `confirm`。
+/// - 已挂载 `ApprovalControl`（真实节点常驻挂载）：统一走 `control.update_policy` 原子写盘 +
+///   热替换并开启策略执行，立即生效（`restartRequired: false`），不重复手写策略文件。
+/// - 未挂载 `ApprovalControl`（仅配置路径的测试/极简环境）：fallback 只写盘并返回
+///   `restartRequired: true`。必须显式 `confirm`。
 async fn put_authorization_policy(
     State(state): State<Arc<ApiState>>,
     headers: axum::http::HeaderMap,
@@ -4557,6 +4623,13 @@ async fn put_authorization_policy(
         })));
     };
 
+    // 首次创建判定：已配置文件路径且磁盘尚不存在、同时策略尚未启用；
+    // 未挂 policy_path 的纯热替换后端保持 `created=false`。
+    let created = !control.policy_enforced()
+        && state
+            .agent_policy_path
+            .get()
+            .is_some_and(|path| !path.exists());
     let policy = control.update_policy(req.policy).map_err(|e| match e {
         crate::approvals::ApprovalError::NotFound(m) => ApiError::NotFound(m),
         crate::approvals::ApprovalError::Conflict(m) => ApiError::Conflict(m),
@@ -4575,7 +4648,7 @@ async fn put_authorization_policy(
     Ok(Json(serde_json::json!({
         "ok": true,
         "policy": policy,
-        "created": false,
+        "created": created,
         "restartRequired": false,
     })))
 }
@@ -4666,18 +4739,61 @@ async fn agent_call_timeline(
         .filter(|t| !t.is_empty())
     {
         match state.agent_control.get() {
-            Some(control) => match control.remote_call_audit(target, &call_id).await {
-                Ok(items) => {
-                    let (node_id, alias) = resolve_target_identity(control.as_ref(), target).await;
-                    steps.extend(crate::agent_stats::remote_steps(&items, &node_id, &alias));
-                    remote_included = true;
+            Some(control) => {
+                // 跨机任务远端 request_id 常带 `mh-task-` 前缀（`remote_request_id`），而调用方
+                // 传入的可能是任务原始 id 或完整 `mh-task-...`：先查原值，空或失败时查备选形式。
+                let alt_id = call_id
+                    .strip_prefix("mh-task-")
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("mh-task-{call_id}"));
+                let first = control.remote_call_audit(target, &call_id).await;
+                let need_alt = match &first {
+                    Ok(items) => items.is_empty(),
+                    Err(_) => true,
+                };
+                let second = if need_alt && alt_id != call_id {
+                    control.remote_call_audit(target, &alt_id).await.ok()
+                } else {
+                    None
+                };
+                match first {
+                    Ok(mut items) => {
+                        if let Some(extra) = second {
+                            items.extend(extra);
+                        }
+                        let (node_id, alias) =
+                            resolve_target_identity(control.as_ref(), target).await;
+                        steps.extend(crate::agent_stats::remote_steps(&items, &node_id, &alias));
+                        remote_included = true;
+                    }
+                    Err(error) => {
+                        if let Some(items) = second {
+                            let (node_id, alias) =
+                                resolve_target_identity(control.as_ref(), target).await;
+                            steps
+                                .extend(crate::agent_stats::remote_steps(&items, &node_id, &alias));
+                            remote_included = true;
+                        } else {
+                            remote_error = Some(error.to_string());
+                        }
+                    }
                 }
-                Err(error) => remote_error = Some(error.to_string()),
-            },
+            }
             None => remote_error = Some("本节点未接入调度后端，无法取回跨机步骤".into()),
         }
     }
     steps.sort_by_key(|step| step.at_ms);
+    let mut seen_steps = std::collections::HashSet::new();
+    steps.retain(|step| {
+        seen_steps.insert((
+            step.at_ms,
+            step.node_id.clone(),
+            step.role.clone(),
+            step.tool.clone(),
+            step.outcome.clone(),
+            step.duration_ms,
+        ))
+    });
     Ok(Json(crate::agent_stats::CallTimeline {
         call_id,
         steps,
@@ -5048,7 +5164,10 @@ async fn agent_audit_verify(
     let log = state
         .audit_log()
         .ok_or_else(|| ApiError::Unavailable("当前节点未挂载智能体审计日志".into()))?;
-    log.verify()
+    // verify 会同步读取并逐行哈希整个 JSONL 文件，放到阻塞线程池避免卡住 Tokio worker。
+    tokio::task::spawn_blocking(move || log.verify())
+        .await
+        .map_err(|e| ApiError::Internal(format!("校验审计哈希链任务失败: {e}")))?
         .map(Json)
         .map_err(|e| ApiError::Internal(format!("校验审计哈希链失败: {e}")))
 }
@@ -5064,11 +5183,26 @@ async fn agent_audit_export(
         .get()
         .cloned()
         .ok_or_else(|| ApiError::Unavailable("当前节点未启用审计签名导出".into()))?;
-    control
-        .export_signed()
-        .await
-        .map(Json)
-        .map_err(ApiError::Conflict)
+    control.export_signed().await.map(Json).map_err(|e| {
+        // 注：节点侧 export_signed 内部已用 spawn_blocking 做文件读取/验链/签名。
+        // 这里只负责把错误如实分类为合适的 HTTP 状态码：
+        // 哈希链断裂/日志为空/编码非法 → 409 Conflict；审计文件不存在 → 404；I/O 故障 → 500。
+        if e.contains("读取审计日志失败") {
+            if e.contains("NotFound")
+                || e.contains("找不到")
+                || e.contains("os error 2")
+                || e.contains("os error 3")
+            {
+                ApiError::NotFound(e)
+            } else {
+                ApiError::Internal(e)
+            }
+        } else if e.contains("任务失败") || e.contains("写出") || e.contains("写入") {
+            ApiError::Internal(e)
+        } else {
+            ApiError::Conflict(e)
+        }
+    })
 }
 
 async fn agent_audit(
@@ -5273,12 +5407,15 @@ async fn agent_fuse(
     headers: axum::http::HeaderMap,
 ) -> Result<Json<FuseResponse>, ApiError> {
     authorize(&state, &headers, None)?;
+    // 本地熔断（取消排队/待审批/执行任务）是本地同步操作，必须先立即生效；
+    // 若先 await 远端 abort_remote_calls，远端卡顿会拖延本机止损。
+    let local_fuse = state.agent_control.get().map(|control| control.fuse());
     let mcp_calls_aborted = match state.mcp_bridge.get() {
         Some(bridge) => bridge.abort_remote_calls().await,
         None => 0,
     };
-    if let Some(control) = state.agent_control.get() {
-        let result = control.fuse().map_err(ApiError::from)?;
+    if let Some(result) = local_fuse {
+        let result = result.map_err(ApiError::from)?;
         let guard = state.aborted_tasks.lock();
         if let Ok(mut aborted) = guard {
             *aborted = result.aborted;
@@ -5860,7 +5997,10 @@ pub async fn serve(
     crate::plugin_ui::spawn_plugin_boot_loader(state.clone());
     crate::plugin_ui::spawn_remote_desktop_watcher(state.clone());
     crate::plugin_ui::spawn_file_transfer_watcher(state.clone());
-    let app = build_router(state);
+    // 防 DNS Rebinding / 跨站写入守卫挂在生产监听入口 `serve()`：
+    // 集成测试大量使用 `build_router` 并自定义非 IP Host（如 `Host: x`）测试网关拓扑分支，
+    // 故不在 `build_router` 上强挂以免破坏拓扑契约测试。
+    let app = build_router(state).layer(axum::middleware::from_fn(crate::auth::host_origin_guard));
     let listener = tokio::net::TcpListener::bind(listen).await?;
     let addr = listener.local_addr()?;
     let handle = tokio::spawn(async move {
@@ -5933,6 +6073,32 @@ mod traffic_window_tests {
         let r2 = w.peer_rates_at(second, t + std::time::Duration::from_secs(3));
         assert_eq!(r2.get(&p1), Some(&(8_000, 16_000)));
         assert_eq!(r2.get(&p2), Some(&(0, 4_000)));
+    }
+
+    #[test]
+    fn mcp_bridge_args_require_non_empty_config_path() {
+        assert!(mcp_bridge_args_for(None).is_err());
+        assert!(mcp_bridge_args_for(Some("   ".into())).is_err());
+        let (args, note) = mcp_bridge_args_for(Some("C:/mock/node.toml".into())).unwrap();
+        assert_eq!(args, vec!["mcp-bridge", "--config", "C:/mock/node.toml"]);
+        assert!(note.is_none());
+    }
+
+    #[test]
+    fn mcp_bridge_command_requires_mobihop_executable_stem() {
+        assert!(mcp_bridge_command_for_exe(None).is_err());
+        assert!(mcp_bridge_command_for_exe(Some(std::path::PathBuf::from(
+            "C:/target/debug/deps/api-123456.exe"
+        )))
+        .is_err());
+        assert!(mcp_bridge_command_for_exe(Some(std::path::PathBuf::from(
+            "C:/target/debug/mobihop.exe"
+        )))
+        .is_ok());
+        assert!(mcp_bridge_command_for_exe(Some(std::path::PathBuf::from(
+            "/usr/local/bin/mobihop"
+        )))
+        .is_ok());
     }
 
     /// D8-P3：多网络实例的指标样本带 `instance` 标签；HELP/TYPE 行不动。

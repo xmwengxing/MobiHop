@@ -15,7 +15,7 @@
 //!
 //! **纪律**：Agent 流量走数据面（E2E 加密），**不经过控制面**。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -197,6 +197,8 @@ pub mod error_codes {
     pub const TARGET_UNREACHABLE: i64 = -32002;
     /// **权限拒绝** —— 调用方不在授权来源列表（零信任默认）。
     pub const PERMISSION_DENIED: i64 = -32000;
+    /// 本地出站保护拦截（并发/速率/日预算超限或目标熔断冷却中）。
+    pub const OUTBOUND_LIMITED: i64 = -32003;
 }
 
 /// 各入口共用的内置受控工具注册。
@@ -214,6 +216,13 @@ pub fn register_builtin_tools(bridge: &mut McpBridge) {
         "在授权目录内执行受限命令",
         ToolPermission::Execute,
     );
+    let mut protected = bridge
+        .protected_tools
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for name in ["fs_read", "fs_write", "fs_search", "shell_exec"] {
+        protected.insert(name.to_string());
+    }
 }
 
 /// 装箱后的 future（供 `dyn` 兼容的 trait 使用）。
@@ -448,8 +457,12 @@ pub struct McpBridge {
     remote_schemas: Mutex<HashMap<String, HashMap<String, serde_json::Value>>>,
     /// G-3：各节点上次取回 schema 的时间（避免每次 `tools/list` 都打一轮）。
     remote_schema_fetched_at: Mutex<HashMap<String, u64>>,
+    /// schema 刷新 singleflight：缓存过期瞬间多个客户端并发 `tools/list` 只放行一个去拉取。
+    schema_refresh_lock: tokio::sync::Mutex<()>,
     /// Phase 3：统一出站保护（与调度任务共用，限制并发/速率/熔断；可运行期注入）。
     outbound: Mutex<Arc<crate::outbound_guard::OutboundGuard>>,
+    /// 受保护的内置工具名：插件卸载/外部清理不得将其从 `registry` 移除。
+    protected_tools: Mutex<HashSet<String>>,
 }
 
 /// G-5：已连接 MCP 客户端观测表的上限（HTTP 每次新建会话都会新增条目，必须有界）。
@@ -521,7 +534,9 @@ impl McpBridge {
             clients: Mutex::new(HashMap::new()),
             remote_schemas: Mutex::new(HashMap::new()),
             remote_schema_fetched_at: Mutex::new(HashMap::new()),
+            schema_refresh_lock: tokio::sync::Mutex::new(()),
             outbound: Mutex::new(crate::outbound_guard::OutboundGuard::new()),
+            protected_tools: Mutex::new(HashSet::new()),
         }
     }
 
@@ -560,22 +575,30 @@ impl McpBridge {
                 })
                 .collect()
         };
-        let mut aborted = 0usize;
-        for (local_id, node_id, remote_id) in inflight {
-            let cancelled = self
-                .transport
-                .cancel_remote(&node_id, &self.self_node_id, &remote_id)
-                .await
-                .unwrap_or(false);
-            if cancelled {
-                aborted += 1;
-            }
-            self.inflight_remote
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&local_id);
-        }
-        aborted
+        // 并发发送取消，每个最多等 2s：避免 N 个无响应对端把急停拖成 N×30s。
+        let transport = self.transport.clone();
+        let self_node_id = self.self_node_id.clone();
+        let outcomes =
+            futures_util::future::join_all(inflight.iter().map(|(_, node_id, remote_id)| {
+                let transport = transport.clone();
+                let self_node_id = self_node_id.clone();
+                let node_id = node_id.clone();
+                let remote_id = remote_id.clone();
+                async move {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        transport.cancel_remote(&node_id, &self_node_id, &remote_id),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or(false)
+                }
+            }))
+            .await;
+        // 不在这里提前移除 inflight_remote：本地等待 future 仍由 InflightGuard 在自然完成/drop 时清理；
+        // 保留表项让急停后尚未结束的调用仍可被 cancel_request 再次点名取消。
+        outcomes.into_iter().filter(|cancelled| *cancelled).count()
     }
 
     /// G-5：记录一次客户端活动（**只用于观测**，不参与鉴权与路由）。
@@ -799,6 +822,10 @@ impl McpBridge {
     /// 只对缓存超过 `max_age_ms` 的节点发起一次只读 `tools/schemas`；
     /// 失败时保留旧缓存（不把工具退化成空 schema），只记 debug 日志。
     pub async fn refresh_remote_schemas(&self, max_age_ms: u64) {
+        // singleflight：已有另一个刷新任务在跑时直接复用其即将写入的缓存，不重复拉全网。
+        let Ok(_refresh_guard) = self.schema_refresh_lock.try_lock() else {
+            return;
+        };
         let now = crate::mcp::now_millis();
         let targets: Vec<(String, String)> = {
             let directory = self.directory.lock().unwrap_or_else(|e| e.into_inner());
@@ -896,6 +923,14 @@ impl McpBridge {
     /// 同时移除 handler 与自定义 schema；返回是否确实删除。内置工具不会被插件
     /// 注册，因此这里删不到它们。
     pub fn unregister_tool(&self, name: &str) -> bool {
+        if self
+            .protected_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(name)
+        {
+            return false;
+        }
         let removed = self
             .registry
             .lock()
@@ -1293,6 +1328,41 @@ impl McpBridge {
                 .clone();
             provider.and_then(|issue| issue(agent_id.as_deref().unwrap_or("remote")))
         };
+        // 先做出站保护检查（日预算 / 并发 / 速率 / 熔断），被拦截时不占用 inflight_remote。
+        let outbound = self.outbound_guard();
+        if let Err(error) = outbound.check_daily_budget() {
+            self.audit_forward(
+                &name,
+                alias,
+                &args,
+                false,
+                Some(remote_request_id.clone()),
+                started,
+            );
+            return RpcResponse::err(
+                req.id.clone(),
+                error_codes::OUTBOUND_LIMITED,
+                format!("本地出站保护拦截：{error}"),
+            );
+        }
+        let _outbound_permit = match outbound.acquire(&node_id).await {
+            Err(error) => {
+                self.audit_forward(
+                    &name,
+                    alias,
+                    &args,
+                    false,
+                    Some(remote_request_id.clone()),
+                    started,
+                );
+                return RpcResponse::err(
+                    req.id.clone(),
+                    error_codes::OUTBOUND_LIMITED,
+                    format!("本地出站保护拦截：{error}"),
+                );
+            }
+            Ok(permit) => permit,
+        };
         self.inflight_remote
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1307,32 +1377,35 @@ impl McpBridge {
             local_id: local_id.clone(),
             remote_request_id: remote_request_id.clone(),
         };
-        let outbound = self.outbound_guard();
-        let outcome = match outbound.acquire(&node_id).await {
-            Err(error) => Err(error),
-            Ok(_outbound_permit) => {
-                let outcome = self
-                    .transport
-                    .call_remote_with_agent(
-                        &node_id,
-                        &self.self_node_id,
-                        tool,
-                        &args,
-                        CallContext {
-                            agent_id: agent_id.as_deref(),
-                            timeout: None,
-                            request_id: Some(remote_request_id.as_str()),
-                            agent_cert: agent_cert.as_ref(),
-                        },
-                    )
-                    .await;
-                match &outcome {
-                    Ok(resp) if resp.error.is_none() => outbound.record_success(&node_id),
-                    _ => outbound.record_failure(&node_id),
+        let outcome = self
+            .transport
+            .call_remote_with_agent(
+                &node_id,
+                &self.self_node_id,
+                tool,
+                &args,
+                CallContext {
+                    agent_id: agent_id.as_deref(),
+                    timeout: None,
+                    request_id: Some(remote_request_id.as_str()),
+                    agent_cert: agent_cert.as_ref(),
+                },
+            )
+            .await;
+        match &outcome {
+            Ok(resp) if resp.error.is_none() => outbound.record_success(&node_id),
+            Ok(resp) => {
+                // 权限拒绝/参数错误/方法不存在是业务裁决，不算目标网络故障。
+                let network_failure = resp
+                    .error
+                    .as_ref()
+                    .is_some_and(|e| e.code == error_codes::TARGET_UNREACHABLE);
+                if network_failure {
+                    outbound.record_failure(&node_id);
                 }
-                outcome
             }
-        };
+            Err(_) => outbound.record_failure(&node_id),
+        }
         match outcome {
             Ok(mut resp) => {
                 // 远端已审计；本地也记一条「转发」用于端到端可追溯。
@@ -1382,9 +1455,18 @@ impl McpBridge {
             .lookup(alias)
             .map(|s| s.to_string())
             .ok_or_else(|| format!("目标节点 {alias} 不在线"))?;
-        self.transport
+        let outbound = self.outbound_guard();
+        outbound.check_daily_budget()?;
+        let _permit = outbound.acquire(&node_id).await?;
+        let result = self
+            .transport
             .call_remote_stream(&node_id, &self.self_node_id, tool, args)
-            .await
+            .await;
+        match &result {
+            Ok(_) => outbound.record_success(&node_id),
+            Err(_) => outbound.record_failure(&node_id),
+        }
+        result
     }
 
     /// 本地审计记录。
@@ -2379,5 +2461,105 @@ mod tests {
             };
         }
         assert!(b.inflight_remote.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn builtin_tools_cannot_be_unregistered_by_plugins() {
+        let (mut b, _t, _d) = bridge(vec![]);
+        register_builtin_tools(&mut b);
+        assert!(!b.unregister_tool("fs_read"));
+        assert!(!b.unregister_tool("shell_exec"));
+        assert!(b
+            .registry
+            .lock()
+            .unwrap()
+            .tools()
+            .iter()
+            .any(|t| t.name == "fs_read"));
+        assert!(b.register_tool("plugin_dyn", "动态", ToolPermission::Read));
+        assert!(b.unregister_tool("plugin_dyn"));
+    }
+
+    #[tokio::test]
+    async fn business_denial_does_not_open_circuit_but_daily_budget_limits_mcp() {
+        struct DenyTransport {
+            calls: std::sync::atomic::AtomicUsize,
+        }
+        impl AgentTransport for DenyTransport {
+            fn call_remote<'a>(
+                &'a self,
+                _target: &'a str,
+                _caller: &'a str,
+                _tool: &'a str,
+                _args: &'a serde_json::Value,
+            ) -> BoxFuture<'a, Result<RpcResponse, String>> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async {
+                    Ok(RpcResponse::err(
+                        RpcId::Num(1),
+                        error_codes::PERMISSION_DENIED,
+                        "授权策略拒绝：测试拒绝",
+                    ))
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let transport = Arc::new(DenyTransport {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let b = McpBridge::new(
+            "0011223344556677",
+            "local_win11",
+            SandboxPolicy::default(),
+            Arc::new(AuditLog::new(dir.path().join("audit.jsonl"))),
+            transport.clone(),
+        );
+        b.add_remote_node("home_win11", "aa01", cap("home_win11", &["fs_read"]));
+        let guard = crate::outbound_guard::OutboundGuard::with_limits(
+            4,
+            120,
+            2,
+            std::time::Duration::from_secs(60),
+        );
+        guard.update_limits(4, 120, 4);
+        b.set_outbound_guard(guard.clone());
+
+        for i in 0..4 {
+            let req = RpcRequest {
+                jsonrpc: "2.0".into(),
+                id: RpcId::Num(i + 1),
+                method: "tools/call".into(),
+                params: serde_json::json!({ "name": "home_win11__fs_read", "arguments": {} }),
+            };
+            let resp = b.handle_request(&req).await;
+            assert_eq!(
+                resp.error.as_ref().map(|e| e.code),
+                Some(error_codes::PERMISSION_DENIED),
+                "第 {} 次应透传权限拒绝而非本地拦截: {:?}",
+                i + 1,
+                resp.error
+            );
+        }
+        assert_eq!(transport.calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+        // failure_threshold=2，但 4 次 PERMISSION_DENIED 是业务拒绝，不得触发熔断。
+        let permit = guard.acquire("aa01").await;
+        assert!(permit.is_ok(), "业务拒绝不得计入 OutboundGuard 熔断失败");
+        drop(permit);
+
+        // 第 5 次超过 daily_budget=4，被本地 guard 拦截（OUTBOUND_LIMITED），不再打到远端。
+        let req = RpcRequest {
+            jsonrpc: "2.0".into(),
+            id: RpcId::Num(99),
+            method: "tools/call".into(),
+            params: serde_json::json!({ "name": "home_win11__fs_read", "arguments": {} }),
+        };
+        let resp = b.handle_request(&req).await;
+        assert_eq!(
+            resp.error.as_ref().map(|e| e.code),
+            Some(error_codes::OUTBOUND_LIMITED),
+            "超出日预算的 MCP 跨机调用必须返回 OUTBOUND_LIMITED"
+        );
+        assert_eq!(transport.calls.load(std::sync::atomic::Ordering::SeqCst), 4);
     }
 }

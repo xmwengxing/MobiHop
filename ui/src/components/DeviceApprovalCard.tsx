@@ -66,9 +66,10 @@ export function DeviceApprovalCard({ admission: shared }: { admission?: DeviceAd
 
   async function reject(nodeId: string) {
     setLocalError(null);
+    const entry = entries.find((item) => item.nodeId === nodeId);
     const ok = await confirm({
       title: ta('deviceApproval.rejectTitle'),
-      message: ta('deviceApproval.rejectMessage'),
+      message: `${ta('deviceApproval.rejectMessage')}\n${entry?.note ? `${entry.note} · ` : ''}NodeId: ${nodeId}`,
       detail: ta('deviceApproval.rejectDetail'),
       confirmText: ta('common.deny'),
       tone: 'danger',

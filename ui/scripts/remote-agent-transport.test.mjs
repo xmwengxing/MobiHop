@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { afterEach, test } from 'node:test';
 import * as client from '../src/api/remoteAgent.ts';
-import { Osc52Parser } from '../src/api/osc52.ts';
+import { Osc52Parser, MAX_OSC_BYTES, MAX_COPIES_PER_FEED, createClipboardWriteQueue } from '../src/api/osc52.ts';
 
 // 只检验 URL 与租约标识，不创建连接；所有值均为测试夹具。
 const original = new Map(['localStorage', 'location'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
@@ -72,4 +72,52 @@ test('OSC 52 剪贴板序列支持跨分片、BEL/ST 终止并保留普通输出
   assert.deepEqual(second.copies, ['你好', 'ok']);
   assert.deepEqual(parser.feed('x\x1b]52;c;?\x07query').copies, []);
   assert.equal(parser.feed('x\x1b]52;c;?\x07query').visible, 'xquery');
+});
+
+test('OSC 52 已闭合超限负载被拒绝且不会把 base64 尾部泄漏进可见文本', () => {
+  const parser = new Osc52Parser();
+  const oversized = 'A'.repeat(MAX_OSC_BYTES + 256);
+  const closed = parser.feed(`before\x1b]52;c;${oversized}\x07after`);
+  assert.equal(closed.copies.length, 0);
+  assert.equal(closed.visible, 'beforeafter');
+});
+
+test('OSC 52 跨分片超限序列进入丢弃态直到 BEL/ST 结束，之后恢复正常解析', () => {
+  const parser = new Osc52Parser();
+  const part1 = parser.feed(`ok\x1b]52;c;${'Q'.repeat(MAX_OSC_BYTES)}`);
+  assert.equal(part1.visible, 'ok');
+  assert.deepEqual(part1.copies, []);
+  const part2 = parser.feed(`${'R'.repeat(5000)}\x07TAIL`);
+  assert.equal(part2.visible, 'TAIL', '超限序列的剩余 base64 不得当作终端文本输出');
+  assert.deepEqual(part2.copies, []);
+  const part3 = parser.feed(`\x1b]52;c;${Buffer.from('恢复').toString('base64')}\x1b\\!`);
+  assert.deepEqual(part3.copies, ['恢复']);
+  assert.equal(part3.visible, '!');
+});
+
+test('OSC 52 单分片剪贴板条数有上限且读取查询永不回传', () => {
+  const parser = new Osc52Parser();
+  const one = Buffer.from('x').toString('base64');
+  let chunk = '';
+  for (let i = 0; i < MAX_COPIES_PER_FEED + 5; i += 1) chunk += `\x1b]52;c;${one}\x07`;
+  chunk += '\x1b]52;c;?\x07';
+  const res = parser.feed(chunk);
+  assert.equal(res.copies.length, MAX_COPIES_PER_FEED);
+  assert.equal(res.visible, '');
+});
+
+test('OSC 52 剪贴板写入队列串行执行、按序写入并限制待处理数量', async () => {
+  const started = [];
+  const order = [];
+  const enqueue = createClipboardWriteQueue(async (text) => {
+    started.push(text);
+    await new Promise((resolve) => setTimeout(resolve, text === 'first' ? 20 : 1));
+    order.push(text);
+  }, { minGapMs: 5, maxPending: 2 });
+  enqueue('first');
+  enqueue('second');
+  enqueue('dropped-by-cap');
+  await new Promise((resolve) => setTimeout(resolve, 90));
+  assert.deepEqual(order, ['first', 'second']);
+  assert.deepEqual(started, ['first', 'second']);
 });

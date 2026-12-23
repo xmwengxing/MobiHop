@@ -611,8 +611,6 @@ pub struct SessionManager {
     acl_ceiling: Arc<std::sync::RwLock<AclCeiling>>,
     /// P0-1：本机钉扎的控制面签发公钥（验证 ACL 用；未设置时拒绝安装任何 ACL）。
     acl_expected_issuer: Arc<std::sync::RwLock<Option<[u8; 32]>>>,
-    /// P5.1：对端标签缓存（来自对方**签名描述符**；节点侧周期性刷新）。
-    peer_tags: Arc<RwLock<HashMap<NodeId, Vec<String>>>>,
     /// Phase G2：入站准入钩子（None = 不启用；出口节点侧装配）。
     gate: Arc<RwLock<Option<Arc<dyn InboundGate>>>>,
     /// Phase 2：认证入站观察者（仅在 AEAD 解密 + 防重放通过后触发，用于 NAT 重绑定挑战）。
@@ -695,8 +693,6 @@ impl SessionManager {
         let counters = Arc::new(TrafficCounters::default());
         let acl = Arc::new(RwLock::new(None));
         let keys = Arc::new(SessionKeys::new(network_id, psk));
-        let peer_tags: Arc<RwLock<HashMap<NodeId, Vec<String>>>> =
-            Arc::new(RwLock::new(HashMap::new()));
         let gate: Arc<RwLock<Option<Arc<dyn InboundGate>>>> = Arc::new(RwLock::new(None));
         let auth_rx_observer: Arc<RwLock<Option<AuthRxObserver>>> = Arc::new(RwLock::new(None));
         let fast_sessions: Arc<RwLock<HashMap<NodeId, Arc<FastPeerEntry>>>> =
@@ -742,7 +738,6 @@ impl SessionManager {
             fast_sessions,
             acl,
             keys,
-            peer_tags,
             gate,
             auth_rx_observer,
             // 默认 PERMISSIVE（不改变既有调用方语义）；节点侧启动时用 `set_acl_ceiling` 覆盖。
@@ -786,33 +781,6 @@ impl SessionManager {
             .unwrap_or_else(|e| e.into_inner()) = Some(observer);
     }
 
-    /// P5.1：更新对端标签缓存（节点侧从 Gossip 描述符刷新）。
-    ///
-    /// 传空数组与移除同一效果：带 `src_tags` 的规则不会再命中该对端（fail-closed）。
-    pub fn set_peer_tags(&self, peer: NodeId, tags: Vec<String>) {
-        let mut map = self.peer_tags.write().unwrap_or_else(|e| e.into_inner());
-        if tags.is_empty() {
-            map.remove(&peer);
-        } else {
-            map.insert(peer, tags);
-        }
-    }
-
-    /// P5.1：**整表替换**对端标签缓存（节点侧每轮刷新用）。
-    ///
-    /// 必须整表替换而不是逐条 upsert：对端下线/重启/改标签后，逐条写入会把**旧标签永久留在
-    /// 缓存里**（真机复测发现：B 从 `admin` 改回 `guest` 后 A 仍按旧标签放行）。整表替换
-    /// 使缓存始终等于「本轮描述符快照」，撤销得以生效。
-    pub fn replace_peer_tags(&self, entries: Vec<(NodeId, Vec<String>)>) {
-        let mut map = self.peer_tags.write().unwrap_or_else(|e| e.into_inner());
-        map.clear();
-        for (peer, tags) in entries {
-            if !tags.is_empty() {
-                map.insert(peer, tags);
-            }
-        }
-    }
-
     /// P5.1：设置本机 ACL 授权上限（控制面签名有效 ≠ 本机必须接受该策略）。
     ///
     /// 应在启动时调用一次；之后所有 `install_acl*` 都会先过这条本地底线，
@@ -830,10 +798,15 @@ impl SessionManager {
     ///
     /// 未设置时 `install_acl*` 一律拒绝（fail-closed）：绝不按消息自报 `issuer_pubkey` 验签。
     pub fn set_acl_expected_issuer(&self, issuer_pubkey: [u8; 32]) {
+        self.set_acl_expected_issuer_opt(Some(issuer_pubkey));
+    }
+
+    /// 将钉扎签发者锚点恢复为可选值（TOFU / 本机 ACL 安装回滚到原本无锚点 `None` 时使用）。
+    pub fn set_acl_expected_issuer_opt(&self, issuer_pubkey: Option<[u8; 32]>) {
         *self
             .acl_expected_issuer
             .write()
-            .unwrap_or_else(|e| e.into_inner()) = Some(issuer_pubkey);
+            .unwrap_or_else(|e| e.into_inner()) = issuer_pubkey;
     }
 
     /// P0-1：当前钉扎的控制面签发公钥（None = 尚未建立信任锚）。
@@ -1196,8 +1169,47 @@ impl SessionManager {
             );
             return Err("agent_payload_too_large".to_string());
         }
-        self.agent_outbound(dst, payload);
-        Ok(())
+        // 修复：此前经 `agent_outbound` 调 `try_send` 满队列静默丢片却返回 Ok(())，
+        // 上层分片重组因此永久卡住直到超时。这里直接入队并如实回报失败。
+        match self.tx.try_send(Event::AgentOutbound { dst, payload }) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.counters.queue_dropped.fetch_add(1, Ordering::Relaxed);
+                Err("0x07 出站事件队列已满（背压丢帧）".to_string())
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.counters.queue_dropped.fetch_add(1, Ordering::Relaxed);
+                Err("0x07 会话事件队列已关闭".to_string())
+            }
+        }
+    }
+
+    /// 发送一条已编码的 `0x07` 载荷并在有界事件队列上施加**背压**（不静默丢帧）。
+    ///
+    /// - 载荷超过单帧上限立即返回 `agent_payload_too_large`（不等待队列）；
+    /// - 队列满时异步等待空位，最长等待 `timeout_ms`（最小按 1ms 计）；
+    /// - 超时计 `queue_blocked` 并返回 `Err`；事件循环已退出返回队列关闭错误。
+    pub async fn agent_send_raw_reliable(
+        &self,
+        dst: NodeId,
+        payload: Vec<u8>,
+        timeout_ms: u64,
+    ) -> Result<(), String> {
+        if payload.len() > MAX_PLAINTEXT {
+            return Err("agent_payload_too_large".to_string());
+        }
+        let send = self.tx.send(Event::AgentOutbound {
+            dst,
+            payload: Bytes::from(payload),
+        });
+        match tokio::time::timeout(Duration::from_millis(timeout_ms.max(1)), send).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err("0x07 会话事件队列已关闭".to_string()),
+            Err(_) => {
+                self.counters.queue_blocked.fetch_add(1, Ordering::Relaxed);
+                Err("0x07 出站入队超时（队列背压）".to_string())
+            }
+        }
     }
 
     /// D-P2-06：记录一次跨设备智能体 RPC 超时 / 数据流退化事件。
@@ -1975,6 +1987,21 @@ impl Actor {
         self.learn_peer_version(header);
         self.record_rx(peer, payload.len());
         self.notify_auth_rx(peer, header.counter);
+        // 节点级 ACL（吊销产生的全协议无端口 Deny）同样约束 0x07 AgentRpcStream：
+        // L3/L4 管 0x04，0x07 额外受节点级 Deny 与 PeerAdmissionGuard 约束。
+        // 放在 AEAD 解密成功之后判定，避免无会话/伪造帧刷 ACL 拒绝计数；
+        // `allows_agent_rpc` 内部已累加引擎 `denied` 计数，此处不重复计流量丢包指标。
+        let agent_rpc_allowed = {
+            let acl_guard = self.acl.read().unwrap_or_else(|e| e.into_inner());
+            acl_guard
+                .as_ref()
+                .map(|engine| engine.allows_agent_rpc(peer, self.self_id))
+                .unwrap_or(true)
+        };
+        if !agent_rpc_allowed {
+            tracing::warn!(peer = %peer, "节点级 ACL 拒绝入站 0x07 智能体 RPC，帧已丢弃");
+            return;
+        }
         let item = InboundAgentRpc {
             peer,
             self_id: self.self_id,
@@ -2780,7 +2807,7 @@ mod h0_4_tests {
     }
 
     /// 构造一个最小 Actor（无会话、无 pending、无描述符），用于保帧队列测试。
-    async fn test_actor() -> Actor {
+    pub(super) async fn test_actor() -> Actor {
         let (router, _data_rx) = Router::new(
             mobihop_crypto::identity::IdentityKey::generate(),
             TunnelKey::generate(),
@@ -3124,6 +3151,221 @@ mod per_peer_traffic_tests {
         assert!(
             after_batch > after_single,
             "批量超长包必须计入 session_rejected"
+        );
+    }
+}
+
+#[cfg(test)]
+mod agent_backpressure_and_acl_tests {
+    use super::*;
+    use mobihop_crypto::identity::IdentityKey;
+    use mobihop_crypto::session::Role;
+    use mobihop_crypto::sign_acl;
+    use mobihop_proto::{AclAction, AclEndpoint, AclProtocol, AclRule};
+
+    fn bare_manager(cap: usize) -> (SessionManager, mpsc::Receiver<Event>) {
+        let (router, _data_rx) =
+            Router::new(IdentityKey::generate(), TunnelKey::generate()).unwrap();
+        let (tx, rx) = mpsc::channel(cap);
+        let (tun_tx, _tun_rx) = mpsc::channel(4);
+        let mgr = SessionManager {
+            self_id: router.self_id(),
+            tx,
+            tun_tx,
+            router,
+            counters: Arc::new(TrafficCounters::default()),
+            fast_sessions: Arc::new(RwLock::new(HashMap::new())),
+            acl: Arc::new(RwLock::new(None)),
+            keys: Arc::new(SessionKeys::new([1u8; 32], [2u8; 32])),
+            acl_ceiling: Arc::new(RwLock::new(AclCeiling::PERMISSIVE)),
+            acl_expected_issuer: Arc::new(RwLock::new(None)),
+            gate: Arc::new(RwLock::new(None)),
+            auth_rx_observer: Arc::new(RwLock::new(None)),
+        };
+        (mgr, rx)
+    }
+
+    #[tokio::test]
+    async fn agent_send_raw_reports_queue_full_closed_and_oversize() {
+        let (mgr, mut rx) = bare_manager(1);
+        let dst = NodeId([0x11; 8]);
+        assert!(mgr
+            .agent_send_raw(dst, Bytes::from_static(b"first"))
+            .is_ok());
+
+        let before = mgr.counters.snapshot().queue_dropped;
+        let err = mgr
+            .agent_send_raw(dst, Bytes::from_static(b"second"))
+            .expect_err("队列满时必须返回 Err 而不是假成功");
+        assert!(err.contains("满"), "错误原因应说明队列满: {err}");
+        assert_eq!(mgr.counters.snapshot().queue_dropped, before + 1);
+
+        let oversize = Bytes::from(vec![0u8; MAX_PLAINTEXT + 1]);
+        assert_eq!(
+            mgr.agent_send_raw(dst, oversize).unwrap_err(),
+            "agent_payload_too_large"
+        );
+        assert_eq!(mgr.counters.snapshot().queue_dropped, before + 1);
+
+        assert!(rx.try_recv().is_ok(), "预填帧仍在队列中");
+        drop(rx);
+        let err_closed = mgr
+            .agent_send_raw(dst, Bytes::from_static(b"after-close"))
+            .expect_err("事件循环关闭后必须返回 Err");
+        assert!(err_closed.contains("关闭"), "{err_closed}");
+    }
+
+    #[tokio::test]
+    async fn agent_send_raw_reliable_times_out_then_delivers_after_space_frees() {
+        let (mgr, mut rx) = bare_manager(1);
+        let dst = NodeId([0x12; 8]);
+        assert!(mgr
+            .agent_send_raw_reliable(dst, b"first".to_vec(), 100)
+            .await
+            .is_ok());
+
+        let before_blocked = mgr.counters.snapshot().queue_blocked;
+        let err = mgr
+            .agent_send_raw_reliable(dst, b"second".to_vec(), 25)
+            .await
+            .expect_err("满队列且无人消费必须在超时后报错");
+        assert!(err.contains("超时"), "{err}");
+        assert_eq!(mgr.counters.snapshot().queue_blocked, before_blocked + 1);
+
+        // 腾出一个空位后，背压发送应成功且载荷不丢。
+        assert!(rx.recv().await.is_some());
+        mgr.agent_send_raw_reliable(dst, b"after-space".to_vec(), 1_000)
+            .await
+            .expect("腾出空位后应入队成功");
+        match rx.recv().await {
+            Some(Event::AgentOutbound {
+                dst: got_dst,
+                payload,
+            }) => {
+                assert_eq!(got_dst, dst);
+                assert_eq!(payload.as_ref(), b"after-space");
+            }
+            _ => panic!("应收到 AgentOutbound 事件"),
+        }
+
+        let before = mgr.counters.snapshot().queue_blocked;
+        assert_eq!(
+            mgr.agent_send_raw_reliable(dst, vec![0u8; MAX_PLAINTEXT + 1], 1_000)
+                .await
+                .unwrap_err(),
+            "agent_payload_too_large"
+        );
+        assert_eq!(mgr.counters.snapshot().queue_blocked, before);
+
+        drop(rx);
+        assert!(mgr
+            .agent_send_raw_reliable(dst, b"closed".to_vec(), 100)
+            .await
+            .is_err());
+    }
+
+    fn signed_acl(issuer: &IdentityKey, rules: Vec<AclRule>) -> SignedAcl {
+        let mut acl = SignedAcl {
+            version: 1,
+            network_id: [7u8; 32],
+            issued_at_ms: 1_000,
+            default_action: AclAction::Deny,
+            rules,
+            peer_tags: Vec::new(),
+            issuer_pubkey: [0u8; 32],
+            signature: Vec::new(),
+            sig_version: None,
+            raw_signed_bytes: None,
+        };
+        sign_acl(issuer, &mut acl).unwrap();
+        acl
+    }
+
+    fn rule(src: AclEndpoint, protocol: AclProtocol, dst_port: Option<u16>) -> AclRule {
+        AclRule {
+            priority: 0,
+            action: AclAction::Deny,
+            src,
+            dst: AclEndpoint::Any,
+            protocol,
+            dst_port,
+            src_tags: Vec::new(),
+        }
+    }
+
+    fn seal_agent(
+        session: &mut Session,
+        src: NodeId,
+        dst: NodeId,
+        payload: &[u8],
+    ) -> (Header, Vec<u8>) {
+        let counter = session.send_counter();
+        let ct_len = (payload.len() + TAG_LEN) as u16;
+        let header = Header::new(MessageType::AgentRpcStream, src, dst, counter, ct_len)
+            .with_flags(Flags::empty().with_encrypted(true))
+            .with_version(mobihop_proto::VERSION);
+        let aad = header.aad_bytes().unwrap();
+        let (_, ct) = session.encrypt(&aad, payload).unwrap();
+        (header, ct)
+    }
+
+    #[tokio::test]
+    async fn inbound_agent_rpc_is_blocked_by_revocation_any_deny_not_port_deny() {
+        let mut actor = super::h0_4_tests::test_actor().await;
+        let issuer = IdentityKey::generate();
+        let peer = NodeId([0x21; 8]);
+        let self_id = actor.self_id;
+        let key = [0x42u8; 32];
+        let mut tx_session = Session::from_data_key(&key, 0, Role::Initiator);
+        let mut slots: [Option<(Session, Instant)>; 16] = std::array::from_fn(|_| None);
+        slots[0] = Some((
+            Session::from_data_key(&key, 0, Role::Responder),
+            Instant::now(),
+        ));
+        actor.sessions.insert(
+            peer,
+            Arc::new(FastPeerEntry {
+                session: StdMutex::new(PeerSession {
+                    slots,
+                    current_slot: 0,
+                }),
+                version: AtomicU8::new(mobihop_proto::VERSION),
+            }),
+        );
+        let (agent_tx, mut agent_rx) = mpsc::channel(4);
+        actor.agent_rx = Some(FrameSink::bounded(agent_tx, SinkKind::AgentRequest));
+
+        // 只有 Deny TCP:22 且 default Deny：不应误伤 0x07。
+        let port_only = signed_acl(
+            &issuer,
+            vec![rule(AclEndpoint::Any, AclProtocol::Tcp, Some(22))],
+        );
+        let engine = AclEngine::install(port_only, &issuer.public(), &[7u8; 32], None).unwrap();
+        *actor.acl.write().unwrap_or_else(|e| e.into_inner()) = Some(engine);
+
+        let body = br#"{"Request":{"id":1}}"#;
+        let (h1, c1) = seal_agent(&mut tx_session, peer, self_id, body);
+        actor.on_agent_rpc(&h1, &c1).await;
+        let delivered = agent_rx.recv().await.expect("端口级 Deny 不得拦截 0x07");
+        assert_eq!(delivered.peer, peer);
+        assert_eq!(delivered.payload.as_ref(), &body[..]);
+
+        // 吊销式节点级 Any Deny（src = Node(peer)）：0x07 必须被拒且不投递到 agent 端点。
+        let revoked_acl = signed_acl(
+            &issuer,
+            vec![rule(AclEndpoint::Node(peer), AclProtocol::Any, None)],
+        );
+        let engine = AclEngine::install(revoked_acl, &issuer.public(), &[7u8; 32], None).unwrap();
+        *actor.acl.write().unwrap_or_else(|e| e.into_inner()) = Some(engine);
+
+        let (h2, c2) = seal_agent(&mut tx_session, peer, self_id, body);
+        actor.on_agent_rpc(&h2, &c2).await;
+        assert!(agent_rx.try_recv().is_err(), "被吊销节点不得投递 0x07");
+        let acl_guard = actor.acl.read().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            acl_guard.as_ref().unwrap().stats().1,
+            1,
+            "应计一次 ACL Deny"
         );
     }
 }

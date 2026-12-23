@@ -59,3 +59,4 @@ export { TemporaryInviteCard } from './TemporaryInviteCard';
 export { ExitNodeControlCard } from './ExitNodeControlCard';
 export { SubnetGatewayCard } from './SubnetGatewayCard';
 export { DeviceApprovalCard } from './DeviceApprovalCard';
+export { DeviceRevocationCard } from './DeviceRevocationCard';

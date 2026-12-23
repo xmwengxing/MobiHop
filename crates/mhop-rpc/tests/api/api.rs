@@ -1940,8 +1940,9 @@ async fn logs_endpoints_without_control_are_unavailable_not_fake_data() {
 async fn mcp_config_for_each_client() {
     let state = test_state();
     let addr = spawn_server(state).await;
+    // 未接入系统控制（无 config_path）时失败关闭返回 409：绝不生成缺少 --config、无数据面的桥命令。
     for client in ["claude-code", "cursor", "windsurf", "cline"] {
-        let (status, body) = http(
+        let (status, _) = http(
             addr,
             "GET",
             &format!("/api/v1/agent/mcp-config?client={client}"),
@@ -1949,18 +1950,22 @@ async fn mcp_config_for_each_client() {
             None,
         )
         .await;
-        assert_eq!(status, 200, "client={client}");
-        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-        let cfg = v["config"].as_str().expect("config 字符串");
-        assert!(
-            cfg.contains("mcpServers"),
-            "client={client} 配置应含 mcpServers"
-        );
-        // 未接入系统控制：片段缺少 --config，必须如实给出说明。
-        assert!(!cfg.contains("--config"), "client={client}");
-        assert!(v["note"].as_str().is_some(), "client={client} 应带 note");
+        assert_eq!(status, 409, "缺 --config 时必须失败关闭: client={client}");
     }
-    // 未知客户端 → 400。
+    // 片段渲染器本身仍产出合法 mcpServers + --config 且不携带 token。
+    let args = vec![
+        "mcp-bridge".to_string(),
+        "--config".to_string(),
+        "/etc/mobihop/node.toml".to_string(),
+    ];
+    for client in ["claude-code", "cursor", "windsurf"] {
+        let (cfg, _) = mhop_rpc::mcp_clients::render_snippet(client, "/usr/bin/mobihop", &args)
+            .unwrap_or_else(|e| panic!("render {client}: {e}"));
+        assert!(cfg.contains("mcpServers"), "client={client}");
+        assert!(cfg.contains("--config"), "client={client}");
+        assert!(!cfg.contains("test-token"), "client={client}");
+    }
+    // 未知客户端 → 400（客户端白名单先于 --config 校验）。
     let (status, _) = http(
         addr,
         "GET",
@@ -1972,13 +1977,19 @@ async fn mcp_config_for_each_client() {
     assert_eq!(status, 400);
 }
 
-/// A-3：接入系统控制后，四个客户端片段都带当前配置绝对路径，且不含明文令牌。
+/// A-3：接入系统控制后片段含 --config 且不含明文令牌；非 mobihop CLI 宿主通过 API 失败关闭返回 409。
 #[tokio::test]
 async fn mcp_config_carries_config_path_and_no_token() {
     let state = system_test_state();
     let addr = spawn_server(state).await;
+    let args = vec![
+        "mcp-bridge".to_string(),
+        "--config".to_string(),
+        "C:/mock/node.toml".to_string(),
+    ];
     for client in ["claude-code", "cursor", "windsurf", "cline"] {
-        let (status, body) = http(
+        // 测试进程可执行文件是 api-<hash>.exe 而非 mobihop CLI，API 必须失败关闭不给出会失效的 exe 路径。
+        let (status, _) = http(
             addr,
             "GET",
             &format!("/api/v1/agent/mcp-config?client={client}"),
@@ -1986,18 +1997,20 @@ async fn mcp_config_carries_config_path_and_no_token() {
             None,
         )
         .await;
-        assert_eq!(status, 200, "client={client}");
-        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-        let cfg = v["config"].as_str().expect("config 字符串");
-        let parsed: serde_json::Value = serde_json::from_str(cfg).expect("片段必须是合法 JSON");
-        let args = parsed["mcpServers"]["mobihop"]["args"]
-            .as_array()
-            .expect("args 数组");
-        assert_eq!(args[0], "mcp-bridge");
-        assert_eq!(args[1], "--config");
-        assert_eq!(args[2], "C:/mock/node.toml");
+        assert_eq!(status, 409, "非 mobihop 宿主应失败关闭: client={client}");
+
+        let (cfg, _) = mhop_rpc::mcp_clients::render_snippet(client, "C:/mock/mobihop.exe", &args)
+            .unwrap_or_else(|e| panic!("render {client}: {e}"));
+        assert!(cfg.contains("C:/mock/node.toml"), "client={client}");
+        assert!(cfg.contains("mcp-bridge"), "client={client}");
         assert!(!cfg.contains("test-token"), "片段不得含明文令牌");
-        assert!(v.get("note").is_none() || v["note"].is_null());
+        if client != "cline" {
+            let parsed: serde_json::Value = serde_json::from_str(&cfg).expect("JSON 片段");
+            let parsed_args = &parsed["mcpServers"]["mobihop"]["args"];
+            assert_eq!(parsed_args[0], "mcp-bridge");
+            assert_eq!(parsed_args[1], "--config");
+            assert_eq!(parsed_args[2], "C:/mock/node.toml");
+        }
     }
 }
 
@@ -2451,6 +2464,10 @@ async fn websocket_streams_stats_events() {
             command: "rm -rf /".into(),
             at_ms: 42,
             state: "pending".into(),
+            caller_device: None,
+            caller_agent: None,
+            target: None,
+            expires_at_ms: None,
         },
     );
 

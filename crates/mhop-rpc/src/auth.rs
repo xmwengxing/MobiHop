@@ -58,6 +58,172 @@ fn hex(bytes: &[u8]) -> String {
     s
 }
 
+/// 从 `Host` authority 中提取纯主机名（去端口、去 IPv6 方括号）。
+fn authority_host(authority: &str) -> Option<String> {
+    let a = authority.trim();
+    if a.is_empty() || a.chars().any(char::is_control) {
+        return None;
+    }
+    if let Some(rest) = a.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let inner = &rest[..end];
+        // 闭合 `]` 后只允许为空或 `:port`。
+        let suffix = &rest[end + 1..];
+        if !suffix.is_empty() && !suffix.starts_with(':') {
+            return None;
+        }
+        return inner
+            .parse::<std::net::Ipv6Addr>()
+            .ok()
+            .map(|ip| ip.to_string());
+    }
+    let host = if a.matches(':').count() == 1 {
+        let (h, p) = a.split_once(':')?;
+        if !p.is_empty() && !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        h
+    } else {
+        a
+    };
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_string())
+    }
+}
+
+/// 防 DNS Rebinding / 跨站写入校验：
+/// - `Host` 存在时必须是 `localhost`（忽略大小写/末尾点）或 IP 字面量（IPv4 / `[IPv6]`，允许带端口），
+///   非 IP 的域名一律拒绝，阻断 DNS Rebinding 将攻击者域名解析到 `127.0.0.1`；
+/// - `Origin` 存在且非空时必须是合法 URI 且主机名为 `localhost` 或 IP 字面量；
+///   `Origin: null` 仅对 `GET` / `HEAD` / `OPTIONS` 放行，非只读方法拒绝。
+pub(crate) fn check_host_origin(
+    headers: &axum::http::HeaderMap,
+    method: &axum::http::Method,
+) -> Result<(), &'static str> {
+    if let Some(host_val) = headers.get(axum::http::header::HOST) {
+        let host_str = host_val.to_str().map_err(|_| "非法 Host 头")?;
+        let host = authority_host(host_str).ok_or("Host 头缺少合法主机名")?;
+        let normalized = host.trim_end_matches('.');
+        if !normalized.eq_ignore_ascii_case("localhost")
+            && normalized.parse::<std::net::IpAddr>().is_err()
+        {
+            return Err("Host 头不是 localhost 或 IP 字面量（疑似 DNS Rebinding）");
+        }
+    }
+
+    if let Some(origin_val) = headers.get(axum::http::header::ORIGIN) {
+        let origin = origin_val.to_str().map_err(|_| "非法 Origin 头")?.trim();
+        if !origin.is_empty() {
+            if origin.eq_ignore_ascii_case("null") {
+                if !matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS") {
+                    return Err("非只读请求不允许 Origin: null");
+                }
+            } else {
+                let uri: axum::http::Uri = origin.parse().map_err(|_| "Origin 不是合法 URI")?;
+                let host = uri.host().ok_or("Origin 缺少主机名")?;
+                let host = host.trim_matches(['[', ']']);
+                if host.trim_end_matches('.').eq_ignore_ascii_case("localhost") {
+                    // localhost 放行
+                } else if host.parse::<std::net::IpAddr>().is_ok() {
+                    // IP 字面量放行
+                } else {
+                    return Err("Origin 主机名不是 localhost 或 IP 字面量");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Axum 中间件：生产监听入口的 Host / Origin 防 DNS Rebinding 与跨站写入闸门。
+pub(crate) async fn host_origin_guard(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    if let Err(reason) = check_host_origin(request.headers(), request.method()) {
+        return (
+            axum::http::StatusCode::FORBIDDEN,
+            axum::Json(serde_json::json!({ "error": reason })),
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
+
+#[cfg(test)]
+mod host_origin_tests {
+    use super::*;
+    use axum::http::{HeaderMap, HeaderValue, Method};
+
+    #[test]
+    fn host_and_origin_guard_rules() {
+        // 缺失 Host / Origin 放行（如 HTTP/1.0 或命令行工具）。
+        assert!(check_host_origin(&HeaderMap::new(), &Method::POST).is_ok());
+
+        for ok_host in [
+            "127.0.0.1:19900",
+            "[::1]:19900",
+            "localhost:19900",
+            "LOCALHOST.",
+            "192.168.1.10:19900",
+        ] {
+            let mut hm = HeaderMap::new();
+            hm.insert(
+                axum::http::header::HOST,
+                HeaderValue::from_str(ok_host).unwrap(),
+            );
+            assert!(check_host_origin(&hm, &Method::GET).is_ok(), "{ok_host}");
+        }
+
+        for bad_host in ["evil.example", "node.example:19900", "x", "127.0.0.1:abc"] {
+            let mut hm = HeaderMap::new();
+            hm.insert(
+                axum::http::header::HOST,
+                HeaderValue::from_str(bad_host).unwrap(),
+            );
+            assert!(check_host_origin(&hm, &Method::GET).is_err(), "{bad_host}");
+        }
+
+        for ok_origin in [
+            "http://127.0.0.1:19900",
+            "http://localhost:5173",
+            "http://[::1]:19900",
+        ] {
+            let mut hm = HeaderMap::new();
+            hm.insert(
+                axum::http::header::ORIGIN,
+                HeaderValue::from_str(ok_origin).unwrap(),
+            );
+            assert!(check_host_origin(&hm, &Method::POST).is_ok(), "{ok_origin}");
+        }
+
+        let mut evil_origin = HeaderMap::new();
+        evil_origin.insert(
+            axum::http::header::ORIGIN,
+            HeaderValue::from_static("https://evil.example.com"),
+        );
+        assert!(check_host_origin(&evil_origin, &Method::POST).is_err());
+
+        let mut null_origin = HeaderMap::new();
+        null_origin.insert(axum::http::header::ORIGIN, HeaderValue::from_static("null"));
+        assert!(check_host_origin(&null_origin, &Method::GET).is_ok());
+        assert!(check_host_origin(&null_origin, &Method::HEAD).is_ok());
+        assert!(check_host_origin(&null_origin, &Method::OPTIONS).is_ok());
+        assert!(check_host_origin(&null_origin, &Method::POST).is_err());
+        assert!(check_host_origin(&null_origin, &Method::DELETE).is_err());
+
+        let mut bad_uri = HeaderMap::new();
+        bad_uri.insert(
+            axum::http::header::ORIGIN,
+            HeaderValue::from_static("not a uri"),
+        );
+        assert!(check_host_origin(&bad_uri, &Method::GET).is_err());
+    }
+}
+
 /// Token 摘要（用于 WebSocket 查询参数等需要短值的场景）。
 pub fn token_digest(token: &str) -> String {
     let mut h = Sha256::new();

@@ -1057,15 +1057,102 @@ fn attached_http_client() -> Result<reqwest::Client> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     reqwest::Client::builder()
         .no_proxy()
-        .timeout(std::time::Duration::from_secs(60))
+        .timeout(std::time::Duration::from_secs(120))
         .build()
         .context("创建本机 HTTP 客户端失败")
+}
+
+#[cfg(feature = "agent")]
+struct AttachedHttpReply {
+    status: reqwest::StatusCode,
+    is_sse: bool,
+    session_invalid_hdr: bool,
+    session_id: Option<String>,
+    body: String,
+}
+
+#[cfg(feature = "agent")]
+async fn post_attached_once(
+    client: &reqwest::Client,
+    endpoint: &str,
+    token: &str,
+    body: &str,
+    sid: Option<&str>,
+) -> Result<AttachedHttpReply> {
+    let mut request = client
+        .post(endpoint)
+        .bearer_auth(token)
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .body(body.to_string());
+    if let Some(sid) = sid {
+        request = request.header("mcp-session-id", sid);
+    }
+    let response = request
+        .send()
+        .await
+        .context("连接本机智能体 MCP 控制面失败")?;
+    let status = response.status();
+    let session_invalid_hdr = response.headers().get("x-mcp-session-invalid").is_some();
+    let new_sid = response
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|sid| !sid.is_empty())
+        .map(str::to_string);
+    let is_sse = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream"));
+    let body = response.text().await.context("读取智能体 MCP 回包失败")?;
+    Ok(AttachedHttpReply {
+        status,
+        is_sse,
+        session_invalid_hdr,
+        session_id: new_sid,
+        body,
+    })
+}
+
+#[cfg(feature = "agent")]
+fn write_attached_rpc_error(
+    writer: &mut impl std::io::Write,
+    id: Option<&serde_json::Value>,
+    message: &str,
+) -> Result<()> {
+    // 纯通知（无 id）按 JSON-RPC 规范不回错误响应。
+    if let Some(id) = id {
+        let line = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32603, "message": message }
+        })
+        .to_string();
+        writeln!(writer, "{line}")?;
+        writer.flush()?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "agent")]
+fn emit_attached_body(writer: &mut impl std::io::Write, body: &str, is_sse: bool) -> Result<()> {
+    if is_sse || is_sse_response(body) {
+        for data in sse_data_lines(body) {
+            writeln!(writer, "{data}")?;
+        }
+    } else if !body.trim().is_empty() {
+        writeln!(writer, "{}", body.trim())?;
+    }
+    writer.flush()?;
+    Ok(())
 }
 
 /// stdio ↔ 本机控制面逐行转发；stdout 只写 JSON-RPC，诊断走 stderr。
 #[cfg(feature = "agent")]
 async fn run_attached_stdio(config: &Config, endpoint: &str) -> Result<()> {
-    use std::io::{BufRead, Write};
+    use std::io::BufRead;
 
     let token_path = mhop_rpc::TokenAuth::path(&config.data_dir);
     let token = std::fs::read_to_string(&token_path)
@@ -1083,6 +1170,8 @@ async fn run_attached_stdio(config: &Config, endpoint: &str) -> Result<()> {
     // P0-14②：透传服务端签发的 mcp-session-id（initialize 建立、后续请求复用），
     // 保证 clientInfo.name → caller_agent 在附着节点模式下全程保留，不产生幽灵会话。
     let mut session_id: Option<String> = None;
+    // 缓存最近一次 initialize 原文：会话被服务端过期清理后自动重建，不退出桥进程。
+    let mut initialize_body: Option<String> = None;
     loop {
         line.clear();
         if reader.read_line(&mut line)? == 0 {
@@ -1091,53 +1180,111 @@ async fn run_attached_stdio(config: &Config, endpoint: &str) -> Result<()> {
         if line.trim().is_empty() {
             continue;
         }
-        let mut request = client
-            .post(endpoint)
-            .bearer_auth(token)
-            .header("content-type", "application/json")
-            .header("accept", "application/json, text/event-stream")
-            .body(line.clone());
-        if let Some(sid) = session_id.as_deref() {
-            request = request.header("mcp-session-id", sid);
+        let parsed: Option<serde_json::Value> = serde_json::from_str(line.trim()).ok();
+        let req_id = parsed.as_ref().and_then(|v| v.get("id")).cloned();
+        let is_initialize = parsed
+            .as_ref()
+            .and_then(|v| v.get("method"))
+            .and_then(|m| m.as_str())
+            == Some("initialize");
+        if is_initialize {
+            initialize_body = Some(line.clone());
+            session_id = None;
         }
-        let response = request
-            .send()
-            .await
-            .context("连接本机智能体 MCP 控制面失败")?;
-        let status = response.status();
-        if let Some(sid) = response
-            .headers()
-            .get("mcp-session-id")
-            .and_then(|value| value.to_str().ok())
-            .map(str::trim)
-            .filter(|sid| !sid.is_empty())
+
+        // 链路瞬时失败（连接重置/超时/读取中断）回 JSON-RPC 错误给客户端，保持桥进程存活。
+        let mut reply = match post_attached_once(
+            &client,
+            endpoint,
+            token,
+            &line,
+            session_id.as_deref(),
+        )
+        .await
         {
-            session_id = Some(sid.to_string());
-        }
-        let is_sse = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream"));
-        let body = response.text().await.context("读取智能体 MCP 回包失败")?;
-        if !status.is_success() {
-            // 400 的 JSON-RPC 解析/方法错误应原样回给 MCP 客户端，而不是把桥进程直接杀掉；
-            // 401/403/5xx 属于附着链路故障，继续按致命错误处理。
-            if status == reqwest::StatusCode::BAD_REQUEST && body.contains("\"jsonrpc\"") {
-                writeln!(writer, "{}", body.trim())?;
-                writer.flush()?;
+            Ok(reply) => reply,
+            Err(error) => {
+                write_attached_rpc_error(&mut writer, req_id.as_ref(), &error.to_string())?;
                 continue;
             }
-            bail!("本机智能体 MCP 返回 {status}；请确认节点已启动且令牌有效");
+        };
+        if let Some(sid) = reply.session_id.clone() {
+            session_id = Some(sid);
         }
-        if is_sse || is_sse_response(&body) {
-            for data in sse_data_lines(&body) {
-                writeln!(writer, "{data}")?;
+
+        let session_invalid = !is_initialize
+            && (reply.status == reqwest::StatusCode::BAD_REQUEST
+                || reply.status == reqwest::StatusCode::NOT_FOUND)
+            && (reply.session_invalid_hdr || !reply.body.contains("\"jsonrpc\""));
+        if session_invalid {
+            session_id = None;
+            let mut recovered = false;
+            if let Some(init_body) = initialize_body.clone() {
+                if let Ok(init_reply) =
+                    post_attached_once(&client, endpoint, token, &init_body, None).await
+                {
+                    if init_reply.status.is_success() {
+                        // 重发 initialize 的回包体只用于取新会话，不写给 MCP 客户端。
+                        session_id = init_reply.session_id;
+                        recovered = true;
+                    }
+                }
             }
-        } else if !body.trim().is_empty() {
-            writeln!(writer, "{}", body.trim())?;
+            if recovered {
+                match post_attached_once(&client, endpoint, token, &line, session_id.as_deref())
+                    .await
+                {
+                    Ok(next) => reply = next,
+                    Err(error) => {
+                        write_attached_rpc_error(&mut writer, req_id.as_ref(), &error.to_string())?;
+                        continue;
+                    }
+                }
+                if let Some(sid) = reply.session_id.clone() {
+                    session_id = Some(sid);
+                }
+                if reply.status.is_success() || reply.body.contains("\"jsonrpc\"") {
+                    emit_attached_body(&mut writer, &reply.body, reply.is_sse)?;
+                } else {
+                    write_attached_rpc_error(
+                        &mut writer,
+                        req_id.as_ref(),
+                        &format!(
+                            "本机智能体 MCP 会话重建后请求仍失败（HTTP {}）",
+                            reply.status
+                        ),
+                    )?;
+                }
+            } else if reply.body.contains("\"jsonrpc\"") {
+                emit_attached_body(&mut writer, &reply.body, reply.is_sse)?;
+            } else {
+                write_attached_rpc_error(
+                    &mut writer,
+                    req_id.as_ref(),
+                    &format!(
+                        "本机智能体 MCP 会话已失效且未能自动重建（HTTP {}）",
+                        reply.status
+                    ),
+                )?;
+            }
+            continue;
         }
-        writer.flush()?;
+
+        if !reply.status.is_success() {
+            // 400 等带 JSON-RPC 体的错误原样透传给 MCP 客户端；非 JSON-RPC 故障也回错误帧而不杀进程。
+            if reply.body.contains("\"jsonrpc\"") {
+                emit_attached_body(&mut writer, &reply.body, reply.is_sse)?;
+            } else {
+                let snippet: String = reply.body.chars().take(200).collect();
+                write_attached_rpc_error(
+                    &mut writer,
+                    req_id.as_ref(),
+                    &format!("本机智能体 MCP 返回 {}：{}", reply.status, snippet.trim()),
+                )?;
+            }
+            continue;
+        }
+        emit_attached_body(&mut writer, &reply.body, reply.is_sse)?;
     }
 }
 
@@ -1179,6 +1326,36 @@ mod attached_stdio_tests {
         assert!(!super::is_sse_response(body));
         assert!(super::is_sse_response("data: {\"x\":1}\n"));
         assert!(super::is_sse_response("event: message\ndata: {}\n"));
+    }
+
+    #[test]
+    fn attached_rpc_error_and_body_helpers_keep_bridge_alive() {
+        let mut buf = Vec::new();
+        let id = serde_json::json!("req-\"7\"");
+        super::write_attached_rpc_error(&mut buf, Some(&id), "连接失败\n请重试").unwrap();
+        let text = String::from_utf8(buf.clone()).unwrap();
+        let line = text.trim();
+        let parsed: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(parsed["id"], id);
+        assert_eq!(parsed["error"]["code"], -32603);
+        assert_eq!(parsed["error"]["message"], "连接失败\n请重试");
+
+        // 纯通知不回错误帧。
+        let mut notif = Vec::new();
+        super::write_attached_rpc_error(&mut notif, None, "失败").unwrap();
+        assert!(notif.is_empty());
+
+        let mut sse = Vec::new();
+        super::emit_attached_body(
+            &mut sse,
+            "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1}\n\n",
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(sse).unwrap(),
+            "{\"jsonrpc\":\"2.0\",\"id\":1}\n"
+        );
     }
 }
 
@@ -1281,6 +1458,25 @@ async fn mcp_bridge_with_node(
         transport_impl,
     );
     mobihop_agent::mcp::register_builtin_tools(&mut bridge);
+    // 出站保护与调度策略对齐（读不到策略文件时保留默认保护器）。
+    if let Ok(text) = std::fs::read_to_string(
+        plugin_data_dir.join(mobihop_node::agent_schedule::SCHEDULE_POLICY_FILE),
+    ) {
+        if let Ok(policy) = serde_json::from_str::<mhop_rpc::agent::AgentPolicy>(&text) {
+            let guard = mobihop_agent::outbound_guard::OutboundGuard::with_limits(
+                policy.max_concurrent,
+                policy.rate_limit_per_min,
+                5,
+                std::time::Duration::from_secs(30),
+            );
+            guard.update_limits(
+                policy.max_concurrent,
+                policy.rate_limit_per_min,
+                policy.daily_budget,
+            );
+            bridge.set_outbound_guard(guard);
+        }
+    }
     let bridge = Arc::new(bridge);
     // P6.1：把真实桥接器后置注入节点的控制 API（控制台不再显示空工具列表）。
     handle.set_bridge(bridge.clone());

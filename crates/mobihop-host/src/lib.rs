@@ -406,10 +406,41 @@ impl HostRuntime {
             .verify_for_device_permission(token, &session_id, device, permission, now_ms)
     }
 
-    /// 会话终止 / 删除时清空租约并撤销该会话已签发的 Session Token。
+    /// 会话终止 / 删除时清理 ACP 条目、清空租约并撤销该会话已签发的 Session Token。
     pub fn forget_session(&self, session_id: &str) {
+        self.acp
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id);
         self.leases.drop_session(session_id);
         self.issuer.revoke_session(session_id);
+    }
+
+    /// 会话终止 / 过期 / 删除后的完整资源回收（P1-8②③）：
+    /// 移除 ACP 客户端条目、停止 `owner_session_id` 匹配的 WebProxy 反代、
+    /// 清理控制租约并撤销该会话的 Session Token。
+    ///
+    /// 供 REST 终止、watchdog 过期/最大运行时长处置及自然退出路径统一调用。
+    pub async fn cleanup_session_resources(&self, session_id: &str) {
+        self.forget_session(session_id);
+        let proxy_ids: Vec<String> = self
+            .webproxies
+            .list()
+            .into_iter()
+            .filter(|proxy| proxy.owner_session_id.as_deref() == Some(session_id))
+            .map(|proxy| proxy.id)
+            .collect();
+        for proxy_id in proxy_ids {
+            if let Err(err) = self.webproxies.stop(&proxy_id).await {
+                tracing::debug!(proxy_id = %proxy_id, error = %err, "回收会话反代时已停止或失败");
+            }
+        }
+    }
+
+    /// 回收空闲超过 `idle_ms` 未活动的 WebProxy 反代（P1-8②：供周期任务调用
+    /// `WebProxyManager::stop_idle`，默认可传 `webproxy::IDLE_TIMEOUT_MS`）。
+    pub async fn stop_idle_webproxies(&self, idle_ms: u64) -> Vec<WebProxyView> {
+        self.webproxies.stop_idle(idle_ms).await
     }
 
     /// Phase 2：立即撤销某会话全部 Session Token（不终止会话）。
@@ -635,5 +666,96 @@ mod tests {
         config
             .validate_session(&spec)
             .expect("给出 maxRuntimeMs 后应通过");
+    }
+
+    #[tokio::test]
+    async fn cleanup_session_resources_removes_acp_proxies_leases_and_tokens() {
+        let dir = crate::test_support::TempDir::new("runtime-cleanup");
+        let runtime = HostRuntime::new(HostConfig::new("inst-clean", dir.path())).unwrap();
+        let spec = session::SessionSpec {
+            provider: "shell".into(),
+            install_dir: None,
+            workspace: Some(dir.path().to_path_buf()),
+            interaction: InteractionMode::Headless,
+            command: process::ProcessSpec {
+                argv: if cfg!(windows) {
+                    vec![
+                        "cmd".into(),
+                        "/C".into(),
+                        "ping -n 30 127.0.0.1 > nul".into(),
+                    ]
+                } else {
+                    vec!["sh".into(), "-c".into(), "sleep 30".into()]
+                },
+                cwd: None,
+                env: Default::default(),
+                stdin_mode: Default::default(),
+            },
+            cols: None,
+            rows: None,
+            disconnect_policy: DisconnectPolicy::default(),
+            max_runtime_ms: None,
+        };
+        let view = runtime.sessions().create(&spec).unwrap();
+        let sid = view.id.clone();
+
+        runtime.sessions().attach(&sid).unwrap();
+        runtime
+            .leases()
+            .claim(&sid, "holder-1", crate::error::now_ms())
+            .unwrap();
+        let token = runtime
+            .issue_token(&SessionScope {
+                session_id: sid.clone(),
+                device_id: None,
+                permissions: vec![HostPermission::TerminalRead],
+            })
+            .unwrap();
+        {
+            let mut acp = runtime.acp.lock().unwrap();
+            acp.insert(
+                sid.clone(),
+                AcpEntry {
+                    client: Arc::new(tokio::sync::Mutex::new(
+                        crate::acp::AcpClient::new(runtime.sessions_handle(), sid.clone()).unwrap(),
+                    )),
+                    acp_session_id: std::sync::Mutex::new(None),
+                },
+            );
+        }
+        let proxy = runtime
+            .webproxies()
+            .start_with_owner(
+                &webproxy::WebProxySpec {
+                    target: "http://127.0.0.1:9".into(),
+                    label: Some("owned".into()),
+                },
+                Some(&sid),
+            )
+            .await
+            .unwrap();
+        assert_eq!(runtime.webproxies().list().len(), 1);
+
+        runtime.sessions().terminate(&sid).expect("终止会话");
+        runtime.cleanup_session_resources(&sid).await;
+
+        assert!(!runtime.acp.lock().unwrap().contains_key(&sid));
+        assert!(runtime
+            .leases()
+            .view(&sid, crate::error::now_ms())
+            .controller
+            .is_none());
+        assert!(runtime
+            .verify_token(
+                &token,
+                &sid,
+                HostPermission::TerminalRead,
+                crate::error::now_ms()
+            )
+            .is_err());
+        assert!(
+            runtime.webproxies().list().is_empty(),
+            "归属该会话的反代 {proxy:?} 必须被停止"
+        );
     }
 }

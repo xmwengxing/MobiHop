@@ -38,11 +38,14 @@ pub struct AclSimRequest {
     pub source_node: Option<String>,
     pub source_ip: String,
     pub dest_ip: String,
-    /// `tcp` / `udp` / `icmp` / `any` / `other`。
+    /// `tcp` / `udp` / `icmp` / `icmpv6` / `any` / `other`
+    /// （`icmpv6` 映射到底层同一 ICMP 协议族 `AclProtocol::Icmp`，与数据面口径一致）。
     pub protocol: String,
     #[serde(default)]
     pub dest_port: Option<u16>,
-    /// 对端签名描述符里的标签（`src_tags` 规则用）。
+    /// 兼容保留字段（请求方自报标签）。P0-5 起 `src_tags` 裁决只采信签名 ACL
+    /// `peer_tags` 中签发者背书的标签（由底层 `simulate` 按 `src_node` 查表），
+    /// 不采信此自报值，防止调用方伪造标签越权。
     #[serde(default)]
     pub source_tags: Vec<String>,
 }
@@ -164,11 +167,11 @@ fn parse_protocol(raw: &str) -> Result<AclProtocol, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "tcp" => Ok(AclProtocol::Tcp),
         "udp" => Ok(AclProtocol::Udp),
-        "icmp" => Ok(AclProtocol::Icmp),
+        "icmp" | "icmpv6" => Ok(AclProtocol::Icmp),
         "any" => Ok(AclProtocol::Any),
         "other" => Ok(AclProtocol::Other),
         other => Err(format!(
-            "protocol 只支持 tcp / udp / icmp / any / other：{other}"
+            "protocol 只支持 tcp / udp / icmp / icmpv6 / any / other：{other}"
         )),
     }
 }
@@ -302,5 +305,42 @@ mod tests {
         let before = engine.stats();
         let _ = simulate_request(Some(engine.policy()), &req(), NodeId([1; 8])).unwrap();
         assert_eq!(engine.stats(), before);
+    }
+
+    #[test]
+    fn icmpv6_maps_to_icmp_and_self_reported_tags_do_not_grant_access() {
+        assert_eq!(parse_protocol("icmpv6").unwrap(), AclProtocol::Icmp);
+        assert_eq!(parse_protocol("ICMPv6").unwrap(), AclProtocol::Icmp);
+        let mut r = req();
+        r.protocol = "icmpv6".into();
+        r.dest_port = Some(22);
+        assert!(simulate_request(None, &r, NodeId([0; 8]))
+            .unwrap_err()
+            .contains("destPort"));
+
+        // P0-5：未在签名 ACL `peer_tags` 背书的自报标签不能命中 src_tags 放行规则。
+        let mut tagged_rule = rule(1, AclAction::Allow, None);
+        tagged_rule.src_tags = vec!["admin".into()];
+        tagged_rule.protocol = AclProtocol::Any;
+        tagged_rule.dst_port = None;
+        let policy = acl(vec![tagged_rule]);
+        let mut r = req();
+        r.dest_port = None;
+        r.source_node = Some("0011223344556677".into());
+        r.source_tags = vec!["admin".into()];
+        let out = simulate_request(Some(&policy), &r, NodeId([1; 8])).unwrap();
+        assert_eq!(out.action, "deny", "自报 sourceTags 不得冒充背书标签");
+
+        // 签发者背书后命中。
+        let mut endorsed_policy = acl(vec![rule(1, AclAction::Allow, None)]);
+        endorsed_policy.rules[0].src_tags = vec!["admin".into()];
+        endorsed_policy.rules[0].protocol = AclProtocol::Any;
+        endorsed_policy.rules[0].dst_port = None;
+        endorsed_policy.peer_tags = vec![mobihop_proto::PeerTags {
+            node_id: NodeId([0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77]),
+            tags: vec!["admin".into()],
+        }];
+        let out = simulate_request(Some(&endorsed_policy), &r, NodeId([1; 8])).unwrap();
+        assert_eq!(out.action, "allow");
     }
 }
