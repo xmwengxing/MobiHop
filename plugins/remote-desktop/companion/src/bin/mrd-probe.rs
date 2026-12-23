@@ -1035,12 +1035,14 @@ mod windows_main {
     fn run_synthetic_encode(args: &Args, hdr: bool) -> Result<(), String> {
         use mrd_companion::host;
         use mrd_companion::video::{EncoderConfig, EncoderPreference, HdrTransfer};
+        use windows::core::Interface;
         use windows::Win32::Graphics::Direct3D11::*;
         use windows::Win32::Graphics::Dxgi::Common::{
             DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
         };
         let frames: u32 = args.num("--frames", 5)?;
         let yuv444 = args.0.iter().any(|a| a == "--yuv444");
+        let decode_check = args.0.iter().any(|a| a == "--decode");
         if yuv444 && hdr {
             return Err("--yuv444 and --hdr cannot be combined".into());
         }
@@ -1053,21 +1055,36 @@ mod windows_main {
         let _rt = mf::MfRuntime::init().map_err(|e| e.to_string())?;
         let (_info, mut backends) = host::windows_backends_with_window(0, None)?;
         let mut device: Option<ID3D11Device> = None;
+        let mut context: Option<ID3D11DeviceContext> = None;
         unsafe {
             D3D11CreateDevice(
                 None,
                 windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE,
                 windows::Win32::Foundation::HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT
+                    | if decode_check {
+                        D3D11_CREATE_DEVICE_VIDEO_SUPPORT
+                    } else {
+                        D3D11_CREATE_DEVICE_FLAG(0)
+                    },
                 None,
                 D3D11_SDK_VERSION,
                 Some(&mut device),
                 None,
-                None,
+                Some(&mut context),
             )
             .map_err(|e| format!("D3D11CreateDevice: {e}"))?;
         }
         let device = device.ok_or("D3D11 device null")?;
+        if decode_check {
+            unsafe {
+                let _ = context
+                    .ok_or("D3D11 context null")?
+                    .cast::<ID3D11Multithread>()
+                    .map_err(|e| format!("ID3D11Multithread: {e}"))?
+                    .SetMultithreadProtected(true);
+            }
+        }
         let mut tex = None;
         unsafe {
             device
@@ -1175,6 +1192,7 @@ mod windows_main {
         let mut meta_frames = 0usize;
         let mut sps444: Option<(u8, u32)> = None;
         let mut stream_bytes: Vec<u8> = Vec::new();
+        let mut encoded_packets: Vec<Vec<u8>> = Vec::new();
         for i in 0..frames {
             enc.configure_dynamic_hdr(hdr, 1000);
             if hdr {
@@ -1203,6 +1221,9 @@ mod windows_main {
                         }
                         if yuv444 {
                             stream_bytes.extend_from_slice(&f.data);
+                        }
+                        if decode_check {
+                            encoded_packets.push(f.data.to_vec());
                         }
                         if yuv444 && keyframes == 1 && !f.data.is_empty() {
                             // 报告参数集真实 chroma_format_idc，防止编码器静默降级 4:2:0。
@@ -1258,6 +1279,40 @@ mod windows_main {
                 std::fs::write(path, &stream_bytes).map_err(|e| format!("write {path}: {e}"))?;
             }
         }
+        let mut decoded_frames = 0usize;
+        let mut decode_errors: Vec<String> = Vec::new();
+        let mut decoded_pixel_format: Option<String> = None;
+        if decode_check {
+            match mrd_companion::win::mf_dec::MfH264Decoder::open_with_codec_and_format(
+                &device,
+                codec,
+                mrd_companion::video::PixelFormat::Nv12,
+                w,
+                h,
+            ) {
+                Ok(mut decoder) => {
+                    let mut pts = 0i64;
+                    for pkt in &encoded_packets {
+                        match decoder.decode(pkt, pts) {
+                            Ok(surfaces) => {
+                                for surface in surfaces {
+                                    decoded_frames += 1;
+                                    decoded_pixel_format =
+                                        Some(surface.pixel_format.as_str().to_string());
+                                    if !surface.hw_d3d11 {
+                                        decode_errors
+                                            .push("decoder returned non-D3D11 surface".into());
+                                    }
+                                }
+                            }
+                            Err(e) => decode_errors.push(e),
+                        }
+                        pts += 333_333;
+                    }
+                }
+                Err(e) => decode_errors.push(format!("open: {e}")),
+            }
+        }
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
@@ -1273,6 +1328,10 @@ mod windows_main {
                 "metaFrames": meta_frames,
                 "seiFrames": sei_frames,
                 "encodeErrors": errors,
+                "decodeChecked": decode_check,
+                "decodedFrames": decoded_frames,
+                "decodedPixelFormat": decoded_pixel_format,
+                "decodeErrors": decode_errors,
             }))
             .unwrap()
         );

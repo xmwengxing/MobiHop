@@ -1526,6 +1526,7 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                     .as_ref()
                     .map(|c| c.preferred_peak_nits)
                     .unwrap_or(0);
+                let viewer_supports_yuv444 = viewer_caps_support_yuv444(viewer_caps.as_ref());
                 let negotiated_codec = crate::video::VideoCodec::parse(&negotiated.codec)
                     .unwrap_or(crate::video::VideoCodec::H264);
                 let hdr_negotiated = negotiated.hdr_passthrough && display_is_hdr;
@@ -1613,6 +1614,7 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                         pcfg,
                         client_cursor,
                         hdr_passthrough,
+                        viewer_supports_yuv444,
                         viewer_audio_opus,
                         viewer_peak_nits,
                         session_control,
@@ -1692,6 +1694,14 @@ async fn wait_stream_applied(
     )
 }
 
+fn viewer_caps_support_yuv444(caps: Option<&crate::session::NegotiationCaps>) -> bool {
+    caps.is_some_and(|c| {
+        c.codecs
+            .iter()
+            .any(|codec| codec.pixel_formats.iter().any(|f| f == "yuv444"))
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_streaming_session(
     mut channel: PeerChannel,
@@ -1700,6 +1710,7 @@ async fn run_streaming_session(
     pcfg: PipelineConfig,
     client_cursor: bool,
     hdr_passthrough: bool,
+    viewer_supports_yuv444: bool,
     viewer_audio_opus: bool,
     viewer_peak_nits: u32,
     session_control: Arc<AtomicBool>,
@@ -2483,7 +2494,9 @@ async fn run_streaming_session(
                         if let Some(fmt_str) = pixel_format.as_deref() {
                             // Phase 4：复用全局解析（p010/10bit/hdr10），未知值仍为 None 不误触发。
                             let want = crate::video::PixelFormat::parse(fmt_str);
-                            if let Some(want) = want {
+                            if let Some(want) = want.filter(|&want| {
+                                want != crate::video::PixelFormat::Yuv444 || viewer_supports_yuv444
+                            }) {
                                 if controls.pixel_format.load(Ordering::Acquire) != want.code() {
                                     controls.pixel_format.store(want.code(), Ordering::Release);
                                     // 先按请求值重建编码器；真不支持时流水线回落并再次自愈。
@@ -4581,6 +4594,15 @@ mod tests {
         assert!(log.lock().unwrap().is_empty());
         host.stop();
     }
+    #[test]
+    fn yuv444_stream_request_requires_viewer_decode_capability() {
+        assert!(!viewer_caps_support_yuv444(None));
+        let mut caps = crate::session::NegotiationCaps::h264_baseline(1920, 1080, 60, 1);
+        assert!(!viewer_caps_support_yuv444(Some(&caps)));
+        caps.codecs[0].pixel_formats.push("yuv444".into());
+        assert!(viewer_caps_support_yuv444(Some(&caps)));
+    }
+
     #[tokio::test]
     async fn host_supports_runtime_display_and_stream_config_hot_switch() {
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -4733,9 +4755,8 @@ mod tests {
                 ref pixel_format,
                 ..
             } if encoder_preference == "software"
-                // 请求 4:4:4 后回报的必须是实际生效格式之一；dummy 编码器只做 4:2:0，
-                // 因此这里必须诚实地回落成 nv12，而不是复读请求值。
-                && matches!(pixel_format.as_str(), "nv12" | "yuv444")
+                // 旧 Viewer 未声明 4:4:4 解码能力，Host 必须直接忽略请求并回报实际 nv12。
+                && pixel_format == "nv12"
         ));
 
         host.stop();

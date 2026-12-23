@@ -417,6 +417,15 @@ impl MfH264Decoder {
     }
 }
 
+/// Windows 桌面 Viewer 当前是否具备 4:4:4 解码与呈现能力。
+///
+/// 实测 Media Foundation 硬件解码器只暴露 NV12/P010 输出，High 4:4:4 / HEVC RExt
+/// 码流会在 ProcessOutput 阶段失败；在 I444/AYUV 解码纹理与呈现链路补齐前必须返回
+/// `false`，由 Host/Viewer 协商阻止请求 4:4:4，避免黑屏或持续解码错误。
+pub fn supports_yuv444_decode() -> bool {
+    false
+}
+
 /// Phase 1：实测本机 HEVC 解码器是否能以 P010 输出打开（HDR10/HLG 10 位呈现前置条件）。
 ///
 /// 仅确认 NV12 输出可用还不够：部分 Windows 11 机器的 HEVC 解码器（如应用商店扩展）

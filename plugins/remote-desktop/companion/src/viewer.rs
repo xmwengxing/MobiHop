@@ -519,6 +519,15 @@ fn build_viewer_caps(window_mode: WindowLaunchMode) -> crate::session::Negotiati
                 hdr_ok = true;
             }
         }
+        if crate::win::mf_dec::supports_yuv444_decode() {
+            for c in &mut caps.codecs {
+                if matches!(c.codec.as_str(), "h264" | "hevc")
+                    && !c.pixel_formats.iter().any(|f| f == "yuv444")
+                {
+                    c.pixel_formats.push("yuv444".into());
+                }
+            }
+        }
         if crate::win::mf_dec::probe_hevc_hardware_decode_verified() {
             caps = caps.with_verified_hevc(3840, 2160, 120);
             if crate::win::dxgi::primary_display_hdr_supported()

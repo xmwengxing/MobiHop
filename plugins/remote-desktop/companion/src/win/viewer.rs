@@ -2909,7 +2909,7 @@ impl WindowState {
                     cmd_id: ID_CHROMA444 as u32,
                     label: "清晰文字 4:4:4".into(),
                     on: self.chroma444,
-                    disabled: false,
+                    disabled: !crate::win::mf_dec::supports_yuv444_decode(),
                 });
                 items.push(MenuItem::Toggle {
                     cmd_id: ID_HDR10 as u32,
@@ -5785,6 +5785,9 @@ unsafe fn dispatch_viewer_command(
         return;
     }
     if cmd == ID_CHROMA444 {
+        if !crate::win::mf_dec::supports_yuv444_decode() {
+            return;
+        }
         state.chroma444 = !state.chroma444;
         let (bitrate, abr, fmt) = if state.chroma444 {
             state.abr_enabled = false;
