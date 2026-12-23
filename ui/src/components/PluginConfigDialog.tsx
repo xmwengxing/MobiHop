@@ -73,6 +73,21 @@ export function draftToValues(
   return values;
 }
 
+/** 组装一次 PUT 的完整有效值包：界面项取草稿，隐藏项沿用当前值，避免保存时被重置为默认值。 */
+export function buildPluginConfigValues(
+  snapshot: PluginConfigSnapshot,
+  draft: PluginConfigDraft,
+): Record<string, PluginConfigValue> {
+  const visibleItems = snapshot.items.filter((item) => !item.hidden);
+  const values = draftToValues(visibleItems, draft);
+  for (const item of snapshot.items) {
+    if (!item.hidden) continue;
+    const existing = snapshot.values[item.key] ?? item.default;
+    if (existing !== undefined) values[item.key] = existing;
+  }
+  return values;
+}
+
 export function configDraftIsDirty(
   items: PluginConfigItem[],
   draft: PluginConfigDraft,
@@ -232,7 +247,7 @@ export function PluginConfigDialog({
     setSaveError(null);
     setSaved(false);
     try {
-      const values = draftToValues(visibleItems, draft);
+      const values = buildPluginConfigValues(snapshot, draft);
       const next = await updatePluginConfig(plugin.id, values);
       setSnapshot(next);
       setDraft(snapshotToDraft(next));

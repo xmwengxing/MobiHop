@@ -1755,12 +1755,28 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                 });
 
                 // Phase 3：观摩端只接收主会话广播的帧与控制消息，不采集、不编码、不注入输入。
+                // 共享目录按观摩端自身设备名/来源地址单独鉴权，不回退到主会话身份，避免越权。
+                let shared_dirs_session = Arc::new(crate::shared_dirs::SharedDirSet::new(
+                    opts.shared_dirs.clone(),
+                ));
                 if observer_role {
                     let shared_o = shared.clone();
                     let stop_o = session_stop.clone();
                     let inbound_o = inbound_id.clone();
+                    let viewer_o = viewer_name.clone();
+                    let peer_o = peer.clone();
+                    let shared_dirs_o = shared_dirs_session.clone();
                     tokio::spawn(async move {
-                        run_observer_session(channel, shared_o, inbound_o, stop_o).await;
+                        run_observer_session(
+                            channel,
+                            shared_o,
+                            inbound_o,
+                            stop_o,
+                            viewer_o,
+                            peer_o,
+                            shared_dirs_o,
+                        )
+                        .await;
                     });
                     continue;
                 }
@@ -1791,9 +1807,7 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                     .unwrap_or_else(crate::file_transfer::default_inbox_dir);
                 let client_cursor = negotiated.client_cursor;
                 let hdr_passthrough = negotiated.hdr_passthrough;
-                let shared_dirs_session = Arc::new(crate::shared_dirs::SharedDirSet::new(
-                    opts.shared_dirs.clone(),
-                ));
+                let shared_dirs_for_session = shared_dirs_session.clone();
                 let privacy_image_session = opts.privacy_image.clone();
                 tokio::spawn(async move {
                     run_streaming_session(
@@ -1811,7 +1825,7 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                         session_stop,
                         inbound_id,
                         viewer_name,
-                        shared_dirs_session,
+                        shared_dirs_for_session,
                         transfer_dir,
                         persistent,
                         shared_s,
@@ -2074,6 +2088,9 @@ async fn run_observer_session(
     shared: Arc<SharedState>,
     inbound_id: String,
     session_stop: Arc<AtomicBool>,
+    viewer_name: String,
+    peer_addr: String,
+    shared_dirs: Arc<crate::shared_dirs::SharedDirSet>,
 ) {
     let hub_subs = {
         let hub = shared.view_hub.lock().unwrap();
@@ -2134,11 +2151,100 @@ async fn run_observer_session(
                     }
                 }
                 Some(ControlMsg::Stop { .. }) => break,
-                // 只读观摩端严格白名单转发：剪贴板按需拉取、共享目录只读列举/下载、关键帧与能力探测。
+                // 共享目录按观摩端自身身份鉴权并在本会话直接应答，不转发到主会话；
+                // 否则主会话会用主控的设备名/地址判定，导致未授权观摩端越权看到/下载共享目录。
+                Some(ControlMsg::SharedDirListRequest) => {
+                    let dirs = shared_dirs.list_for(&viewer_name, &peer_addr);
+                    if channel.ctrl_tx.send(ControlMsg::SharedDirList { dirs }).await.is_err() {
+                        break;
+                    }
+                }
+                Some(ControlMsg::SharedDirDownloadRequest {
+                    transfer_id,
+                    dir_id,
+                    rel_path,
+                }) => {
+                    let Some(grant) = shared_dirs
+                        .find_authorized(&dir_id, &viewer_name, &peer_addr)
+                        .cloned()
+                    else {
+                        let _ = channel
+                            .ctrl_tx
+                            .send(ControlMsg::ActionResult {
+                                action: "shared_dir_download".into(),
+                                ok: false,
+                                message: "shared directory not authorized for this viewer".into(),
+                            })
+                            .await;
+                        continue;
+                    };
+                    let rel_for_task = rel_path.clone();
+                    let read_res = tokio::task::spawn_blocking(move || {
+                        crate::shared_dirs::read_shared_file(&grant, &rel_for_task)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("shared dir read task failed: {e}")));
+                    match read_res {
+                        Ok((bytes, sha)) => {
+                            let ctrl_tx = channel.ctrl_tx.clone();
+                            let stop = session_stop.clone();
+                            let qdelay = channel.queue_delay_ms.clone();
+                            tokio::spawn(async move {
+                                use base64::Engine;
+                                let total = bytes.len() as u64;
+                                let mut offset = 0usize;
+                                loop {
+                                    if stop.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    while qdelay.load(Ordering::Relaxed) != u32::MAX
+                                        && qdelay.load(Ordering::Relaxed) >= 80
+                                        && !stop.load(Ordering::Relaxed)
+                                    {
+                                        tokio::time::sleep(Duration::from_millis(40)).await;
+                                    }
+                                    let end = (offset + crate::file_transfer::FILE_CHUNK_BYTES)
+                                        .min(bytes.len());
+                                    let eof = end >= bytes.len();
+                                    if ctrl_tx
+                                        .send(ControlMsg::SharedDirChunk {
+                                            transfer_id: transfer_id.clone(),
+                                            rel_path: rel_path.clone(),
+                                            offset: offset as u64,
+                                            total_bytes: total,
+                                            data_b64:
+                                                base64::engine::general_purpose::STANDARD
+                                                    .encode(&bytes[offset..end]),
+                                            eof,
+                                            sha256: if eof { Some(sha.clone()) } else { None },
+                                        })
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                    offset = end;
+                                    if eof {
+                                        break;
+                                    }
+                                }
+                            });
+                        }
+                        Err(e) => {
+                            let _ = channel
+                                .ctrl_tx
+                                .send(ControlMsg::ActionResult {
+                                    action: "shared_dir_download".into(),
+                                    ok: false,
+                                    message: e,
+                                })
+                                .await;
+                        }
+                    }
+                }
+                // 只读观摩端严格白名单转发：剪贴板按需拉取、关键帧与能力探测。
                 Some(
                     msg @ (ControlMsg::ClipboardPull { .. }
-                    | ControlMsg::SharedDirListRequest
-                    | ControlMsg::SharedDirDownloadRequest { .. }
                     | ControlMsg::RequestKeyframe
                     | ControlMsg::ProbeCapabilities),
                 ) => {
@@ -7353,6 +7459,16 @@ mod tests {
     async fn host_multi_view_broadcasts_frames_and_blocks_observer_input() {
         use crate::session::Invite;
         let log = Arc::new(Mutex::new(Vec::new()));
+        let share_root = std::env::temp_dir().join(format!(
+            "mrd-multiview-share-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&share_root).unwrap();
+        std::fs::write(share_root.join("only-main.txt"), b"ok").unwrap();
+        let share_root_canon = std::fs::canonicalize(&share_root).unwrap();
         let opts = HostOptions {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             width: 320,
@@ -7363,6 +7479,12 @@ mod tests {
             transport: TransportMode::Quic,
             audit_path: None,
             enable_consent_panel: false,
+            shared_dirs: vec![crate::shared_dirs::SharedDirGrant {
+                id: "sd1".into(),
+                name: "main-only".into(),
+                root: share_root_canon.clone(),
+                allowed_devices: vec!["main".into()],
+            }],
             ..Default::default()
         };
         let mut host = start_host(opts, dummy_backends(log.clone())).await.unwrap();
@@ -7434,6 +7556,44 @@ mod tests {
             .unwrap();
         assert!(!obs_frame.data.is_empty());
 
+        // 共享目录按真实请求者鉴权：主控可见授权目录，观摩端不得借用主控身份越权看到。
+        observer
+            .ctrl_tx
+            .send(ControlMsg::SharedDirListRequest)
+            .await
+            .unwrap();
+        let obs_dirs = loop {
+            let msg = tokio::time::timeout(Duration::from_secs(3), observer.ctrl_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let ControlMsg::SharedDirList { dirs } = msg {
+                break dirs;
+            }
+        };
+        assert!(
+            obs_dirs.is_empty(),
+            "observer must not see main-only shared dirs"
+        );
+        main.ctrl_tx
+            .send(ControlMsg::SharedDirListRequest)
+            .await
+            .unwrap();
+        let main_dirs = loop {
+            let msg = tokio::time::timeout(Duration::from_secs(3), main.ctrl_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let ControlMsg::SharedDirList { dirs } = msg {
+                break dirs;
+            }
+        };
+        assert_eq!(
+            main_dirs.len(),
+            1,
+            "main should see its authorized shared dir"
+        );
+
         // 观摩端注入输入必须被丢弃，不触达输入后端
         observer
             .ctrl_tx
@@ -7470,5 +7630,6 @@ mod tests {
         drop(observer);
         drop(main);
         host.stop();
+        let _ = std::fs::remove_dir_all(&share_root_canon);
     }
 }
