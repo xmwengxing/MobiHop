@@ -372,7 +372,7 @@ impl InputBackend for CGEventInputBackend {
                                     set(ev, SCROLL_WHEEL2, i64::from(horiz));
                                 }
                             } else if horiz != 0 {
-                                unsafe { set(ev, SCROLL_WHEEL1, i64::from(horiz)) };
+                                unsafe { set(ev, SCROLL_WHEEL2, i64::from(horiz)) };
                             }
                         }
                         post!(ev);

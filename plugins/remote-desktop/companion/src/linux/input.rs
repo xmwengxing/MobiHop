@@ -238,8 +238,8 @@ impl InputBackend for X11InputBackend {
                 }
                 InputEvent::MouseWheel { dx, dy } => {
                     let notches = |delta: i32| -> i32 {
-                        let steps = (delta.abs() + 119) / 120;
-                        steps.clamp(1, 10) * delta.signum()
+                        let mag = (delta.unsigned_abs().saturating_add(119) / 120).min(10) as i32;
+                        mag * delta.signum()
                     };
                     if *dy != 0 {
                         let n = notches(*dy);

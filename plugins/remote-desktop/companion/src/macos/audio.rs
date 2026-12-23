@@ -84,7 +84,7 @@ struct PlayerState {
     rx: std::sync::mpsc::Receiver<Vec<u8>>,
     stop: Arc<AtomicBool>,
     /// 残余不足一帧的样本，由回调跨帧拼接
-    pending: Vec<i16>,
+    pending: std::collections::VecDeque<i16>,
     cb_count: u64,
 }
 
@@ -109,8 +109,8 @@ unsafe extern "C" fn audio_queue_callback(
     let mut written: usize = 0;
     // 先消耗 pending 残余
     while state.pending.len() >= 2 && written + 4 <= target {
-        let l = state.pending.remove(0);
-        let r = state.pending.remove(0);
+        let l = state.pending.pop_front().unwrap_or(0);
+        let r = state.pending.pop_front().unwrap_or(0);
         ptr::copy_nonoverlapping(l.to_le_bytes().as_ptr(), buf_ptr.add(written), 2);
         ptr::copy_nonoverlapping(r.to_le_bytes().as_ptr(), buf_ptr.add(written + 2), 2);
         written += 4;
@@ -129,13 +129,13 @@ unsafe extern "C" fn audio_queue_callback(
                     written += 4;
                 }
                 // 尾部不足一帧的字节转为样本残余
-                let mut rest = state.pending.clone();
                 let mut j = idx;
                 while j + 1 < pcm_bytes.len() {
-                    rest.push(i16::from_le_bytes([pcm_bytes[j], pcm_bytes[j + 1]]));
+                    state
+                        .pending
+                        .push_back(i16::from_le_bytes([pcm_bytes[j], pcm_bytes[j + 1]]));
                     j += 2;
                 }
-                state.pending = rest;
             }
             Err(_) => break,
         }
@@ -158,18 +158,34 @@ pub fn spawn_mic_player(
     stop: Arc<AtomicBool>,
     rx: std::sync::mpsc::Receiver<Vec<u8>>,
 ) -> Result<(std::thread::JoinHandle<()>, &'static str), String> {
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    let stop_thread = stop.clone();
     let handle = std::thread::Builder::new()
         .name("mrd-macos-mic-play".into())
         .spawn(move || {
-            let _ = run_mic_playback(stop, rx);
+            if let Err(e) = run_mic_playback(stop_thread, rx, ready_tx) {
+                eprintln!("[rd-macos-audio] mic playback exited: {e}");
+            }
         })
         .map_err(|e| format!("spawn macOS mic player thread failed: {e}"))?;
-    Ok((handle, "audioqueue_render"))
+    match ready_rx.recv_timeout(Duration::from_secs(2)) {
+        Ok(Ok(())) => Ok((handle, "audioqueue_render")),
+        Ok(Err(e)) => {
+            stop.store(true, Ordering::SeqCst);
+            let _ = handle.join();
+            Err(e)
+        }
+        Err(_) => {
+            stop.store(true, Ordering::SeqCst);
+            Err("macOS mic playback backend startup timed out".into())
+        }
+    }
 }
 
 fn run_mic_playback(
     stop: Arc<AtomicBool>,
     rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    ready: std::sync::mpsc::SyncSender<Result<(), String>>,
 ) -> Result<(), String> {
     unsafe {
         let desc = AudioStreamBasicDescription {
@@ -186,7 +202,8 @@ fn run_mic_playback(
             reserved: 0,
         };
         // 解码桥接线程：把 ADPCM 包解码为 PCM16 字节块送入播放通道
-        let (pcm_tx, pcm_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        // 有界通道，实时回调来不及时丢弃旧包而不是无界堆积内存。
+        let (pcm_tx, pcm_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
         let stop_decode = stop.clone();
         let decode_handle = std::thread::Builder::new()
             .name("mrd-macos-mic-decode".into())
@@ -206,9 +223,7 @@ fn run_mic_playback(
                                 for s in &samples[..frames] {
                                     bytes.extend_from_slice(&s.to_le_bytes());
                                 }
-                                if pcm_tx.send(bytes).is_err() {
-                                    break;
-                                }
+                                let _ = pcm_tx.try_send(bytes);
                             }
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
@@ -237,6 +252,7 @@ fn run_mic_playback(
         );
         if rc != 0 {
             stop.store(true, Ordering::SeqCst);
+            let _ = ready.try_send(Err(format!("AudioQueueNewOutput failed rc={rc}")));
             if let Ok(h) = decode_handle {
                 let _ = h.join();
             }
@@ -264,6 +280,7 @@ fn run_mic_playback(
         if state.buffers.iter().all(|b| b.is_null()) {
             let _ = AudioQueueDispose(queue, true);
             stop.store(true, Ordering::SeqCst);
+            let _ = ready.try_send(Err("AudioQueueAllocateBuffer failed for all buffers".into()));
             if let Ok(h) = decode_handle {
                 let _ = h.join();
             }
@@ -273,12 +290,14 @@ fn run_mic_playback(
         if prime_rc != 0 {
             let _ = AudioQueueDispose(queue, true);
             stop.store(true, Ordering::SeqCst);
+            let _ = ready.try_send(Err(format!("AudioQueueStart failed rc={prime_rc}")));
             if let Ok(h) = decode_handle {
                 let _ = h.join();
             }
             return Err(format!("AudioQueueStart failed rc={prime_rc}"));
         }
         let _ = AudioQueuePrime(queue, 4, ptr::null_mut());
+        let _ = ready.try_send(Ok(()));
 
         // 主线程仅等待停止信号（音频帧填充在 AudioQueue 实时回调线程内完成）。
         while !stop.load(Ordering::Relaxed) {
@@ -299,5 +318,10 @@ pub fn probe_audioqueue_available() -> bool {
     // 通过 dlopen 探测 AudioToolbox 框架存在（与项目内 macOS dlopen 纪律一致）
     let path = c"/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox";
     let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW) };
-    !handle.is_null()
+    if !handle.is_null() {
+        unsafe { libc::dlclose(handle) };
+        true
+    } else {
+        false
+    }
 }

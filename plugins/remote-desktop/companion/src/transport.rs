@@ -521,7 +521,7 @@ fn prioritize_and_coalesce_controls(batch: Vec<ControlMsg>) -> Vec<ControlMsg> {
         ) {
             let sx = pdx.saturating_add(dx);
             let sy = pdy.saturating_add(dy);
-            if sx.abs() <= 2000 && sy.abs() <= 2000 {
+            if sx.unsigned_abs() <= 2000 && sy.unsigned_abs() <= 2000 {
                 *coalesced.last_mut().unwrap() = ControlMsg::Input {
                     events: vec![crate::input::InputEvent::MouseMoveRel { dx: sx, dy: sy }],
                 };

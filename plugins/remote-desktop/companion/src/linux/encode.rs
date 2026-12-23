@@ -220,7 +220,7 @@ impl GstEncoder {
 
     /// 从一帧码流里记住第一个 SPS NAL。
     fn note_sps(&mut self, data: &[u8]) {
-        if self.sps.is_some() {
+        if self.sps.is_some() && self.pps.is_some() {
             return;
         }
         for range in annexb::nal_units(data) {
@@ -310,7 +310,7 @@ impl GstEncoder {
         // Phase 4：P010 解析格式需与缓冲长度对齐（rawvideoparse format=p010，每采样 2 字节）；
         // 其余格式沿用 nv12 解析（换算后的帧长由调用方按 config 决定）。
         let parse_fmt = match config.pixel_format {
-            PixelFormat::P010 => "p010_10le",
+            PixelFormat::P010 => "p010-10le",
             PixelFormat::Yuv444 => "y444",
             PixelFormat::Nv12 => "nv12",
         };
@@ -486,7 +486,7 @@ impl GstEncoder {
 
     /// 收 reader 线程交付的第一个 SPS（非阻塞）。
     fn poll_sps(&mut self) {
-        if self.sps.is_some() {
+        if self.sps.is_some() && self.pps.is_some() {
             return;
         }
         if let Some(rx) = self.sps_rx.as_ref() {

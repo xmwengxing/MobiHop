@@ -1146,6 +1146,11 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
         tokio::spawn(async move {
             let listener = Arc::new(listener);
             let mut fail_streak = 0u32;
+            // Hello 读取放入有界并发任务（16 路），避免慢连接串行阻塞 accept 循环 5 秒。
+            let hello_slots = Arc::new(tokio::sync::Semaphore::new(16));
+            let (hello_tx, mut hello_rx) =
+                tokio::sync::mpsc::channel::<(PeerChannel, ControlMsg)>(16);
+            let mut pending_conn: Option<(PeerChannel, ControlMsg)> = None;
             loop {
                 if stop.load(Ordering::Relaxed) {
                     break;
@@ -1176,19 +1181,61 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                         break;
                     }
                 }
-                let accepted = tokio::select! {
-                    res = listener.accept() => res,
-                    _ = tokio::time::sleep(Duration::from_millis(250)) => continue,
-                };
-                let mut channel = match accepted {
-                    Ok(ch) => ch,
-                    Err(_) => {
-                        if stop.load(Ordering::Relaxed) {
-                            break;
+                if pending_conn.is_none() {
+                    let mut channel = match tokio::select! {
+                        res = listener.accept() => res,
+                        Some(pair) = hello_rx.recv() => {
+                            pending_conn = Some(pair);
+                            continue;
                         }
+                        _ = tokio::time::sleep(Duration::from_millis(250)) => continue,
+                    } {
+                        Ok(ch) => ch,
+                        Err(_) => {
+                            if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                    let Ok(permit) = hello_slots.clone().try_acquire_owned() else {
+                        tokio::spawn(async move {
+                            let _ = channel
+                                .ctrl_tx
+                                .send(ControlMsg::Reject {
+                                    code: "busy".into(),
+                                    message: "too many pending handshakes".into(),
+                                })
+                                .await;
+                        });
                         continue;
-                    }
-                };
+                    };
+                    let tx = hello_tx.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let hello =
+                            tokio::time::timeout(Duration::from_secs(5), channel.ctrl_rx.recv())
+                                .await
+                                .ok()
+                                .flatten();
+                        match hello {
+                            Some(msg @ ControlMsg::Hello { .. }) => {
+                                let _ = tx.send((channel, msg)).await;
+                            }
+                            _ => {
+                                let _ = channel
+                                    .ctrl_tx
+                                    .send(ControlMsg::Reject {
+                                        code: "bad_hello".into(),
+                                        message: "expected hello message".into(),
+                                    })
+                                    .await;
+                            }
+                        }
+                    });
+                    continue;
+                }
+                let (channel, hello) = pending_conn.take().unwrap();
                 let peer = channel.peer_addr.to_string();
 
                 // P1-3：有活跃会话时，仅放行「同源 IP 的常驻重连」进入认证阶段
@@ -1231,11 +1278,6 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                         continue;
                     }
                 }
-                // 认证握手（5 秒超时）
-                let hello = tokio::time::timeout(Duration::from_secs(5), channel.ctrl_rx.recv())
-                    .await
-                    .ok()
-                    .flatten();
                 let Some(ControlMsg::Hello {
                     protocol,
                     token: candidate,
@@ -1246,16 +1288,9 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
                     viewer_name,
                     capabilities: viewer_caps,
                     ..
-                }) = hello
+                }) = Some(hello)
                 else {
                     shared.rejected_connections.fetch_add(1, Ordering::Relaxed);
-                    let _ = channel
-                        .ctrl_tx
-                        .send(ControlMsg::Reject {
-                            code: "bad_hello".into(),
-                            message: "expected hello message".into(),
-                        })
-                        .await;
                     continue;
                 };
                 if protocol != 1 {

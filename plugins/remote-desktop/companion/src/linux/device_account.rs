@@ -104,7 +104,7 @@ unsafe extern "C" fn pam_conversation(
             return 19;
         }
         match (*m).msg_style {
-            PAM_PROMPT_ECHO_OFF | PAM_PROMPT_ECHO_ON => {
+            PAM_PROMPT_ECHO_OFF => {
                 let dup = libc::strdup(appdata as *const c_char);
                 if dup.is_null() {
                     for j in 0..i {
@@ -119,7 +119,7 @@ unsafe extern "C" fn pam_conversation(
                 (*replies.add(i)).resp = dup;
                 (*replies.add(i)).resp_retcode = 0;
             }
-            PAM_ERROR_MSG | PAM_TEXT_INFO => {
+            PAM_ERROR_MSG | PAM_TEXT_INFO | PAM_PROMPT_ECHO_ON => {
                 (*replies.add(i)).resp = ptr::null_mut();
                 (*replies.add(i)).resp_retcode = 0;
             }

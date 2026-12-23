@@ -12,6 +12,14 @@ use crate::audio::{
     AUDIO_SAMPLE_RATE,
 };
 
+/// 读取 `/proc/<pid>/stat` 第 22 字段（进程启动 tick），用于 pidfd 不可用时防 PID 复用误杀。
+fn proc_start_ticks(pid: i32) -> Option<u64> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let idx = text.rfind(')')?;
+    let rest = text.get(idx + 2..)?;
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
 /// 启动 Linux `parec` 后台采集线程，每 20 ms 产出一条 IMA-ADPCM 编码包。
 pub fn spawn_loopback_capture(
     stop: Arc<AtomicBool>,
@@ -39,6 +47,11 @@ pub fn spawn_loopback_capture(
     // P1-21：静音挂起时 parec 不再写 stdout，阻塞的 read_exact 永不返回；
     // 由看门狗在 stop 置位时主动 SIGTERM 子进程，保证线程能及时退出并回收进程。
     let parec_pid = child.id() as i32;
+    let start_ticks = proc_start_ticks(parec_pid);
+    let mut pidfd = unsafe { libc::syscall(434, parec_pid, 0) } as i32; // SYS_pidfd_open
+    if pidfd < 0 {
+        pidfd = -1;
+    }
     let stop_watch = stop.clone();
     let _ = std::thread::Builder::new()
         .name("mrd-linux-audio-wd".into())
@@ -47,7 +60,13 @@ pub fn spawn_loopback_capture(
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             unsafe {
-                let _ = libc::kill(parec_pid, libc::SIGTERM);
+                if pidfd >= 0 {
+                    // pidfd 固定进程身份，不会因 PID 复用误杀无关进程。
+                    let _ = libc::syscall(424, pidfd, libc::SIGTERM, std::ptr::null::<u8>(), 0);
+                    libc::close(pidfd);
+                } else if start_ticks.is_some() && proc_start_ticks(parec_pid) == start_ticks {
+                    let _ = libc::kill(parec_pid, libc::SIGTERM);
+                }
             }
         });
 
@@ -217,6 +236,9 @@ pub fn spawn_mic_player(
             let _ = handle.join();
             Err(e)
         }
-        Err(_) => Err("linux mic playback backend startup timed out".into()),
+        Err(_) => {
+            stop.store(true, Ordering::Relaxed);
+            Err("linux mic playback backend startup timed out".into())
+        }
     }
 }
