@@ -849,7 +849,7 @@ fn capture_loop(
                 let source_is_hdr = frame.scrgb.is_some() || hdr10.is_some() || gpu_texture_hdr;
                 if format == PixelFormat::P010
                     && (!controls.allow_hdr_passthrough.load(Ordering::Acquire)
-                        || !source_is_hdr
+                        || (!source_is_hdr && !frame.gdi_fallback)
                         || !matches!(cfg.codec, VideoCodec::Hevc | VideoCodec::Av1))
                 {
                     format = PixelFormat::Nv12;
@@ -1290,8 +1290,12 @@ fn encode_loop(
         let started = Instant::now();
         #[cfg(windows)]
         if let Some(texture) = &frame.texture {
-            let dynamic_hdr = controls.allow_hdr_passthrough.load(Ordering::Relaxed)
-                && enc.pixel_format() == PixelFormat::P010;
+            let custom_dynamic = std::env::var_os("MRD_ENABLE_CUSTOM_DYNAMIC_SEI").is_some();
+            let dynamic_hdr = custom_dynamic
+                && controls.allow_hdr_passthrough.load(Ordering::Relaxed)
+                && controls.dynamic_hdr_metadata.load(Ordering::Acquire)
+                && enc.pixel_format() == PixelFormat::P010
+                && active_transfer == HdrTransfer::Pq;
             let target_peak = controls.hdr_target_peak_nits.load(Ordering::Relaxed);
             enc.configure_dynamic_hdr(dynamic_hdr, target_peak);
             if dynamic_hdr {

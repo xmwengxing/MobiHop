@@ -880,6 +880,8 @@ impl Capturer {
         }
 
         // 仅光标移动 / 元数据更新：LastPresentTime == 0，桌面像素没变。
+        // 真实 DXGI 帧（非 GDI 兜底）到达后清除占位标记。
+        self.frame.gdi_fallback = false;
         let pixels_changed = info.LastPresentTime != 0;
         let copied = match (pixels_changed, resource) {
             (true, Some(res)) if self.gpu_enabled => {
@@ -1038,9 +1040,22 @@ impl Capturer {
             if desc.Width != self.frame.width || desc.Height != self.frame.height {
                 return Err(CaptureError::AccessLost);
             }
-            if self.clean.is_none() {
-                desc.BindFlags =
-                    windows::Win32::Graphics::Direct3D11::D3D11_BIND_RENDER_TARGET.0 as u32;
+            // 格式/尺寸变化（如运行期切换 HDR）时重建缓存纹理与纹理池，避免跨格式 CopyResource 静默丢帧。
+            let need_recreate = match self.clean.as_ref() {
+                Some(clean) => {
+                    let mut cd = D3D11_TEXTURE2D_DESC::default();
+                    clean.GetDesc(&mut cd);
+                    cd.Width != desc.Width || cd.Height != desc.Height || cd.Format != desc.Format
+                }
+                None => true,
+            };
+            if need_recreate {
+                self.clean = None;
+                self.surface = None;
+                self.pool.clear();
+                desc.BindFlags = (windows::Win32::Graphics::Direct3D11::D3D11_BIND_RENDER_TARGET.0
+                    | windows::Win32::Graphics::Direct3D11::D3D11_BIND_SHADER_RESOURCE.0)
+                    as u32;
                 desc.MiscFlags = 0;
                 self.device
                     .CreateTexture2D(&desc, None, Some(&mut self.clean))?;
@@ -1056,11 +1071,17 @@ impl Capturer {
         self.surface = None;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { clean.GetDesc(&mut desc) };
-        let dst = if let Some(t) = self
-            .pool
-            .iter()
-            .find(|t| std::sync::Arc::strong_count(t) == 1)
-        {
+        let dst = if let Some(t) = self.pool.iter().find(|t| {
+            if std::sync::Arc::strong_count(t) != 1 {
+                return false;
+            }
+            let mut td = D3D11_TEXTURE2D_DESC::default();
+            unsafe { t.GetDesc(&mut td) };
+            td.Width == desc.Width
+                && td.Height == desc.Height
+                && td.Format == desc.Format
+                && td.BindFlags == desc.BindFlags
+        }) {
             t.clone()
         } else {
             let mut t = None;
@@ -1243,9 +1264,10 @@ impl Capturer {
                     let sc = self.frame.scrgb.as_mut().expect("scrgb allocated");
                     for x in 0..width {
                         let p = x * 8;
-                        let b = u16::from_le_bytes([src[p], src[p + 1]]);
+                        // DXGI_FORMAT_R16G16B16A16_FLOAT 内存顺序为 [R, G, B, A]。
+                        let r = u16::from_le_bytes([src[p], src[p + 1]]);
                         let g = u16::from_le_bytes([src[p + 2], src[p + 3]]);
-                        let r = u16::from_le_bytes([src[p + 4], src[p + 5]]);
+                        let b = u16::from_le_bytes([src[p + 4], src[p + 5]]);
                         let a = u16::from_le_bytes([src[p + 6], src[p + 7]]);
                         let o = (y * width + x) * 4;
                         sc.data[o] = r;
@@ -1388,6 +1410,7 @@ impl Capturer {
                     self.frame = BgraFrame::new(w, h).with_hdr(self.display.hdr);
                     self.frame.scrgb = None;
                 }
+                self.frame.gdi_fallback = true;
                 let mut bih = BitmapInfoHeader {
                     bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
                     bi_width: w as i32,

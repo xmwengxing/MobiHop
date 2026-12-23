@@ -44,21 +44,25 @@ pub fn supports_config(config: &EncoderConfig) -> bool {
 
 /// NVENC AV1 硬件可用性探测（需要 RTX 40 系或更新显卡；旧卡返回 UnsupportedConfig）。
 pub fn av1_hardware_supported() -> bool {
-    let cfg = EncoderConfig {
-        width: 640,
-        height: 360,
-        fps: 30,
-        bitrate_bps: 2_000_000,
-        gop: 30,
-        preference: crate::video::EncoderPreference::Hardware,
-        pixel_format: PixelFormat::P010,
-        codec: VideoCodec::Av1,
-        hdr_transfer: crate::video::HdrTransfer::Pq,
-        sdr_white_nits: 80.0,
-        max_display_nits: 1000.0,
-    };
-    nv_config(&cfg, NvPixelFormat::P010).validate().is_ok()
-        && NvEncoder::new(&nv_config(&cfg, NvPixelFormat::P010)).is_ok()
+    // 握手/重连期间会多次查询；缓存首次探测结果，避免反复初始化 CUDA 干扰 Optimus 采集。
+    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| {
+        let cfg = EncoderConfig {
+            width: 640,
+            height: 360,
+            fps: 30,
+            bitrate_bps: 2_000_000,
+            gop: 30,
+            preference: crate::video::EncoderPreference::Hardware,
+            pixel_format: PixelFormat::P010,
+            codec: VideoCodec::Av1,
+            hdr_transfer: crate::video::HdrTransfer::Pq,
+            sdr_white_nits: 80.0,
+            max_display_nits: 1000.0,
+        };
+        nv_config(&cfg, NvPixelFormat::P010).validate().is_ok()
+            && NvEncoder::new(&nv_config(&cfg, NvPixelFormat::P010)).is_ok()
+    })
 }
 
 /// GPU 直输状态：第一次拿到采集纹理时，在采集纹理所属的 D3D11 设备上建立
@@ -69,6 +73,7 @@ struct GpuNvencState {
     _device: D3d11Device,
     converter: Option<crate::win::gpu::Converter>,
     direct_bgra: bool,
+    hist: crate::win::gpu::HistogramCache,
 }
 
 // SAFETY: NVENC D3D11 会话只在持有 Encoder 的编码线程内串行使用；COM 设备对象
@@ -256,11 +261,12 @@ impl NvencEncoder {
         let mut td = windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC::default();
         unsafe { texture.GetDesc(&mut td) };
         let is_bgra = td.Format == DXGI_FORMAT_B8G8R8A8_UNORM;
+        let size_matches = td.Width == config.width && td.Height == config.height;
         let (nv_pf, direct_bgra) = if config.pixel_format == PixelFormat::P010 {
             (NvPixelFormat::P010, false)
         } else if config.pixel_format == PixelFormat::Yuv444 {
             (NvPixelFormat::Yuv444, false)
-        } else if is_bgra {
+        } else if is_bgra && size_matches {
             (NvPixelFormat::Bgra8, true)
         } else {
             (NvPixelFormat::Nv12, false)
@@ -284,6 +290,7 @@ impl NvencEncoder {
             _device: nv_device,
             converter,
             direct_bgra,
+            hist: crate::win::gpu::HistogramCache::new(),
         })
     }
 
@@ -308,7 +315,8 @@ impl NvencEncoder {
         };
         let nv_texture = unsafe { D3d11Texture::from_raw(source_tex.as_raw().cast::<c_void>()) }
             .map_err(|e| EncodeError::Os(format!("NVENC texture wrap: {e}")))?;
-        let pts = (pts_100ns.max(0) as u64).saturating_mul(10);
+        // NVENC 的 PTS 是任意时钟刻度；收发两端保持同一刻度，直接返回输入 pts_100ns。
+        let pts = pts_100ns.max(0) as u64;
         let mut tf = TextureFrame::new(&nv_texture, pts);
         tf.duration = 1;
         tf.force_keyframe = *force_keyframe;
@@ -401,7 +409,7 @@ impl Encoder for NvencEncoder {
                 frame.len()
             )));
         }
-        let pts = (pts_100ns.max(0) as u64) * 100 / 10; // 100ns -> arbitrary ticks
+        let pts = pts_100ns.max(0) as u64;
         let inner = self.inner.as_mut().ok_or_else(|| {
             EncodeError::InvalidConfig("NVENC opened for D3D11 texture input".into())
         })?;
@@ -450,7 +458,11 @@ impl Encoder for NvencEncoder {
         &mut self,
         texture: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
     ) -> Option<crate::hdr_meta::HistogramStats> {
-        crate::win::gpu::analyze_texture(texture)
+        if let Some(state) = self.gpu.as_mut() {
+            state.hist.analyze(texture)
+        } else {
+            crate::win::gpu::analyze_texture(texture)
+        }
     }
 
     fn encode_texture(
@@ -606,6 +618,13 @@ pub struct AmfEncoder {
 // SAFETY: AMF 组件与上下文只在持有它的编码线程内串行调用。
 unsafe impl Send for AmfEncoder {}
 
+impl Drop for AmfEncoder {
+    fn drop(&mut self) {
+        let _ = self.component.terminate();
+        let _ = self.context.terminate();
+    }
+}
+
 impl AmfEncoder {
     pub fn open(config: &EncoderConfig) -> Result<Self, EncodeError> {
         use amffi::components::video_encoder_hevc::*;
@@ -631,6 +650,8 @@ impl AmfEncoder {
             .init_factory(version)
             .map_err(|e| EncodeError::NoEncoder(format!("AMF factory: {e:?}")))?;
         let context = factory.create_context().map_err(|e| err("context", e))?;
+        // AMD 硬件编码上下文要求先初始化 DX11；无显式设备时由 AMF 自行创建。
+        let _ = context.init_dx11(None, amffi::core::data::AMFDXVersion::DX11_1);
         let is_hevc = config.codec == VideoCodec::Hevc;
         let component = factory
             .create_component(
@@ -713,7 +734,16 @@ impl AmfEncoder {
     fn convert(&self, pkt: &amffi::core::data::AMFData, pts: i64, seq: u64) -> EncodedFrame {
         use amffi::core::buffer::AMFBuffer;
         use amffi::core::interface::Interface as _;
-        let buffer: AMFBuffer = pkt.cast().unwrap();
+        let buffer: AMFBuffer = match pkt.cast() {
+            Ok(b) => b,
+            Err(_) => {
+                return EncodedFrame {
+                    data: Vec::new(),
+                    keyframe: false,
+                    pts_100ns: pts,
+                }
+            }
+        };
         let mut data = unsafe {
             std::slice::from_raw_parts(buffer.get_native() as *const u8, buffer.get_size() as usize)
                 .to_vec()
@@ -825,13 +855,29 @@ impl Encoder for AmfEncoder {
             );
         }
         if self.force_keyframe {
-            let _ = self.component.set_property(
-                AMF_VIDEO_ENCODER_HEVC_FORCE_PICTURE_TYPE,
-                AMFVideoEncoderHevcPictureType::Idr as i64,
-            );
+            // AMF 强制关键帧必须设置在输入表面上，并按 H.264/HEVC 使用各自的属性名。
+            let set_res = if self.codec == VideoCodec::Hevc {
+                surface.set_property(
+                    AMF_VIDEO_ENCODER_HEVC_FORCE_PICTURE_TYPE,
+                    AMFVideoEncoderHevcPictureType::Idr as i64,
+                )
+            } else {
+                use amffi::components::video_encoder_vce::{
+                    AMFVideoEncoderPictureType, AMF_VIDEO_ENCODER_FORCE_PICTURE_TYPE,
+                };
+                surface.set_property(
+                    AMF_VIDEO_ENCODER_FORCE_PICTURE_TYPE,
+                    AMFVideoEncoderPictureType::Idr as i64,
+                )
+            };
+            if let Err(e) = set_res {
+                return Err(EncodeError::Os(format!("AMF force IDR: {e:?}")));
+            }
             self.force_keyframe = false;
         }
-        let _ = self.component.submit_input(&surface);
+        self.component
+            .submit_input(&surface)
+            .map_err(|e| EncodeError::Os(format!("AMF submit_input: {e:?}")))?;
         let mut out = Vec::new();
         self.drain_outputs(pts_100ns, &mut out);
         Ok(out)

@@ -138,17 +138,39 @@ fn push_sei_size(out: &mut Vec<u8>, mut size: usize) {
     out.push(size as u8);
 }
 
+/// 把 RBSP 字节流做防竞争转义（00 00 {00..03} → 00 00 03 xx），避免 SEI 内出现假起始码。
+fn escape_rbsp_to_ebsp(rbsp: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rbsp.len() + 8);
+    let mut zeros = 0usize;
+    for &b in rbsp {
+        if zeros >= 2 && b <= 0x03 {
+            out.push(0x03);
+            zeros = 0;
+        }
+        out.push(b);
+        if b == 0 {
+            zeros += 1;
+        } else {
+            zeros = 0;
+        }
+    }
+    out
+}
+
 /// 构建 HEVC PREFIX_SEI NAL（nal_unit_type 39），带指定 payloadType 与负载。
 pub fn build_hevc_prefix_sei_nal(payload_type: u8, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(payload.len() + 8);
+    let mut rbsp = Vec::with_capacity(payload.len() + 8);
+    rbsp.push(payload_type);
+    push_sei_size(&mut rbsp, payload.len());
+    rbsp.extend_from_slice(payload);
+    // rbsp_trailing_bits
+    rbsp.push(0x80);
+    let ebsp = escape_rbsp_to_ebsp(&rbsp);
+    let mut out = Vec::with_capacity(ebsp.len() + 2);
     // HEVC NAL header: forbidden=0, type=39, layer_id=0, temporal_id_plus1=1
     out.push(0x4E);
     out.push(0x01);
-    out.push(payload_type);
-    push_sei_size(&mut out, payload.len());
-    out.extend_from_slice(payload);
-    // rbsp_trailing_bits
-    out.push(0x80);
+    out.extend_from_slice(&ebsp);
     out
 }
 
@@ -193,45 +215,36 @@ pub fn insert_hevc_prefix_sei(annexb: &[u8], sei_nal: &[u8]) -> Vec<u8> {
     if sei_nal.is_empty() || annexb.is_empty() {
         return annexb.to_vec();
     }
-    // 找到所有 4 字节起始码位置与 NAL 类型。
-    let mut insert_at = 0usize;
+    // 将所有起始码位置与 NAL 类型扫描出来，避免把 4 字节起始码误识别成 3 字节并留下悬空 0x00。
+    let mut starts: Vec<(usize, usize)> = Vec::new();
     let mut i = 0usize;
-    while i + 4 <= annexb.len() {
-        let start_len = if annexb[i..].starts_with(&[0, 0, 0, 1]) {
-            4
+    while i + 3 <= annexb.len() {
+        if annexb[i..].starts_with(&[0, 0, 0, 1]) {
+            starts.push((i, 4));
+            i += 4;
         } else if annexb[i..].starts_with(&[0, 0, 1]) {
-            3
+            starts.push((i, 3));
+            i += 3;
         } else {
             i += 1;
-            continue;
-        };
-        let nal_pos = i + start_len;
+        }
+    }
+    let mut insert_at = 0usize;
+    for (idx, &(start, start_len)) in starts.iter().enumerate() {
+        let nal_pos = start + start_len;
         if nal_pos + 2 <= annexb.len() {
             let nal_type = (annexb[nal_pos] >> 1) & 0x3F;
             // VPS(32)/SPS(33)/PPS(34)
             if matches!(nal_type, 32..=34) {
-                // 找到此 NAL 的结束位置作为候选插入点。
-                let mut end = nal_pos + 2;
-                while end + 3 <= annexb.len() {
-                    if annexb[end..].starts_with(&[0, 0, 1]) {
-                        break;
-                    }
-                    end += 1;
-                }
-                insert_at = end;
+                insert_at = starts.get(idx + 1).map(|&(p, _)| p).unwrap_or(annexb.len());
             }
         }
-        i = nal_pos + 1;
     }
     let mut out = Vec::with_capacity(annexb.len() + sei_nal.len() + 4);
     out.extend_from_slice(&annexb[..insert_at]);
-    if !out.ends_with(&[0, 0, 0, 1]) {
-        out.extend_from_slice(&[0, 0, 0, 1]);
-    }
+    // 插入点正好位于下一个 NAL 起始码（或末尾），补一个规范 4 字节起始码后写入 SEI。
+    out.extend_from_slice(&[0, 0, 0, 1]);
     out.extend_from_slice(sei_nal);
-    if !annexb[insert_at..].starts_with(&[0, 0, 1]) {
-        out.extend_from_slice(&[0, 0, 0, 1]);
-    }
     out.extend_from_slice(&annexb[insert_at..]);
     out
 }
@@ -256,6 +269,7 @@ pub fn build_av1_metadata_obu(metadata_type: u64, payload: &[u8]) -> Vec<u8> {
     let mut body = Vec::with_capacity(payload.len() + 4);
     push_leb128(&mut body, metadata_type as usize);
     body.extend_from_slice(payload);
+    body.push(0x80); // trailing_bits：末尾 1 + 0 对齐
     let mut out = Vec::with_capacity(body.len() + 8);
     // OBU header: forbidden=0, type=5, extension=0, has_size=1, reserved=0。
     out.push((5 << 3) | 0x02);
@@ -296,7 +310,8 @@ pub fn hevc_sei_to_av1_metadata_obu(sei_nal: &[u8]) -> Option<Vec<u8>> {
     if payload.len() < 3 {
         return None;
     }
-    let metadata_type = if payload[0] == 0xB5 { 1 } else { 4 };
+    // AV1 T.35 元数据统一使用 metadata_type = 4 (ITUT_T35)；1 是 4 字节 HDR_CLL，不能承载 T.35。
+    let metadata_type = 4u64;
     Some(build_av1_metadata_obu(metadata_type, payload))
 }
 
@@ -475,8 +490,8 @@ mod tests {
         let hdr10 = build_hdr10plus_sei_nal(&meta);
         let obu = hevc_sei_to_av1_metadata_obu(&hdr10).expect("convert");
         assert_eq!(obu[0], 0x2A);
-        // metadata_type=1 紧跟 OBU size。
-        assert_eq!(obu[2], 1);
+        // AV1 metadata OBU 的 HDR10+ 使用 metadata_type=4（ITU-T T.35）。
+        assert_eq!(obu[2], 4);
         // temporal delimiter + sequence header + frame，metadata 应插在 frame 前。
         let tu = [0x12, 0x00, 0x0a, 0x01, 0xaa, 0x32, 0x01, 0xbb];
         let out = insert_av1_metadata_obu(&tu, &obu);

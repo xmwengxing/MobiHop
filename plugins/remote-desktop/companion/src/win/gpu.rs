@@ -93,8 +93,18 @@ float3 pq_oetf_rgb(float3 nits) {
     float3 x = max(nits, 0.0) / 10000.0;
     return float3(pq_oetf(x.r), pq_oetf(x.g), pq_oetf(x.b));
 }
-float hlg_oetf(float x) {
+float soft_shoulder_ch(float x) {
     x = max(x, 0.0);
+    const float knee = 0.9;
+    if (x <= knee) return x;
+    float t = (x - knee) / (1.0 - knee);
+    return knee + (1.0 - knee) * (t / (1.0 + t));
+}
+float3 compress_sdr(float3 lin) {
+    return float3(soft_shoulder_ch(lin.r), soft_shoulder_ch(lin.g), soft_shoulder_ch(lin.b));
+}
+float hlg_oetf(float x) {
+    x = clamp(x, 0.0, 1.0);
     float a = 0.17883277;
     float b = 0.28466892;
     float c = 0.55991073;
@@ -102,7 +112,8 @@ float hlg_oetf(float x) {
     return a * log(12.0 * x - b) + c;
 }
 float3 hlg_oetf_rgb(float3 nits) {
-    float3 x = max(nits, 0.0) / 1000.0;
+    // BT.2100：显示线性光 → 场景线性光（逆 OOTF），钳位到 [0,1000] nits。
+    float3 x = pow(clamp(nits, 0.0, 1000.0) / 1000.0, 1.0 / 1.2);
     return float3(hlg_oetf(x.r), hlg_oetf(x.g), hlg_oetf(x.b));
 }
 float3 rec709_to_2020(float3 c) {
@@ -116,64 +127,63 @@ float3 eval_yuv(float2 uv) {
     float3 rgb = s.rgb;
     bool is_scrgb = color.z > 0.5;
     if (color.w < 0.5) {
-        // SDR BT.709 limited：scRGB 按 SDR 白电平归一，高光做连续保色肩部压缩。
-        float3 lin = is_scrgb ? max(rgb, 0.0) * (80.0 / max(color.x, 80.0))
+        // SDR BT.709 limited：scRGB 按 SDR 白电平归一，高光/广色域做单调保色肩部压缩。
+        float3 lin = is_scrgb ? rgb * (80.0 / max(color.x, 80.0))
                               : linearize_srgb(rgb);
-        float peak = max(color.y / max(color.x, 80.0), 1.0);
-        float l = max(dot(lin, float3(0.2126, 0.7152, 0.0722)), 1e-6);
-        if (l > 1.0 && peak > 1.001) {
-            float k = (peak / 0.98 - 1.0) / max(peak - 1.0, 1e-4);
-            float tm = l / (1.0 + (l - 1.0) * k);
-            lin *= tm / l;
-        }
-        float3 enc = linear_to_srgb(lin);
-        float y = dot(enc, float3(0.2126, 0.7152, 0.0722));
+        lin = compress_sdr(lin);
+        float3 enc = linear_to_srgb(clamp(lin, 0.0, 1.0));
+        float y = clamp(dot(enc, float3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
         float cb = (enc.b - y) / 1.8556;
         float cr = (enc.r - y) / 1.5748;
-        return float3(16.0 + 219.0 * y, 128.0 + 224.0 * cb, 128.0 + 224.0 * cr) / 255.0;
+        return float3(clamp(16.0 + 219.0 * y, 16.0, 235.0),
+                      clamp(128.0 + 224.0 * cb, 16.0, 240.0),
+                      clamp(128.0 + 224.0 * cr, 16.0, 240.0)) / 255.0;
     }
-    // HDR10 / HLG：scRGB 线性 1.0 = 80 nits；先转 Rec.2020 线性光，再 PQ/HLG + BT.2020 NCL limited。
-    float3 nits709 = is_scrgb ? max(rgb, 0.0) * 80.0 : linearize_srgb(rgb) * 80.0;
+    // HDR10 / HLG：scRGB 线性 1.0 = 80 nits；先在 Rec.709 线性域转 Rec.2020 再裁负值，
+    // 避免 scRGB 负通道表示的 P3/2020 广色域颜色被提前截断回 Rec.709。
+    float3 nits709 = is_scrgb ? rgb * 80.0 : linearize_srgb(rgb) * 80.0;
     float3 lin2020 = max(rec709_to_2020(nits709), 0.0);
     float3 enc = (color.w < 1.5) ? pq_oetf_rgb(lin2020) : hlg_oetf_rgb(lin2020);
-    float y = dot(enc, float3(0.2627, 0.6780, 0.0593));
+    float y = clamp(dot(enc, float3(0.2627, 0.6780, 0.0593)), 0.0, 1.0);
     float cb = (enc.b - y) / 1.8814;
     float cr = (enc.r - y) / 1.4746;
-    return float3(64.0 + 876.0 * y, 512.0 + 896.0 * cb, 512.0 + 896.0 * cr);
+    return float3(clamp(64.0 + 876.0 * y, 64.0, 940.0),
+                  clamp(512.0 + 896.0 * cb, 64.0, 960.0),
+                  clamp(512.0 + 896.0 * cr, 64.0, 960.0));
 }
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
-    uint2 dst = uint2(id.x, id.y);
+    uint2 cid = uint2(id.x, id.y);
     uint w = (uint)src_dst.z;
     uint h = (uint)src_dst.w;
-    if (dst.x >= w || dst.y >= h) return;
+    uint2 base = cid * 2;
+    if (base.x >= w || base.y >= h) return;
     float inv_w = 1.0 / src_dst.z;
     float inv_h = 1.0 / src_dst.w;
-    float3 c0 = eval_yuv((float2(dst) + 0.5) * float2(inv_w, inv_h));
-    bool is_hdr = color.w >= 0.5;
-    if (!is_hdr) {
-        y_out[dst] = c0.x;
-    } else {
-        y_out[dst] = (c0.x * 64.0) / 65535.0;
-    }
-    if ((dst.x & 1u) == 0u && (dst.y & 1u) == 0u) {
-        float3 acc = float3(0.0, 0.0, 0.0);
-        for (uint oy = 0; oy < 2; ++oy) {
-            for (uint ox = 0; ox < 2; ++ox) {
-                uint2 p = dst + uint2(ox, oy);
-                if (p.x < w && p.y < h) {
-                    acc += eval_yuv((float2(p) + 0.5) * float2(inv_w, inv_h));
+    float3 acc = float3(0.0, 0.0, 0.0);
+    float cnt = 0.0;
+    for (uint oy = 0; oy < 2; ++oy) {
+        for (uint ox = 0; ox < 2; ++ox) {
+            uint2 p = base + uint2(ox, oy);
+            if (p.x < w && p.y < h) {
+                float3 c = eval_yuv((float2(p) + 0.5) * float2(inv_w, inv_h));
+                acc += c;
+                cnt += 1.0;
+                uint2 dst = p;
+                if (color.w < 0.5) {
+                    y_out[dst] = c.x;
                 } else {
-                    acc += c0;
+                    y_out[dst] = (c.x * 64.0) / 65535.0;
                 }
             }
         }
-        float2 uv = float2(acc.y, acc.z) * 0.25;
-        if (!is_hdr) {
-            uv_out[dst >> 1] = uv;
-        } else {
-            uv_out[dst >> 1] = (uv * 64.0) / 65535.0;
-        }
+    }
+    float3 avg = acc / max(cnt, 1.0);
+    float2 uv = float2(avg.y, avg.z);
+    if (color.w < 0.5) {
+        uv_out[cid] = uv;
+    } else {
+        uv_out[cid] = (uv * 64.0) / 65535.0;
     }
 }
 "#;
@@ -209,21 +219,25 @@ float3 linear_to_srgb(float3 c) {
                   c.g <= 0.0031308 ? lo.g : hi.g,
                   c.b <= 0.0031308 ? lo.b : hi.b);
 }
+float soft_shoulder_ch(float x) {
+    x = max(x, 0.0);
+    const float knee = 0.9;
+    if (x <= knee) return x;
+    float t = (x - knee) / (1.0 - knee);
+    return knee + (1.0 - knee) * (t / (1.0 + t));
+}
+float3 compress_sdr(float3 lin) {
+    return float3(soft_shoulder_ch(lin.r), soft_shoulder_ch(lin.g), soft_shoulder_ch(lin.b));
+}
 float3 eval_sdr(float2 uv) {
     float4 s = src_tex.SampleLevel(lin_sampler, uv, 0.0);
     float3 rgb = s.rgb;
     bool is_scrgb = color.z > 0.5;
-    float3 lin = is_scrgb ? max(rgb, 0.0) * (80.0 / max(color.x, 80.0))
+    float3 lin = is_scrgb ? rgb * (80.0 / max(color.x, 80.0))
                           : linearize_srgb(rgb);
-    float peak = max(color.y / max(color.x, 80.0), 1.0);
-    float l = max(dot(lin, float3(0.2126, 0.7152, 0.0722)), 1e-6);
-    if (l > 1.0 && peak > 1.001) {
-        float k = (peak / 0.98 - 1.0) / max(peak - 1.0, 1e-4);
-        float tm = l / (1.0 + (l - 1.0) * k);
-        lin *= tm / l;
-    }
-    float3 enc = linear_to_srgb(lin);
-    float y = dot(enc, float3(0.2126, 0.7152, 0.0722));
+    lin = compress_sdr(lin);
+    float3 enc = linear_to_srgb(clamp(lin, 0.0, 1.0));
+    float y = clamp(dot(enc, float3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
     float cb = (enc.b - y) / 1.8556;
     float cr = (enc.r - y) / 1.5748;
     return float3(clamp(16.0 + 219.0 * y, 16.0, 235.0),
@@ -272,10 +286,33 @@ void main(uint3 id : SV_DispatchThreadID) {
     float3 rgb = src_tex.SampleLevel(lin_sampler, uv, 0.0).rgb;
     float3 lin = color.z > 0.5 ? max(rgb, 0.0) : linearize_srgb(rgb);
     float nits = dot(lin, float3(0.2126, 0.7152, 0.0722)) * 80.0;
-    uint bucket = (uint)clamp(nits / 1000.0 * 255.0, 0.0, 255.0);
+    // 0..10,000 nits 对数映射，避免高光截断并保留暗部细节。
+    uint bucket = (uint)clamp((log2(1.0 + nits) / log2(10001.0)) * 255.0, 0.0, 255.0);
     InterlockedAdd(hist[bucket], 1u);
 }
 "#;
+
+pub struct HistogramCache {
+    analyzer: Option<HistogramAnalyzer>,
+}
+
+impl HistogramCache {
+    pub fn new() -> Self {
+        Self { analyzer: None }
+    }
+
+    /// 按纹理所属设备惰性创建并复用直方图分析器，避免每帧重编译着色器与重建资源。
+    pub fn analyze(
+        &mut self,
+        texture: &ID3D11Texture2D,
+    ) -> Option<crate::hdr_meta::HistogramStats> {
+        if self.analyzer.is_none() {
+            let device = unsafe { texture.GetDevice() }.ok()?;
+            self.analyzer = HistogramAnalyzer::new(&device).ok();
+        }
+        self.analyzer.as_ref()?.analyze(texture).ok()
+    }
+}
 
 struct HistogramAnalyzer {
     device: ID3D11Device,
@@ -449,7 +486,28 @@ impl HistogramAnalyzer {
             let mut bins = [0u32; 256];
             std::ptr::copy_nonoverlapping(mapped.pData.cast::<u32>(), bins.as_mut_ptr(), 256);
             self.context.Unmap(&self.hist_stage, 0);
-            Ok(crate::hdr_meta::stats_from_histogram(&bins, 1000.0))
+            let total: u64 = bins.iter().map(|&v| v as u64).sum();
+            if total == 0 {
+                return Ok(crate::hdr_meta::HistogramStats {
+                    max_nits: 0.0,
+                    avg_nits: 0.0,
+                    samples: 0,
+                });
+            }
+            let bucket_nits = |i: usize| -> f64 {
+                (2f64.powf((i as f64 + 0.5) / 256.0 * 10001f64.log2()) - 1.0).min(10_000.0)
+            };
+            let top = bins.iter().rposition(|&v| v > 0).unwrap_or(0);
+            let weighted: f64 = bins
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| bucket_nits(i) * v as f64)
+                .sum();
+            Ok(crate::hdr_meta::HistogramStats {
+                max_nits: bucket_nits(top) as f32,
+                avg_nits: (weighted / total as f64) as f32,
+                samples: total.min(u32::MAX as u64) as u32,
+            })
         }
     }
 }
@@ -576,8 +634,6 @@ struct ComputeConverter {
     shader: ID3D11ComputeShader,
     sampler: ID3D11SamplerState,
     cbuffer: ID3D11Buffer,
-    y_tex: ID3D11Texture2D,
-    uv_tex: ID3D11Texture2D,
     y_uav: ID3D11UnorderedAccessView,
     uv_uav: ID3D11UnorderedAccessView,
     out_tex: ID3D11Texture2D,
@@ -1035,57 +1091,56 @@ impl Converter {
             })
         };
         let is_p010 = config.pixel_format == PixelFormat::P010;
-        let (y_tex, uv_tex, out_tex) = if is_p010 {
-            (
-                make_tex(config.width, config.height, DXGI_FORMAT_R16_UNORM)?,
-                make_tex(
-                    config.width.div_ceil(2),
-                    config.height.div_ceil(2),
-                    DXGI_FORMAT_R16G16_UNORM,
-                )?,
-                make_tex(config.width, config.height, DXGI_FORMAT_P010)?,
-            )
-        } else {
-            (
-                make_tex(config.width, config.height, DXGI_FORMAT_R8_UNORM)?,
-                make_tex(
-                    config.width.div_ceil(2),
-                    config.height.div_ceil(2),
-                    DXGI_FORMAT_R8G8_UNORM,
-                )?,
-                make_tex(config.width, config.height, DXGI_FORMAT_NV12)?,
-            )
-        };
-        let make_uav =
-            |t: &ID3D11Texture2D, fmt: DXGI_FORMAT| -> Result<ID3D11UnorderedAccessView> {
-                let mut uav = None;
-                d.CreateUnorderedAccessView(
-                    t,
-                    Some(&D3D11_UNORDERED_ACCESS_VIEW_DESC {
-                        Format: fmt,
-                        ViewDimension: D3D11_UAV_DIMENSION_TEXTURE2D,
-                        Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
-                            Texture2D: D3D11_TEX2D_UAV { MipSlice: 0 },
+        let out_tex = make_tex(
+            config.width,
+            config.height,
+            if is_p010 {
+                DXGI_FORMAT_P010
+            } else {
+                DXGI_FORMAT_NV12
+            },
+        )?;
+        // D3D11.1 Video UAV：直接在 P010/NV12 输出纹理的平面 0（Y）/平面 1（UV）
+        // 创建 UAV，由 Compute Shader 原地写入，避免跨格式 CopySubresourceRegion 丢弃。
+        let make_plane_uav = |t: &ID3D11Texture2D,
+                              fmt: DXGI_FORMAT,
+                              plane: u32|
+         -> Result<ID3D11UnorderedAccessView> {
+            let device3: ID3D11Device3 = d.cast()?;
+            let mut uav1 = None;
+            device3.CreateUnorderedAccessView1(
+                t,
+                Some(&D3D11_UNORDERED_ACCESS_VIEW_DESC1 {
+                    Format: fmt,
+                    ViewDimension: D3D11_UAV_DIMENSION_TEXTURE2DARRAY,
+                    Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC1_0 {
+                        Texture2DArray: D3D11_TEX2D_ARRAY_UAV1 {
+                            MipSlice: 0,
+                            FirstArraySlice: 0,
+                            ArraySize: 1,
+                            PlaneSlice: plane,
                         },
-                    }),
-                    Some(&mut uav),
-                )?;
-                uav.ok_or_else(|| {
-                    windows::core::Error::new(
-                        windows::Win32::Foundation::E_FAIL,
-                        "CreateUnorderedAccessView null",
-                    )
-                })
-            };
+                    },
+                }),
+                Some(&mut uav1),
+            )?;
+            let uav1 = uav1.ok_or_else(|| {
+                windows::core::Error::new(
+                    windows::Win32::Foundation::E_FAIL,
+                    "CreateUnorderedAccessView1 null",
+                )
+            })?;
+            uav1.cast()
+        };
         let (y_uav, uv_uav) = if is_p010 {
             (
-                make_uav(&y_tex, DXGI_FORMAT_R16_UNORM)?,
-                make_uav(&uv_tex, DXGI_FORMAT_R16G16_UNORM)?,
+                make_plane_uav(&out_tex, DXGI_FORMAT_R16_UNORM, 0)?,
+                make_plane_uav(&out_tex, DXGI_FORMAT_R16G16_UNORM, 1)?,
             )
         } else {
             (
-                make_uav(&y_tex, DXGI_FORMAT_R8_UNORM)?,
-                make_uav(&uv_tex, DXGI_FORMAT_R8G8_UNORM)?,
+                make_plane_uav(&out_tex, DXGI_FORMAT_R8_UNORM, 0)?,
+                make_plane_uav(&out_tex, DXGI_FORMAT_R8G8_UNORM, 1)?,
             )
         };
         let (manager, allocator) = match transform {
@@ -1124,8 +1179,6 @@ impl Converter {
             cbuffer: cbuffer.ok_or_else(|| {
                 windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "cbuffer null")
             })?,
-            y_tex,
-            uv_tex,
             y_uav,
             uv_uav,
             out_tex,
@@ -1553,17 +1606,14 @@ impl ComputeConverter {
             let uavs = [Some(self.y_uav.clone()), Some(self.uv_uav.clone())];
             self.context
                 .CSSetUnorderedAccessViews(0, 2, Some(uavs.as_ptr()), None);
+            // 色度平面尺寸为全尺寸的一半，每线程块处理 2x2 亮度像素 + 1 个色度样本。
             self.context
-                .Dispatch(self.dst_w.div_ceil(8), self.dst_h.div_ceil(8), 1);
+                .Dispatch(self.dst_w.div_ceil(16), self.dst_h.div_ceil(16), 1);
             let null_uavs: [Option<ID3D11UnorderedAccessView>; 2] = [None, None];
             self.context
                 .CSSetUnorderedAccessViews(0, 2, Some(null_uavs.as_ptr()), None);
             let null_srvs: [Option<ID3D11ShaderResourceView>; 1] = [None];
             self.context.CSSetShaderResources(0, Some(&null_srvs));
-            self.context
-                .CopySubresourceRegion(&self.out_tex, 0, 0, 0, 0, &self.y_tex, 0, None);
-            self.context
-                .CopySubresourceRegion(&self.out_tex, 1, 0, 0, 0, &self.uv_tex, 0, None);
             Ok(())
         }
     }

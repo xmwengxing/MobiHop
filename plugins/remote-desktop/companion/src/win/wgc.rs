@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::{factory, Interface, BOOL};
 use windows::Graphics::Capture::{
-    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -17,9 +17,8 @@ use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
-    D3D11_RESOURCE_MISC_SHARED, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-    D3D11_USAGE_STAGING,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
@@ -184,7 +183,10 @@ impl WgcCapture {
         &self.item
     }
 
-    pub fn try_get_next_frame_texture(&self) -> Result<Option<ID3D11Texture2D>, String> {
+    /// 保持 `Direct3D11CaptureFrame` 存活到调用方完成 GPU 拷贝/回读，避免帧槽提前归还 DWM。
+    pub fn try_get_next_frame_texture(
+        &self,
+    ) -> Result<Option<(Direct3D11CaptureFrame, ID3D11Texture2D)>, String> {
         let frame = match self.frame_pool.TryGetNextFrame() {
             Ok(f) => f,
             Err(e) => {
@@ -200,7 +202,20 @@ impl WgcCapture {
             .map_err(|e| format!("IDirect3DDxgiInterfaceAccess cast: {e}"))?;
         let texture: ID3D11Texture2D = unsafe { access.GetInterface() }
             .map_err(|e| format!("GetInterface(ID3D11Texture2D): {e}"))?;
-        Ok(Some(texture))
+        Ok(Some((frame, texture)))
+    }
+}
+
+impl WgcCapture {
+    pub fn start_for_item(
+        item: GraphicsCaptureItem,
+        device: &ID3D11Device,
+    ) -> Result<Self, String> {
+        let cap = Self::from_item(item, device)?;
+        cap.session
+            .StartCapture()
+            .map_err(|e| format!("StartCapture(item): {e}"))?;
+        Ok(cap)
     }
 }
 
@@ -215,9 +230,11 @@ impl Drop for WgcCapture {
 ///
 /// GPU 路径直接把 WGC 帧拷贝到本设备纹理供编码器读取；CPU 回退路径读回 BGRA8。
 pub struct WgcSource {
-    capture: WgcCapture,
+    capture: Option<WgcCapture>,
+    device: ID3D11Device,
     context: ID3D11DeviceContext,
-    target: Arc<ID3D11Texture2D>,
+    targets: Vec<Arc<ID3D11Texture2D>>,
+    target_index: usize,
     staging: ID3D11Texture2D,
     frame: crate::video::BgraFrame,
     width: u32,
@@ -227,6 +244,7 @@ pub struct WgcSource {
     gpu_enabled: bool,
     detector: Option<crate::win::gpu::ChangeDetector>,
     dirty_rect: Option<crate::video::DirtyRect>,
+    ro_initialized: bool,
 }
 
 // SAFETY: WGC 捕获对象与 D3D11 设备仅在采集线程内串行使用。
@@ -248,11 +266,12 @@ impl WgcSource {
 
     fn create(window_hwnd: Option<HWND>, title: Option<&str>) -> Result<Self, String> {
         // WGC 的帧池/会话依赖当前线程已加入 WinRT 公寓；多线程模式允许编码线程直接轮询。
-        let _ = unsafe {
+        let ro_res = unsafe {
             windows::Win32::System::WinRT::RoInitialize(
                 windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
             )
         };
+        let ro_initialized = ro_res.is_ok();
         if !is_supported() {
             return Err("Windows Graphics Capture is not supported on this system".into());
         }
@@ -274,6 +293,11 @@ impl WgcSource {
         }
         let device = device.ok_or_else(|| "D3D11CreateDevice returned null".to_string())?;
         let context = context.ok_or_else(|| "D3D11 immediate context null".to_string())?;
+        if let Ok(mt) = device.cast::<windows::Win32::Graphics::Direct3D11::ID3D11Multithread>() {
+            unsafe {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+        }
         let capture = match (window_hwnd, title) {
             (Some(hwnd), _) => WgcCapture::start_for_window(hwnd, &device)?,
             (None, Some(title)) => WgcCapture::start_for_title(title, &device)?,
@@ -283,7 +307,8 @@ impl WgcSource {
         let height = capture.height.max(2) as u32;
         let make_tex = |usage: windows::Win32::Graphics::Direct3D11::D3D11_USAGE,
                         bind: u32,
-                        cpu: u32|
+                        cpu: u32,
+                        misc: u32|
          -> Result<ID3D11Texture2D, String> {
             let mut tex = None;
             unsafe {
@@ -302,7 +327,7 @@ impl WgcSource {
                             Usage: usage,
                             BindFlags: bind,
                             CPUAccessFlags: cpu,
-                            MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
+                            MiscFlags: misc,
                         },
                         None,
                         Some(&mut tex),
@@ -311,13 +336,19 @@ impl WgcSource {
             }
             tex.ok_or_else(|| "CreateTexture2D(WGC) null".to_string())
         };
-        let target = make_tex(
-            D3D11_USAGE_DEFAULT,
-            (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
-            0,
-        )?;
-        let staging = make_tex(D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32)?;
-        let detector = match crate::win::gpu::ChangeDetector::new(&device, &target) {
+        // 环形 3 帧纹理池：编码线程仍持有上一帧 Arc 时不会原地覆写。
+        let mut targets = Vec::with_capacity(3);
+        for _ in 0..3 {
+            targets.push(Arc::new(make_tex(
+                D3D11_USAGE_DEFAULT,
+                (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+                0,
+                0,
+            )?));
+        }
+        // STAGING 纹理禁止带 D3D11_RESOURCE_MISC_SHARED（否则无条件 E_INVALIDARG）。
+        let staging = make_tex(D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32, 0)?;
+        let detector = match crate::win::gpu::ChangeDetector::new(&device, &targets[0]) {
             Ok(det) => Some(det),
             Err(err) => {
                 if std::env::var_os("MRD_DEBUG_PROBE").is_some() {
@@ -327,9 +358,11 @@ impl WgcSource {
             }
         };
         Ok(Self {
-            capture,
+            capture: Some(capture),
+            device,
             context,
-            target: Arc::new(target),
+            targets,
+            target_index: 0,
             staging,
             frame: crate::video::BgraFrame::new(width, height),
             width,
@@ -339,15 +372,97 @@ impl WgcSource {
             gpu_enabled: true,
             detector,
             dirty_rect: None,
+            ro_initialized,
         })
     }
 
     pub fn window_title(&self) -> String {
         self.capture
-            .item()
-            .DisplayName()
+            .as_ref()
+            .and_then(|c| c.item().DisplayName().ok())
             .map(|h| h.to_string_lossy())
             .unwrap_or_default()
+    }
+
+    fn current_target(&self) -> Arc<ID3D11Texture2D> {
+        self.targets[self.target_index].clone()
+    }
+
+    fn pick_free_target(&mut self) -> Arc<ID3D11Texture2D> {
+        let n = self.targets.len();
+        for step in 1..=n {
+            let idx = (self.target_index + step) % n;
+            if Arc::strong_count(&self.targets[idx]) == 1 {
+                self.target_index = idx;
+                return self.targets[idx].clone();
+            }
+        }
+        self.target_index = (self.target_index + 1) % n;
+        self.targets[self.target_index].clone()
+    }
+
+    fn rebuild_resources(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> Result<(), crate::video::CaptureError> {
+        let item = self
+            .capture
+            .as_ref()
+            .ok_or_else(|| crate::video::CaptureError::Os("WGC capture closed".into()))?
+            .item()
+            .clone();
+        let cap = WgcCapture::start_for_item(item, &self.device)
+            .map_err(crate::video::CaptureError::Os)?;
+        self.capture = Some(cap);
+        self.width = width;
+        self.height = height;
+        let make = |usage: windows::Win32::Graphics::Direct3D11::D3D11_USAGE,
+                    bind: u32,
+                    cpu: u32|
+         -> Result<ID3D11Texture2D, crate::video::CaptureError> {
+            let mut tex = None;
+            unsafe {
+                self.device
+                    .CreateTexture2D(
+                        &D3D11_TEXTURE2D_DESC {
+                            Width: width,
+                            Height: height,
+                            MipLevels: 1,
+                            ArraySize: 1,
+                            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
+                            Usage: usage,
+                            BindFlags: bind,
+                            CPUAccessFlags: cpu,
+                            MiscFlags: 0,
+                        },
+                        None,
+                        Some(&mut tex),
+                    )
+                    .map_err(|e| crate::video::CaptureError::Os(format!("WGC resize tex: {e}")))?;
+            }
+            tex.ok_or_else(|| crate::video::CaptureError::Os("WGC resize tex null".into()))
+        };
+        let mut targets = Vec::with_capacity(3);
+        for _ in 0..3 {
+            targets.push(Arc::new(make(
+                D3D11_USAGE_DEFAULT,
+                (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+                0,
+            )?));
+        }
+        self.staging = make(D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32)?;
+        self.detector = crate::win::gpu::ChangeDetector::new(&self.device, &targets[0]).ok();
+        self.targets = targets;
+        self.target_index = 0;
+        self.frame = crate::video::BgraFrame::new(width, height);
+        self.has_frame = false;
+        self.dirty_rect = Some(crate::video::DirtyRect::full(width, height));
+        Ok(())
     }
 
     /// 只把 `rect` 区域从 GPU 纹理回读到持久 CPU 帧，其余区域沿用上一帧。
@@ -406,7 +521,7 @@ impl crate::video::FrameSource for WgcSource {
         // GPU 模式下不再每帧回读 CPU；切回 CPU（例如清晰文字 4:4:4）时立即从
         // 始终同步的 target 纹理补一份完整 CPU 帧，避免用空/陈旧帧转换。
         if !enabled && self.gpu_enabled && self.has_frame {
-            let target = self.target.clone();
+            let target = self.current_target();
             self.copy_region_to_cpu(
                 &target,
                 crate::video::DirtyRect::full(self.width, self.height),
@@ -419,7 +534,7 @@ impl crate::video::FrameSource for WgcSource {
 
     fn texture(&self) -> Option<Arc<ID3D11Texture2D>> {
         if self.has_frame && self.gpu_enabled {
-            Some(self.target.clone())
+            Some(self.current_target())
         } else {
             None
         }
@@ -427,7 +542,9 @@ impl crate::video::FrameSource for WgcSource {
 
     fn set_hide_video_cursor(&mut self, hide: bool) {
         self.hide_video_cursor = hide;
-        let _ = self.capture.session.SetIsCursorCaptureEnabled(!hide);
+        if let Some(cap) = self.capture.as_ref() {
+            let _ = cap.session.SetIsCursorCaptureEnabled(!hide);
+        }
     }
 
     fn next_frame(
@@ -436,8 +553,33 @@ impl crate::video::FrameSource for WgcSource {
     ) -> Result<crate::video::FrameStatus, crate::video::CaptureError> {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1) as u64);
         loop {
-            match self.capture.try_get_next_frame_texture() {
-                Ok(Some(texture)) => {
+            match self
+                .capture
+                .as_ref()
+                .map(|c| c.try_get_next_frame_texture())
+                .unwrap_or(Ok(None))
+            {
+                Ok(Some((_frame, texture))) => {
+                    // 窗口缩放：重建 frame pool / 纹理池 / 检测器，并以新尺寸的完整帧重新开始。
+                    let mut td = D3D11_TEXTURE2D_DESC::default();
+                    unsafe { texture.GetDesc(&mut td) };
+                    if td.Width != self.width || td.Height != self.height {
+                        self.rebuild_resources(td.Width.max(2), td.Height.max(2))?;
+                        let dst = self.pick_free_target();
+                        unsafe { self.context.CopyResource(&*dst, &texture) };
+                        self.dirty_rect =
+                            Some(crate::video::DirtyRect::full(self.width, self.height));
+                        if self.gpu_enabled {
+                            self.has_frame = true;
+                            return Ok(crate::video::FrameStatus::Fresh);
+                        }
+                        self.copy_region_to_cpu(
+                            &texture,
+                            crate::video::DirtyRect::full(self.width, self.height),
+                        )?;
+                        self.has_frame = true;
+                        return Ok(crate::video::FrameStatus::Fresh);
+                    }
                     let change = match self.detector.as_mut() {
                         Some(detector) => match detector.detect(&texture) {
                             Ok(result) => result,
@@ -472,8 +614,9 @@ impl crate::video::FrameSource for WgcSource {
                     let rect = change
                         .rect
                         .unwrap_or(crate::video::DirtyRect::full(self.width, self.height));
+                    let dst = self.pick_free_target();
                     unsafe {
-                        self.context.CopyResource(&*self.target, &texture);
+                        self.context.CopyResource(&*dst, &texture);
                     }
                     self.dirty_rect = Some(rect);
                     if self.gpu_enabled {
@@ -505,6 +648,17 @@ impl crate::video::FrameSource for WgcSource {
 
     fn dirty_rect(&self) -> Option<crate::video::DirtyRect> {
         self.dirty_rect
+    }
+}
+
+impl Drop for WgcSource {
+    fn drop(&mut self) {
+        // 先释放 WinRT 捕获对象，再反初始化本线程公寓。
+        self.capture = None;
+        self.targets.clear();
+        if self.ro_initialized {
+            unsafe { windows::Win32::System::WinRT::RoUninitialize() };
+        }
     }
 }
 

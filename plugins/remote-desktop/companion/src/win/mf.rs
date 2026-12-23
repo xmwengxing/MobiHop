@@ -724,8 +724,7 @@ impl MfEncoder {
                 {
                     // HEVC Main10 必须回读 SPS 确认确实写出 10 位 profile，否则回落 8 位 NV12。
                     let emits_main10 = probe_hevc_sps_facts(&candidate, &final_config)
-                        .map(|(profile, _)| profile)
-                        .is_some();
+                        .is_some_and(|(profile, bit_depth)| profile == 2 && bit_depth == 10);
                     if !emits_main10 {
                         final_config.pixel_format = PixelFormat::Nv12;
                         final_config.hdr_transfer = HdrTransfer::Sdr;
@@ -999,11 +998,8 @@ impl MfEncoder {
                     }
                     if kf {
                         if let Some(sei) = hdr10_sei_nal(&self.config) {
-                            let mut with_sei = Vec::with_capacity(4 + sei.len() + data.len());
-                            with_sei.extend_from_slice(&[0, 0, 0, 1]);
-                            with_sei.extend_from_slice(&sei);
-                            with_sei.extend_from_slice(&data);
-                            data = with_sei;
+                            // 静态 HDR10 SEI 必须位于 VPS/SPS/PPS 之后、IDR slice 之前。
+                            data = crate::hdr_meta::insert_hevc_prefix_sei(&data, &sei);
                         }
                     }
                     // Phase 2：插入本帧动态 HDR 元数据 SEI（参数集之后）。
@@ -1205,22 +1201,26 @@ pub(crate) fn open_gpu(
     texture: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
 ) -> Result<Box<dyn Encoder>, EncodeError> {
     config.validate()?;
-    // 4:4:4 走 NVENC D3D11 AYUV 纹理直输，Media Foundation 硬件 MFT 没有对应 4:4:4 输入。
-    if config.pixel_format == PixelFormat::Yuv444 {
-        if config.preference != EncoderPreference::Software
-            && std::env::var("MRD_DISABLE_NATIVE_ENC").as_deref() != Ok("1")
-        {
-            let err = match super::native_enc::open_native_gpu(config, texture) {
-                Ok(enc) => return Ok(enc),
-                Err(e) => e,
-            };
-            return Err(EncodeError::NoEncoder(format!("D3D11 YUV444: {err}")));
+    let mut errors = Vec::new();
+    // 所有 4:4:4 / P010 / NV12 / BGRA 采集纹理都优先走原生硬件纹理直输（NVENC D3D11），
+    // 不可用时再回退 MF 硬件 MFT；AMD 等无 NVENC 平台由 MF 承担。
+    if config.preference != EncoderPreference::Software
+        && std::env::var("MRD_DISABLE_NATIVE_ENC").as_deref() != Ok("1")
+    {
+        match super::native_enc::open_native_gpu(config, texture) {
+            Ok(enc) => return Ok(enc),
+            Err(e) => {
+                if config.pixel_format == PixelFormat::Yuv444 {
+                    return Err(EncodeError::NoEncoder(format!("D3D11 YUV444: {e}")));
+                }
+                errors.push(format!("native GPU: {e}"));
+            }
         }
+    } else if config.pixel_format == PixelFormat::Yuv444 {
         return Err(EncodeError::NoEncoder(
             "D3D11 YUV444: native encoder disabled".into(),
         ));
     }
-    let mut errors = Vec::new();
     let _runtime = MfRuntime::init()?;
     let attrs = unsafe {
         (|| -> windows::core::Result<IMFAttributes> {

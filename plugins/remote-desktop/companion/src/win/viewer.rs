@@ -1364,6 +1364,7 @@ impl P010Blitter {
                 &D3D11_RASTERIZER_DESC {
                     FillMode: D3D11_FILL_SOLID,
                     CullMode: D3D11_CULL_NONE,
+                    ScissorEnable: true.into(),
                     ..Default::default()
                 },
                 Some(&mut raster),
@@ -1430,12 +1431,14 @@ impl P010Blitter {
         ];
         unsafe {
             context.UpdateSubresource(&self.cb, 0, None, params.as_ptr().cast(), 0, 0);
+            context.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
             context.RSSetState(&self.raster);
             context.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );
             context.VSSetShader(&self.vs, None);
             context.PSSetShader(&self.ps, None);
+            context.VSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
             context.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
             context.PSSetShaderResources(0, Some(&[Some(ysrv.clone()), Some(uvsrv.clone())]));
             context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
@@ -1448,6 +1451,13 @@ impl P010Blitter {
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             }]));
+            let scissor = RECT {
+                left: dst.left.clamp(0, out_w as i32),
+                top: dst.top.clamp(0, out_h as i32),
+                right: dst.right.clamp(0, out_w as i32),
+                bottom: dst.bottom.clamp(0, out_h as i32),
+            };
+            context.RSSetScissorRects(Some(&[scissor]));
             context.Draw(3, 0);
             context.OMSetRenderTargets(None, None);
             let nulls: [Option<ID3D11ShaderResourceView>; 2] = [None, None];
@@ -1932,17 +1942,37 @@ impl D3dPresenter {
     fn make_p010_views(
         device: &ID3D11Device,
         texture: &ID3D11Texture2D,
+        subresource: u32,
     ) -> Result<(ID3D11ShaderResourceView, ID3D11ShaderResourceView), String> {
+        let mut td = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut td) };
         let srv = |fmt: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT| {
-            let desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
-                Format: fmt,
-                ViewDimension: windows::Win32::Graphics::Direct3D::D3D_SRV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_SRV {
-                        MostDetailedMip: 0,
-                        MipLevels: 1,
+            let desc = if td.ArraySize > 1 {
+                D3D11_SHADER_RESOURCE_VIEW_DESC {
+                    Format: fmt,
+                    ViewDimension:
+                        windows::Win32::Graphics::Direct3D::D3D_SRV_DIMENSION_TEXTURE2DARRAY,
+                    Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2DArray:
+                            windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_ARRAY_SRV {
+                                MostDetailedMip: 0,
+                                MipLevels: 1,
+                                FirstArraySlice: subresource.min(td.ArraySize.saturating_sub(1)),
+                                ArraySize: 1,
+                            },
                     },
-                },
+                }
+            } else {
+                D3D11_SHADER_RESOURCE_VIEW_DESC {
+                    Format: fmt,
+                    ViewDimension: windows::Win32::Graphics::Direct3D::D3D_SRV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_SRV {
+                            MostDetailedMip: 0,
+                            MipLevels: 1,
+                        },
+                    },
+                }
             };
             let mut view = None;
             unsafe { device.CreateShaderResourceView(texture, Some(&desc), Some(&mut view)) }
@@ -1976,37 +2006,49 @@ impl D3dPresenter {
         }
 
         // 解码器表面未必带 SHADER_RESOURCE 绑定；失败时先拷贝到自己的 P010 纹理再建 SRV。
-        let (ysrv, uvsrv) = match Self::make_p010_views(&self.device, &surface.texture) {
-            Ok(v) => v,
-            Err(first_err) => {
-                let mut td = D3D11_TEXTURE2D_DESC::default();
-                unsafe { surface.texture.GetDesc(&mut td) };
-                let need_new = self
-                    .p010_copy
-                    .as_ref()
-                    .is_none_or(|(w, h, _)| *w != td.Width || *h != td.Height);
-                if need_new {
-                    td.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
-                    td.Usage = D3D11_USAGE_DEFAULT;
-                    td.CPUAccessFlags = 0;
-                    td.MiscFlags = 0;
-                    let mut copy = None;
-                    unsafe { self.device.CreateTexture2D(&td, None, Some(&mut copy)) }
-                        .map_err(|_| PresentError::Other)?;
-                    self.p010_copy = Some((td.Width, td.Height, copy.unwrap()));
+        let (ysrv, uvsrv) =
+            match Self::make_p010_views(&self.device, &surface.texture, surface.subresource) {
+                Ok(v) => v,
+                Err(first_err) => {
+                    let mut td = D3D11_TEXTURE2D_DESC::default();
+                    unsafe { surface.texture.GetDesc(&mut td) };
+                    let need_new = self
+                        .p010_copy
+                        .as_ref()
+                        .is_none_or(|(w, h, _)| *w != td.Width || *h != td.Height);
+                    if need_new {
+                        td.ArraySize = 1;
+                        td.MipLevels = 1;
+                        td.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+                        td.Usage = D3D11_USAGE_DEFAULT;
+                        td.CPUAccessFlags = 0;
+                        td.MiscFlags = 0;
+                        let mut copy = None;
+                        unsafe { self.device.CreateTexture2D(&td, None, Some(&mut copy)) }
+                            .map_err(|_| PresentError::Other)?;
+                        self.p010_copy = Some((td.Width, td.Height, copy.unwrap()));
+                    }
+                    let (_, _, copy) = self.p010_copy.as_ref().unwrap();
+                    unsafe {
+                        self._context.CopySubresourceRegion(
+                            copy,
+                            0,
+                            0,
+                            0,
+                            0,
+                            &surface.texture,
+                            surface.subresource,
+                            None,
+                        );
+                    }
+                    Self::make_p010_views(&self.device, copy, 0).map_err(|e| {
+                        crate::log_diag(&format!(
+                            "[rd-viewer] P010 SRV failed ({first_err}); copy fallback failed: {e}"
+                        ));
+                        PresentError::Other
+                    })?
                 }
-                let (_, _, copy) = self.p010_copy.as_ref().unwrap();
-                unsafe {
-                    self._context.CopyResource(copy, &surface.texture);
-                }
-                Self::make_p010_views(&self.device, copy).map_err(|e| {
-                    crate::log_diag(&format!(
-                        "[rd-viewer] P010 SRV failed ({first_err}); copy fallback failed: {e}"
-                    ));
-                    PresentError::Other
-                })?
-            }
-        };
+            };
 
         let backbuffer: ID3D11Texture2D =
             unsafe { self.swap_chain.GetBuffer(0) }.map_err(|_| PresentError::Other)?;
@@ -2061,6 +2103,7 @@ impl D3dPresenter {
             Some(HdrOutputMode::Hlg) => (true, true),
             None => (false, false),
         };
+        let local_hdr = crate::win::dxgi::hdr_info_for_window(HWND::default());
         self.blitter.as_ref().unwrap().draw(
             &self._context,
             &ysrv,
@@ -2074,8 +2117,8 @@ impl D3dPresenter {
             dst_rect,
             hdr,
             hlg,
-            203.0,
-            1000.0,
+            local_hdr.sdr_white_nits.clamp(80.0, 1000.0),
+            local_hdr.effective_peak_nits(),
         );
 
         let (sync_interval, present_flags) = if self.tearing_enabled && self.allow_tearing {
@@ -2107,6 +2150,9 @@ impl D3dPresenter {
         desc.Usage = D3D11_USAGE_STAGING;
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
         desc.MiscFlags = 0;
+        // 解码表面常为 Texture2DArray，仅复制单个解码 slice，避免分配整组纹理数组。
+        desc.ArraySize = 1;
+        desc.MipLevels = 1;
         let mut staging = None;
         unsafe {
             self.device
@@ -2146,6 +2192,57 @@ impl D3dPresenter {
                         rgb[rgb_o + 1] =
                             (yy - 0.213 * u - 0.533 * v).round().clamp(0.0, 255.0) as u8;
                         rgb[rgb_o + 2] = (yy + 2.112 * u).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            } else if surface.pixel_format == crate::video::PixelFormat::P010 {
+                // P010：每分量 16 位容器高 10 位有效；解码 PQ 后以 SDR 白电平归一化并输出 8 位。
+                let rd16 = |row: &[u8], off: usize| -> f64 {
+                    let v = u16::from_le_bytes([row[off], row[off + 1]]);
+                    ((v >> 6) & 0x3FF) as f64
+                };
+                let pq_eotf = |e: f64| -> f64 {
+                    let e = e.clamp(0.0, 1.0);
+                    let m1 = 0.1593017578125_f64;
+                    let m2 = 78.84375_f64;
+                    let c1 = 0.8359375_f64;
+                    let c2 = 18.8515625_f64;
+                    let c3 = 18.6875_f64;
+                    let p = e.powf(1.0 / m2);
+                    (((p - c1).max(0.0)) / (c2 - c3 * p).max(1e-6)).powf(1.0 / m1)
+                };
+                let uv_base = pitch * desc.Height as usize;
+                for y in 0..h {
+                    let yrow = std::slice::from_raw_parts(base.add(y * pitch), pitch);
+                    let uv_row =
+                        std::slice::from_raw_parts(base.add(uv_base + (y / 2) * pitch), pitch);
+                    for x in 0..w {
+                        let yn = (rd16(yrow, x * 2) - 64.0) / 876.0;
+                        let u = (rd16(uv_row, (x / 2) * 4) - 512.0) / 896.0;
+                        let v = (rd16(uv_row, (x / 2) * 4 + 2) - 512.0) / 896.0;
+                        let r2020 = yn + 1.4746 * v;
+                        let g2020 = yn - 0.16455312684366 * u - 0.57135312684366 * v;
+                        let b2020 = yn + 1.8814 * u;
+                        let lin = [
+                            pq_eotf(r2020) * 10000.0,
+                            pq_eotf(g2020) * 10000.0,
+                            pq_eotf(b2020) * 10000.0,
+                        ];
+                        // BT.2020 -> BT.709 + 按 203 nits 白电平简单肩部映射。
+                        let l709 = [
+                            (1.6605 * lin[0] - 0.5876 * lin[1] - 0.0728 * lin[2]) / 203.0,
+                            (-0.1246 * lin[0] + 1.1329 * lin[1] - 0.0083 * lin[2]) / 203.0,
+                            (-0.0182 * lin[0] - 0.1006 * lin[1] + 1.1187 * lin[2]) / 203.0,
+                        ];
+                        let o = (y * w + x) * 3;
+                        for (c, val) in l709.iter().enumerate() {
+                            let v = val.max(0.0);
+                            let tm = if v <= 0.9 {
+                                v
+                            } else {
+                                0.9 + 0.1 * ((v - 0.9) / 0.1 / (1.0 + (v - 0.9) / 0.1))
+                            };
+                            rgb[o + c] = (tm.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0 + 0.5) as u8;
+                        }
                     }
                 }
             } else {

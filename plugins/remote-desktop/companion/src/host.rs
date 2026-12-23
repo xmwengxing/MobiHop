@@ -3171,7 +3171,9 @@ async fn run_streaming_session(
                             // Phase 4：复用全局解析（p010/10bit/hdr10），未知值仍为 None 不误触发。
                             let want = crate::video::PixelFormat::parse(fmt_str);
                             if let Some(want) = want.filter(|&want| {
-                                want != crate::video::PixelFormat::Yuv444 || viewer_supports_yuv444
+                                (want != crate::video::PixelFormat::Yuv444
+                                    || viewer_supports_yuv444)
+                                    && (want != crate::video::PixelFormat::P010 || hdr_passthrough)
                             }) {
                                 if controls.pixel_format.load(Ordering::Acquire) != want.code() {
                                     controls.pixel_format.store(want.code(), Ordering::Release);
@@ -5342,15 +5344,20 @@ pub fn windows_backends_with_window(
                         Ok(s)
                     }
                     Err(primary_err) => {
-                        // DXGI 捕获失败时自动回退到 WGC（前台窗口），保证远程桌面仍可用。
-                        match wgc::WgcSource::new_for_foreground() {
-                            Ok(src) => {
-                                let s: Box<dyn FrameSource> = Box::new(src);
-                                Ok(s)
+                        // 仅平台不支持 DXGI 时回退 WGC；锁屏/UAC/瞬态 Busy/AccessLost 必须保留原错误，
+                        // 由会话恢复循环重试 DXGI，避免被前台单窗口捕获永久劫持或误报致命错误。
+                        if matches!(primary_err, crate::video::CaptureError::Unsupported(_)) {
+                            match wgc::WgcSource::new_for_foreground() {
+                                Ok(src) => {
+                                    let s: Box<dyn FrameSource> = Box::new(src);
+                                    Ok(s)
+                                }
+                                Err(wgc_err) => Err(crate::video::CaptureError::Os(format!(
+                                    "DXGI capture failed ({primary_err}); WGC fallback failed ({wgc_err})"
+                                ))),
                             }
-                            Err(wgc_err) => Err(crate::video::CaptureError::Os(format!(
-                                "DXGI capture failed ({primary_err}); WGC fallback failed ({wgc_err})"
-                            ))),
+                        } else {
+                            Err(primary_err)
                         }
                     }
                 }

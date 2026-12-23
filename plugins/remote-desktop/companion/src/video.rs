@@ -84,7 +84,7 @@ impl HdrDisplayInfo {
     /// `*_GHLG_*`（18/19）是 HLG；10 位面板/高亮度本身不等于 HDR，
     /// 不能用 `bits >= 10 && max_luminance > 100` 猜测（SDR 10bit 屏会被误判）。
     pub fn from_dxgi(color_space: i32, bits_per_color: u32, max_luminance: f32) -> Self {
-        let is_pq = matches!(color_space, 12..=15);
+        let is_pq = matches!(color_space, 12 | 13 | 14 | 16);
         let is_hlg = matches!(color_space, 18 | 19);
         Self {
             is_hdr: is_pq || is_hlg,
@@ -293,6 +293,8 @@ pub struct BgraFrame {
     pub data: Vec<u8>,
     pub scrgb: Option<ScRgbFrame>,
     pub hdr: HdrDisplayInfo,
+    /// 首帧等待期由 GDI 抓取的 8 位兜底帧；不代表显示器真实 SDR，不得据此永久降级已协商的 HDR/P010。
+    pub gdi_fallback: bool,
 }
 
 /// 一帧 scRGB FP16 线性光（RGBA 半精度，16 位小端，stride = width × 8）。
@@ -332,6 +334,7 @@ impl BgraFrame {
             data: vec![0; width as usize * height as usize * 4],
             scrgb: None,
             hdr: HdrDisplayInfo::sdr(),
+            gdi_fallback: false,
         }
     }
     pub fn with_hdr(mut self, hdr: HdrDisplayInfo) -> Self {
@@ -1439,16 +1442,16 @@ pub fn rgba10_to_p010_bt2020(src: &Rgba10Frame, dst_w: u32, dst_h: u32, out: &mu
             (src.data10[p + 2] & 0x3FF) as i32, // B
         )
     };
-    // BT.2020 limited（10 位，黑 64 / 白 940，色度摆幅 ±448）：
-    // Y = 64 + (0.2627R + 0.6780G + 0.0593B) * 876 / 1023
-    // U = 512 − 0.14713R − 0.28886G + 0.43599B（以 1023 满量程归一，×876/1023 后取整）
-    // V = 512 + 0.61500R − 0.51499G − 0.10001B
+    // BT.2020 NCL limited（10 位，黑 64 / 白 940，色度摆幅 ±448）：
+    // Y = 0.2627R + 0.6780G + 0.0593B
+    // Cb = (B - Y) / 1.8814，Cr = (R - Y) / 1.4746。
     let (y_plane, uv_plane) = out.split_at_mut(dw * dh * 2);
     for dy in 0..dh {
         for dx in 0..dw {
             let (r, g, b) = sample10(dx, dy);
-            let y10 = (64 + (2627 * r + 6780 * g + 593 * b) as i64 * 876 / 10_230_000)
-                .clamp(64, 940) as u16;
+            let (rn, gn, bn) = (r as f64 / 1023.0, g as f64 / 1023.0, b as f64 / 1023.0);
+            let yn = 0.2627 * rn + 0.6780 * gn + 0.0593 * bn;
+            let y10 = (64.0 + 876.0 * yn).round().clamp(64.0, 940.0) as u16;
             let bytes = to10(y10).to_le_bytes();
             y_plane[(dy * dw + dx) * 2] = bytes[0];
             y_plane[(dy * dw + dx) * 2 + 1] = bytes[1];
@@ -1465,12 +1468,16 @@ pub fn rgba10_to_p010_bt2020(src: &Rgba10Frame, dst_w: u32, dst_h: u32, out: &mu
                 g += pg;
                 b += pb;
             }
-            let (r, g, b) = (r / 4, g / 4, b / 4);
-            // 见 Y 平面注释：U/V 以 512 为中点、摆幅 ±448（1023 满量程归一）。
-            let u10 = (512 + (-1471 * r - 2889 * g + 4360 * b) as i64 * 876 / 10_230_000 / 2)
-                .clamp(64, 960) as u16;
-            let v10 = (512 + (6150 * r - 5149 * g - 1001 * b) as i64 * 876 / 10_230_000 / 2)
-                .clamp(64, 960) as u16;
+            let (rn, gn, bn) = (
+                (r as f64 / 4.0) / 1023.0,
+                (g as f64 / 4.0) / 1023.0,
+                (b as f64 / 4.0) / 1023.0,
+            );
+            let yn = 0.2627 * rn + 0.6780 * gn + 0.0593 * bn;
+            let cb = (bn - yn) / 1.8814;
+            let cr = (rn - yn) / 1.4746;
+            let u10 = (512.0 + 896.0 * cb).round().clamp(64.0, 960.0) as u16;
+            let v10 = (512.0 + 896.0 * cr).round().clamp(64.0, 960.0) as u16;
             let ub = to10(u10).to_le_bytes();
             let vb = to10(v10).to_le_bytes();
             let base = (cy * dw + cx * 2) * 2;
@@ -1559,7 +1566,7 @@ pub fn pq_eotf(signal: f32) -> f32 {
 /// HLG OETF（ARIB STD-B67）：输入线性光归一化到 0..1（1.0 = 1000 nits）。
 #[inline]
 pub fn hlg_oetf(e: f32) -> f32 {
-    let e = e.max(0.0);
+    let e = e.clamp(0.0, 1.0);
     const A: f32 = 0.178_832_77;
     const B: f32 = 0.284_668_92;
     const C: f32 = 0.559_910_7;
@@ -1579,21 +1586,25 @@ fn rec709_to_rec2020(rgb: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+/// 连续、逐通道严格单调的 SDR 肩部压缩：0.9 以下线性通过，高光/Knee 以上平滑逼近 1.0。
 #[inline]
-fn soft_shoulder_rgb(mut lin: [f32; 3], sdr_white_nits: f32, peak_nits: f32) -> [f32; 3] {
-    let white = sdr_white_nits.clamp(80.0, 1000.0);
-    let peak = (peak_nits / white).max(1.0);
-    let lum = (0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]).max(1e-6);
-    if lum > 1.0 && peak > 1.001 {
-        // 连续、保色的有理肩部：L<=1 原样通过（SDR 白点不变），高峰值压缩接近 1。
-        let k = (peak / 0.98 - 1.0) / (peak - 1.0).max(1e-4);
-        let tm = lum / (1.0 + (lum - 1.0) * k);
-        let scale = tm / lum;
-        lin[0] *= scale;
-        lin[1] *= scale;
-        lin[2] *= scale;
+fn soft_shoulder_ch(x: f32) -> f32 {
+    const KNEE: f32 = 0.9;
+    let x = x.max(0.0);
+    if x <= KNEE {
+        return x;
     }
-    lin
+    let t = (x - KNEE) / (1.0 - KNEE);
+    KNEE + (1.0 - KNEE) * (t / (1.0 + t))
+}
+
+#[inline]
+fn soft_shoulder_rgb(lin: [f32; 3]) -> [f32; 3] {
+    [
+        soft_shoulder_ch(lin[0]),
+        soft_shoulder_ch(lin[1]),
+        soft_shoulder_ch(lin[2]),
+    ]
 }
 
 #[inline]
@@ -1627,9 +1638,9 @@ fn encode_pq_p010(lin709_nits: [f32; 3]) -> (u16, u16, u16) {
 fn encode_hlg_p010(lin709_nits: [f32; 3]) -> (u16, u16, u16) {
     let r2020 = rec709_to_rec2020(lin709_nits);
     let h = [
-        hlg_oetf(r2020[0].max(0.0) / 1000.0),
-        hlg_oetf(r2020[1].max(0.0) / 1000.0),
-        hlg_oetf(r2020[2].max(0.0) / 1000.0),
+        hlg_oetf((r2020[0].max(0.0) / 1000.0).clamp(0.0, 1.0).powf(1.0 / 1.2)),
+        hlg_oetf((r2020[1].max(0.0) / 1000.0).clamp(0.0, 1.0).powf(1.0 / 1.2)),
+        hlg_oetf((r2020[2].max(0.0) / 1000.0).clamp(0.0, 1.0).powf(1.0 / 1.2)),
     ];
     let y = 0.2627 * h[0] + 0.6780 * h[1] + 0.0593 * h[2];
     let y10 = (64.0 + 876.0 * y).clamp(64.0, 940.0) as u16;
@@ -1655,7 +1666,6 @@ pub fn scrgb_to_nv12(
         return;
     }
     let white = hdr.sdr_white_nits.clamp(80.0, 1000.0);
-    let peak = hdr.effective_peak_nits();
     let sample = |x: usize, y: usize| -> [f32; 3] {
         let (sx, sy) = if sw == dw && sh == dh {
             (x, y)
@@ -1678,7 +1688,7 @@ pub fn scrgb_to_nv12(
                 v[1] * 80.0 / white,
                 v[2] * 80.0 / white,
             ];
-            let tm = soft_shoulder_rgb(scaled, 80.0, peak);
+            let tm = soft_shoulder_rgb(scaled);
             let (y, _, _) = encode_bt709_luma(tm);
             y_plane[dy * dw + dx] = y;
         }
@@ -1694,7 +1704,7 @@ pub fn scrgb_to_nv12(
                     px[1] * 80.0 / white,
                     px[2] * 80.0 / white,
                 ];
-                let tm = soft_shoulder_rgb(scaled, 80.0, peak);
+                let tm = soft_shoulder_rgb(scaled);
                 let (_, uu, vv) = encode_bt709_luma(tm);
                 u += uu as i32;
                 v += vv as i32;
@@ -1965,6 +1975,36 @@ mod tests {
         let v = u16::from_le_bytes([out[uv0 + 2], out[uv0 + 3]]) >> 6;
         assert!(v > 600, "v={v}");
         assert!(u < 512, "u={u}");
+    }
+
+    #[test]
+    fn soft_shoulder_is_monotonic_and_bounded() {
+        let mut prev = soft_shoulder_ch(0.0);
+        for i in 1..=2000 {
+            let x = i as f32 * 0.005;
+            let y = soft_shoulder_ch(x);
+            assert!(y.is_finite() && (0.0..=1.0).contains(&y), "x={x} y={y}");
+            assert!(y >= prev - 1e-4, "x={x} prev={prev} y={y}");
+            if i > 1 {
+                assert!(
+                    y > prev,
+                    "saturation point should stay strictly increasing at {x}"
+                );
+            }
+            prev = y;
+        }
+    }
+
+    #[test]
+    fn hlg_oetf_clamps_and_stays_monotonic() {
+        assert_eq!(hlg_oetf(-1.0), 0.0);
+        assert!((hlg_oetf(1.0) - 1.0).abs() < 1e-4);
+        let mut prev = 0.0;
+        for i in 0..=1000 {
+            let y = hlg_oetf(i as f32 / 1000.0);
+            assert!(y >= prev);
+            prev = y;
+        }
     }
 
     #[test]

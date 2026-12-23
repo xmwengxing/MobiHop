@@ -878,6 +878,14 @@ impl Config {
         if let Some(on) = self.h264.bitstream_restriction {
             h264.h264VUIParameters.bitstreamRestrictionFlag = u32::from(on);
         }
+        // SDR H.264（NV12/BGRA/YUV444）写入 BT.709 limited VUI，避免 SPS 缺 colour_description。
+        h264.h264VUIParameters.videoSignalTypePresentFlag = 1;
+        h264.h264VUIParameters.colourDescriptionPresentFlag = 1;
+        h264.h264VUIParameters.videoFullRangeFlag = 0;
+        h264.h264VUIParameters.colourPrimaries = abi::NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+        h264.h264VUIParameters.transferCharacteristics =
+            abi::NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+        h264.h264VUIParameters.colourMatrix = abi::NV_ENC_VUI_MATRIX_COEFFS_BT709;
         if let Some(slices) = self.h264.slices {
             // Slice mode 3: `sliceModeData` is the number of slices per picture.
             h264.sliceMode = 3;
@@ -924,6 +932,20 @@ impl Config {
             bits = NV_ENC_CONFIG_HEVC::outputAUD.insert(bits, u32::from(on));
         }
         hevc.bitfields = bits;
+        // P010 = HDR10（BT.2020 primaries / PQ / BT.2020-NCL limited）；其余为 BT.709 limited。
+        let vui = &mut hevc.hevcVUIParameters;
+        vui.videoSignalTypePresentFlag = 1;
+        vui.colourDescriptionPresentFlag = 1;
+        vui.videoFullRangeFlag = 0;
+        if self.pixel_format == PixelFormat::P010 {
+            vui.colourPrimaries = abi::NV_ENC_VUI_COLOR_PRIMARIES_BT2020;
+            vui.transferCharacteristics = abi::NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE2084;
+            vui.colourMatrix = abi::NV_ENC_VUI_MATRIX_COEFFS_BT2020_NCL;
+        } else {
+            vui.colourPrimaries = abi::NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+            vui.transferCharacteristics = abi::NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+            vui.colourMatrix = abi::NV_ENC_VUI_MATRIX_COEFFS_BT709;
+        }
         if let Some(slices) = self.hevc.slices {
             // Slice mode 3: `sliceModeData` is the number of slices per picture.
             hevc.sliceMode = 3;
