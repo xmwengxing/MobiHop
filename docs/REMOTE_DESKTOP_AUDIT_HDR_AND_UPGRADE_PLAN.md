@@ -482,6 +482,12 @@ flowchart TD
 
 - **明确延后 / 不纳入项**：硬件级虚拟鼠标驱动（UMDF HID）与 DualSense (PS5) 百项调校延后；Dolby Vision、PyroWave、Moonlight 协议兼容、WGC UAC 绕过均不纳入。
 
+- **落地状态**：
+
+  - **DSU（Cemuhook）体感服务器**：新增纯用户态 UDP 服务（默认关闭，只绑定本机回环地址，默认端口 26760，可配置 1024–65535），实现版本/端口/数据订阅三类事件、IEEE CRC32 封包校验、100 字节 DS4 兼容数据包（按键、摇杆、扳机与六轴运动数据）；主控端新增 `motion_input` 与既有 `gamepad_input` 一并写入 DSU 状态并向已订阅模拟器按 10ms 节拍推送，10 秒未续订自动过期；Host 启动/停止生命周期与能力探测统一暴露 `dsu_enabled`/`dsu_port`，插件设置页与后台自动拉起共用 `dsu_enabled`/`dsu_port` 配置项。Web 查看器外设页新增体感转发开关（DeviceMotion 权限申请、60Hz 节流、控制权校验，仅在被控开启 DSU 且浏览器支持时可用），并同步显示 DSU/手柄/虚拟麦克风/ZakoDisplay 能力提示。
+  - **可选驱动生态探测与适配**：Host 能力探测新增 ZakoDisplay（显示适配器/显示名/驱动文件只读探测）与 usbip-win2（驱动与渲染端点枚举）探测结果；检测到 ZakoDisplay 时支持按 `WIDTHxHEIGHT@HZ` 通过 Windows 标准显示 API 管理显示模式（竖屏自动切换方向），Host 停止时自动恢复原模式，并复用隐私遮罩实现物理屏黑屏串流；检测到 usbip-win2 虚拟麦克风端点时，远程麦克风默认优先选该端点，显式 `mic_output_device` 仍最高优先，未检测到时回退到默认渲染端点/Phase 2 显式端点。全程不安装、不捆绑任何内核驱动。
+  - **验证与未完成项**：`companion` 独立工作区 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`（lib 302 passed / 13 ignored，另 2 项集成测试通过，含 DSU 协议与真实 UDP loopback、Host 端到端 DSU 推送、Zako/usbip 探测与端点优先级、模式解析与回退）与 `cargo deny check` 通过；Web 查看器内联脚本与插件 UI `app.js` 通过 `node --check`；根 UI `typecheck`、`test:plugin-center`（23）、`test:views`（42）与 `npm run build` 通过。根仓库 Phase Gate 的 fmt/check/clippy 通过，仅既有 `mhop-rpc` 两项 ConPTY 会话测试在当前非交互执行上下文因无法创建伪终端失败（与本次改动无关，历史阶段同样存在）。**未验证 / 已知限制**：ZakoDisplay 未获得公开厂商 IOCTL/零拷贝直采契约，本阶段未实现虚拟屏生命周期控制与 Zako Direct 帧交接，`zako_direct_capture_supported` 恒上报 `false`，仅做检测 + Windows 标准显示 API 模式管理 + 隐私遮罩黑屏串流，需在装有 ZakoDisplay 的机器上实机验收；未在装有 usbip-win2 虚拟麦克风的机器上验证真实音频路由；DSU 仅通过真实 UDP loopback 与 Host 端到端自动化测试验证，未在 Cemu/yuzu 等模拟器中做人工实机验收。
+
 ### 门禁与质量验证纪律
 
 - **每 Phase 结束执行 Phase Gate**：`pwsh -File tools/phase-gate.ps1 -Base <commit>` + `plugins/remote-desktop` 独立工作区 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test` 与 `cargo deny check`（确保零违禁许可证）。

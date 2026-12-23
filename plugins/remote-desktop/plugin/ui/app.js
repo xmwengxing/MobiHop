@@ -59,6 +59,8 @@
     allowAssist: true,
     allowPower: false,
     preventSleep: true,
+    dsuEnabled: false,
+    dsuPort: 26760,
   };
   // 插件配置键名规范只允许小写字母/数字/_/-/.，与前端驼峰字段名之间做一层映射。
   const CONFIG_KEY_MAP = {
@@ -70,6 +72,8 @@
     allowAssist: "allow_assist",
     allowPower: "allow_power",
     preventSleep: "prevent_sleep",
+    dsuEnabled: "dsu_enabled",
+    dsuPort: "dsu_port",
   };
 
   const state = {
@@ -354,6 +358,12 @@
       if (typeof state.config.listenPort !== "number" || !(state.config.listenPort >= 1)) {
         state.config.listenPort = DEFAULT_CONFIG.listenPort;
       }
+      if (
+        typeof state.config.dsuPort !== "number" ||
+        !(state.config.dsuPort >= 1024 && state.config.dsuPort <= 65535)
+      ) {
+        state.config.dsuPort = DEFAULT_CONFIG.dsuPort;
+      }
       state.favorites = parseFavorites(values.wall_favorites);
       state.configLoaded = true;
     } catch (err) {
@@ -394,6 +404,8 @@
       trustedPeerVips: restrict ? [] : trustedVips(),
       allowAssist: Boolean(c.allowAssist),
       preventSleep: c.preventSleep !== false,
+      dsuEnabled: Boolean(c.dsuEnabled),
+      dsuPort: Number.isFinite(c.dsuPort) && c.dsuPort >= 1024 && c.dsuPort <= 65535 ? Math.round(c.dsuPort) : 26760,
       persistent: true,
       autoGeneratePassword: Boolean(restrict && c.authPassword),
       inviteTtlSeconds: 600,
@@ -1300,6 +1312,8 @@
     $("cfg-assist").checked = Boolean(c.allowAssist);
     $("cfg-power").checked = Boolean(c.allowPower);
     $("cfg-prevent-sleep").checked = c.preventSleep !== false;
+    $("cfg-dsu-enabled").checked = Boolean(c.dsuEnabled);
+    $("cfg-dsu-port").value = String(c.dsuPort || 26760);
     syncAuthBox();
     state.settingsDirty = false;
     $("cfg-saved-note").textContent = "";
@@ -1312,6 +1326,7 @@
 
   function readSettingsForm() {
     const port = Number($("cfg-port").value);
+    const dsuPort = Number($("cfg-dsu-port").value);
     return {
       defaultPreset: $("cfg-preset").value,
       listenPort: Number.isFinite(port) ? Math.round(port) : DEFAULT_CONFIG.listenPort,
@@ -1321,6 +1336,8 @@
       allowAssist: $("cfg-assist").checked,
       allowPower: $("cfg-power").checked,
       preventSleep: $("cfg-prevent-sleep").checked,
+      dsuEnabled: $("cfg-dsu-enabled").checked,
+      dsuPort: Number.isFinite(dsuPort) ? Math.round(dsuPort) : DEFAULT_CONFIG.dsuPort,
     };
   }
 
@@ -1331,7 +1348,7 @@
     $("guard-banner").classList.toggle("hidden", !active);
     // 会话守卫：活跃会话期间锁定鉴权类、协助/电源开关与端口（companion 侧同步拒绝，
     // 见执行方案 §2 需求 7 状态机）；画质预设与防止休眠可改并立即生效。
-    for (const id of ["cfg-restrict", "cfg-authpw", "cfg-authacct", "cfg-assist", "cfg-power", "cfg-port"]) {
+    for (const id of ["cfg-restrict", "cfg-authpw", "cfg-authacct", "cfg-assist", "cfg-power", "cfg-port", "cfg-dsu-enabled", "cfg-dsu-port"]) {
       $(id).disabled = active;
     }
     $("btn-save-settings").disabled = false;
@@ -1351,7 +1368,14 @@
         ? ""
         : "本页签未亲手启动被控时不掌握本次密码；重启被控后在本页回显。";
       const portChanged = Number($("cfg-port").value || peerPort()) !== Number(portNum || peerPort()) && !active;
-      $("port-restart-row").classList.toggle("hidden", !portChanged);
+      const dsuChanged =
+        ($("cfg-dsu-enabled").checked !== Boolean(state.config.dsuEnabled) ||
+          Number($("cfg-dsu-port").value || 26760) !== Number(state.config.dsuPort || 26760)) &&
+        !active;
+      $("port-restart-row").classList.toggle("hidden", !(portChanged || dsuChanged));
+      $("port-restart-text").textContent = dsuChanged
+        ? "DSU/Cemuhook 或监听端口已变更，当前被控仍使用旧配置。"
+        : "监听端口已变更，当前被控仍在监听旧端口。";
     } else {
       $("host-state-text").textContent = blocker && blocker.code
         ? "无法开启（" + blocker.code + "）"
@@ -1572,7 +1596,7 @@
     selection.addRange(range);
   });
 
-  for (const id of ["cfg-preset", "cfg-port", "cfg-restrict", "cfg-authpw", "cfg-authacct", "cfg-assist", "cfg-power", "cfg-prevent-sleep"]) {
+  for (const id of ["cfg-preset", "cfg-port", "cfg-restrict", "cfg-authpw", "cfg-authacct", "cfg-assist", "cfg-power", "cfg-prevent-sleep", "cfg-dsu-enabled", "cfg-dsu-port"]) {
     $(id).addEventListener("input", () => { state.settingsDirty = true; $("cfg-saved-note").textContent = ""; });
     $(id).addEventListener("change", () => { state.settingsDirty = true; });
   }
@@ -1584,6 +1608,13 @@
       showActionMsg("", "监听端口必须在 1024–65535 之间。");
       return;
     }
+    if (!(values.dsuPort >= 1024 && values.dsuPort <= 65535)) {
+      showActionMsg("", "DSU/Cemuhook 端口必须在 1024–65535 之间。");
+      return;
+    }
+    const dsuChanged =
+      values.dsuEnabled !== Boolean(state.config.dsuEnabled) ||
+      values.dsuPort !== Number(state.config.dsuPort || 26760);
     state.busyKey = "save-settings";
     try {
       await saveConfig(values);
@@ -1615,7 +1646,7 @@
           return;
         }
       }
-      showActionMsg("设置已保存" + (values.restrictDirect && !values.authPassword && !values.authAccount ? "。注意：限制直控已开且未勾选任何认证方式，直接连接将被完全禁止。" : "。"), "");
+      showActionMsg("设置已保存" + (values.restrictDirect && !values.authPassword && !values.authAccount ? "。注意：限制直控已开且未勾选任何认证方式，直接连接将被完全禁止。" : "。") + (dsuChanged ? "DSU/Cemuhook 变更需重启被控后生效。" : ""), "");
     } catch (e) {
       showActionMsg("", errorText(e));
     } finally {

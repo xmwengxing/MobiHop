@@ -15,6 +15,7 @@ pub mod clipboard_offer;
 pub mod consent;
 pub mod device_account;
 pub mod display_follow;
+pub mod dsu;
 pub mod fec;
 pub mod file_transfer;
 pub mod frag;
@@ -22,6 +23,7 @@ pub mod gamepad;
 pub mod hdr_meta;
 pub mod host;
 pub mod input;
+pub mod interop;
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "macos")]
@@ -800,6 +802,39 @@ impl Companion {
             Ok(b) => b,
             Err(e) => return tool_error("invalid_arguments", &e),
         };
+        let dsu_enabled = match parse_bool_arg("dsuEnabled", false) {
+            Ok(b) => b,
+            Err(e) => return tool_error("invalid_arguments", &e),
+        };
+        let dsu_port = match args.get("dsuPort") {
+            None | Some(Value::Null) => crate::dsu::DSU_DEFAULT_PORT,
+            Some(v) => match v.as_u64() {
+                Some(p) if (1024..=65535).contains(&p) => p as u16,
+                _ => {
+                    return tool_error(
+                        "invalid_arguments",
+                        "dsuPort must be an integer between 1024 and 65535",
+                    )
+                }
+            },
+        };
+        let zako_display_mode = match args.get("zakoDisplayMode") {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(s) => {
+                    if let Err(e) = crate::interop::parse_zako_display_mode(s) {
+                        return tool_error("invalid_arguments", &e);
+                    }
+                    Some(s.to_string())
+                }
+                None => {
+                    return tool_error(
+                        "invalid_arguments",
+                        "zakoDisplayMode must be a WIDTHxHEIGHT@HZ string",
+                    )
+                }
+            },
+        };
         let persistent = match args.get("persistent") {
             // RD21.21：缺省常驻——监听器在查看器断开后继续存在（一次性语义由邀请 TTL 到期停机负责），
             // 旧缺省「无口令即非持久」让 mesh_trusted 被控在首个会话结束就整体停机、后续永远连不上。
@@ -895,6 +930,9 @@ impl Companion {
                 away_mode,
                 privacy_image,
                 follow_viewer_resolution,
+                dsu_enabled,
+                dsu_port,
+                zako_display_mode,
                 persistent,
                 ..Default::default()
             };
@@ -906,6 +944,9 @@ impl Companion {
                         "sessionId": handle.session_id,
                         "listenAddr": handle.listen_addr.to_string(),
                         "port": handle.listen_addr.port(),
+                        "dsuEnabled": handle.dsu_addr().is_some(),
+                        "dsuPort": handle.dsu_addr().map(|a| a.port()),
+                        "dsuAddr": handle.dsu_addr().map(|a| a.to_string()),
                         "panelUrl": handle.panel_url,
                         "transport": handle.transport.as_str(),
                         "display": handle.display,

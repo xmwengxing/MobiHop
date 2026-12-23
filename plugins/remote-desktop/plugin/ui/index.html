@@ -366,12 +366,22 @@
           <div class="hint">被控运行期间阻止本机进入睡眠 / 息屏 / 空闲锁屏（默认开启）。关闭后本机按系统电源计划休眠，查看器闲置或最小化一段时间后可能画面冻结、无法控制。</div></div>
         </div>
 
+        <div class="check-row">
+          <input type="checkbox" id="cfg-dsu-enabled" />
+          <div><div class="lab">DSU/Cemuhook 体感与手柄直连（UDP，默认关闭）</div>
+          <div class="hint">仅监听本机回环地址；开启后本机模拟器（Cemu / Ryujinx / yuzu 等）可经 UDP 直连读取主控端上报的手柄与 DeviceMotion 体感数据。修改后需重启被控生效。</div></div>
+        </div>
+        <div class="form-row">
+          <label for="cfg-dsu-port">DSU/Cemuhook 端口</label>
+          <input type="number" id="cfg-dsu-port" class="mono" min="1024" max="65535" step="1" value="26760" />
+        </div>
+
         <div class="form-row" style="margin-top:14px">
           <button type="button" class="primary" id="btn-save-settings">保存设置</button>
           <span class="muted" id="cfg-saved-note"></span>
         </div>
         <div class="form-row hidden" id="port-restart-row">
-          <span class="muted">监听端口已变更，当前被控仍在监听旧端口。</span>
+          <span class="muted" id="port-restart-text">监听端口已变更，当前被控仍在监听旧端口。</span>
           <button type="button" class="ghost" id="btn-restart-host">重启被控使端口生效</button>
         </div>
       </div>

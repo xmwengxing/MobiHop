@@ -3255,6 +3255,7 @@ async fn run_local_server(
                                                 | "mic_frame"
                                                 | "privacy_control"
                                                 | "gamepad_input"
+                                                | "motion_input"
                                                 | "switch_display"
                                                 | "update_stream_config"
                                         )
@@ -3570,10 +3571,30 @@ async fn run_local_server(
                                             >(
                                                 raw_st.clone()
                                             ) {
-                                                let _ =
-                                                    ctrl_tx_ws.try_send(ControlMsg::GamepadInput {
-                                                        state: sanitize_gamepad_state(state),
-                                                    });
+                                                let _ = ctrl_tx_ws
+                                                    .try_send(ControlMsg::GamepadInput {
+                                                    state:
+                                                        crate::peripherals::sanitize_gamepad_state(
+                                                            state,
+                                                        ),
+                                                });
+                                            }
+                                        }
+                                    }
+                                    Some("motion_input") => {
+                                        if let Some(raw_sample) = v.get("sample") {
+                                            if let Ok(sample) = serde_json::from_value::<
+                                                crate::peripherals::MotionSample,
+                                            >(
+                                                raw_sample.clone()
+                                            ) {
+                                                let _ = ctrl_tx_ws
+                                                    .try_send(ControlMsg::MotionInput {
+                                                    sample:
+                                                        crate::peripherals::sanitize_motion_sample(
+                                                            sample,
+                                                        ),
+                                                });
                                             }
                                         }
                                     }
@@ -3888,17 +3909,6 @@ async fn ws_write_frame<W: tokio::io::AsyncWrite + Unpin>(
     .await
     .map_err(|_| "viewer write timeout".to_string())?
     .map_err(|e| e.to_string())
-}
-
-/// 手柄帧的输入清洗：浏览器能把任意整数塞进 `Gamepad API` 之外的字段，
-/// 这里把越界值夹回协议范围，避免把畸形数值直接透传到系统级注入器。
-fn sanitize_gamepad_state(
-    mut s: crate::peripherals::GamepadState,
-) -> crate::peripherals::GamepadState {
-    // 标准布局只用低 17 位；高位保留会被后端当成未知按键。
-    // `lt` / `rt` 是 `u8`，JSON 侧越界值在反序列化阶段就已被拒绝，这里无需再夹。
-    s.buttons &= 0x1_FFFF;
-    s
 }
 
 /// 查看器页面 CSP。

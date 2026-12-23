@@ -186,6 +186,12 @@ pub struct HostOptions {
     pub privacy_image: Option<PathBuf>,
     /// Phase 3：允许主控端通过推流配置请求临时切换被控端显示器分辨率（会话结束/崩溃恢复原布局）。
     pub follow_viewer_resolution: bool,
+    /// Phase 4：启用 DSU/Cemuhook UDP 服务（默认关闭，仅回环地址 127.0.0.1）。
+    pub dsu_enabled: bool,
+    /// Phase 4：DSU UDP 端口（默认 26760；0 仅用于测试分配临时端口）。
+    pub dsu_port: u16,
+    /// Phase 4：ZakoDisplay 高级显示模式（`WIDTHxHEIGHT@HZ`，竖屏 height > width）。
+    pub zako_display_mode: Option<String>,
 }
 
 impl Default for HostOptions {
@@ -221,6 +227,9 @@ impl Default for HostOptions {
             away_mode: false,
             privacy_image: None,
             follow_viewer_resolution: false,
+            dsu_enabled: false,
+            dsu_port: crate::dsu::DSU_DEFAULT_PORT,
+            zako_display_mode: None,
         }
     }
 }
@@ -409,6 +418,9 @@ struct SharedState {
     observer_keyframe_req: AtomicBool,
     /// 当前主会话协商档案（供新接入观摩端 Welcome 复用）。
     main_stream_profile: Mutex<Option<MainStreamProfile>>,
+    /// Phase 4：DSU/Cemuhook 共享状态与监听端口（未开启时为 None）。
+    dsu_state: Option<Arc<crate::dsu::DsuState>>,
+    dsu_port: Option<u16>,
 }
 
 impl SharedState {
@@ -505,6 +517,10 @@ pub struct HostHandle {
     task: Option<tokio::task::JoinHandle<()>>,
     /// 被控运行期间阻止本机睡眠 / 息屏 / 空闲锁屏的守护（受 `prevent_sleep` 开关控制）。
     sleep_inhibitor: crate::power::SleepInhibitor,
+    /// Phase 4：DSU/Cemuhook UDP 服务句柄（仅在显式开启时存在）。
+    dsu: Option<crate::dsu::DsuServerHandle>,
+    /// Phase 4：ZakoDisplay 模式下临时切换显示模式的恢复守卫。
+    zako_display_guard: Option<crate::interop::ZakoDisplayModeGuard>,
 }
 
 impl HostHandle {
@@ -523,6 +539,11 @@ impl HostHandle {
 
     pub fn audit(&self) -> &Arc<AuditLog> {
         &self.audit
+    }
+
+    /// Phase 4：DSU/Cemuhook 实际监听地址（未开启时为 None）。
+    pub fn dsu_addr(&self) -> Option<SocketAddr> {
+        self.dsu.as_ref().map(|s| s.addr)
     }
 
     /// 会话截止时刻（epoch ms）；`0` = 尚未起算（首次成功连接之前）或不过期。
@@ -726,6 +747,11 @@ impl HostHandle {
         self.stop.store(true, Ordering::SeqCst);
         // 被控停止后立即释放防休眠，不把整机一直钉在唤醒状态。
         self.sleep_inhibitor.set_enabled(false);
+        // Phase 4：停止 DSU UDP 服务并恢复 ZakoDisplay 显示模式。
+        if let Some(mut dsu) = self.dsu.take() {
+            dsu.stop();
+        }
+        self.zako_display_guard.take();
         wipe_invite_slot(&self.invite_slot);
         if let Some(mut panel) = self.panel.take() {
             panel.stop();
@@ -933,6 +959,9 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
     let persistent = opts.persistent || direct_mode;
     let allow_multi_view = opts.allow_multi_view;
     let follow_viewer_resolution = opts.follow_viewer_resolution;
+    // Phase 4：仅在显式请求且检测到 ZakoDisplay 时切换其显示模式；失败直接阻止启动并回滚。
+    let zako_display_guard =
+        crate::interop::prepare_zako_mode_if_requested(opts.zako_display_mode.as_deref())?;
 
     // P1-2：常驻直连 Host 使用持久化身份证书（SPKI 指纹跨重启稳定），
     // Viewer 端据此做 known-hosts TOFU 固定，防止主动 MITM 窃取访问密码/系统口令。
@@ -940,6 +969,18 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
     let spki_fp = cert.fp.clone();
     let listener = Listener::bind(opts.transport, opts.bind_addr, &cert).await?;
     let listen_addr = listener.local_addr();
+    // Phase 4：DSU/Cemuhook 默认关闭；显式开启时只绑定回环地址，失败则整个 Host 启动失败。
+    let (dsu, dsu_state, dsu_port) = if opts.dsu_enabled {
+        let state = crate::dsu::DsuState::new();
+        let bind = SocketAddr::from(([127, 0, 0, 1], opts.dsu_port));
+        let server = crate::dsu::start_dsu_server(bind, state.clone())
+            .await
+            .map_err(|e| format!("start DSU server failed: {e}"))?;
+        let port = server.addr.port();
+        (Some(server), Some(Arc::new(state)), Some(port))
+    } else {
+        (None, None, None)
+    };
     let token = random_token_128();
     let session_id = format!("mrd-{}", &random_token_128()[..10]);
     let ttl_ms = opts.ttl_ms;
@@ -1040,6 +1081,8 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
         view_hub: Mutex::new(None),
         observer_keyframe_req: AtomicBool::new(false),
         main_stream_profile: Mutex::new(None),
+        dsu_state,
+        dsu_port,
     });
     let invite_slot = Arc::new(Mutex::new(Some(invite_string.clone())));
 
@@ -1867,6 +1910,8 @@ pub async fn start_host(opts: HostOptions, backends: HostBackends) -> Result<Hos
         panel,
         task: Some(task),
         sleep_inhibitor,
+        dsu,
+        zako_display_guard,
     })
 }
 
@@ -4575,6 +4620,7 @@ async fn run_streaming_session(
                                 message = "remote microphone active".into();
                             } else {
                                 mic_output_device = output_device;
+                                let mut mic_hint_override: Option<String> = None;
                                 // 跨平台统一桥接：SyncSender(16) -> std::sync::mpsc::channel -> 平台播放器
                                 let st = Arc::new(AtomicBool::new(false));
                                 let (mtx, mrx) = std::sync::mpsc::sync_channel::<Vec<u8>>(16);
@@ -4596,11 +4642,22 @@ async fn run_streaming_session(
                                         }
                                     });
                                 #[cfg(windows)]
-                                let spawn_result = crate::win::audio::spawn_mic_player_on_device(
-                                    st.clone(),
-                                    prx,
-                                    mic_output_device.clone(),
-                                );
+                                let spawn_result = {
+                                    // Phase 4：未显式指定输出设备时优先选择 usbip-win2 系统级虚拟麦克风；
+                                    // 未安装/未找到端点时 device_id 保持 None，回退系统默认（VB-Cable 等）路径。
+                                    let choice = crate::interop::select_remote_mic_output_auto(
+                                        mic_output_device.as_deref(),
+                                    );
+                                    if choice.backend == "usbip-win2" {
+                                        mic_output_device = choice.device_id.clone();
+                                        mic_hint_override = Some(choice.hint.clone());
+                                    }
+                                    crate::win::audio::spawn_mic_player_on_device(
+                                        st.clone(),
+                                        prx,
+                                        choice.device_id,
+                                    )
+                                };
                                 #[cfg(target_os = "linux")]
                                 let spawn_result = crate::linux::audio::spawn_mic_player(st.clone(), prx);
                                 #[cfg(target_os = "macos")]
@@ -4613,12 +4670,19 @@ async fn run_streaming_session(
                                         mic_stop = Some(st);
                                         mic_tx = Some(mtx);
                                         active = true;
-                                        let hint = match mode_label {
-                                            "wasapi_render" => "set VB-Cable as default render to feed virtual mic",
-                                            "pw-cat" | "pacat" | "aplay" => "route via PipeWire/PulseAudio null-sink loopback to feed virtual mic",
-                                            "audioqueue_render" => "set BlackHole as default output to feed virtual mic",
-                                            _ => "set virtual audio device as default output to feed virtual mic",
-                                        };
+                                        let hint = mic_hint_override
+                                            .unwrap_or_else(|| match mode_label {
+                                                "wasapi_render" => {
+                                                    "set VB-Cable as default render to feed virtual mic".to_string()
+                                                }
+                                                "pw-cat" | "pacat" | "aplay" => {
+                                                    "route via PipeWire/PulseAudio null-sink loopback to feed virtual mic".to_string()
+                                                }
+                                                "audioqueue_render" => {
+                                                    "set BlackHole as default output to feed virtual mic".to_string()
+                                                }
+                                                _ => "set virtual audio device as default output to feed virtual mic".to_string(),
+                                            });
                                         message = format!(
                                             "remote microphone active ({mode_label}; {hint})"
                                         );
@@ -4663,7 +4727,8 @@ async fn run_streaming_session(
                         }
                     }
                     ControlMsg::ProbeCapabilities => {
-                        let capabilities = crate::peripherals::probe_host_capabilities(&displays);
+                        let capabilities = crate::peripherals::probe_host_capabilities(&displays)
+                            .with_dsu(shared.dsu_state.is_some(), shared.dsu_port);
                         let _ = channel
                             .ctrl_tx
                             .send(ControlMsg::HostCapabilities { capabilities })
@@ -4674,12 +4739,25 @@ async fn run_streaming_session(
                         // 这里吞掉错误即可——Viewer 的开关本来就按 capabilities 位灰掉。
                         if session_control.load(Ordering::Acquire) {
                             controls.note_input();
+                            let state = crate::peripherals::sanitize_gamepad_state(state);
+                            if let Some(dsu) = shared.dsu_state.as_ref() {
+                                dsu.set_gamepad(state);
+                            }
                             if gamepad.is_none() && !gamepad_probed {
                                 gamepad_probed = true;
                                 gamepad = crate::gamepad::SystemGamepadInjector::probe();
                             }
                             if let Some(pad) = gamepad.as_mut() {
                                 let _ = pad.report(&state);
+                            }
+                        }
+                    }
+                    ControlMsg::MotionInput { sample } => {
+                        // Phase 4：体感帧仅在有控制权时写入 DSU 状态，无 DSU 时直接丢弃。
+                        if session_control.load(Ordering::Acquire) {
+                            controls.note_input();
+                            if let Some(dsu) = shared.dsu_state.as_ref() {
+                                dsu.set_motion(sample);
                             }
                         }
                     }
@@ -5180,6 +5258,11 @@ fn live_display_descriptors() -> Option<Vec<DisplayDescriptor>> {
 #[cfg(not(windows))]
 fn live_display_descriptors() -> Option<Vec<DisplayDescriptor>> {
     None
+}
+
+/// 供 Phase 4 驱动探测复用的实时显示器枚举入口。
+pub(crate) fn live_display_descriptors_pub() -> Option<Vec<DisplayDescriptor>> {
+    live_display_descriptors()
 }
 
 #[cfg(windows)]
@@ -7631,5 +7714,201 @@ mod tests {
         drop(main);
         host.stop();
         let _ = std::fs::remove_dir_all(&share_root_canon);
+    }
+
+    fn dsu_client_packet(client_id: u32, event_type: u32, payload_len: usize) -> Vec<u8> {
+        let mut p = vec![0u8; 20 + payload_len];
+        p[..4].copy_from_slice(b"DSUC");
+        p[4..6].copy_from_slice(&crate::dsu::DSU_PROTOCOL_VERSION.to_le_bytes());
+        p[6..8].copy_from_slice(&((4 + payload_len) as u16).to_le_bytes());
+        p[12..16].copy_from_slice(&client_id.to_le_bytes());
+        p[16..20].copy_from_slice(&event_type.to_le_bytes());
+        p
+    }
+
+    #[tokio::test]
+    async fn host_dsu_is_off_by_default() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let opts = HostOptions {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            width: 320,
+            height: 180,
+            fps: 30,
+            transport: TransportMode::Quic,
+            audit_path: None,
+            enable_consent_panel: false,
+            ..Default::default()
+        };
+        let mut host = start_host(opts, dummy_backends(log)).await.unwrap();
+        assert!(
+            host.dsu_addr().is_none(),
+            "DSU must stay off unless enabled"
+        );
+        host.stop();
+    }
+
+    #[tokio::test]
+    async fn host_dsu_streams_remote_motion_and_gamepad_over_udp() {
+        use crate::session::Invite;
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let opts = HostOptions {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            width: 320,
+            height: 180,
+            fps: 30,
+            allow_control: true,
+            transport: TransportMode::Quic,
+            audit_path: None,
+            enable_consent_panel: false,
+            dsu_enabled: true,
+            dsu_port: 0,
+            ..Default::default()
+        };
+        let mut host = start_host(opts, dummy_backends(log)).await.unwrap();
+        let dsu_addr = host.dsu_addr().expect("DSU should be enabled");
+        assert!(dsu_addr.ip().is_loopback());
+        assert_ne!(dsu_addr.port(), 0);
+
+        let inv = Invite::decode(&host.invite_string).unwrap();
+        let pin = parse_spki_pin(&inv.fp).unwrap();
+        let addr: SocketAddr = format!("{}:{}", inv.vip, inv.port).parse().unwrap();
+        let mut main = connect(TransportMode::Quic, addr, pin).await.unwrap();
+        main.ctrl_tx
+            .send(ControlMsg::Hello {
+                protocol: 1,
+                token: inv.token.clone(),
+                password: None,
+                username: None,
+                auth_mode: None,
+                watch_only: false,
+                viewer_name: "main".into(),
+                capabilities: Some(crate::session::NegotiationCaps::h264_baseline(
+                    1920, 1080, 60, 2,
+                )),
+            })
+            .await
+            .unwrap();
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(5), main.ctrl_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(msg, ControlMsg::Welcome { .. }) {
+                break;
+            }
+        }
+
+        // 能力探测回报 DSU 已开启及实际端口
+        main.ctrl_tx
+            .send(ControlMsg::ProbeCapabilities)
+            .await
+            .unwrap();
+        let caps = loop {
+            let msg = tokio::time::timeout(Duration::from_secs(5), main.ctrl_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let ControlMsg::HostCapabilities { capabilities } = msg {
+                break capabilities;
+            }
+        };
+        assert!(caps.dsu_enabled);
+        assert_eq!(caps.dsu_port, Some(dsu_addr.port()));
+
+        // 主控上报体感与手柄 -> Host 写入 DSU 状态
+        main.ctrl_tx
+            .send(ControlMsg::MotionInput {
+                sample: crate::peripherals::MotionSample {
+                    gyro: [1.5, -2.0, 0.25],
+                    accel: [0.0, 9.8, 0.0],
+                },
+            })
+            .await
+            .unwrap();
+        main.ctrl_tx
+            .send(ControlMsg::GamepadInput {
+                state: crate::peripherals::GamepadState {
+                    index: 0,
+                    buttons: 1 << 0, // cross/A
+                    lx: -32768,
+                    ly: 32767,
+                    rx: 0,
+                    ry: 0,
+                    lt: 0,
+                    rt: 128,
+                },
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // DSU 客户端走真实 UDP：版本 -> 端口 -> 数据订阅
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sock.connect(dsu_addr).await.unwrap();
+        let mut buf = [0u8; 512];
+        sock.send(&dsu_client_packet(
+            0x1234_5678,
+            crate::dsu::DSU_EVENT_VERSION,
+            0,
+        ))
+        .await
+        .unwrap();
+        let n = tokio::time::timeout(Duration::from_secs(2), sock.recv(&mut buf))
+            .await
+            .expect("DSU version response timeout")
+            .unwrap();
+        assert!(crate::dsu::packet_crc_valid(&buf[..n]));
+        assert_eq!(u16::from_le_bytes([buf[20], buf[21]]), 1001);
+
+        let mut ports_req = dsu_client_packet(7, crate::dsu::DSU_EVENT_PORTS, 8);
+        ports_req[20..24].copy_from_slice(&4i32.to_le_bytes());
+        ports_req[24..28].copy_from_slice(&[0, 1, 2, 3]);
+        sock.send(&ports_req).await.unwrap();
+        for _ in 0..4 {
+            let n = tokio::time::timeout(Duration::from_secs(2), sock.recv(&mut buf))
+                .await
+                .expect("DSU ports response timeout")
+                .unwrap();
+            assert!(crate::dsu::packet_crc_valid(&buf[..n]));
+            assert_eq!(
+                u32::from_le_bytes(buf[16..20].try_into().unwrap()),
+                crate::dsu::DSU_EVENT_PORTS
+            );
+        }
+
+        let mut data_req = dsu_client_packet(0x5566_7788, crate::dsu::DSU_EVENT_DATA, 8);
+        data_req[20] = 0; // all pads
+        sock.send(&data_req).await.unwrap();
+        let mut got_data = false;
+        for _ in 0..12 {
+            let n = tokio::time::timeout(Duration::from_secs(2), sock.recv(&mut buf))
+                .await
+                .expect("DSU data timeout")
+                .unwrap();
+            if u32::from_le_bytes(buf[16..20].try_into().unwrap()) != crate::dsu::DSU_EVENT_DATA {
+                continue;
+            }
+            assert_eq!(n, crate::dsu::DSU_DATA_PACKET_LEN);
+            assert!(crate::dsu::packet_crc_valid(&buf[..n]));
+            let f = |off: usize| f32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+            if (f(88) - 1.5).abs() < 1e-5 && (f(76)).abs() < 1e-5 {
+                assert!((f(92) + 2.0).abs() < 1e-5);
+                assert!((f(96) - 0.25).abs() < 1e-5);
+                assert!((f(80) - 9.8).abs() < 1e-4);
+                assert_eq!(buf[36] & 0x20, 0x20, "cross/A button bit");
+                assert_eq!(buf[40], 0, "left stick X min");
+                assert_eq!(buf[41], 255, "left stick Y max");
+                assert_eq!(buf[54], 128, "R2 trigger");
+                got_data = true;
+                break;
+            }
+        }
+        assert!(
+            got_data,
+            "DSU UDP data should carry remote motion + gamepad state"
+        );
+
+        drop(main);
+        host.stop();
     }
 }

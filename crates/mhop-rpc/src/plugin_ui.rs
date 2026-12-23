@@ -1609,6 +1609,15 @@ pub(crate) async fn ensure_remote_desktop_host_synced(state: &ApiState, force_st
         .get("allow_power")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let dsu_enabled = cfg
+        .get("dsu_enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let dsu_port = cfg
+        .get("dsu_port")
+        .and_then(Value::as_u64)
+        .filter(|&p| (1024..=65535).contains(&p))
+        .unwrap_or(26760) as u16;
 
     // 1) 查询 companion 当前状态（首次调用会自动拉起 mobihop-rd-host.exe）
     let h1 = handler.clone();
@@ -1660,6 +1669,8 @@ pub(crate) async fn ensure_remote_desktop_host_synced(state: &ApiState, force_st
             "allowPowerActions": allow_power,
             "autoGeneratePassword": restrict_direct && auth_password,
             "preventSleep": prevent_sleep,
+            "dsuEnabled": dsu_enabled,
+            "dsuPort": dsu_port,
         });
         let h2 = handler.clone();
         match tokio::task::spawn_blocking(move || {

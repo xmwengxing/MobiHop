@@ -526,6 +526,13 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
       <div id="gamepad-hint" class="hint-box">
         当前版本暂未启用系统级手柄注入（仅预留协议，待后续版本接入 ViGEmBus / uinput）。
       </div>
+      <div class="row-between">
+        <span>体感转发（DeviceMotion · DSU/Cemuhook 模拟器直连）</span>
+        <input id="chk-motion" type="checkbox" disabled title="需被控端开启 DSU 且当前浏览器支持 DeviceMotion" />
+      </div>
+      <div id="motion-hint" class="hint-box">
+        DSU/Cemuhook 未开启（在被控端「被控设置」启用后，本机模拟器可经 UDP 26760 直连客户端手柄与体感）。
+      </div>
     </div>
 
     <!-- 6. 工具 -->
@@ -1457,9 +1464,9 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
       break;
     }
   }
-  // 只有 Host 明确报告 gamepad_injection_supported=true 时才允许打开；
+  // 只有 Host 明确报告 gamepad_injection_supported=true（或已开启 DSU/Cemuhook）时才允许打开；
   // 默认 disabled + 未勾选，后端也就收不到任何会被丢弃的 60Hz 帧。
-  function applyGamepadCapability(supported) {
+  function applyGamepadCapability(supported, viaDsu) {
     if (!elChkGamepad) return;
     elChkGamepad.disabled = !supported;
     if (!supported) {
@@ -1467,6 +1474,8 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
       if (gamepadTimer) { clearInterval(gamepadTimer); gamepadTimer = null; }
       lastGamepadSig = "";
       elChkGamepad.title = "本机未检测到虚拟手柄驱动（Windows 装 ViGEmBus，Linux 需可写的 /dev/uinput）";
+    } else if (viaDsu) {
+      elChkGamepad.title = "DSU/Cemuhook 已开启：模拟器可经 UDP 直连读取手柄状态";
     } else {
       elChkGamepad.title = "Gamepad API 60Hz 透传";
     }
@@ -1481,6 +1490,62 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
         lastGamepadSig = "";
         toast("已关闭手柄透传");
       }
+    });
+  }
+
+  // Phase 4：浏览器 DeviceMotion → ControlMsg::MotionInput → Host DSU/Cemuhook 服务。
+  let motionEnabled = false;
+  let lastMotionSentAt = 0;
+  const elChkMotion = document.getElementById("chk-motion");
+  function onDeviceMotion(ev) {
+    if (!motionEnabled || !allowControl) return;
+    const now = performance.now();
+    if (now - lastMotionSentAt < 16) return;
+    lastMotionSentAt = now;
+    const rr = ev.rotationRate || {};
+    const acc = ev.accelerationIncludingGravity || ev.acceleration || {};
+    const deg2rad = Math.PI / 180;
+    const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+    const sample = {
+      gyro: [num(rr.beta) * deg2rad, num(rr.gamma) * deg2rad, num(rr.alpha) * deg2rad],
+      accel: [num(acc.x), num(acc.y), num(acc.z)],
+    };
+    sendJson({ type: "motion_input", sample });
+  }
+  async function ensureMotionPermission() {
+    if (typeof window.DeviceMotionEvent === "undefined") return false;
+    if (typeof window.DeviceMotionEvent.requestPermission === "function") {
+      try {
+        const res = await window.DeviceMotionEvent.requestPermission();
+        if (res !== "granted") return false;
+      } catch (_) {
+        return false;
+      }
+    }
+    return true;
+  }
+  function disableMotion() {
+    motionEnabled = false;
+    window.removeEventListener("devicemotion", onDeviceMotion);
+    if (elChkMotion) elChkMotion.checked = false;
+    if (allowControl) sendJson({ type: "motion_input", sample: { gyro: [0, 0, 0], accel: [0, 0, 0] } });
+  }
+  if (elChkMotion) {
+    elChkMotion.addEventListener("change", async () => {
+      if (!elChkMotion.checked) {
+        disableMotion();
+        toast("已关闭体感转发");
+        return;
+      }
+      const ok = await ensureMotionPermission();
+      if (!ok) {
+        elChkMotion.checked = false;
+        toast("当前浏览器/设备不支持或未授权 DeviceMotion 体感");
+        return;
+      }
+      motionEnabled = true;
+      window.addEventListener("devicemotion", onDeviceMotion);
+      toast("已开启体感转发（DSU/Cemuhook）");
     });
   }
 
@@ -2894,18 +2959,43 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
             : "虚拟显示器：未检测到（无头主机可自行安装开源 Virtual Display Driver）";
         }
         const gp = document.getElementById("gamepad-hint");
+        const dsuOn = c.dsu_enabled === true;
         if (gp) {
           if (c.gamepad_injection_supported === true) {
             gp.textContent = "手柄注入已就绪：" + (c.gamepad_driver_name || "virtual gamepad");
+          } else if (dsuOn) {
+            gp.textContent = "DSU/Cemuhook 已开启（UDP " + (c.dsu_port || 26760) + "）：模拟器可直连读取手柄与体感，系统级虚拟手柄注入仍未启用";
           } else if (c.gamepad_driver_detected) {
             gp.textContent = "已装驱动（" + (c.gamepad_driver_name || "detected") + "）但本会话未能建立虚拟手柄，手柄开关保持关闭";
           } else {
             gp.textContent = "未检测到 ViGEmBus / /dev/uinput（系统级虚拟手柄需自行安装驱动，MobiHop 不装内核驱动）";
           }
         }
+        const elMotion = document.getElementById("chk-motion");
+        const motionHint = document.getElementById("motion-hint");
+        if (elMotion && motionHint) {
+          const hasDeviceMotion = typeof window.DeviceMotionEvent !== "undefined";
+          const motionReady = dsuOn && hasDeviceMotion;
+          elMotion.disabled = !motionReady;
+          if (!motionReady) {
+            if (motionEnabled) disableMotion();
+            elMotion.checked = false;
+          }
+          if (dsuOn) {
+            motionHint.textContent = hasDeviceMotion
+              ? "体感转发就绪（DSU/Cemuhook UDP " + (c.dsu_port || 26760) + "，勾选后浏览器上报 DeviceMotion 六轴数据）。"
+              : "被控已开启 DSU/Cemuhook（UDP " + (c.dsu_port || 26760) + "），但当前浏览器/设备不支持 DeviceMotion；仍可转发 Gamepad 手柄状态。";
+          } else {
+            motionHint.textContent = "DSU/Cemuhook 未开启（在被控端「被控设置」启用后，本机模拟器可经 UDP 26760 直连手柄与体感）。";
+          }
+        }
+        if (c.usbip_microphone_supported === true) {
+          const mh = document.getElementById("mic-status-hint");
+          if (mh) mh.textContent = "已检测到 usbip-win2 虚拟麦克风（" + (c.usbip_microphone_name || "USB Audio") + "），开启远程麦克风时将自动选择该端点。";
+        }
         const ra = document.getElementById("remote-agent-hint");
         if (ra && c.remote_agent_hint) ra.textContent = "远程终端：" + c.remote_agent_hint;
-        applyGamepadCapability(c.gamepad_injection_supported === true);
+        applyGamepadCapability(c.gamepad_injection_supported === true || dsuOn, dsuOn && c.gamepad_injection_supported !== true);
       } else if (msg.type === "error") {
         setStatus("错误", "err");
         showOverlay(msg.message || "远端错误");

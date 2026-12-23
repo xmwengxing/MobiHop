@@ -72,6 +72,20 @@ title = "防止休眠"
 default = true
 
 [[config.items]]
+key = "dsu_enabled"
+type = "boolean"
+title = "DSU/Cemuhook 体感与手柄直连"
+default = false
+
+[[config.items]]
+key = "dsu_port"
+type = "number"
+title = "DSU/Cemuhook 监听端口"
+min = 1024
+max = 65535
+default = 26760
+
+[[config.items]]
 key = "wall_favorites"
 type = "string"
 title = "桌面墙收藏（内部）"

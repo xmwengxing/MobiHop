@@ -1668,6 +1668,10 @@ pub enum ControlMsg {
     GamepadInput {
         state: crate::peripherals::GamepadState,
     },
+    /// Phase 4：Viewer 透传设备方向传感器（陀螺仪/加速度计）供 DSU/Cemuhook 模拟器直连。
+    MotionInput {
+        sample: crate::peripherals::MotionSample,
+    },
     /// Phase D：运行时换码接收确认（仅在双端完成 v2 能力协商后使用；失败或超时由 Host 回退 H.264）。
     CodecSwitchAck {
         generation: u64,
