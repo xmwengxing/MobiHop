@@ -1205,6 +1205,21 @@ pub(crate) fn open_gpu(
     texture: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
 ) -> Result<Box<dyn Encoder>, EncodeError> {
     config.validate()?;
+    // 4:4:4 走 NVENC D3D11 AYUV 纹理直输，Media Foundation 硬件 MFT 没有对应 4:4:4 输入。
+    if config.pixel_format == PixelFormat::Yuv444 {
+        if config.preference != EncoderPreference::Software
+            && std::env::var("MRD_DISABLE_NATIVE_ENC").as_deref() != Ok("1")
+        {
+            let err = match super::native_enc::open_native_gpu(config, texture) {
+                Ok(enc) => return Ok(enc),
+                Err(e) => e,
+            };
+            return Err(EncodeError::NoEncoder(format!("D3D11 YUV444: {err}")));
+        }
+        return Err(EncodeError::NoEncoder(
+            "D3D11 YUV444: native encoder disabled".into(),
+        ));
+    }
     let mut errors = Vec::new();
     let _runtime = MfRuntime::init()?;
     let attrs = unsafe {

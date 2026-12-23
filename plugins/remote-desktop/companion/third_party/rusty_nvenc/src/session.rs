@@ -1026,7 +1026,11 @@ impl Session {
         params.height = init.height;
         // `pitch` stays 0: the API's rule for Direct3D resources.
         params.resourceToRegister = texture.as_raw();
-        params.bufferFormat = init.pixel_format.to_abi();
+        params.bufferFormat = if init.pixel_format == PixelFormat::Yuv444 {
+            abi::NV_ENC_BUFFER_FORMAT_AYUV
+        } else {
+            init.pixel_format.to_abi()
+        };
         params.bufferUsage = abi::NV_ENC_INPUT_IMAGE;
         // SAFETY: live, initialised session handle on a Direct3D 11 device.
         // `params` is a live struct with the driver's layout, version set,

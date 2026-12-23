@@ -498,3 +498,9 @@ flowchart TD
 
 - **RIV 对比 spike**：用真实窗口的 90 帧（2052×1344，滚动文字/彩色小字/动态图表）对比 RIV Core 与当前 NVENC。RIV Core 全程像素精确，编码中位 2.95ms、解码 2.68ms，平均 19.2KB/帧（约 4.6Mbps）；同画面 HEVC 4:4:4 @8Mbps 平均 10.9KB/帧但编码+CPU 转换中位 14.3ms；HEVC NV12 @8Mbps 9.8KB/帧。结论：RIV 无损桌面层在文字精确性与 CPU 编码成本上有价值，但当前高运动场景带宽高于 HEVC，暂不直接引入其混合流协议，先吸收 GPU 变化检测与脏区域优化。
 - **已落地**：在 WGC 的 D3D11 路径加入 32×16 compute shader 精确变化检测；无变化帧直接按 `Unchanged` 跳过，GPU 编码模式不再做无谓 CPU 回读，CPU 模式仅按脏矩形回读并更新持久帧；流水线在未缩放场景对 NV12/YUV444 缓存按脏矩形增量转换。实测单窗口 4:4:4（2052×1344 与 1280×720 缩放路径）均保持 30 FPS，NV12 → 4:4:4 → NV12 往返恢复正常。
+
+## 8. NVENC D3D11 AYUV 4:4:4 纹理直输（2026-12-23）
+
+- 现状：4:4:4「清晰文字」模式原先由 WGC/DXGI 回读 CPU 帧，再经 CPU 转为平面 YUV444 后送入 NVENC；本次将其改为 GPU 全链路直输。
+- 实现：新增 `YUV444_SHADER`（BGRA8/scRGB FP16 → DXGI_FORMAT_AYUV，写入按小端内存顺序 `V,U,Y,A` 打包），新增 `AyuvConverter` 与 AYUV UAV 路径；WGC/DXGI 在 4:4:4 下保持 GPU 模式；`open_gpu` 对 4:4:4 走 NVENC D3D11 会话，`rusty_nvenc` 注册资源时使用 `NV_ENC_BUFFER_FORMAT_AYUV`。GPU 直输失败时仍回退既有 CPU 4:4:4 路径或 NV12。
+- 验证：AYUV 转换后的四象限像素值符合 BT.709 limited（红/绿/蓝/白 V,U,Y 值误差 ≤1），ffmpeg 解码码流颜色与通道一致；WGC 单窗口联调 NV12 → 4:4:4 后 Viewer 呈现 30 FPS（1128×720，来源 2172×1386），无 `open_gpu` 失败或 GPU fallback；插件 fmt、Clippy（`-D warnings`）、全量单测与 `cargo deny check` 通过。

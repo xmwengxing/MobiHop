@@ -231,12 +231,11 @@ impl Encoder {
             });
         }
         if config.pixel_format == PixelFormat::Yuv444 {
-            if session.cuda().is_none() {
-                return Err(Error::UnsupportedConfig {
-                    reason: "4:4:4 input is taken from CPU memory only",
-                });
-            }
-            let format = BufferFormat(abi::NV_ENC_BUFFER_FORMAT_YUV444);
+            let format = if session.cuda().is_some() {
+                BufferFormat(abi::NV_ENC_BUFFER_FORMAT_YUV444)
+            } else {
+                BufferFormat(abi::NV_ENC_BUFFER_FORMAT_AYUV)
+            };
             if !caps.supports_yuv444() || !caps.input_formats.contains(&format) {
                 return Err(Error::UnsupportedConfig {
                     reason: "this GPU does not encode 4:4:4 for the codec",

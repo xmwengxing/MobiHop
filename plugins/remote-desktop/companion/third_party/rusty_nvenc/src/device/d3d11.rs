@@ -50,6 +50,7 @@ const IID_DXGI_FACTORY1: Iid = Iid(
 );
 
 const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87;
+const DXGI_FORMAT_AYUV: u32 = 100;
 const DXGI_FORMAT_NV12: u32 = 103;
 const DXGI_FORMAT_P010: u32 = 104;
 
@@ -480,11 +481,6 @@ impl D3d11Device {
         width: u32,
         height: u32,
     ) -> Result<D3d11Texture, Error> {
-        if format == PixelFormat::Yuv444 {
-            return Err(Error::UnsupportedConfig {
-                reason: "4:4:4 is not a Direct3D 11 texture input format",
-            });
-        }
         let desc = TextureDesc {
             width,
             height,
@@ -568,10 +564,11 @@ impl D3d11Texture {
         let format = match desc.format {
             DXGI_FORMAT_NV12 => PixelFormat::Nv12,
             DXGI_FORMAT_P010 => PixelFormat::P010,
+            DXGI_FORMAT_AYUV => PixelFormat::Yuv444,
             DXGI_FORMAT_B8G8R8A8_UNORM => PixelFormat::Bgra8,
             _ => {
                 return Err(Error::InvalidFrame {
-                    reason: "the texture is not NV12, P010 or B8G8R8A8_UNORM",
+                    reason: "the texture is not NV12, P010, AYUV or B8G8R8A8_UNORM",
                 })
             }
         };
@@ -678,6 +675,7 @@ impl D3d11Texture {
         let (width, height) = (self.width as usize, self.height as usize);
         let (row, rows) = match self.format {
             PixelFormat::Bgra8 => (width * 4, height),
+            PixelFormat::Yuv444 => (width * 4, height),
             f => (width * f.bytes_per_sample(), height + height / 2),
         };
         // Whole rows are asked for, the last one included: how far Direct3D
@@ -757,7 +755,7 @@ fn dxgi_format(format: PixelFormat) -> u32 {
         PixelFormat::Nv12 => DXGI_FORMAT_NV12,
         PixelFormat::P010 => DXGI_FORMAT_P010,
         PixelFormat::Bgra8 => DXGI_FORMAT_B8G8R8A8_UNORM,
-        PixelFormat::Yuv444 => 0,
+        PixelFormat::Yuv444 => DXGI_FORMAT_AYUV,
     }
 }
 

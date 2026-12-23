@@ -4,8 +4,12 @@
 //!   （P010）、热改码率（`reconfigure`）、强制 IDR、动态 SEI 注入；
 //! - AMF：`amffi` 运行时加载 `amfrt64.dll`，这里执行可用性探测，编码主路径当前由
 //!   NVENC 承担，AMD 平台探测到 AMF 但未实现编码时会安全回退到 Media Foundation；
-//! - YUV 4:4:4：通过本地补丁的 `rusty_nvenc` 使用 `NV_ENC_BUFFER_FORMAT_YUV444`
-//!   CPU 平面输入（H.264 High 4:4:4 / HEVC RExt）；GPU 不支持或 AMF 平台仍回退 MF。
+//! - YUV 4:4:4：通过本地补丁的 `rusty_nvenc` 支持两条路径：
+//!   - CPU 平面输入：`NV_ENC_BUFFER_FORMAT_YUV444`（H.264 High 4:4:4 / HEVC RExt）；
+//!   - D3D11 纹理直输：BGRA/scRGB 经 Compute Shader 转为 `DXGI_FORMAT_AYUV` 后，
+//!     以 `NV_ENC_BUFFER_FORMAT_AYUV` 直接送入 NVENC，无 CPU 回读与平面转换。
+//!
+//!   GPU 不支持时回退 CPU 路径或 MF 降级。
 
 use std::ffi::c_void;
 use windows::core::Interface;
@@ -116,7 +120,8 @@ fn nv_config(config: &EncoderConfig, pixel_format: NvPixelFormat) -> NvConfig {
 }
 
 pub struct NvencEncoder {
-    inner: NvEncoder,
+    /// CPU（CUDA）输入编码器；使用 D3D11 纹理直输时为空，只保留 `gpu` 会话。
+    inner: Option<NvEncoder>,
     gpu: Option<GpuNvencState>,
     width: u32,
     height: u32,
@@ -176,8 +181,45 @@ impl NvencEncoder {
         let parameter_sets = inner.parameter_sets().unwrap_or_default();
         let (sps_profile, sps_chroma_format) = parse_sps_info(config.codec, &parameter_sets);
         Ok(Self {
-            inner,
+            inner: Some(inner),
             gpu: None,
+            width: config.width,
+            height: config.height,
+            pixel_format: config.pixel_format,
+            hdr_transfer: config.hdr_transfer,
+            sdr_white_nits: config.sdr_white_nits,
+            max_display_nits: config.max_display_nits,
+            fps: config.fps.max(1),
+            codec: config.codec,
+            bitrate_bps: config.bitrate_bps.max(500_000),
+            force_keyframe: false,
+            pending_sei: Vec::new(),
+            dynamic_hdr_enabled: false,
+            hdr_target_peak_nits: 0,
+            sps_profile,
+            sps_chroma_format,
+            drained: false,
+        })
+    }
+
+    /// 直接在采集纹理所属的 D3D11 设备上建立 NVENC 会话（不创建 CUDA 会话）。
+    /// 4:4:4 由 Compute Shader 转为 AYUV 纹理后经 `NV_ENC_BUFFER_FORMAT_AYUV` 直输。
+    pub fn open_texture(
+        config: &EncoderConfig,
+        texture: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    ) -> Result<Self, EncodeError> {
+        config.validate()?;
+        if !supports_config(config) {
+            return Err(EncodeError::InvalidConfig(
+                "native NVENC does not support this pixel format/codec".into(),
+            ));
+        }
+        let gpu = Self::create_gpu_state(config, texture)?;
+        let parameter_sets = gpu.encoder.parameter_sets().unwrap_or_default();
+        let (sps_profile, sps_chroma_format) = parse_sps_info(config.codec, &parameter_sets);
+        Ok(Self {
+            inner: None,
+            gpu: Some(gpu),
             width: config.width,
             height: config.height,
             pixel_format: config.pixel_format,
@@ -206,21 +248,18 @@ impl NvencEncoder {
         }
     }
 
-    fn create_gpu(
-        &self,
+    fn create_gpu_state(
+        config: &EncoderConfig,
         texture: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
     ) -> Result<GpuNvencState, EncodeError> {
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
         let mut td = windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC::default();
         unsafe { texture.GetDesc(&mut td) };
-        if self.pixel_format == PixelFormat::Yuv444 {
-            return Err(EncodeError::InvalidConfig(
-                "NVENC 4:4:4 uses CPU planar input".into(),
-            ));
-        }
         let is_bgra = td.Format == DXGI_FORMAT_B8G8R8A8_UNORM;
-        let (nv_pf, direct_bgra) = if self.pixel_format == PixelFormat::P010 {
+        let (nv_pf, direct_bgra) = if config.pixel_format == PixelFormat::P010 {
             (NvPixelFormat::P010, false)
+        } else if config.pixel_format == PixelFormat::Yuv444 {
+            (NvPixelFormat::Yuv444, false)
         } else if is_bgra {
             (NvPixelFormat::Bgra8, true)
         } else {
@@ -230,28 +269,15 @@ impl NvencEncoder {
             .map_err(|e| EncodeError::Os(format!("NVENC GetDevice: {e}")))?;
         let nv_device = unsafe { D3d11Device::from_raw(device.as_raw().cast::<c_void>()) }
             .map_err(|e| EncodeError::NoEncoder(format!("NVENC D3D11 device: {e}")))?;
-        let cfg = EncoderConfig {
-            width: self.width,
-            height: self.height,
-            fps: self.fps,
-            bitrate_bps: self.bitrate_bps,
-            gop: 0,
-            preference: crate::video::EncoderPreference::Hardware,
-            pixel_format: self.pixel_format,
-            codec: self.codec,
-            hdr_transfer: self.hdr_transfer,
-            sdr_white_nits: self.sdr_white_nits,
-            max_display_nits: self.max_display_nits,
-        };
         let converter = if direct_bgra {
             None
         } else {
             Some(
-                crate::win::gpu::Converter::bind_surface(texture, &cfg)
+                crate::win::gpu::Converter::bind_surface(texture, config)
                     .map_err(|e| EncodeError::Os(format!("NVENC GPU converter: {e}")))?,
             )
         };
-        let encoder = NvEncoder::with_d3d11(&nv_config(&cfg, nv_pf), &nv_device)
+        let encoder = NvEncoder::with_d3d11(&nv_config(config, nv_pf), &nv_device)
             .map_err(|e| EncodeError::NoEncoder(format!("NVENC D3D11 unavailable: {e}")))?;
         Ok(GpuNvencState {
             encoder,
@@ -328,14 +354,16 @@ impl NvencEncoder {
 
     fn inject_parameter_sets(&self, mut data: Vec<u8>) -> Vec<u8> {
         if self.codec == VideoCodec::Hevc {
-            if let Ok(ps) = self.inner.parameter_sets() {
-                if !ps.is_empty() {
-                    let info = crate::annexb::inspect_hevc(&data);
-                    if info.has_idr && !info.has_sps {
-                        let mut out = Vec::with_capacity(ps.len() + data.len());
-                        out.extend_from_slice(&ps);
-                        out.append(&mut data);
-                        return out;
+            if let Some(inner) = self.inner.as_ref() {
+                if let Ok(ps) = inner.parameter_sets() {
+                    if !ps.is_empty() {
+                        let info = crate::annexb::inspect_hevc(&data);
+                        if info.has_idr && !info.has_sps {
+                            let mut out = Vec::with_capacity(ps.len() + data.len());
+                            out.extend_from_slice(&ps);
+                            out.append(&mut data);
+                            return out;
+                        }
                     }
                 }
             }
@@ -374,6 +402,9 @@ impl Encoder for NvencEncoder {
             )));
         }
         let pts = (pts_100ns.max(0) as u64) * 100 / 10; // 100ns -> arbitrary ticks
+        let inner = self.inner.as_mut().ok_or_else(|| {
+            EncodeError::InvalidConfig("NVENC opened for D3D11 texture input".into())
+        })?;
         let result = if self.pixel_format == PixelFormat::P010 {
             let mut buf = Vec::with_capacity(frame.len() / 2);
             for c in frame[..expected].as_chunks::<2>().0 {
@@ -382,17 +413,17 @@ impl Encoder for NvencEncoder {
             let mut f = NvFrame::from_p010(&buf, self.width, self.height, pts)
                 .map_err(|e| EncodeError::InvalidConfig(format!("NVENC P010 frame: {e}")))?;
             f.force_keyframe = self.force_keyframe;
-            self.inner.encode(&f)
+            inner.encode(&f)
         } else if self.pixel_format == PixelFormat::Yuv444 {
             let mut f = NvFrame::from_yuv444(&frame[..expected], self.width, self.height, pts)
                 .map_err(|e| EncodeError::InvalidConfig(format!("NVENC YUV444 frame: {e}")))?;
             f.force_keyframe = self.force_keyframe;
-            self.inner.encode(&f)
+            inner.encode(&f)
         } else {
             let mut f = NvFrame::from_nv12(&frame[..expected], self.width, self.height, pts)
                 .map_err(|e| EncodeError::InvalidConfig(format!("NVENC NV12 frame: {e}")))?;
             f.force_keyframe = self.force_keyframe;
-            self.inner.encode(&f)
+            inner.encode(&f)
         };
         self.force_keyframe = false;
         match result {
@@ -431,7 +462,20 @@ impl Encoder for NvencEncoder {
             return Err(EncodeError::InvalidConfig("NVENC already flushed".into()));
         }
         if self.gpu.is_none() {
-            self.gpu = Some(self.create_gpu(texture)?);
+            let cfg = EncoderConfig {
+                width: self.width,
+                height: self.height,
+                fps: self.fps,
+                bitrate_bps: self.bitrate_bps,
+                gop: 0,
+                preference: crate::video::EncoderPreference::Hardware,
+                pixel_format: self.pixel_format,
+                codec: self.codec,
+                hdr_transfer: self.hdr_transfer,
+                sdr_white_nits: self.sdr_white_nits,
+                max_display_nits: self.max_display_nits,
+            };
+            self.gpu = Some(Self::create_gpu_state(&cfg, texture)?);
         }
         let codec = self.codec;
         let pending = self.pending_sei.clone();
@@ -451,9 +495,11 @@ impl Encoder for NvencEncoder {
 
     fn set_bitrate(&mut self, bitrate_bps: u32) -> Result<(), EncodeError> {
         let rate = bitrate_bps.max(500_000);
-        self.inner
-            .reconfigure(RateControl::cbr(rate))
-            .map_err(|e| EncodeError::InvalidConfig(format!("NVENC reconfigure: {e}")))?;
+        if let Some(inner) = self.inner.as_mut() {
+            inner
+                .reconfigure(RateControl::cbr(rate))
+                .map_err(|e| EncodeError::InvalidConfig(format!("NVENC reconfigure: {e}")))?;
+        }
         if let Some(state) = self.gpu.as_mut() {
             state
                 .encoder
@@ -498,11 +544,28 @@ impl Encoder for NvencEncoder {
                 out.push(encoded);
             }
         }
-        let _ = self.inner.finish();
-        while let Ok(Some(pkt)) = self.inner.receive_packet() {
-            let mut encoded = self.packet_to_frame(pkt);
-            encoded.data = self.inject_parameter_sets(encoded.data);
-            out.push(encoded);
+        if let Some(mut inner) = self.inner.take() {
+            let ps = if self.codec == VideoCodec::Hevc {
+                inner.parameter_sets().ok().filter(|p| !p.is_empty())
+            } else {
+                None
+            };
+            let _ = inner.finish();
+            while let Ok(Some(pkt)) = inner.receive_packet() {
+                let mut encoded = self.packet_to_frame(pkt);
+                if self.codec == VideoCodec::Hevc {
+                    if let Some(ps) = ps.as_ref() {
+                        let info = crate::annexb::inspect_hevc(&encoded.data);
+                        if info.has_idr && !info.has_sps {
+                            let mut merged = Vec::with_capacity(ps.len() + encoded.data.len());
+                            merged.extend_from_slice(ps);
+                            merged.extend_from_slice(&encoded.data);
+                            encoded.data = merged;
+                        }
+                    }
+                }
+                out.push(encoded);
+            }
         }
         self.pending_sei.clear();
         Ok(out)
@@ -811,6 +874,19 @@ impl Encoder for AmfEncoder {
             }
         }
     }
+}
+
+/// 直接在采集 D3D11 纹理上打开原生 NVENC（当前用于 4:4:4 AYUV 纹理直输）。
+pub fn open_native_gpu(
+    config: &EncoderConfig,
+    texture: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+) -> Result<Box<dyn Encoder>, EncodeError> {
+    if !supports_config(config) {
+        return Err(EncodeError::InvalidConfig(
+            "native GPU encoder does not support this codec/pixel format/HLG".into(),
+        ));
+    }
+    NvencEncoder::open_texture(config, texture).map(|e| Box::new(e) as Box<dyn Encoder>)
 }
 
 /// 尝试打开原生硬件编码器；无驱动或配置不支持时返回错误，由调用方回退 MF。

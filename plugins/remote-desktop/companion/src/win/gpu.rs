@@ -178,6 +178,74 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+/// BGRA / scRGB FP16 → AYUV 4:4:4（DXGI_FORMAT_AYUV）打包输出。
+///
+/// 目标纹理以 DXGI_FORMAT_R8G8B8A8_UINT 视图写入，因此每个 uint4 直接对应
+/// DXGI_FORMAT_AYUV 的四个连续字节。按 Direct3D 小端打包语义（A 在高字节、
+/// V 在低字节），内存顺序为 V、U、Y、A。NVENC 通过 NV_ENC_BUFFER_FORMAT_AYUV
+/// 直接消费该纹理，避免 4:4:4 的 CPU 回读与平面转换。
+const YUV444_SHADER: &str = r#"
+cbuffer Params : register(b0) {
+    float4 src_dst;
+    // x=sdr_white_nits, y=peak_nits, z=src_kind(0=srgb bgra,1=scrgb fp16), w=reserved
+    float4 color;
+};
+Texture2D<float4> src_tex : register(t0);
+SamplerState lin_sampler : register(s0);
+RWTexture2D<uint4> ayuv_out : register(u0);
+
+float3 linearize_srgb(float3 c) {
+    float3 lo = c / 12.92;
+    float3 hi = pow((max(c, 0.0) + 0.055) / 1.055, 2.4);
+    return float3(c.r <= 0.04045 ? lo.r : hi.r,
+                  c.g <= 0.04045 ? lo.g : hi.g,
+                  c.b <= 0.04045 ? lo.b : hi.b);
+}
+float3 linear_to_srgb(float3 c) {
+    c = max(c, 0.0);
+    float3 lo = c * 12.92;
+    float3 hi = 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+    return float3(c.r <= 0.0031308 ? lo.r : hi.r,
+                  c.g <= 0.0031308 ? lo.g : hi.g,
+                  c.b <= 0.0031308 ? lo.b : hi.b);
+}
+float3 eval_sdr(float2 uv) {
+    float4 s = src_tex.SampleLevel(lin_sampler, uv, 0.0);
+    float3 rgb = s.rgb;
+    bool is_scrgb = color.z > 0.5;
+    float3 lin = is_scrgb ? max(rgb, 0.0) * (80.0 / max(color.x, 80.0))
+                          : linearize_srgb(rgb);
+    float peak = max(color.y / max(color.x, 80.0), 1.0);
+    float l = max(dot(lin, float3(0.2126, 0.7152, 0.0722)), 1e-6);
+    if (l > 1.0 && peak > 1.001) {
+        float k = (peak / 0.98 - 1.0) / max(peak - 1.0, 1e-4);
+        float tm = l / (1.0 + (l - 1.0) * k);
+        lin *= tm / l;
+    }
+    float3 enc = linear_to_srgb(lin);
+    float y = dot(enc, float3(0.2126, 0.7152, 0.0722));
+    float cb = (enc.b - y) / 1.8556;
+    float cr = (enc.r - y) / 1.5748;
+    return float3(clamp(16.0 + 219.0 * y, 16.0, 235.0),
+                  clamp(128.0 + 224.0 * cb, 16.0, 240.0),
+                  clamp(128.0 + 224.0 * cr, 16.0, 240.0));
+}
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint2 dst = uint2(id.x, id.y);
+    uint w = (uint)src_dst.z;
+    uint h = (uint)src_dst.w;
+    if (dst.x >= w || dst.y >= h) return;
+    float inv_w = 1.0 / src_dst.z;
+    float inv_h = 1.0 / src_dst.w;
+    float3 c = eval_sdr((float2(dst) + 0.5) * float2(inv_w, inv_h));
+    uint y = (uint)floor(c.x + 0.5);
+    uint u = (uint)floor(c.y + 0.5);
+    uint v = (uint)floor(c.z + 0.5);
+    ayuv_out[dst] = uint4(v, u, y, 255u);
+}
+"#;
+
 /// Phase 2：GPU 亮度直方图（256 桶，0..1000 nits 线性映射；原子累加）。
 const HISTOGRAM_SHADER: &str = r#"
 cbuffer Params : register(b0) {
@@ -487,6 +555,11 @@ fn compile_compute_shader() -> Result<Vec<u8>> {
         .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e))
 }
 
+fn compile_yuv444_shader() -> Result<Vec<u8>> {
+    compile_hlsl(YUV444_SHADER, "main", "cs_5_0")
+        .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e))
+}
+
 struct VpConverter {
     device: ID3D11VideoDevice,
     d3d_context: ID3D11DeviceContext,
@@ -520,9 +593,28 @@ struct ComputeConverter {
     peak_nits: f32,
 }
 
+/// NVENC 4:4:4 专用转换器：输出 DXGI_FORMAT_AYUV 纹理供 NVENC D3D11 直接消费。
+struct AyuvConverter {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    shader: ID3D11ComputeShader,
+    sampler: ID3D11SamplerState,
+    cbuffer: ID3D11Buffer,
+    uav: ID3D11UnorderedAccessView,
+    out_tex: ID3D11Texture2D,
+    width: u32,
+    height: u32,
+    dst_w: u32,
+    dst_h: u32,
+    src_is_scrgb: bool,
+    sdr_white_nits: f32,
+    peak_nits: f32,
+}
+
 enum ConverterMode {
     Vp(VpConverter),
     Compute(ComputeConverter),
+    Ayuv(AyuvConverter),
 }
 
 fn gpu_err(step: &str, e: windows::core::Error) -> windows::core::Error {
@@ -1067,18 +1159,128 @@ impl Converter {
                     format!("unsupported GPU surface format: {:?}", desc.Format),
                 ));
             }
-            let mode = Self::bind_compute(&d, texture, None, config, desc)?;
+            let mode = if config.pixel_format == PixelFormat::Yuv444 {
+                ConverterMode::Ayuv(Self::bind_ayuv(&d, config, desc)?)
+            } else {
+                ConverterMode::Compute(Self::bind_compute(&d, texture, None, config, desc)?)
+            };
             Ok(Self {
-                mode: ConverterMode::Compute(mode),
+                mode,
                 hist: HistogramAnalyzer::new(&d).ok(),
             })
         }
     }
 
-    /// Phase 2：把任意采集纹理转换为编码器可直接消费的 NV12/P010 D3D11 纹理。
+    unsafe fn bind_ayuv(
+        d: &ID3D11Device,
+        config: &crate::video::EncoderConfig,
+        desc: D3D11_TEXTURE2D_DESC,
+    ) -> Result<AyuvConverter> {
+        let context = d.GetImmediateContext()?;
+        let code = compile_yuv444_shader()?;
+        let mut shader = None;
+        d.CreateComputeShader(&code, None, Some(&mut shader))?;
+        let shader = shader.ok_or_else(|| {
+            windows::core::Error::new(
+                windows::Win32::Foundation::E_FAIL,
+                "CreateComputeShader(yuv444) returned null",
+            )
+        })?;
+        let sampler_desc = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            ComparisonFunc: D3D11_COMPARISON_NEVER,
+            MinLOD: 0.0,
+            MaxLOD: f32::MAX,
+            ..Default::default()
+        };
+        let mut sampler = None;
+        d.CreateSamplerState(&sampler_desc, Some(&mut sampler))?;
+        let cb_desc = D3D11_BUFFER_DESC {
+            ByteWidth: 32,
+            Usage: D3D11_USAGE_DYNAMIC,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+            ..Default::default()
+        };
+        let mut cbuffer = None;
+        d.CreateBuffer(&cb_desc, None, Some(&mut cbuffer))?;
+        let mut out_tex = None;
+        d.CreateTexture2D(
+            &D3D11_TEXTURE2D_DESC {
+                Width: config.width,
+                Height: config.height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_AYUV,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_UNORDERED_ACCESS.0
+                    | D3D11_BIND_RENDER_TARGET.0
+                    | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                ..Default::default()
+            },
+            None,
+            Some(&mut out_tex),
+        )?;
+        let out_tex = out_tex.ok_or_else(|| {
+            windows::core::Error::new(
+                windows::Win32::Foundation::E_FAIL,
+                "CreateTexture2D(AYUV) returned null",
+            )
+        })?;
+        // AYUV 不支持原生 typed UAV 格式；借用 R8G8B8A8_UINT 视图写入四个连续字节
+        // （V、U、Y、A），GPU 内存布局与 DXGI_FORMAT_AYUV 完全一致。
+        let mut uav = None;
+        d.CreateUnorderedAccessView(
+            &out_tex,
+            Some(&D3D11_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R8G8B8A8_UINT,
+                ViewDimension: D3D11_UAV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_UAV { MipSlice: 0 },
+                },
+            }),
+            Some(&mut uav),
+        )?;
+        let uav = uav.ok_or_else(|| {
+            windows::core::Error::new(
+                windows::Win32::Foundation::E_FAIL,
+                "CreateUnorderedAccessView(AYUV) returned null",
+            )
+        })?;
+        Ok(AyuvConverter {
+            device: d.clone(),
+            context,
+            shader,
+            sampler: sampler.ok_or_else(|| {
+                windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "sampler null")
+            })?,
+            cbuffer: cbuffer.ok_or_else(|| {
+                windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "cbuffer null")
+            })?,
+            uav,
+            out_tex,
+            width: desc.Width,
+            height: desc.Height,
+            dst_w: config.width,
+            dst_h: config.height,
+            src_is_scrgb: desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT,
+            sdr_white_nits: config.sdr_white_nits.max(80.0),
+            peak_nits: config.max_display_nits.max(80.0),
+        })
+    }
+
+    /// Phase 2：把任意采集纹理转换为编码器可直接消费的 NV12/P010/AYUV D3D11 纹理。
     pub fn convert_surface(&self, texture: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
         match &self.mode {
             ConverterMode::Compute(c) => c.convert_surface(texture),
+            ConverterMode::Ayuv(a) => a.convert_surface(texture),
             ConverterMode::Vp(_) => Err(windows::core::Error::new(
                 windows::Win32::Foundation::E_FAIL,
                 "surface converter requires compute mode",
@@ -1090,6 +1292,10 @@ impl Converter {
         match &self.mode {
             ConverterMode::Vp(v) => v.convert(texture, pts, duration),
             ConverterMode::Compute(c) => c.convert(texture, pts, duration),
+            ConverterMode::Ayuv(_) => Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_FAIL,
+                "AYUV converter has no Media Foundation sample output",
+            )),
         }
     }
 
@@ -1237,6 +1443,66 @@ impl VpConverter {
             sample.SetSampleDuration(duration)?;
             Ok(sample)
         }
+    }
+}
+
+impl AyuvConverter {
+    fn convert_surface(&self, texture: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
+        unsafe {
+            let mut srv = None;
+            self.device
+                .CreateShaderResourceView(texture, None, Some(&mut srv))?;
+            let srv = srv.ok_or_else(|| {
+                windows::core::Error::new(
+                    windows::Win32::Foundation::E_FAIL,
+                    "CreateShaderResourceView null",
+                )
+            })?;
+            let params: [f32; 8] = [
+                self.width as f32,
+                self.height as f32,
+                self.dst_w as f32,
+                self.dst_h as f32,
+                self.sdr_white_nits,
+                self.peak_nits,
+                if self.src_is_scrgb { 1.0 } else { 0.0 },
+                0.0,
+            ];
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context.Map(
+                &self.cbuffer,
+                0,
+                D3D11_MAP_WRITE_DISCARD,
+                0,
+                Some(&mut mapped),
+            )?;
+            std::ptr::copy_nonoverlapping(
+                params.as_ptr().cast::<u8>(),
+                mapped.pData.cast::<u8>(),
+                std::mem::size_of::<[f32; 8]>(),
+            );
+            self.context.Unmap(&self.cbuffer, 0);
+
+            self.context.CSSetShader(&self.shader, None);
+            let cbs = [Some(self.cbuffer.clone())];
+            self.context.CSSetConstantBuffers(0, Some(&cbs));
+            let srvs = [Some(srv)];
+            self.context.CSSetShaderResources(0, Some(&srvs));
+            let samplers = [Some(self.sampler.clone())];
+            self.context.CSSetSamplers(0, Some(&samplers));
+            let uavs = [Some(self.uav.clone())];
+            self.context
+                .CSSetUnorderedAccessViews(0, 1, Some(uavs.as_ptr()), None);
+            self.context
+                .Dispatch(self.dst_w.div_ceil(8), self.dst_h.div_ceil(8), 1);
+            let null_uav: [Option<ID3D11UnorderedAccessView>; 1] = [None];
+            self.context
+                .CSSetUnorderedAccessViews(0, 1, Some(null_uav.as_ptr()), None);
+            let null_srv: [Option<ID3D11ShaderResourceView>; 1] = [None];
+            self.context.CSSetShaderResources(0, Some(&null_srv));
+            self.context.Flush();
+        }
+        Ok(self.out_tex.clone())
     }
 }
 
@@ -1470,6 +1736,12 @@ mod tests {
     #[test]
     fn change_shader_compiles_on_windows() {
         let code = compile_hlsl(CHANGE_SHADER, "main", "cs_5_0").expect("D3DCompile change cs");
+        assert!(!code.is_empty());
+    }
+
+    #[test]
+    fn yuv444_shader_compiles_on_windows() {
+        let code = compile_yuv444_shader().expect("D3DCompile yuv444 cs");
         assert!(!code.is_empty());
     }
 
@@ -1714,5 +1986,120 @@ mod tests {
         assert!(frames
             .iter()
             .any(|f| crate::annexb::inspect_hevc(&f.data).has_idr));
+    }
+
+    #[test]
+    #[ignore = "requires a D3D11 GPU and NVENC HEVC 4:4:4"]
+    fn hardware_bgra_to_ayuv_converter_and_nvenc_roundtrip() {
+        let w = 128u32;
+        let h = 96u32;
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let (r, g, b) = match (x < w / 2, y < h / 2) {
+                    (true, true) => (255u8, 0, 0),
+                    (false, true) => (0, 255, 0),
+                    (true, false) => (0, 0, 255),
+                    (false, false) => (255, 255, 255),
+                };
+                bgra[i] = b;
+                bgra[i + 1] = g;
+                bgra[i + 2] = r;
+                bgra[i + 3] = 255;
+            }
+        }
+        let texture = test_texture_with(
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            w,
+            h,
+            (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+            Some(&bgra),
+            w * 4,
+        );
+        let config = EncoderConfig {
+            width: w,
+            height: h,
+            fps: 30,
+            bitrate_bps: 2_000_000,
+            gop: 30,
+            preference: EncoderPreference::Hardware,
+            pixel_format: PixelFormat::Yuv444,
+            codec: crate::video::VideoCodec::Hevc,
+            hdr_transfer: crate::video::HdrTransfer::Sdr,
+            sdr_white_nits: 80.0,
+            max_display_nits: 1000.0,
+        };
+        let converter = Converter::bind_surface(&texture, &config).unwrap();
+        let ayuv = converter.convert_surface(&texture).unwrap();
+        let device = unsafe { texture.GetDevice().unwrap() };
+        let context = unsafe { device.GetImmediateContext().unwrap() };
+        let mut staging = None;
+        unsafe {
+            device
+                .CreateTexture2D(
+                    &D3D11_TEXTURE2D_DESC {
+                        Width: w,
+                        Height: h,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_AYUV,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Usage: D3D11_USAGE_STAGING,
+                        BindFlags: 0,
+                        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                        MiscFlags: 0,
+                    },
+                    None,
+                    Some(&mut staging),
+                )
+                .unwrap()
+        };
+        let staging = staging.unwrap();
+        unsafe { context.CopyResource(&staging, &ayuv) };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.unwrap();
+        let ptr = mapped.pData.cast::<u8>();
+        let pitch = mapped.RowPitch as usize;
+        // DXGI_FORMAT_AYUV 小端内存顺序为 [V, U, Y, A]，BT.709 limited 期望值。
+        let expected = [
+            ("red", w / 4, h / 4, [240u8, 102, 63, 255]),
+            ("green", 3 * w / 4, h / 4, [26, 42, 173, 255]),
+            ("blue", w / 4, 3 * h / 4, [118, 240, 32, 255]),
+            ("white", 3 * w / 4, 3 * h / 4, [128, 128, 235, 255]),
+        ];
+        for (name, x, y, want) in expected {
+            let off = y as usize * pitch + x as usize * 4;
+            let px = unsafe { std::slice::from_raw_parts(ptr.add(off), 4) };
+            eprintln!("{name}: {px:?}");
+            for (got, want) in px.iter().zip(want.iter()) {
+                assert!(
+                    (*got as i16 - *want as i16).abs() <= 3,
+                    "{name}: got {px:?}, want {want:?}"
+                );
+            }
+        }
+        unsafe { context.Unmap(&staging, 0) };
+
+        let mut encoder = super::super::mf::open_gpu(&config, &texture).unwrap();
+        assert_eq!(encoder.pixel_format(), PixelFormat::Yuv444);
+        assert_eq!(encoder.sps_chroma_format(), Some(3));
+        let mut frames = Vec::new();
+        for i in 0..5 {
+            frames.extend(
+                encoder
+                    .encode_texture(&texture, i * 10_000_000 / 30)
+                    .unwrap(),
+            );
+        }
+        frames.extend(encoder.flush().unwrap());
+        assert!(!frames.is_empty());
+        assert!(frames
+            .iter()
+            .any(|f| crate::annexb::inspect_hevc(&f.data).has_idr));
+        assert!(frames[0].data.len() < 4096);
     }
 }

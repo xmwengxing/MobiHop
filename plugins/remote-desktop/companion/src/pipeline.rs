@@ -766,10 +766,8 @@ fn capture_loop(
         };
         #[cfg(windows)]
         let status = {
-            let target = PixelFormat::from_code(controls.pixel_format.load(Ordering::Relaxed));
             let gpu_ok = allow_gpu
                 && !shared.disable_gpu.load(Ordering::Acquire)
-                && target != PixelFormat::Yuv444
                 && *controls.encoder_preference.lock().unwrap() != EncoderPreference::Software;
             source
                 .gpu_mode(gpu_ok)
@@ -899,15 +897,14 @@ fn capture_loop(
                     None
                 };
                 #[cfg(windows)]
-                // GPU 转换器支持 BGRA/scRGB → NV12/P010；YUV444 仍走 CPU 路径。
-                let texture = if format == PixelFormat::Yuv444 {
-                    None
-                } else {
-                    source.texture()
-                };
+                // GPU 转换器支持 BGRA/scRGB → NV12/P010/AYUV 4:4:4。
+                let texture = source.texture();
                 #[cfg(windows)]
-                let gpu =
-                    texture.is_some() && matches!(format, PixelFormat::Nv12 | PixelFormat::P010);
+                let gpu = texture.is_some()
+                    && matches!(
+                        format,
+                        PixelFormat::Nv12 | PixelFormat::P010 | PixelFormat::Yuv444
+                    );
                 #[cfg(not(windows))]
                 let gpu = false;
                 let data: Arc<Vec<u8>> = if gpu {
