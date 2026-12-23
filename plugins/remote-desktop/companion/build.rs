@@ -16,6 +16,16 @@ fn main() {
             "dwmapi.dll",
             "d2d1.dll",
             "dwrite.dll",
+            "ole32.dll",
+            "oleaut32.dll",
+            "combase.dll",
+            "api-ms-win-core-winrt-l1-1-0.dll",
+            "api-ms-win-core-winrt-error-l1-1-0.dll",
+            "d3d11.dll",
+            "dxgi.dll",
+            "mfplat.dll",
+            "mmdevapi.dll",
+            "propsys.dll",
         ] {
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}");
         }

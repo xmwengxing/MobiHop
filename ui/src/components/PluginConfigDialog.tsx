@@ -23,6 +23,7 @@ export type PluginConfigDraft = Record<string, string | boolean>;
 export function snapshotToDraft(snapshot: PluginConfigSnapshot): PluginConfigDraft {
   const draft: PluginConfigDraft = {};
   for (const item of snapshot.items) {
+    if (item.hidden) continue;
     const value = snapshot.values[item.key] ?? item.default;
     draft[item.key] = typeof value === 'boolean' ? value : String(value);
   }
@@ -68,6 +69,21 @@ export function draftToValues(
       }
     }
     values[item.key] = text;
+  }
+  return values;
+}
+
+/** 组装一次 PUT 的完整有效值包：界面项取草稿，隐藏项沿用当前值，避免保存时被重置为默认值。 */
+export function buildPluginConfigValues(
+  snapshot: PluginConfigSnapshot,
+  draft: PluginConfigDraft,
+): Record<string, PluginConfigValue> {
+  const visibleItems = snapshot.items.filter((item) => !item.hidden);
+  const values = draftToValues(visibleItems, draft);
+  for (const item of snapshot.items) {
+    if (!item.hidden) continue;
+    const existing = snapshot.values[item.key] ?? item.default;
+    if (existing !== undefined) values[item.key] = existing;
   }
   return values;
 }
@@ -222,7 +238,8 @@ export function PluginConfigDialog({
     };
   }, [plugin.id, reloadKey]);
 
-  const dirty = snapshot ? configDraftIsDirty(snapshot.items, draft, snapshot.values) : false;
+  const visibleItems = snapshot ? snapshot.items.filter((item) => !item.hidden) : [];
+  const dirty = snapshot ? configDraftIsDirty(visibleItems, draft, snapshot.values) : false;
 
   async function save() {
     if (!snapshot || saving) return;
@@ -230,7 +247,7 @@ export function PluginConfigDialog({
     setSaveError(null);
     setSaved(false);
     try {
-      const values = draftToValues(snapshot.items, draft);
+      const values = buildPluginConfigValues(snapshot, draft);
       const next = await updatePluginConfig(plugin.id, values);
       setSnapshot(next);
       setDraft(snapshotToDraft(next));
@@ -314,7 +331,7 @@ export function PluginConfigDialog({
               </ul>
             </div>
           ) : null}
-          {snapshot.items.map((item) => (
+          {visibleItems.map((item) => (
             <PluginConfigField
               key={item.key}
               item={item}
@@ -327,7 +344,7 @@ export function PluginConfigDialog({
               }}
             />
           ))}
-          {snapshot.items.length === 0 ? (
+          {visibleItems.length === 0 ? (
             <p className="text-xs text-slate-400">{tPg('pg.config.empty', undefined, locale)}</p>
           ) : null}
           {saveError ? (

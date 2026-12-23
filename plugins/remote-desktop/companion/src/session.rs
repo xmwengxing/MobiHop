@@ -10,7 +10,9 @@ use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use std::path::{Path, PathBuf};
+
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use ring::rand::{SecureRandom, SystemRandom};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -173,6 +175,10 @@ pub struct Invite {
 
 fn default_transport() -> String {
     "quic".to_string()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl fmt::Debug for Invite {
@@ -386,7 +392,103 @@ impl Drop for EphemeralCert {
     }
 }
 
+/// 常驻直连 Host 身份证书的默认落盘路径（按用户隔离，权限 0600）。
+pub fn default_identity_path() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .or_else(|| std::env::var_os("TEMP").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("MobiHop")
+        .join("remote-desktop")
+        .join("host-identity.json")
+}
+
 impl EphemeralCert {
+    /// 由已有的 DER 证书与私钥恢复（用于持久化宿主身份，避免每次重启指纹变化）。
+    pub fn from_der(cert_der: Vec<u8>, key_der: Vec<u8>) -> Result<Self, String> {
+        let cert_der = CertificateDer::from(cert_der);
+        let spki_sha256 =
+            cert_spki_sha256(cert_der.as_ref()).ok_or("failed to parse persisted cert SPKI")?;
+        let fp = format_spki_pin(&spki_sha256);
+        Ok(Self {
+            cert_der,
+            key_der,
+            spki_sha256,
+            fp,
+        })
+    }
+
+    /// 加载持久化身份证书；不存在或损坏时生成新的并原子落盘。
+    pub fn load_or_generate(path: &Path) -> Result<Self, String> {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                let cert_b64 = value.get("cert").and_then(Value::as_str).unwrap_or("");
+                let key_b64 = value.get("key").and_then(Value::as_str).unwrap_or("");
+                if let (Ok(cert), Ok(mut key)) =
+                    (STANDARD.decode(cert_b64), STANDARD.decode(key_b64))
+                {
+                    if !cert.is_empty() && !key.is_empty() {
+                        match Self::from_der(cert, key.clone()) {
+                            Ok(identity) => {
+                                key.zeroize();
+                                return Ok(identity);
+                            }
+                            Err(_) => key.zeroize(),
+                        }
+                    }
+                }
+            }
+        }
+        let fresh = Self::generate()?;
+        fresh.save(path)?;
+        Ok(fresh)
+    }
+
+    /// 保存身份证书（先写临时文件再原子重命名；Unix 上权限 0600）。
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create identity dir failed: {e}"))?;
+        }
+        let payload = serde_json::json!({
+            "cert": STANDARD.encode(self.cert_der.as_ref()),
+            "key": STANDARD.encode(&self.key_der),
+        });
+        let tmp = path.with_extension(format!(
+            "json.tmp-{}-{}",
+            std::process::id(),
+            random_token_128().chars().take(8).collect::<String>()
+        ));
+        let body = zeroize::Zeroizing::new(
+            serde_json::to_string(&payload).map_err(|e| format!("serialize identity: {e}"))?,
+        );
+        #[cfg(unix)]
+        {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)
+                .map_err(|e| format!("write identity failed: {e}"))?;
+            f.write_all(body.as_bytes())
+                .map_err(|e| format!("write identity failed: {e}"))?;
+            let _ = f.sync_all();
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&tmp, body.as_bytes())
+                .map_err(|e| format!("write identity failed: {e}"))?;
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("save identity failed: {e}"));
+        }
+        Ok(())
+    }
+
     pub fn generate() -> Result<Self, String> {
         let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
             .map_err(|e| format!("generate session key: {e}"))?;
@@ -422,6 +524,7 @@ pub struct SpkiPinVerifier {
 }
 
 impl SpkiPinVerifier {
+    #[allow(deprecated)]
     pub fn new(expected_spki: [u8; 32]) -> Arc<Self> {
         let provider = rustls_ring::default_provider();
         Arc::new(Self {
@@ -483,6 +586,7 @@ pub struct TofuCertVerifier {
 }
 
 impl TofuCertVerifier {
+    #[allow(deprecated)]
     pub fn new() -> (Arc<Self>, CapturedSpki) {
         let provider = rustls_ring::default_provider();
         let captured = Arc::new(std::sync::Mutex::new(None));
@@ -607,20 +711,17 @@ impl PasswordGate {
 ///
 /// 有效期语义：**协助码在第一次被成功用于建链之前不过期**；一旦成功用过，
 /// 有效期从那一刻起算（`ttl_ms`），到期即失效；`ttl_ms = None` 表示永不过期。
+/// Phase 3：只保留令牌的 SHA-256 摘要（不保留明文），已消费后仍可校验候选是否正确，
+/// 以便 `allow_multi_view` 下用同一邀请链接接入只读观摩端时能区分「正确令牌的重放」
+/// 与「错误令牌」。
 pub struct TokenGate {
-    token: String,
+    token_hash: [u8; 32],
     /// 从**首次成功使用**起算的有效期（毫秒）；`None` = 不过期。
     ttl_ms: Option<u64>,
     /// 首次成功使用的时刻（epoch ms）；`None` = 尚未被使用过。
     first_used_ms: Option<u64>,
     consumed: bool,
     failures: u32,
-}
-
-impl Drop for TokenGate {
-    fn drop(&mut self) {
-        self.token.zeroize();
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -645,9 +746,13 @@ impl AuthDecision {
 }
 
 impl TokenGate {
-    pub fn new(token: String, ttl_ms: Option<u64>) -> Self {
+    pub fn new(mut token: String, ttl_ms: Option<u64>) -> Self {
+        let digest = Sha256::digest(token.trim().as_bytes());
+        let mut token_hash = [0u8; 32];
+        token_hash.copy_from_slice(&digest);
+        token.zeroize();
         Self {
-            token,
+            token_hash,
             ttl_ms,
             first_used_ms: None,
             consumed: false,
@@ -655,25 +760,33 @@ impl TokenGate {
         }
     }
 
+    fn matches(&self, candidate: &str) -> bool {
+        let digest = Sha256::digest(candidate.trim().as_bytes());
+        bool::from(self.token_hash.as_slice().ct_eq(digest.as_slice()))
+    }
+
     pub fn verify(&mut self, candidate: &str, now_ms: u64) -> AuthDecision {
+        // 过期检查优先于已消费检查：过期邀请即使令牌正确也不得给出 AlreadyUsed。
+        if self.is_expired(now_ms) {
+            return AuthDecision::Expired;
+        }
         if self.consumed {
-            return AuthDecision::AlreadyUsed;
+            return if self.matches(candidate) {
+                AuthDecision::AlreadyUsed
+            } else {
+                AuthDecision::InvalidToken
+            };
         }
         if self.failures >= MAX_AUTH_FAILURES {
             return AuthDecision::LockedOut;
         }
-        if self.is_expired(now_ms) {
-            return AuthDecision::Expired;
-        }
-        if ct_eq_str(&self.token, candidate) {
+        if self.matches(candidate) {
             self.consumed = true;
             self.first_used_ms = Some(now_ms);
-            self.token.zeroize();
             AuthDecision::Accepted
         } else {
             self.failures += 1;
             if self.failures >= MAX_AUTH_FAILURES {
-                self.token.zeroize();
                 AuthDecision::LockedOut
             } else {
                 AuthDecision::InvalidToken
@@ -808,6 +921,15 @@ pub struct NegotiationCaps {
     /// 仅在形状/显隐变更时推送 `ControlMsg::CursorShape`，本地光标延迟 <5ms）。
     #[serde(default)]
     pub client_cursor: bool,
+    /// Phase 1：本端是否存在可用 HDR 输出显示。
+    #[serde(default)]
+    pub hdr_output: bool,
+    /// Phase 2：支持的音频编码（按偏好排序；缺省表示旧端仅 IMA-ADPCM）。
+    #[serde(default)]
+    pub audio_codecs: Vec<String>,
+    /// Phase 2：客户端显示峰值亮度目标（尼特，0 表示未知）。
+    #[serde(default)]
+    pub preferred_peak_nits: u32,
 }
 
 impl NegotiationCaps {
@@ -832,7 +954,26 @@ impl NegotiationCaps {
             transport_modes: vec!["uni_stream".into()],
             generation,
             client_cursor: true,
+            hdr_output: false,
+            audio_codecs: vec!["ima_adpcm".into()],
+            preferred_peak_nits: 0,
         }
+    }
+
+    /// Phase 2：声明支持 Opus 音频（保留 IMA 作为旧端回退）。
+    pub fn with_opus_audio(mut self) -> Self {
+        self.audio_codecs.retain(|c| c != "opus");
+        self.audio_codecs.insert(0, "opus".into());
+        if !self.audio_codecs.iter().any(|c| c == "ima_adpcm") {
+            self.audio_codecs.push("ima_adpcm".into());
+        }
+        self
+    }
+
+    /// Phase 2：声明客户端显示峰值亮度目标（尼特）。
+    pub fn with_peak_brightness(mut self, nits: u32) -> Self {
+        self.preferred_peak_nits = nits.clamp(80, 10_000);
+        self
     }
 
     /// Phase 5：在已通过本机硬件真编/真解验证的设备上，将 HEVC (H.265) 硬件能力前置到协商列表。
@@ -858,6 +999,48 @@ impl NegotiationCaps {
                     bandwidth_saving_pct: 35,
                 },
             );
+        }
+        self
+    }
+
+    /// Phase 2：在 NVENC AV1（RTX 40 系或更新）实测可用时，将 AV1 Main 能力前置，
+    /// 同时暴露 8 位 NV12 与 10 位 P010；不满足门禁时协商自动回退。
+    pub fn with_verified_av1(mut self, max_width: u32, max_height: u32, max_fps: u32) -> Self {
+        if !self.codecs.iter().any(|c| c.codec == "av1") {
+            self.codecs.insert(
+                0,
+                CodecCapability {
+                    codec: "av1".into(),
+                    profile: "main".into(),
+                    level: "5.1".into(),
+                    pixel_formats: vec!["nv12".into()],
+                    max_width,
+                    max_height,
+                    max_fps,
+                    hardware_verified: true,
+                    sample_decoded: true,
+                    license_ok: true,
+                    bandwidth_saving_pct: 30,
+                },
+            );
+        }
+        self
+    }
+
+    /// Phase 1：声明本端可进行 HDR10/HLG 输出。只在已验证的 HEVC/AV1 能力上追加 `p010`，
+    /// 绝不把 10 位能力挂到 H.264 上。
+    pub fn with_hdr_output(mut self) -> Self {
+        self.hdr_output = true;
+        self
+    }
+
+    /// 仅为实测支持 10 位 P010 的特定编解码器声明 HDR 输出能力（HEVC 与 AV1 分别探测）。
+    pub fn with_p010_codec(mut self, codec: &str) -> Self {
+        self.hdr_output = true;
+        if let Some(c) = self.codecs.iter_mut().find(|c| c.codec == codec) {
+            if !c.pixel_formats.iter().any(|f| f == "p010") {
+                c.pixel_formats.insert(0, "p010".into());
+            }
         }
         self
     }
@@ -945,12 +1128,27 @@ pub fn negotiate_profile(
                 ));
                 continue;
             }
-            let fmt = hc
-                .pixel_formats
-                .iter()
-                .find(|f| vc.pixel_formats.iter().any(|vf| vf == *f))
-                .cloned()
-                .unwrap_or_else(|| "nv12".into());
+            // Phase 1：只有 HEVC 双端声明 p010 且双端 HDR 输出均可用时才透传 P010；
+            // 其它情况优先 NV12，避免 SDR 显示器误走 10 位或 H.264 误挂 P010。
+            let common = |fmt: &str| {
+                hc.pixel_formats.iter().any(|f| f == fmt)
+                    && vc.pixel_formats.iter().any(|f| f == fmt)
+            };
+            let hdr_passthrough = (hc.codec == "hevc" || hc.codec == "av1")
+                && common("p010")
+                && host.hdr_output
+                && v.hdr_output;
+            let fmt = if hdr_passthrough {
+                "p010".to_string()
+            } else if common("nv12") {
+                "nv12".to_string()
+            } else {
+                hc.pixel_formats
+                    .iter()
+                    .find(|f| vc.pixel_formats.iter().any(|vf| vf == *f))
+                    .cloned()
+                    .unwrap_or_else(|| "nv12".into())
+            };
             return NegotiatedProfile {
                 codec: hc.codec.clone(),
                 pixel_format: fmt,
@@ -961,7 +1159,7 @@ pub fn negotiate_profile(
                 transport_mode,
                 generation,
                 fallback_reason: None,
-                hdr_passthrough: false,
+                hdr_passthrough,
                 client_cursor,
             };
         }
@@ -981,19 +1179,9 @@ pub fn negotiate_profile(
     prof.max_payload_bytes = max_payload;
     prof.transport_mode = transport_mode;
     prof.generation = generation;
-    // Phase 4：双端 H.264 能力都声明 p010 且 Viewer 也声明了 10 位，
-    // 才开启 HDR10 透传（Host 侧还须显示器本身为 HDR，见 host.rs 的二次门禁）。
-    if let (Some(hc), Some(vc)) = (
-        host.codecs.iter().find(|c| c.codec == "h264"),
-        v.codecs.iter().find(|c| c.codec == "h264"),
-    ) {
-        if hc.pixel_formats.iter().any(|f| f == "p010")
-            && vc.pixel_formats.iter().any(|f| f == "p010")
-        {
-            prof.hdr_passthrough = true;
-            prof.pixel_format = "p010".into();
-        }
-    }
+    // H.264 兜底始终 8 位 NV12 SDR；HDR 透传只在 HEVC 协商分支开启。
+    prof.hdr_passthrough = false;
+    prof.pixel_format = "nv12".into();
     prof
 }
 
@@ -1146,6 +1334,15 @@ pub enum ControlMsg {
         /// Phase D：双端均为新端时回传协商后的能力摘要（对旧端省略，保证反序列化零破坏）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         capabilities: Option<NegotiationCaps>,
+        /// Phase 1：实际生效的编码与色彩信息，供查看器在首帧前初始化呈现路径。
+        #[serde(default)]
+        pixel_format: String,
+        #[serde(default)]
+        color_space: String,
+        #[serde(default)]
+        hdr_active: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback_reason: Option<String>,
     },
     Reject {
         code: String,
@@ -1174,6 +1371,17 @@ pub enum ControlMsg {
         decode_queue: Option<u32>,
         #[serde(default)]
         dropped_frames: Option<u64>,
+    },
+    /// Phase 2：Viewer 每秒回报的 FEC 丢片/恢复统计（QUIC Datagram 模式）。
+    FecSummary {
+        #[serde(default)]
+        seq: u32,
+        #[serde(default)]
+        data_shards: u32,
+        #[serde(default)]
+        missing_shards: u32,
+        #[serde(default)]
+        recovered_shards: u32,
     },
     /// Host 实时变更权限（例如在同意面板授予或收回控制权）。
     PermissionsUpdated {
@@ -1221,6 +1429,15 @@ pub enum ControlMsg {
         #[serde(default)]
         pixel_format: String,
         transport: String,
+        /// Phase 1：真实生效的编码器与色彩信息（由编码线程打开/回落编码器后回填）。
+        #[serde(default)]
+        codec: String,
+        #[serde(default)]
+        color_space: String,
+        #[serde(default)]
+        hdr_active: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback_reason: Option<String>,
     },
     /// RD8：Viewer 请求执行系统电源/锁屏指令（Host 默认拒绝，需显式开启 `allow_power_actions` 且具备控制权）。
     SystemAction {
@@ -1239,6 +1456,91 @@ pub enum ControlMsg {
     },
     /// RD9：Viewer 主动拉取被控端当前剪贴板文本。
     ClipboardRequest,
+    /// Phase 3：剪贴板文件/文件夹/图片元数据清单（复制时仅发清单，不传内容）。
+    ClipboardOffer {
+        offer: crate::clipboard_offer::ClipboardOffer,
+    },
+    /// Phase 3：按需拉取清单中的文件与/或图片。
+    ClipboardPull {
+        offer_id: String,
+        #[serde(default = "default_true")]
+        want_files: bool,
+        #[serde(default)]
+        want_image: bool,
+    },
+    /// Phase 3：剪贴板文件分块（由清单持有方向拉取方发送）。
+    ClipboardFileChunk {
+        offer_id: String,
+        entry_id: String,
+        rel_path: String,
+        offset: u64,
+        total_bytes: u64,
+        data_b64: String,
+        eof: bool,
+        #[serde(default)]
+        sha256: Option<String>,
+    },
+    /// Phase 3：剪贴板图片分块（`image/bmp` DIB 或 `raw_rgba`）。
+    ClipboardImageChunk {
+        offer_id: String,
+        offset: u64,
+        total_bytes: u64,
+        width: u32,
+        height: u32,
+        mime: String,
+        data_b64: String,
+        eof: bool,
+        #[serde(default)]
+        sha256: Option<String>,
+    },
+    /// Phase 3：Viewer 在真正粘贴时把本地剪贴板文件/图片分块上传至被控端。
+    ClipboardUploadBegin {
+        transfer_id: String,
+        offer_id: String,
+        rel_path: String,
+        total_bytes: u64,
+    },
+    ClipboardUploadChunk {
+        transfer_id: String,
+        offset: u64,
+        data_b64: String,
+    },
+    ClipboardUploadFinish {
+        transfer_id: String,
+        #[serde(default)]
+        sha256: Option<String>,
+        #[serde(default)]
+        clipboard_last: bool,
+    },
+    ClipboardTransferDone {
+        transfer_id: String,
+        #[serde(default)]
+        offer_id: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        saved_path: Option<String>,
+        message: String,
+    },
+    /// Phase 3：列出按当前 Viewer 设备授权的受控共享目录。
+    SharedDirListRequest,
+    SharedDirList {
+        dirs: Vec<crate::shared_dirs::SharedDirSummary>,
+    },
+    SharedDirDownloadRequest {
+        transfer_id: String,
+        dir_id: String,
+        rel_path: String,
+    },
+    SharedDirChunk {
+        transfer_id: String,
+        rel_path: String,
+        offset: u64,
+        total_bytes: u64,
+        data_b64: String,
+        eof: bool,
+        #[serde(default)]
+        sha256: Option<String>,
+    },
     /// RD9：Viewer 请求列出被控端安全收件箱目录的文件。
     FileListRequest,
     /// RD9：Host 返回收件箱目录路径与文件列表。
@@ -1314,31 +1616,40 @@ pub enum ControlMsg {
         available: bool,
         message: String,
     },
-    /// RD10：Host 推送 20 ms IMA-ADPCM 编码音频帧（48 kHz 立体声）。
+    /// RD10 / Phase 2：Host 推送 20 ms 音频帧（48 kHz 立体声；默认 Opus，旧端回退 IMA-ADPCM）。
     AudioFrame {
         seq: u32,
         sample_rate: u32,
         channels: u8,
         data_b64: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        codec: String,
     },
-    /// Phase 3：Viewer 开关远程麦克风输入（将主控端麦克风声音传至被控端，需 `control` 权限）。
+    /// Phase 3 / Phase 2：Viewer 开关远程麦克风输入（将主控端麦克风声音传至被控端，需 `control` 权限）。
     MicControl {
         enabled: bool,
+        /// Phase 2：显式指定的被控端输出设备（None/空 = 系统默认播放设备）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_device: Option<String>,
     },
-    /// Phase 3：Host 回报当前远程麦克风输入接收状态。
+    /// Phase 3 / Phase 2：Host 回报当前远程麦克风输入接收状态。
     MicState {
         enabled: bool,
         available: bool,
         sample_rate: u32,
         channels: u8,
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_device: Option<String>,
     },
-    /// Phase 3：Viewer 上行 20 ms IMA-ADPCM 编码麦克风帧（48 kHz 立体声）。
+    /// Phase 3 / Phase 2：Viewer 上行 20 ms 麦克风帧（默认 Opus，兼容旧端 IMA-ADPCM）。
     MicFrame {
         seq: u32,
         sample_rate: u32,
         channels: u8,
         data_b64: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        codec: String,
     },
     /// Phase 2：Host 推送光标形状与显隐变更（供客户端本地 OS 硬件光标渲染）。
     CursorShape {
@@ -1378,6 +1689,10 @@ pub enum ControlMsg {
     GamepadInput {
         state: crate::peripherals::GamepadState,
     },
+    /// Phase 4：Viewer 透传设备方向传感器（陀螺仪/加速度计）供 DSU/Cemuhook 模拟器直连。
+    MotionInput {
+        sample: crate::peripherals::MotionSample,
+    },
     /// Phase D：运行时换码接收确认（仅在双端完成 v2 能力协商后使用；失败或超时由 Host 回退 H.264）。
     CodecSwitchAck {
         generation: u64,
@@ -1385,6 +1700,11 @@ pub enum ControlMsg {
         accepted: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+    },
+    /// Wave 3：查看器 Native→浏览器回退后按浏览器能力请求重新降级协商（只降不升，
+    /// Host 据此强制切回 H.264/NV12/SDR 并重建编码器，避免浏览器收到 P010/HEVC 4:4:4/AV1）。
+    ViewerCapsDowngrade {
+        capabilities: NegotiationCaps,
     },
     Stop {
         reason: String,
@@ -1663,8 +1983,9 @@ mod tests {
         let mut gate = TokenGate::new(tok.clone(), Some(1000));
         assert_eq!(gate.verify("wrong", 500), AuthDecision::InvalidToken);
         assert_eq!(gate.verify(&tok, 500), AuthDecision::Accepted);
-        // 一次性：第二次必须拒绝
+        // 一次性：第二次必须拒绝；Phase 3 仍区分正确令牌（可供只读观摩复用）与错误令牌
         assert_eq!(gate.verify(&tok, 501), AuthDecision::AlreadyUsed);
+        assert_eq!(gate.verify("wrong", 501), AuthDecision::InvalidToken);
 
         // 连续 3 次错误锁定
         let mut gate2 = TokenGate::new(tok.clone(), Some(1000));
@@ -1931,32 +2252,41 @@ mod tests {
         assert_eq!(ok.fallback_reason, None);
     }
 
-    /// Phase 4：仅双端 H.264 都声明 p010 才开启透传；任一端缺失或旧端都回落 NV12。
+    /// Phase 1：HEVC 8 位基线 + 双端 HDR 输出 + 双端 HEVC 声明 p010；旧端或无 HDR 屏回落 NV12。
     #[test]
-    fn phase4_hdr_passthrough_requires_both_sides_p010() {
-        let mut host = NegotiationCaps::h264_baseline(3840, 2160, 60, 1);
-        let mut viewer = NegotiationCaps::h264_baseline(3840, 2160, 60, 1);
+    fn phase1_hdr_passthrough_requires_hevc_and_both_hdr() {
+        let host = NegotiationCaps::h264_baseline(3840, 2160, 60, 1)
+            .with_verified_hevc(3840, 2160, 60)
+            .with_p010_codec("hevc");
+        let mut viewer =
+            NegotiationCaps::h264_baseline(3840, 2160, 60, 1).with_verified_hevc(3840, 2160, 60);
 
-        // 双端都没声明 → NV12、无透传（旧端行为不变）。
+        // Viewer 无 HDR 输出：走 HEVC 8 位 NV12，不透传。
         let p = negotiate_profile(&host, Some(&viewer));
+        assert_eq!(p.codec, "hevc");
+        assert_eq!(p.pixel_format, "nv12");
+        assert!(!p.hdr_passthrough);
+
+        // 双端 HDR：HEVC + P010 透传。
+        viewer = viewer.with_p010_codec("hevc");
+        let p = negotiate_profile(&host, Some(&viewer));
+        assert_eq!(p.codec, "hevc");
+        assert_eq!(p.pixel_format, "p010");
+        assert!(p.hdr_passthrough);
+
+        // 只有 H.264 声明 p010 也绝不透传（10 位只允许挂 HEVC）。
+        let h264 = NegotiationCaps::h264_baseline(1920, 1080, 60, 1);
+        let mut h264_hdr = h264.clone();
+        h264_hdr.codecs[0].pixel_formats.push("p010".into());
+        h264_hdr.hdr_output = true;
+        let p = negotiate_profile(&h264_hdr, Some(&h264_hdr));
         assert_eq!(p.codec, "h264");
         assert_eq!(p.pixel_format, "nv12");
         assert!(!p.hdr_passthrough);
 
-        // 只有 Host 声明 → 仍不透传。
-        host.codecs[0].pixel_formats.push("p010".into());
-        let p = negotiate_profile(&host, Some(&viewer));
-        assert_eq!(p.pixel_format, "nv12");
-        assert!(!p.hdr_passthrough);
-
-        // 双端都声明 → 透传 P010。
-        viewer.codecs[0].pixel_formats.push("p010".into());
-        let p = negotiate_profile(&host, Some(&viewer));
-        assert_eq!(p.pixel_format, "p010");
-        assert!(p.hdr_passthrough);
-
         // 旧 Viewer（无 capabilities）→ 恒 NV12，绝不误开透传。
         let p = negotiate_profile(&host, None);
+        assert_eq!(p.codec, "h264");
         assert_eq!(p.pixel_format, "nv12");
         assert!(!p.hdr_passthrough);
     }
@@ -2015,6 +2345,10 @@ mod tests {
             fps: 60,
             permissions: vec!["view".into()],
             capabilities: None,
+            pixel_format: String::new(),
+            color_space: String::new(),
+            hdr_active: false,
+            fallback_reason: None,
         };
         let wire = serde_json::to_string(&welcome_for_legacy).unwrap();
         assert!(
@@ -2036,5 +2370,23 @@ mod tests {
             }
             other => panic!("expected welcome: {other:?}"),
         }
+    }
+
+    #[test]
+    fn av1_10bit_hdr_negotiates_only_when_both_verified() {
+        let host = NegotiationCaps::h264_baseline(3840, 2160, 60, 1)
+            .with_verified_av1(3840, 2160, 60)
+            .with_p010_codec("av1");
+        let viewer = NegotiationCaps::h264_baseline(3840, 2160, 60, 1)
+            .with_verified_av1(3840, 2160, 60)
+            .with_p010_codec("av1");
+        let p = negotiate_profile(&host, Some(&viewer));
+        assert_eq!(p.codec, "av1");
+        assert_eq!(p.pixel_format, "p010");
+        assert!(p.hdr_passthrough);
+        // Viewer 缺少已验证 AV1 时回落 H.264。
+        let plain = NegotiationCaps::h264_baseline(3840, 2160, 60, 1).with_hdr_output();
+        let p2 = negotiate_profile(&host, Some(&plain));
+        assert_eq!(p2.codec, "h264");
     }
 }

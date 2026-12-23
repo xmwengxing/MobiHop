@@ -63,6 +63,9 @@ pub struct PluginConfigItem {
     /// `number` 的最大值；缺省无上界。
     #[serde(default)]
     pub max: Option<f64>,
+    /// `true` 时该项仅作为插件内部持久化存储，不在通用配置弹窗中展示或编辑。
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 impl Eq for PluginConfigItem {}
@@ -122,6 +125,9 @@ pub struct PluginConfigItemView {
     pub min: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max: Option<f64>,
+    /// 内部项：值仍出现在 `snapshot.values`，但通用界面必须跳过它。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
 }
 
 impl From<&PluginConfigItem> for PluginConfigItemView {
@@ -137,6 +143,7 @@ impl From<&PluginConfigItem> for PluginConfigItemView {
             max_length: item.max_length,
             min: item.min,
             max: item.max,
+            hidden: item.hidden,
         }
     }
 }
@@ -482,6 +489,7 @@ mod tests {
             max_length: None,
             min: None,
             max: None,
+            hidden: false,
         }
     }
 

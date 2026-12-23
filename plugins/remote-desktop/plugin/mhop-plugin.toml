@@ -1,8 +1,8 @@
 manifest_version = 1
 id = "com.mobihop.remote-desktop"
 name = "远程桌面"
-version = "0.11.69"
-description = "MobiHop 官方远程桌面插件（v0.11.69：修复 2K+ 被控端鼠标错位漂移（按实时屏幕布局刷新坐标映射）、初始画质预设不生效（主控建连即请求预设、被控默认档位热更新、查看器跟随本机/被控端菜单互斥勾选），以及被控端显示暂时消失时可正常启动/自动恢复与僵尸 Host 句柄清理。"
+version = "0.11.70"
+description = "MobiHop 官方远程桌面插件（v0.11.70：支持 HDR/AV1/4:4:4 推流、多端只读观摩、受控共享目录与文件互传、剪贴板同步、音频与麦克风、DSU/Cemuhook 体感直连、ZakoDisplay 显示模式，以及 Session 0 服务部署与低延迟优化）。"
 author = "MobiHop"
 license = "AGPL-3.0-only"
 supported_os = ["windows"]
@@ -72,12 +72,69 @@ title = "防止休眠"
 default = true
 
 [[config.items]]
+key = "allow_multi_view"
+type = "boolean"
+title = "允许多端只读观摩"
+default = false
+
+[[config.items]]
+key = "follow_viewer_resolution"
+type = "boolean"
+title = "允许主控端临时切换本机分辨率"
+default = false
+
+[[config.items]]
+key = "away_mode"
+type = "boolean"
+title = "Away Mode 熄屏待命"
+default = false
+
+[[config.items]]
+key = "privacy_image"
+type = "string"
+title = "隐私屏保背景图片路径"
+min_length = 0
+max_length = 512
+default = ""
+
+[[config.items]]
+key = "share_dirs"
+type = "string"
+title = "受控只读共享目录"
+min_length = 0
+max_length = 1024
+default = ""
+
+[[config.items]]
+key = "zako_display_mode"
+type = "string"
+title = "ZakoDisplay 显示模式"
+min_length = 0
+max_length = 32
+default = ""
+
+[[config.items]]
+key = "dsu_enabled"
+type = "boolean"
+title = "DSU/Cemuhook 体感与手柄直连"
+default = false
+
+[[config.items]]
+key = "dsu_port"
+type = "number"
+title = "DSU/Cemuhook 监听端口"
+min = 1024
+max = 65535
+default = 26760
+
+[[config.items]]
 key = "wall_favorites"
 type = "string"
 title = "桌面墙收藏（内部）"
 min_length = 0
 max_length = 1024
 default = ""
+hidden = true
 
 [permissions]
 native_rpc = true

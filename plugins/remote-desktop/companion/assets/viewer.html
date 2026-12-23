@@ -410,7 +410,7 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
       </div>
       <div class="row-between">
         <span>HDR10 透传（10 位 P010）</span>
-        <input id="chk-hdr10" type="checkbox" title="被控端显示器为 HDR 且本机浏览器能解 10 位 H.264（High 10）时，请求 10 位透传；否则如实回落 SDR 色调映射" />
+        <input id="chk-hdr10" type="checkbox" title="探测浏览器是否具备 HEVC Main10 10 位硬件解码能力；Web 查看器统一由被控端 GPU 输出 BT.2446/SDR 色调映射，不启用 HDR 透传，避免浏览器色彩管线不可控" />
       </div>
       <div class="btn-row">
         <button id="btn-kf" class="btn">刷新关键帧</button>
@@ -526,6 +526,13 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
       <div id="gamepad-hint" class="hint-box">
         当前版本暂未启用系统级手柄注入（仅预留协议，待后续版本接入 ViGEmBus / uinput）。
       </div>
+      <div class="row-between">
+        <span>体感转发（DeviceMotion · DSU/Cemuhook 模拟器直连）</span>
+        <input id="chk-motion" type="checkbox" disabled title="需被控端开启 DSU 且当前浏览器支持 DeviceMotion" />
+      </div>
+      <div id="motion-hint" class="hint-box">
+        DSU/Cemuhook 未开启（在被控端「被控设置」启用后，本机模拟器可经 UDP 26760 直连客户端手柄与体感）。
+      </div>
     </div>
 
     <!-- 6. 工具 -->
@@ -544,6 +551,15 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
           <button id="btn-clip-pull" class="btn">拉取远端剪贴板</button>
           <button id="btn-clip-push" class="btn">推送到远端</button>
         </div>
+        <div id="clip-offer" style="margin-top:6px;font-size:11px;color:var(--muted)"></div>
+        <div id="clip-pull-results" style="display:flex;flex-direction:column;gap:4px;margin-top:5px;max-height:110px;overflow-y:auto"></div>
+      </div>
+      <div>
+        <div class="group-label"><span>受控共享目录（按设备授权 · 只读）</span></div>
+        <div class="btn-row">
+          <button id="btn-shared-list" class="btn">加载共享目录</button>
+        </div>
+        <div id="shared-dirs" style="display:flex;flex-direction:column;gap:5px;margin-top:6px;max-height:150px;overflow-y:auto"></div>
       </div>
       <div>
         <div class="group-label"><span>文件互传（安全收件箱 · SHA-256 校验）</span><span id="file-progress"></span></div>
@@ -626,6 +642,7 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
 <script>
 (() => {
   const LOCAL_TOKEN = "__MRD_LOCAL_TOKEN__";
+  const STOP_TOKEN = "__MRD_STOP_TOKEN__";
   // 桌面墙缩略格子：preview=1 走 1 fps / 480×270 / 500 kbps 的低码率巡检配置，embed=1 隐藏全部 HUD。
   // 参数只来自本机 Companion 生成的地址，格子外层由插件页挡掉所有指针事件。
   const PAGE_PARAMS = new URLSearchParams(window.location.search);
@@ -1318,7 +1335,8 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
   // 只发一次、只发本地回环地址、令牌随查询串带（本机不写访问日志）。
   window.addEventListener("pagehide", () => {
     try {
-      navigator.sendBeacon("/stop?token=" + encodeURIComponent(LOCAL_TOKEN), "");
+      // 独立 stop_token 经 POST Body 传递（不进 URL 查询串），避免与一次性 local_token 耦合。
+      navigator.sendBeacon("/stop", "token=" + encodeURIComponent(STOP_TOKEN));
     } catch (_) {}
   });
 
@@ -1328,76 +1346,86 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
   let activeCodec = "h264";
   let appliedPixelFormat = "nv12";
   const elChk444 = document.getElementById("chk-chroma-444");
-  function applyPixelFormat(fmt) {
-    // Phase 4：p010 = HDR10 透传（10 位 4:2:0），yuv444 与 nv12 维持原语义。
+  function applyPixelFormat(fmt, hdrActive) {
+    // Phase 1：P010 只允许与 HEVC Main10 组合；Web 查看器由 Host 输出 SDR 色调映射，
+    // 仅当 Host 明确回报 hdr_active 时才标注 HDR 透传状态。
     const next = fmt === "p010" ? "p010" : fmt === "yuv444" ? "yuv444" : "nv12";
     const changed = next !== appliedPixelFormat;
     appliedPixelFormat = next;
     const el = document.getElementById("hud-pixfmt");
-    const codecLabel = activeCodec === "hevc" ? "HEVC" : "H.264";
+    const codecLabel = activeCodec === "hevc" ? "HEVC" : activeCodec === "av1" ? "AV1" : "H.264";
     if (el) {
       el.textContent =
         appliedPixelFormat === "p010"
-          ? codecLabel + " 10 位 HDR"
+          ? codecLabel + (hdrActive ? " 10 位 HDR" : " 10 位 → SDR 映射")
           : appliedPixelFormat === "yuv444"
             ? codecLabel + " 4:4:4"
-            : codecLabel + " 4:2:0";
+            : codecLabel + " 4:2:0 SDR";
     }
     return changed;
   }
   async function decoderSupports444() {
-    try {
-      const sup = await VideoDecoder.isConfigSupported({
-        codec: "avc1.f40033",
-        optimizeForLatency: true,
-      });
-      return !!(sup && sup.supported);
-    } catch (_) {
-      return false;
+    // 按当前实际协商编码探测 4:4:4 解码能力：H.264 High 4:4:4 / HEVC RExt 4:4:4 / AV1 Profile 1。
+    const candidates =
+      activeCodec === "hevc"
+        ? ["hev1.4.4.L153.B0", "hvc1.4.4.L153.B0", "hev1.4.4.L150.90"]
+        : activeCodec === "av1"
+          ? ["av01.1.09M.08", "av01.1.08M.08"]
+          : ["avc1.f40033"];
+    for (const codec of candidates) {
+      for (const hardwareAcceleration of ["prefer-hardware", "no-preference"]) {
+        try {
+          const sup = await VideoDecoder.isConfigSupported({
+            codec,
+            optimizeForLatency: true,
+            hardwareAcceleration,
+          });
+          if (sup && sup.supported) return true;
+        } catch (_) {}
+      }
     }
+    return false;
   }
-  // Phase 4：10 位 High10（profile_idc 110=0x6E）探测，与 444 同款「先探测再请求」。
+  // Phase 1：10 位探测改为 HEVC Main10（HQ 只与 HEVC 协商 P010，H.264 High10 已移除）。
   async function decoderSupports10bit() {
-    try {
-      const sup = await VideoDecoder.isConfigSupported({
-        codec: "avc1.6e0033",
-        optimizeForLatency: true,
-      });
-      return !!(sup && sup.supported);
-    } catch (_) {
-      return false;
+    for (const codec of ["hev1.2.4.L153.B0", "hvc1.2.4.L153.B0", "hev1.2.4.L120.90"]) {
+      for (const hardwareAcceleration of ["prefer-hardware", "no-preference"]) {
+        try {
+          const sup = await VideoDecoder.isConfigSupported({
+            codec,
+            optimizeForLatency: true,
+            hardwareAcceleration,
+          });
+          if (sup && sup.supported) return true;
+        } catch (_) {}
+      }
     }
+    return false;
   }
   const elChkHdr10 = document.getElementById("chk-hdr10");
   if (elChkHdr10) {
     elChkHdr10.addEventListener("change", async () => {
-      if (elChkHdr10.checked) {
-        if (!(await decoderSupports10bit())) {
-          elChkHdr10.checked = false;
-          toast("本机浏览器硬解不支持 H.264 10 位（High 10），保持 SDR 色调映射");
-          return;
-        }
-        sendJson({
-          type: "update_stream_config",
-          abr_enabled: true,
-          pixel_format: "p010",
-        });
-        toast("已请求 HDR10 透传；被控端非 HDR 或编码器不支持时将如实回落 SDR 色调映射");
-      } else {
-        sendJson({ type: "update_stream_config", abr_enabled: true, pixel_format: "nv12" });
-        toast("已恢复标准 4:2:0（SDR）");
-      }
+      // 浏览器色彩管线无法可靠声明 HDR 交换链：统一由 Host GPU 做色域/亮度映射后以 SDR 发出。
+      const canDecode = await decoderSupports10bit();
+      elChkHdr10.checked = false;
+      sendJson({ type: "update_stream_config", abr_enabled: true, pixel_format: "nv12" });
+      toast(
+        canDecode
+          ? "检测到 HEVC Main10 10 位解码能力；Web 查看器统一由被控端 GPU 输出 SDR 色调映射"
+          : "未检测到 HEVC Main10 10 位硬解；由被控端 GPU 输出 SDR 色调映射",
+      );
     });
   }
   if (elChk444) {
     elChk444.addEventListener("change", async () => {
       prefer444 = elChk444.checked;
       if (prefer444) {
-        // 本机解码器不支持 High 4:4:4 时不要假装切换：如实提示并保持 4:2:0。
+        // 本机解码器不支持当前协商编码的 4:4:4 时不要假装切换：如实提示并保持 4:2:0。
         if (!(await decoderSupports444())) {
           prefer444 = false;
           elChk444.checked = false;
-          toast("本机浏览器硬解不支持 H.264 High 4:4:4 Predictive，保持 4:2:0");
+          const codecLabel = activeCodec === "hevc" ? "HEVC" : activeCodec === "av1" ? "AV1" : "H.264 High";
+          toast("本机浏览器硬解不支持 " + codecLabel + " 4:4:4，保持 4:2:0");
           return;
         }
         sendJson({
@@ -1448,9 +1476,9 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
       break;
     }
   }
-  // 只有 Host 明确报告 gamepad_injection_supported=true 时才允许打开；
+  // 只有 Host 明确报告 gamepad_injection_supported=true（或已开启 DSU/Cemuhook）时才允许打开；
   // 默认 disabled + 未勾选，后端也就收不到任何会被丢弃的 60Hz 帧。
-  function applyGamepadCapability(supported) {
+  function applyGamepadCapability(supported, viaDsu) {
     if (!elChkGamepad) return;
     elChkGamepad.disabled = !supported;
     if (!supported) {
@@ -1458,6 +1486,8 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
       if (gamepadTimer) { clearInterval(gamepadTimer); gamepadTimer = null; }
       lastGamepadSig = "";
       elChkGamepad.title = "本机未检测到虚拟手柄驱动（Windows 装 ViGEmBus，Linux 需可写的 /dev/uinput）";
+    } else if (viaDsu) {
+      elChkGamepad.title = "DSU/Cemuhook 已开启：模拟器可经 UDP 直连读取手柄状态";
     } else {
       elChkGamepad.title = "Gamepad API 60Hz 透传";
     }
@@ -1472,6 +1502,62 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
         lastGamepadSig = "";
         toast("已关闭手柄透传");
       }
+    });
+  }
+
+  // Phase 4：浏览器 DeviceMotion → ControlMsg::MotionInput → Host DSU/Cemuhook 服务。
+  let motionEnabled = false;
+  let lastMotionSentAt = 0;
+  const elChkMotion = document.getElementById("chk-motion");
+  function onDeviceMotion(ev) {
+    if (!motionEnabled || !allowControl) return;
+    const now = performance.now();
+    if (now - lastMotionSentAt < 16) return;
+    lastMotionSentAt = now;
+    const rr = ev.rotationRate || {};
+    const acc = ev.accelerationIncludingGravity || ev.acceleration || {};
+    const deg2rad = Math.PI / 180;
+    const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+    const sample = {
+      gyro: [num(rr.beta) * deg2rad, num(rr.gamma) * deg2rad, num(rr.alpha) * deg2rad],
+      accel: [num(acc.x), num(acc.y), num(acc.z)],
+    };
+    sendJson({ type: "motion_input", sample });
+  }
+  async function ensureMotionPermission() {
+    if (typeof window.DeviceMotionEvent === "undefined") return false;
+    if (typeof window.DeviceMotionEvent.requestPermission === "function") {
+      try {
+        const res = await window.DeviceMotionEvent.requestPermission();
+        if (res !== "granted") return false;
+      } catch (_) {
+        return false;
+      }
+    }
+    return true;
+  }
+  function disableMotion() {
+    motionEnabled = false;
+    window.removeEventListener("devicemotion", onDeviceMotion);
+    if (elChkMotion) elChkMotion.checked = false;
+    if (allowControl) sendJson({ type: "motion_input", sample: { gyro: [0, 0, 0], accel: [0, 0, 0] } });
+  }
+  if (elChkMotion) {
+    elChkMotion.addEventListener("change", async () => {
+      if (!elChkMotion.checked) {
+        disableMotion();
+        toast("已关闭体感转发");
+        return;
+      }
+      const ok = await ensureMotionPermission();
+      if (!ok) {
+        elChkMotion.checked = false;
+        toast("当前浏览器/设备不支持或未授权 DeviceMotion 体感");
+        return;
+      }
+      motionEnabled = true;
+      window.addEventListener("devicemotion", onDeviceMotion);
+      toast("已开启体感转发（DSU/Cemuhook）");
     });
   }
 
@@ -1753,7 +1839,15 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
   const elInboxHint = document.getElementById("inbox-dir-hint");
   const activeUploads = new Map();
   const activeDownloads = new Map();
+  const activeSharedDownloads = new Map();
+  let pendingClipOffer = null;
+  let clipPullFiles = new Map();
+  let clipPullImage = null;
+  let clipPullOfferId = "";
   let nextTransferId = 1;
+  const elClipOffer = document.getElementById("clip-offer");
+  const elClipResults = document.getElementById("clip-pull-results");
+  const elSharedDirs = document.getElementById("shared-dirs");
 
   function bytesToBase64(u8) {
     let bin = "";
@@ -1774,11 +1868,257 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
     const hash = await crypto.subtle.digest("SHA-256", buf);
     return Array.from(new Uint8Array(hash)).map((b) => b.toString(16).padStart(2, "0")).join("");
   }
+  function normalizeSha256Hex(raw) {
+    const s = String(raw || "").trim().toLowerCase();
+    return /^[0-9a-f]{64}$/.test(s) ? s : "";
+  }
+  // 统一 fail-closed 完整性校验：缺少/格式错误 SHA-256、无 crypto.subtle 或摘要不匹配一律拒绝交付。
+  async function verifySha256Hex(buf, rawExpected) {
+    const expected = normalizeSha256Hex(rawExpected);
+    if (!expected) return { ok: false, reason: "缺少 SHA-256 校验值" };
+    let actual = null;
+    try {
+      actual = await sha256Hex(buf);
+    } catch (_) {
+      actual = null;
+    }
+    const normActual = normalizeSha256Hex(actual);
+    if (!normActual) return { ok: false, reason: "无法计算 SHA-256（需要 HTTPS 或 localhost 安全上下文）" };
+    if (normActual !== expected) return { ok: false, reason: "SHA-256 不匹配" };
+    return { ok: true };
+  }
+  function triggerBlobDownload(url, filename) {
+    triggerDownload(url, filename);
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  }
 
   document.getElementById("btn-clip-pull").addEventListener("click", () => {
     sendJson({ type: "clipboard_request" });
-    toast("正在拉取远端剪贴板…");
+    if (!allowControl) { toast("当前为仅查看模式，无法拉取远端剪贴板"); return; }
+    if (pendingClipOffer) {
+      clipPullOfferId = pendingClipOffer.offer_id;
+      clipPullFiles = new Map();
+      clipPullImage = null;
+      const wantFiles = (pendingClipOffer.files || []).some((f) => !f.is_dir);
+      const wantImage = !!pendingClipOffer.image;
+      sendJson({
+        type: "clipboard_pull",
+        offer_id: pendingClipOffer.offer_id,
+        want_files: wantFiles,
+        want_image: wantImage,
+      });
+      toast(wantFiles ? "正在按需拉取远端剪贴板文件…" : "正在按需拉取远端剪贴板图片…");
+    } else {
+      toast("正在拉取远端剪贴板文本…");
+    }
   });
+  function renderClipOfferHint() {
+    if (!pendingClipOffer) { elClipOffer.textContent = ""; return; }
+    const n = (pendingClipOffer.files || []).filter((f) => !f.is_dir).length;
+    elClipOffer.textContent = pendingClipOffer.image
+      ? ("远端剪贴板：" + (n ? (n + " 个文件 + ") : "") + "图片（按需拉取）")
+      : ("远端剪贴板：" + n + " 个文件（按需拉取）");
+  }
+  function addClipDownload(relPath, bytes) {
+    const row = document.createElement("div");
+    row.className = "row-between";
+    const label = document.createElement("span");
+    label.style.cssText = "font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap";
+    label.textContent = relPath;
+    const url = URL.createObjectURL(new Blob([bytes]));
+    const a = document.createElement("a");
+    a.className = "btn"; a.style.padding = "3px 8px"; a.href = url; a.download = relPath.split("/").pop() || "clipboard-file";
+    a.textContent = "下载";
+    a.addEventListener("click", () => setTimeout(() => URL.revokeObjectURL(url), 10000));
+    row.appendChild(label); row.appendChild(a);
+    elClipResults.prepend(row);
+  }
+  async function addClipImage(bytes, mime) {
+    const row = document.createElement("div");
+    row.className = "row-between";
+    const label = document.createElement("span");
+    label.style.cssText = "font-size:12px";
+    label.textContent = "剪贴板图片 (" + bytes.length + " B)";
+    let pngBlob = null;
+    try {
+      const bmpBlob = new Blob([bytes], { type: mime || "image/bmp" });
+      const bmp = await createImageBitmap(bmpBlob);
+      const cv = document.createElement("canvas");
+      cv.width = bmp.width; cv.height = bmp.height;
+      cv.getContext("2d").drawImage(bmp, 0, 0);
+      pngBlob = await new Promise((res) => cv.toBlob(res, "image/png"));
+      label.textContent = "剪贴板图片 " + bmp.width + "×" + bmp.height;
+    } catch (_) {}
+    const btn = document.createElement("button");
+    btn.className = "btn"; btn.style.padding = "3px 8px";
+    btn.textContent = pngBlob ? "复制图片" : "下载图片";
+    btn.addEventListener("click", async () => {
+      if (pngBlob && navigator.clipboard && window.ClipboardItem) {
+        try {
+          await navigator.clipboard.write([new ClipboardItem({ "image/png": pngBlob })]);
+          toast("图片已写入本机剪贴板"); return;
+        } catch (_) {}
+      }
+      const url = URL.createObjectURL(pngBlob || new Blob([bytes], { type: mime || "image/bmp" }));
+      triggerBlobDownload(url, "clipboard-image." + (pngBlob ? "png" : "bmp"));
+    });
+    row.appendChild(label); row.appendChild(btn);
+    elClipResults.prepend(row);
+  }
+  function handleClipboardOffer(msg) {
+    pendingClipOffer = msg.offer || null;
+    renderClipOfferHint();
+    if (pendingClipOffer) toast("远端剪贴板有新文件/图片，点击“拉取远端剪贴板”按需传输");
+  }
+  async function handleClipboardFileChunk(msg) {
+    if (!pendingClipOffer || msg.offer_id !== clipPullOfferId) return;
+    const entry = (pendingClipOffer.files || []).find((f) => f.entry_id === msg.entry_id);
+    if (!entry || entry.is_dir || entry.rel_path !== msg.rel_path) return;
+    if (typeof entry.size === "number" && msg.total_bytes !== entry.size) return;
+    let job = clipPullFiles.get(msg.entry_id);
+    if (!job) {
+      if (msg.offset !== 0) return;
+      job = { relPath: msg.rel_path, total: msg.total_bytes, next: 0, chunks: [] };
+      clipPullFiles.set(msg.entry_id, job);
+    }
+    if (msg.total_bytes !== job.total || msg.offset !== job.next) {
+      clipPullFiles.delete(msg.entry_id);
+      toast("剪贴板文件分块乱序或总长不一致，已终止");
+      return;
+    }
+    let bytes;
+    try {
+      bytes = base64ToBytes(msg.data_b64 || "");
+    } catch (_) {
+      clipPullFiles.delete(msg.entry_id);
+      toast("剪贴板文件分块解码失败，已终止");
+      return;
+    }
+    if (job.next + bytes.length > job.total) {
+      clipPullFiles.delete(msg.entry_id);
+      toast("剪贴板文件分块越界，已终止");
+      return;
+    }
+    job.chunks.push(bytes); job.next += bytes.length;
+    if (!msg.eof) return;
+    clipPullFiles.delete(msg.entry_id);
+    if (job.next !== job.total) { toast("剪贴板文件长度校验失败"); return; }
+    const all = new Uint8Array(job.next);
+    let off = 0; job.chunks.forEach((c) => { all.set(c, off); off += c.length; });
+    const verify = await verifySha256Hex(all.buffer, msg.sha256);
+    if (!verify.ok) { toast("剪贴板文件下载失败：" + verify.reason); return; }
+    addClipDownload(job.relPath, all);
+  }
+  async function handleClipboardImageChunk(msg) {
+    if (!pendingClipOffer || msg.offer_id !== clipPullOfferId) return;
+    if (!clipPullImage) {
+      if (msg.offset !== 0) return;
+      clipPullImage = { total: msg.total_bytes, width: msg.width, height: msg.height, mime: msg.mime, chunks: [], next: 0 };
+    }
+    const job = clipPullImage;
+    if (msg.total_bytes !== job.total || msg.offset !== job.next) {
+      clipPullImage = null;
+      toast("剪贴板图片分块乱序或总长不一致，已终止");
+      return;
+    }
+    let bytes;
+    try {
+      bytes = base64ToBytes(msg.data_b64 || "");
+    } catch (_) {
+      clipPullImage = null;
+      toast("剪贴板图片分块解码失败，已终止");
+      return;
+    }
+    if (job.next + bytes.length > job.total) {
+      clipPullImage = null;
+      toast("剪贴板图片分块越界，已终止");
+      return;
+    }
+    job.chunks.push(bytes); job.next += bytes.length;
+    if (!msg.eof) return;
+    clipPullImage = null;
+    if (job.next !== job.total) { toast("剪贴板图片长度校验失败"); return; }
+    const all = new Uint8Array(job.next);
+    let off = 0; job.chunks.forEach((c) => { all.set(c, off); off += c.length; });
+    const verify = await verifySha256Hex(all.buffer, msg.sha256);
+    if (!verify.ok) { toast("剪贴板图片下载失败：" + verify.reason); return; }
+    await addClipImage(all, job.mime);
+  }
+  function renderSharedDirs(dirs) {
+    elSharedDirs.innerHTML = "";
+    if (!dirs || !dirs.length) {
+      elSharedDirs.innerHTML = '<span style="color:var(--muted);font-size:12px">没有按当前设备授权的共享目录</span>';
+      return;
+    }
+    dirs.forEach((d) => {
+      const box = document.createElement("div");
+      box.style.cssText = "border:1px solid rgba(148,163,184,0.2);border-radius:6px;padding:6px";
+      const title = document.createElement("div");
+      title.style.cssText = "font-size:12px;color:#93c5fd;margin-bottom:4px";
+      title.textContent = d.name;
+      box.appendChild(title);
+      const entries = d.entries || [];
+      if (!entries.length) {
+        const empty = document.createElement("div");
+        empty.style.cssText = "font-size:11px;color:var(--muted)";
+        empty.textContent = "（空目录）"; box.appendChild(empty);
+      }
+      entries.filter((e) => !e.is_dir).forEach((e) => {
+        const row = document.createElement("div");
+        row.className = "row-between";
+        const label = document.createElement("span");
+        label.style.cssText = "font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap";
+        label.textContent = e.rel_path + " (" + e.size + " B)";
+        const btn = document.createElement("button");
+        btn.className = "btn"; btn.style.padding = "2px 7px"; btn.textContent = "下载";
+        btn.addEventListener("click", () => {
+          const tid = "sd-" + (nextTransferId++);
+          activeSharedDownloads.set(tid, { relPath: e.rel_path, total: e.size, next: 0, chunks: [] });
+          sendJson({ type: "shared_dir_download", transfer_id: tid, dir_id: d.id, rel_path: e.rel_path });
+          toast("开始下载共享文件：" + e.rel_path);
+        });
+        row.appendChild(label); row.appendChild(btn); box.appendChild(row);
+      });
+      elSharedDirs.appendChild(box);
+    });
+  }
+  document.getElementById("btn-shared-list").addEventListener("click", () => {
+    sendJson({ type: "shared_dir_list" });
+    toast("正在加载共享目录…");
+  });
+  async function handleSharedDirChunk(msg) {
+    const job = activeSharedDownloads.get(msg.transfer_id);
+    if (!job || job.relPath !== msg.rel_path) return;
+    if (msg.total_bytes !== job.total || msg.offset !== job.next) {
+      activeSharedDownloads.delete(msg.transfer_id);
+      toast("共享文件分块乱序或总长不一致，已终止");
+      return;
+    }
+    let bytes;
+    try {
+      bytes = base64ToBytes(msg.data_b64 || "");
+    } catch (_) {
+      activeSharedDownloads.delete(msg.transfer_id);
+      toast("共享文件分块解码失败，已终止");
+      return;
+    }
+    if (job.next + bytes.length > job.total) {
+      activeSharedDownloads.delete(msg.transfer_id);
+      toast("共享文件分块越界，已终止");
+      return;
+    }
+    job.chunks.push(bytes); job.next += bytes.length;
+    if (!msg.eof) return;
+    activeSharedDownloads.delete(msg.transfer_id);
+    if (job.next !== job.total) { toast("共享文件长度校验失败"); return; }
+    const all = new Uint8Array(job.next);
+    let off = 0; job.chunks.forEach((c) => { all.set(c, off); off += c.length; });
+    const verify = await verifySha256Hex(all.buffer, msg.sha256);
+    if (!verify.ok) { toast("共享文件下载失败：" + verify.reason); return; }
+    const url = URL.createObjectURL(new Blob([all]));
+    triggerBlobDownload(url, job.relPath.split("/").pop() || "shared-file");
+    toast("✓ 已下载共享文件：" + job.relPath);
+  }
   document.getElementById("btn-clip-push").addEventListener("click", async () => {
     let text = elClipText.value || "";
     if (!text && navigator.clipboard && typeof navigator.clipboard.readText === "function") {
@@ -1855,7 +2195,7 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
       btn.textContent = "下载";
       btn.addEventListener("click", () => {
         const tid = "dl-" + (nextTransferId++);
-        activeDownloads.set(tid, { name: e.name, chunks: [] });
+        activeDownloads.set(tid, { name: e.name, chunks: [], next: 0, total: 0 });
         sendJson({ type: "file_download_request", transfer_id: tid, name: e.name });
         toast("开始下载：" + e.name);
       });
@@ -1864,19 +2204,66 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
       elRemoteFiles.appendChild(row);
     });
   }
-  function handleFileDownloadChunk(msg) {
+  async function handleFileDownloadChunk(msg) {
     const job = activeDownloads.get(msg.transfer_id);
     if (!job) return;
-    if (msg.data_b64) job.chunks.push(base64ToBytes(msg.data_b64));
-    const pct = msg.total_bytes ? Math.min(100, Math.round(((msg.offset + (msg.data_b64 ? msg.data_b64.length * 0.75 : 0)) / msg.total_bytes) * 100)) : 100;
-    elFileProgress.textContent = "下载 " + job.name + " " + pct + "%";
-    if (msg.eof) {
+    if (msg.total_bytes && job.total && msg.total_bytes !== job.total) {
       activeDownloads.delete(msg.transfer_id);
       elFileProgress.textContent = "";
+      toast("✕ 下载失败：" + job.name + "（总长不一致）");
+      return;
+    }
+    if (msg.total_bytes) job.total = msg.total_bytes;
+    if (msg.offset !== job.next) {
+      activeDownloads.delete(msg.transfer_id);
+      elFileProgress.textContent = "";
+      toast("✕ 下载失败：" + job.name + "（分块乱序）");
+      return;
+    }
+    let chunk = new Uint8Array(0);
+    if (msg.data_b64) {
+      try {
+        chunk = base64ToBytes(msg.data_b64);
+      } catch (_) {
+        activeDownloads.delete(msg.transfer_id);
+        elFileProgress.textContent = "";
+        toast("✕ 下载失败：" + job.name + "（分块解码失败）");
+        return;
+      }
+    }
+    const nextOff = job.next + chunk.length;
+    if (job.total && nextOff > job.total) {
+      activeDownloads.delete(msg.transfer_id);
+      elFileProgress.textContent = "";
+      toast("✕ 下载失败：" + job.name + "（分块越界）");
+      return;
+    }
+    if (chunk.length) job.chunks.push(chunk);
+    job.next = nextOff;
+    const pct = job.total ? Math.min(100, Math.round((job.next / job.total) * 100)) : 100;
+    elFileProgress.textContent = "下载 " + job.name + " " + pct + "%";
+    if (msg.eof) {
+      if (job.finishing) return;
+      job.finishing = true;
+      elFileProgress.textContent = "";
+      if (job.total && job.next !== job.total) {
+        activeDownloads.delete(msg.transfer_id);
+        toast("✕ 下载失败：" + job.name + "（长度校验失败）");
+        return;
+      }
+      const merged = new Uint8Array(job.next);
+      let pos = 0;
+      for (const c of job.chunks) { merged.set(c, pos); pos += c.length; }
+      const verify = await verifySha256Hex(merged.buffer, msg.sha256);
+      if (!verify.ok) {
+        activeDownloads.delete(msg.transfer_id);
+        toast("✕ 下载校验失败：" + job.name + "（" + verify.reason + "）");
+        return;
+      }
+      activeDownloads.delete(msg.transfer_id);
       const blob = new Blob(job.chunks, { type: "application/octet-stream" });
       const url = URL.createObjectURL(blob);
-      triggerDownload(url, job.name);
-      setTimeout(() => URL.revokeObjectURL(url), 10000);
+      triggerBlobDownload(url, job.name);
       toast("✓ 下载完成：" + job.name);
     }
   }
@@ -1891,6 +2278,13 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
   elDropZone.addEventListener("drop", (e) => {
     e.preventDefault();
     elDropZone.style.borderColor = "rgba(56,189,248,0.45)";
+    Array.from((e.dataTransfer && e.dataTransfer.files) || []).forEach(startFileUpload);
+  });
+  // 画布/窗口其它区域拖入文件时拦截浏览器默认跳转，等价于拖放到上传区。
+  window.addEventListener("dragover", (e) => { e.preventDefault(); });
+  window.addEventListener("drop", (e) => {
+    e.preventDefault();
+    if (elDropZone.contains(e.target)) return;
     Array.from((e.dataTransfer && e.dataTransfer.files) || []).forEach(startFileUpload);
   });
   document.getElementById("btn-file-list").addEventListener("click", () => {
@@ -2059,12 +2453,6 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
       list.unshift({ codec: "avc1.f400" + hex444, hardwareAcceleration: "no-preference" });
       list.unshift({ codec: "avc1.f400" + hex444, hardwareAcceleration: "prefer-hardware" });
     }
-    // Phase 4：HDR10 透传时 Host 送 High10（profile_idc 0x6E，avc1.6e00XX），必须前置协商。
-    if (appliedPixelFormat === "p010") {
-      const hex10 = levelIdcHex(Math.max(idc, 51));
-      list.unshift({ codec: "avc1.6e00" + hex10, hardwareAcceleration: "no-preference" });
-      list.unshift({ codec: "avc1.6e00" + hex10, hardwareAcceleration: "prefer-hardware" });
-    }
     return list;
   }
 
@@ -2084,6 +2472,8 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
         canvas.width = frame.displayWidth;
         canvas.height = frame.displayHeight;
         elHudRes.textContent = frame.displayWidth + "×" + frame.displayHeight;
+        // P1-18：分辨率变化后重新应用当前缩放模式，避免 zoom 样式仍按旧画布尺寸计算。
+        if (zoomPercent > 100) applyZoom();
       }
       ctx.drawImage(frame, 0, 0);
       renderedCount++;
@@ -2146,6 +2536,20 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
     return list;
   }
 
+  function pickAv1Candidates() {
+    // AV1 Main 8/10 位 WebCodecs 候选（低开销 OBU 裸帧输入无需 description）。
+    const profiles =
+      appliedPixelFormat === "p010"
+        ? ["av01.0.09M.10", "av01.0.08M.10"]
+        : ["av01.0.09M.08", "av01.0.08M.08"];
+    const list = [];
+    for (const c of profiles) {
+      list.push({ codec: c, hardwareAcceleration: "prefer-hardware" });
+      list.push({ codec: c, hardwareAcceleration: "no-preference" });
+    }
+    return list;
+  }
+
   let decoderGeneration = 0;
   async function initDecoder(width, height, fps) {
     // 像素格式与编码格式也是重建解码器的理由：4:2:0 ↔ 4:4:4 或 H.264 ↔ HEVC 必须重新协商。
@@ -2158,7 +2562,11 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
     closePendingFrames();
     const generation = ++decoderGeneration;
     const candidates =
-      activeCodec === "hevc" ? pickHevcCandidates() : pickH264Candidates(width, height, fps);
+      activeCodec === "av1"
+        ? pickAv1Candidates()
+        : activeCodec === "hevc"
+          ? pickHevcCandidates()
+          : pickH264Candidates(width, height, fps);
     let config = null;
     for (const cand of candidates) {
       const test = { codec: cand.codec, optimizeForLatency: true, hardwareAcceleration: cand.hardwareAcceleration };
@@ -2174,7 +2582,7 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
       decoderKey = "";
       setStatus("解码配置不支持", "err");
       showOverlay("本机浏览器不支持 " + (width || 1280) + "×" + (height || 720) + "@" + (fps || 30) +
-        " 的 H.264 解码配置（已尝试 " + candidates.map((c) => c.codec).join(" / ") +
+        " 的 " + (activeCodec === "av1" ? "AV1" : activeCodec === "hevc" ? "HEVC" : "H.264") + " 解码配置（已尝试 " + candidates.map((c) => c.codec).join(" / ") +
         "），请降低画质预设或换用最新版 Edge / Chrome。");
       return;
     }
@@ -2328,15 +2736,72 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
   canvas.addEventListener("wheel", (ev) => {
     if (!allowControl) return;
     ev.preventDefault();
+    // Phase 3：高精度触控板/精密滚轮优先走平滑滚动（保留亚格精度），
+    // 行/页模式或 API 不支持时才退回整格 MouseWheel。
+    if (ev.deltaMode === 0 && (Math.abs(ev.deltaX) > 0.001 || Math.abs(ev.deltaY) > 0.001)) {
+      const scale = ev.ctrlKey ? 0.6 : 1.0;
+      sendJson({ type: "input", events: [{ kind: "wheel_smooth", dx: ev.deltaX * scale, dy: ev.deltaY * scale }] });
+      return;
+    }
     const dy = Math.round(-Math.sign(ev.deltaY) * 120);
     const dx = Math.round(Math.sign(ev.deltaX) * 120);
     sendJson({ type: "input", events: [{ kind: "mouse_wheel", dx, dy }] });
   }, { passive: false });
 
-  /* ── 移动端触摸手势（单指点击 / 长按右键 / 双指滚轮） ── */
+  /* ── Phase 3：原生笔 / 多点触控（Pointer Events → 合成指针注入） ── */
+  let nativePointerSeen = false;
+  function sendNativePointer(ev, phase) {
+    const pos = normPos(ev);
+    if (!pos) return;
+    const isPen = ev.pointerType === "pen";
+    const kind = isPen ? "pen" : "touch";
+    sendJson({ type: "input", events: [{
+      kind: "pointer",
+      pointer_kind: kind,
+      pointer_id: (ev.pointerId >>> 0),
+      phase,
+      x: pos.x,
+      y: pos.y,
+      pressure: isPen ? (ev.pressure || 0) : (ev.pressure || 0.5),
+      tilt_x: isPen ? (ev.tiltX || 0) : 0,
+      tilt_y: isPen ? (ev.tiltY || 0) : 0,
+    }]});
+  }
+  for (const [domType, phase] of [["pointerdown", "down"], ["pointermove", "move"], ["pointerup", "up"], ["pointercancel", "cancel"], ["pointerleave", "leave"]]) {
+    canvas.addEventListener(domType, (ev) => {
+      if (!allowControl) return;
+      const isPen = ev.pointerType === "pen";
+      if (!isPen && ev.pointerType !== "touch") return;
+      if (domType === "pointerleave") {
+        // Wave 4：笔离开感应范围且未接触 → 通知 Host 更新悬停态；触控无悬停概念。
+        if (!isPen) return;
+        if (ev.buttons === 0 && ev.pressure === 0) {
+          sendNativePointer(ev, "hover_end");
+        }
+        return;
+      }
+      nativePointerSeen = true;
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      if (domType === "pointerdown") {
+        try { canvas.setPointerCapture(ev.pointerId); } catch (_) {}
+      }
+      // Wave 4：笔在未接触（无按键、无压力）时移动属于悬停，不能当接触移动下发。
+      let effectivePhase = phase;
+      if (domType === "pointermove" && isPen && ev.buttons === 0 && ev.pressure === 0) {
+        effectivePhase = "hover";
+      }
+      sendNativePointer(ev, effectivePhase);
+      if (domType === "pointerup" || domType === "pointercancel") {
+        try { canvas.releasePointerCapture(ev.pointerId); } catch (_) {}
+      }
+    }, { capture: true, passive: false });
+  }
+
+  /* ── 移动端触摸手势（不支持 Pointer Events 时的回退：单指点击 / 长按右键 / 双指滚轮） ── */
   let touchTimer = null, touchLongFired = false, touchTwoY = null;
   canvas.addEventListener("touchstart", (ev) => {
-    if (!allowControl) return;
+    if (!allowControl || nativePointerSeen) return;
     ev.preventDefault();
     if (ev.touches.length === 1) {
       const t = ev.touches[0];
@@ -2356,7 +2821,7 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
     }
   }, { passive: false });
   canvas.addEventListener("touchmove", (ev) => {
-    if (!allowControl) return;
+    if (!allowControl || nativePointerSeen) return;
     ev.preventDefault();
     clearTimeout(touchTimer);
     if (ev.touches.length === 1) {
@@ -2372,7 +2837,7 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
     }
   }, { passive: false });
   canvas.addEventListener("touchend", (ev) => {
-    if (!allowControl) return;
+    if (!allowControl || nativePointerSeen) return;
     clearTimeout(touchTimer);
     if (ev.touches.length === 0 && !touchLongFired && touchTwoY === null) {
       sendJson({ type: "input", events: [
@@ -2398,11 +2863,12 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
   window.addEventListener("focus", () => { syncLocalClipboardToHost(); });
 
   const MOD_CODES = new Set(["ControlLeft","ControlRight","ShiftLeft","ShiftRight","AltLeft","AltRight","MetaLeft","MetaRight"]);
+  const isTextEntryActive = () => {
+    const a = document.activeElement;
+    return Boolean(a && (a.tagName === "INPUT" || a.tagName === "TEXTAREA" || a.isContentEditable));
+  };
   window.addEventListener("keydown", (ev) => {
-    if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.code === "KeyV" && allowControl) {
-      // 浏览器里 keydown preventDefault 会阻断原生 paste 事件；按 Ctrl+V 前先主动同步本地剪贴板文本。
-      syncLocalClipboardToHost();
-    }
+    // 直接转发 Ctrl+V 给远端；文本同步由 paste 事件统一完成，避免重复。
     // F11 切全屏：必须在录制/权限守卫之前拦截——Tauri WebView2 里 F11 默认无动作，
     // 浏览器里又可能被快捷键占用；这里统一接住并阻止转发给被控端（重复按下忽略）。
     if (ev.code === "F11") {
@@ -2435,7 +2901,7 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
       return;
     }
     if (!allowControl) return;
-    if (document.activeElement && document.activeElement.tagName === "INPUT") return;
+    if (isTextEntryActive()) return;
     ev.preventDefault();
     sendJson({ type: "input", events: [{ kind: "key", code: mapKeyCode(ev.code), down: true }] });
   });
@@ -2443,7 +2909,7 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
     if (ev.code === "F11") { ev.preventDefault(); return; }
     if (recordingCombo) return;
     if (!allowControl) return;
-    if (document.activeElement && document.activeElement.tagName === "INPUT") return;
+    if (isTextEntryActive()) return;
     ev.preventDefault();
     sendJson({ type: "input", events: [{ kind: "key", code: mapKeyCode(ev.code), down: false }] });
   });
@@ -2536,6 +3002,7 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
         activeDisplay = typeof msg.active_display === "number" ? msg.active_display : 0;
         renderDisplays();
       } else if (msg.type === "stream_config") {
+        if (msg.codec) activeCodec = String(msg.codec).toLowerCase();
         currentFps = msg.fps || currentFps;
         activeDisplay = typeof msg.display === "number" ? msg.display : activeDisplay;
         const kbps = Math.round((msg.bitrate_bps || 3000000) / 1000);
@@ -2544,21 +3011,17 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
         syncBitrateQuickButtons(kbps);
         elChkAbr.checked = msg.abr_enabled !== false;
         // 以 Host 回报的实际格式为准（请求 4:4:4 被回落时这里会显示 4:2:0，开关同步复位）。
-        const fmtChanged = applyPixelFormat(msg.pixel_format);
+        const fmtChanged = applyPixelFormat(msg.pixel_format, !!msg.hdr_active);
         if (elChk444 && appliedPixelFormat !== "yuv444" && elChk444.checked && msg.pixel_format) {
           prefer444 = false;
           elChk444.checked = false;
           toast("本机编码器不支持真 4:4:4，已回落到 4:2:0");
         }
-        // Phase 4：请求了透传却被回落到 SDR 时，复位开关并如实提示（编码器/显示器不支持）。
-        if (
-          elChkHdr10 &&
-          appliedPixelFormat !== "p010" &&
-          elChkHdr10.checked &&
-          msg.pixel_format
-        ) {
-          elChkHdr10.checked = false;
-          toast("HDR10 透传未生效（显示器非 HDR 或编码器不支持 10 位），已回落 SDR 色调映射");
+        // Phase 1：HDR 透传仅在双端 HDR + HEVC Main10 下生效；未生效时如实提示回落原因
+        // （浏览器查看器始终由 Host GPU 输出 SDR 映射）。
+        if (elChkHdr10) elChkHdr10.checked = false;
+        if (msg.pixel_format === "p010" && !msg.hdr_active) {
+          toast("HDR10 透传未生效（" + (msg.fallback_reason || "显示器非 HDR 或编码器回落") + "），已使用 SDR 色调映射");
         }
         elPresetMeta.textContent = msg.max_width + "×" + msg.max_height + " · " + currentFps + "fps";
         elHudProto.textContent = (msg.transport || "quic").toUpperCase();
@@ -2581,6 +3044,19 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
           navigator.clipboard.writeText(msg.text || "").catch(() => {});
         }
         toast("已同步远端剪贴板（" + (msg.text || "").length + " 字符）");
+      } else if (msg.type === "clipboard_offer") {
+        handleClipboardOffer(msg);
+      } else if (msg.type === "clipboard_file_chunk") {
+        handleClipboardFileChunk(msg);
+      } else if (msg.type === "clipboard_image_chunk") {
+        handleClipboardImageChunk(msg);
+      } else if (msg.type === "clipboard_transfer_done") {
+        if (!msg.ok) toast("远端剪贴板写入失败：" + (msg.message || ""));
+      } else if (msg.type === "shared_dir_list") {
+        renderSharedDirs(msg.dirs || []);
+        toast("共享目录已加载");
+      } else if (msg.type === "shared_dir_chunk") {
+        handleSharedDirChunk(msg);
       } else if (msg.type === "file_list") {
         renderRemoteFiles(msg.dir || "", msg.entries || []);
       } else if (msg.type === "file_ack") {
@@ -2613,18 +3089,43 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
             : "虚拟显示器：未检测到（无头主机可自行安装开源 Virtual Display Driver）";
         }
         const gp = document.getElementById("gamepad-hint");
+        const dsuOn = c.dsu_enabled === true;
         if (gp) {
           if (c.gamepad_injection_supported === true) {
             gp.textContent = "手柄注入已就绪：" + (c.gamepad_driver_name || "virtual gamepad");
+          } else if (dsuOn) {
+            gp.textContent = "DSU/Cemuhook 已开启（UDP " + (c.dsu_port || 26760) + "）：模拟器可直连读取手柄与体感，系统级虚拟手柄注入仍未启用";
           } else if (c.gamepad_driver_detected) {
             gp.textContent = "已装驱动（" + (c.gamepad_driver_name || "detected") + "）但本会话未能建立虚拟手柄，手柄开关保持关闭";
           } else {
             gp.textContent = "未检测到 ViGEmBus / /dev/uinput（系统级虚拟手柄需自行安装驱动，MobiHop 不装内核驱动）";
           }
         }
+        const elMotion = document.getElementById("chk-motion");
+        const motionHint = document.getElementById("motion-hint");
+        if (elMotion && motionHint) {
+          const hasDeviceMotion = typeof window.DeviceMotionEvent !== "undefined";
+          const motionReady = dsuOn && hasDeviceMotion;
+          elMotion.disabled = !motionReady;
+          if (!motionReady) {
+            if (motionEnabled) disableMotion();
+            elMotion.checked = false;
+          }
+          if (dsuOn) {
+            motionHint.textContent = hasDeviceMotion
+              ? "体感转发就绪（DSU/Cemuhook UDP " + (c.dsu_port || 26760) + "，勾选后浏览器上报 DeviceMotion 六轴数据）。"
+              : "被控已开启 DSU/Cemuhook（UDP " + (c.dsu_port || 26760) + "），但当前浏览器/设备不支持 DeviceMotion；仍可转发 Gamepad 手柄状态。";
+          } else {
+            motionHint.textContent = "DSU/Cemuhook 未开启（在被控端「被控设置」启用后，本机模拟器可经 UDP 26760 直连手柄与体感）。";
+          }
+        }
+        if (c.usbip_microphone_supported === true) {
+          const mh = document.getElementById("mic-status-hint");
+          if (mh) mh.textContent = "已检测到 usbip-win2 虚拟麦克风（" + (c.usbip_microphone_name || "USB Audio") + "），开启远程麦克风时将自动选择该端点。";
+        }
         const ra = document.getElementById("remote-agent-hint");
         if (ra && c.remote_agent_hint) ra.textContent = "远程终端：" + c.remote_agent_hint;
-        applyGamepadCapability(c.gamepad_injection_supported === true);
+        applyGamepadCapability(c.gamepad_injection_supported === true || dsuOn, dsuOn && c.gamepad_injection_supported !== true);
       } else if (msg.type === "error") {
         setStatus("错误", "err");
         showOverlay(msg.message || "远端错误");

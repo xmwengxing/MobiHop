@@ -1,9 +1,9 @@
 [package]
 name = "mobihop-rd-companion"
-version = "0.11.69"
+version = "0.11.70"
 edition = "2021"
 license = "AGPL-3.0-only"
-description = "MobiHop 远程桌面 native companion (v0.11.69 / RD21: mesh-trusted direct control, watch-only sessions, inbound registry, host power actions, settings hot-update guard, on top of RD18 adaptive ladder / YUV444 / gamepad injection)"
+description = "MobiHop 远程桌面 native companion (v0.11.70: HDR/AV1/4:4:4 streaming, multi-view collaboration, controlled shared folders, native viewer, DSU gamepad/motion, ZakoDisplay and Session 0 service support)"
 publish = false
 
 [lib]
@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 base64 = "0.22"
 bytes = "1"
+flate2 = "1"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rcgen = "0.13"
 ring = "0.17"
@@ -28,12 +29,19 @@ subtle = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 zeroize = "1"
+rusty-opus = "1.2.1"
 
 [target."cfg(windows)".dependencies]
+rusty_nvenc = "0.7.0"
+# Vendored local patch of amffi 0.1.0 without the duplicate `windows` 0.62 dependency.
+amffi = { path = "third_party/amffi", default-features = false }
 windows-core = "0.101.0"
 windows-numerics = "0.101.0"
 windows = { version = "0.101.0", features = [
+    "Graphics_Capture",
+    "Graphics_DirectX_Direct3D11",
     "Win32_Foundation",
+    "Win32_Devices_Display",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Direct2D",
@@ -47,6 +55,7 @@ windows = { version = "0.101.0", features = [
     "Win32_Media_Audio_Endpoints",
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
+    "Win32_System_Environment",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Console",
     "Win32_System_LibraryLoader",
@@ -57,12 +66,19 @@ windows = { version = "0.101.0", features = [
     "Win32_System_Threading",
     "Win32_System_ProcessStatus",
     "Win32_System_Power",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics",
+    "Win32_System_WinRT_Graphics_Capture",
     "Win32_UI_Controls",
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_HiDpi",
     "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_Pointer",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_Devices_FunctionDiscovery",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_System_Memory",

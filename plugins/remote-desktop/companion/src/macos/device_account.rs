@@ -5,13 +5,18 @@
 //!   同机任何用户都能读到，等于把凭据泄漏到进程列表与进程记账日志；
 //! - `dscl` 会 fork 子进程、其 stderr 可能带出口令相关的诊断信息；
 //! - OpenDirectory 是 `dscl -authonly` 背后的同一套账号系统，但口令只以
-//!   **进程内存里的 CFString** 形式短暂存在，调用结束立刻清零并释放。
+//!   **进程内存里的 CFString** 形式短暂存在，调用结束立刻释放。
 //!
 //! 实现方式与本插件其它 macOS 后端一致：所有系统框架都通过 `libc::dlopen` 运行时加载，
 //! 缺框架 / 缺权限时返回结构化错误（`Unavailable`），**绝不**崩溃，也绝不假装成功。
 //!
-//! ⚠️ 未在真机验证：本后端在本机只做了「不崩溃 + 错误分类」的静态验证，
-//! OpenDirectory 的真实账号校验需要在 macOS 真机上补验（见交付报告的未验证项）。
+//! P0-9：旧实现虚构了不存在的 `ODSessionVerifyPassword`、按错误签名声明
+//! `ODSessionCreate`、丢弃 `user_cf`，并把 `CFAllocatorNull`（实为 `kCFAllocatorNull` 指针）
+//! 误当分配器传给 `CFStringCreateWithBytesNoCopy`，`CFRelease` 随后对 Rust 内存 `free()` 必崩。
+//! 现严格按 Apple `CFOpenDirectory.h` 实现：
+//! `ODSessionCreate` → `ODNodeCreateWithNodeType(kODNodeTypeAuthentication)` →
+//! `ODNodeCopyRecord("dsRecTypeStandard:Users")` → `ODRecordVerifyPassword`，
+//! 字符串统一用拷贝式 `CFStringCreateWithCString`。
 
 use std::ffi::{c_char, c_void};
 use std::ptr;
@@ -24,42 +29,49 @@ use crate::device_account::{DeviceAccountError, DeviceAccountVerifier};
 
 /// `kCFStringEncodingUTF8`
 const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-/// `kCFAllocatorNull`：配合 `CFStringCreateWithBytesNoCopy` 使用，表示「不复制、不接管内存」。
-const CF_ALLOCATOR_NULL: *mut c_void = ptr::null_mut();
+/// `kODNodeTypeAuthentication`（ODNodeTypes.h）
+const OD_NODE_TYPE_AUTHENTICATION: u32 = 0x2201;
 
-type CFStringCreateWithBytesNoCopyFn = unsafe extern "C" fn(
+type CFStringCreateWithCStringFn = unsafe extern "C" fn(
     allocator: *mut c_void,
-    bytes: *const u8,
-    length: isize,
+    c_str: *const c_char,
     encoding: u32,
-    is_external_representation: bool,
-    deallocator: *mut c_void,
 ) -> *mut c_void;
 type CFReleaseFn = unsafe extern "C" fn(cf: *const c_void);
 type ODSessionCreateFn = unsafe extern "C" fn(
     allocator: *mut c_void,
-    node: *mut c_void,
-    mechanism: *const c_void,
-    create_option: u32,
-    actual_option: *mut u32,
+    options: *mut c_void,
     error: *mut *mut c_void,
 ) -> *mut c_void;
-type ODSessionVerifyPasswordFn = unsafe extern "C" fn(
+type ODNodeCreateWithNodeTypeFn = unsafe extern "C" fn(
+    allocator: *mut c_void,
     session: *mut c_void,
+    node_type: u32,
+    error: *mut *mut c_void,
+) -> *mut c_void;
+type ODNodeCopyRecordFn = unsafe extern "C" fn(
+    node: *mut c_void,
+    record_type: *const c_void,
+    record_name: *const c_void,
+    attributes: *mut c_void,
+    error: *mut *mut c_void,
+) -> *mut c_void;
+type ODRecordVerifyPasswordFn = unsafe extern "C" fn(
+    record: *mut c_void,
     password: *const c_void,
     error: *mut *mut c_void,
 ) -> bool;
 
 struct OdApi {
-    cf_string_create_with_bytes_no_copy: CFStringCreateWithBytesNoCopyFn,
+    cf_string_create_with_c_string: CFStringCreateWithCStringFn,
     cf_release: CFReleaseFn,
     od_session_create: ODSessionCreateFn,
-    od_session_verify_password: ODSessionVerifyPasswordFn,
-    /// `kODAuthenticationTypePassword`（OpenDirectory 的口令校验机制常量）。
-    mechanism_password: *const c_void,
+    od_node_create_with_node_type: ODNodeCreateWithNodeTypeFn,
+    od_node_copy_record: ODNodeCopyRecordFn,
+    od_record_verify_password: ODRecordVerifyPasswordFn,
 }
 
-// SAFETY: `OdApi` 仅保存进程生命周期内的系统框架函数指针与只读全局 CFStringRef 常量。
+// SAFETY: `OdApi` 仅保存进程生命周期内的系统框架函数指针。
 unsafe impl Send for OdApi {}
 unsafe impl Sync for OdApi {}
 
@@ -76,16 +88,14 @@ fn od_api() -> Option<&'static OdApi> {
     static API: OnceLock<Option<OdApi>> = OnceLock::new();
     API.get_or_init(|| unsafe {
         let cf = dlopen(
-            b"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation\0".as_ptr()
-                as *const c_char,
+            c"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation".as_ptr(),
             RTLD_NOW,
         );
         let od = if cf.is_null() {
             ptr::null_mut()
         } else {
             dlopen(
-                b"/System/Library/Frameworks/OpenDirectory.framework/OpenDirectory\0".as_ptr()
-                    as *const c_char,
+                c"/System/Library/Frameworks/OpenDirectory.framework/OpenDirectory".as_ptr(),
                 RTLD_NOW,
             )
         };
@@ -93,18 +103,19 @@ fn od_api() -> Option<&'static OdApi> {
             if !cf.is_null() {
                 let _ = dlclose(cf);
             }
+            if !od.is_null() {
+                let _ = dlclose(od);
+            }
             return None;
         }
         let api = (|| {
             Some(OdApi {
-                cf_string_create_with_bytes_no_copy: dl_sym(
-                    cf,
-                    b"CFStringCreateWithBytesNoCopy\0",
-                )?,
+                cf_string_create_with_c_string: dl_sym(cf, b"CFStringCreateWithCString\0")?,
                 cf_release: dl_sym(cf, b"CFRelease\0")?,
                 od_session_create: dl_sym(od, b"ODSessionCreate\0")?,
-                od_session_verify_password: dl_sym(od, b"ODSessionVerifyPassword\0")?,
-                mechanism_password: mechanism_password_symbol(od),
+                od_node_create_with_node_type: dl_sym(od, b"ODNodeCreateWithNodeType\0")?,
+                od_node_copy_record: dl_sym(od, b"ODNodeCopyRecord\0")?,
+                od_record_verify_password: dl_sym(od, b"ODRecordVerifyPassword\0")?,
             })
         })();
         if api.is_none() {
@@ -116,21 +127,25 @@ fn od_api() -> Option<&'static OdApi> {
     .as_ref()
 }
 
-/// 取 OpenDirectory 的口令机制常量。
-///
-/// 优先用导出的全局符号 `kODAuthenticationTypePassword`（值由系统保证）；
-/// 符号缺失时退回字面量 `"PasswordAuth"`（失败时 `ODSessionCreate` 返回空 → 报 `unavailable`，
-/// 属于「失败即拒绝」，不会误判成功）。
-unsafe fn mechanism_password_symbol(od: *mut c_void) -> *const c_void {
-    let sym = dlsym(
-        od,
-        b"kODAuthenticationTypePassword\0".as_ptr() as *const c_char,
+/// 拷贝式创建 UTF-8 CFString；调用方负责 `CFRelease`。失败返回空指针。
+unsafe fn cf_string(api: &OdApi, bytes: &[u8]) -> *mut c_void {
+    // CFStringCreateWithCString 要求 NUL 结尾；在本地临时缓冲里补 0。
+    let mut buf = Vec::with_capacity(bytes.len() + 1);
+    buf.extend_from_slice(bytes);
+    buf.push(0);
+    let s = (api.cf_string_create_with_c_string)(
+        ptr::null_mut(), // kCFAllocatorDefault（默认分配器，由 CF 自己管理内存）
+        buf.as_ptr() as *const c_char,
+        CF_STRING_ENCODING_UTF8,
     );
-    if sym.is_null() {
-        ptr::null()
-    } else {
-        // 全局常量符号：dlsym 返回的是**变量地址**，取其内容才是 CFStringRef。
-        *(sym as *const *const c_void)
+    buf.zeroize();
+    s
+}
+
+/// 释放 OpenDirectory 返回的错误对象（CFErrorRef），避免每次失败泄漏。
+unsafe fn release_error(api: &OdApi, err: *mut c_void) {
+    if !err.is_null() {
+        (api.cf_release)(err);
     }
 }
 
@@ -146,87 +161,19 @@ impl DeviceAccountVerifier for MacosDeviceAccountVerifier {
             });
         };
         let user = username.trim();
-        if user.is_empty() {
+        // 拒绝内嵌 NUL 的输入，避免 C 字符串截断。
+        if user.is_empty() || user.contains('\0') || password.contains('\0') {
             return Err(DeviceAccountError::InvalidCredentials);
         }
 
-        // 口令字节只存在于本函数的栈缓冲；CFString 以 NoCopy 方式引用它，
-        // 校验结束后立刻清零（先释放 CFString，再清零，避免悬垂引用）。
         let mut pw_bytes = password.as_bytes().to_vec();
-        let user_bytes = user.as_bytes();
+        let mut error: *mut c_void = ptr::null_mut();
 
-        // SAFETY: 指针指向本函数栈上 / Vec 的有效字节，长度显式给出。
-        let user_cf = unsafe {
-            (api.cf_string_create_with_bytes_no_copy)(
-                CF_ALLOCATOR_NULL,
-                user_bytes.as_ptr(),
-                user_bytes.len() as isize,
-                CF_STRING_ENCODING_UTF8,
-                false,
-                ptr::null_mut(),
-            )
-        };
-        if user_cf.is_null() {
-            pw_bytes.zeroize();
-            return Err(DeviceAccountError::Backend {
-                code: "cf_string_failed",
-                os_code: None,
-            });
-        }
-
-        // 机制常量缺失时用字面量构造一个（由本函数负责释放）。
-        let (mechanism, mechanism_owned) = if api.mechanism_password.is_null() {
-            // SAFETY: 字节缓冲在本次调用期间有效。
-            let m = unsafe {
-                (api.cf_string_create_with_bytes_no_copy)(
-                    CF_ALLOCATOR_NULL,
-                    b"PasswordAuth".as_ptr(),
-                    11,
-                    CF_STRING_ENCODING_UTF8,
-                    false,
-                    ptr::null_mut(),
-                )
-            };
-            if m.is_null() {
-                // SAFETY: user_cf 是本函数创建的 CFString。
-                unsafe {
-                    (api.cf_release)(user_cf);
-                }
-                pw_bytes.zeroize();
-                return Err(DeviceAccountError::Backend {
-                    code: "cf_string_failed",
-                    os_code: None,
-                });
-            }
-            (m, true)
-        } else {
-            (api.mechanism_password as *mut c_void, false)
-        };
-
-        let mut od_error: *mut c_void = ptr::null_mut();
-        let mut actual_option: u32 = 0;
-        // SAFETY: 三个 CF 指针均有效；`node` 传 NULL 表示「默认节点」（本机账号库）。
-        let session = unsafe {
-            (api.od_session_create)(
-                CF_ALLOCATOR_NULL,
-                ptr::null_mut(),
-                mechanism,
-                0,
-                &mut actual_option,
-                &mut od_error,
-            )
-        };
-        if mechanism_owned {
-            // SAFETY: mechanism 由本函数创建。
-            unsafe {
-                (api.cf_release)(mechanism);
-            }
-        }
+        // 1) ODSessionCreate(allocator, options, &error)
+        let session =
+            unsafe { (api.od_session_create)(ptr::null_mut(), ptr::null_mut(), &mut error) };
         if session.is_null() {
-            // SAFETY: user_cf 由本函数创建。
-            unsafe {
-                (api.cf_release)(user_cf);
-            }
+            unsafe { release_error(api, error) };
             pw_bytes.zeroize();
             return Err(DeviceAccountError::Backend {
                 code: "opendirectory_session_failed",
@@ -234,22 +181,41 @@ impl DeviceAccountVerifier for MacosDeviceAccountVerifier {
             });
         }
 
-        // SAFETY: pw_bytes 是有效的 UTF-8 字节缓冲，CFString 以 NoCopy 引用它。
-        let pw_cf = unsafe {
-            (api.cf_string_create_with_bytes_no_copy)(
-                CF_ALLOCATOR_NULL,
-                pw_bytes.as_ptr(),
-                pw_bytes.len() as isize,
-                CF_STRING_ENCODING_UTF8,
-                false,
+        // 2) ODNodeCreateWithNodeType(alloc, session, kODNodeTypeAuthentication, &error)
+        error = ptr::null_mut();
+        let node = unsafe {
+            (api.od_node_create_with_node_type)(
                 ptr::null_mut(),
+                session,
+                OD_NODE_TYPE_AUTHENTICATION,
+                &mut error,
             )
         };
-        if pw_cf.is_null() {
-            // SAFETY: session / user_cf 均由本函数创建。
+        if node.is_null() {
             unsafe {
+                release_error(api, error);
                 (api.cf_release)(session);
-                (api.cf_release)(user_cf);
+            }
+            pw_bytes.zeroize();
+            return Err(DeviceAccountError::Backend {
+                code: "opendirectory_node_failed",
+                os_code: None,
+            });
+        }
+
+        // 3) 记录类型与用户名 CFString
+        let record_type = unsafe { cf_string(api, b"dsRecTypeStandard:Users") };
+        let user_cf = unsafe { cf_string(api, user.as_bytes()) };
+        if record_type.is_null() || user_cf.is_null() {
+            unsafe {
+                if !record_type.is_null() {
+                    (api.cf_release)(record_type);
+                }
+                if !user_cf.is_null() {
+                    (api.cf_release)(user_cf);
+                }
+                (api.cf_release)(node);
+                (api.cf_release)(session);
             }
             pw_bytes.zeroize();
             return Err(DeviceAccountError::Backend {
@@ -258,24 +224,55 @@ impl DeviceAccountVerifier for MacosDeviceAccountVerifier {
             });
         }
 
-        let mut verify_error: *mut c_void = ptr::null_mut();
-        // SAFETY: session / pw_cf 均有效；口令只在本次调用内可见。
-        let ok = unsafe { (api.od_session_verify_password)(session, pw_cf, &mut verify_error) };
-
-        // 释放顺序：CFString → 会话 → 账号字符串；随后清零口令字节。
-        // SAFETY: 三个对象均由本函数创建（user_cf / pw_cf / session）。
+        // 4) ODNodeCopyRecord(node, recordType, recordName, NULL, &error)
+        error = ptr::null_mut();
+        let record = unsafe {
+            (api.od_node_copy_record)(node, record_type, user_cf, ptr::null_mut(), &mut error)
+        };
         unsafe {
-            (api.cf_release)(pw_cf);
-            (api.cf_release)(session);
+            (api.cf_release)(record_type);
             (api.cf_release)(user_cf);
         }
+        if record.is_null() {
+            // 账号不存在 / 节点不可用：按不可枚举原则统一归为凭据无效。
+            unsafe {
+                release_error(api, error);
+                (api.cf_release)(node);
+                (api.cf_release)(session);
+            }
+            pw_bytes.zeroize();
+            return Err(DeviceAccountError::InvalidCredentials);
+        }
+
+        // 5) 口令 CFString（拷贝式，CF 自有内存；释放后清零本地字节）
+        let pw_cf = unsafe { cf_string(api, &pw_bytes) };
         pw_bytes.zeroize();
+        if pw_cf.is_null() {
+            unsafe {
+                (api.cf_release)(record);
+                (api.cf_release)(node);
+                (api.cf_release)(session);
+            }
+            return Err(DeviceAccountError::Backend {
+                code: "cf_string_failed",
+                os_code: None,
+            });
+        }
+
+        // 6) ODRecordVerifyPassword(record, password, &error)
+        error = ptr::null_mut();
+        let ok = unsafe { (api.od_record_verify_password)(record, pw_cf, &mut error) };
+        unsafe {
+            release_error(api, error);
+            (api.cf_release)(pw_cf);
+            (api.cf_release)(record);
+            (api.cf_release)(node);
+            (api.cf_release)(session);
+        }
 
         if ok {
             Ok(())
         } else {
-            // OpenDirectory 的失败原因无法在不解析 ODError 的前提下安全区分
-            // 「账号不存在」与「口令错误」——按不可枚举原则一律归为凭据无效。
             Err(DeviceAccountError::InvalidCredentials)
         }
     }
@@ -287,12 +284,11 @@ mod tests {
 
     #[test]
     fn missing_framework_yields_backend_error_not_success() {
-        // 框架存在时，关键符号必须齐全（dlopen 成功即代表四个符号都解析到了）。
         if let Some(api) = od_api() {
-            let _ = api.mechanism_password; // 只读，不释放（系统持有的常量）
+            // 框架存在时关键符号必须齐全（dlopen 成功即代表已验证）。
+            let _ = api;
         }
         let verifier = MacosDeviceAccountVerifier;
-        // 用一个必然不存在的账号做一次调用：结果必须是错误，不能是 Ok。
         let result = verifier.verify("mrd-no-such-account-9f2c", "mrd-secret");
         assert!(result.is_err());
         let rendered = format!("{result:?}");
@@ -300,5 +296,12 @@ mod tests {
             !rendered.contains("mrd-secret"),
             "错误信息里绝不能出现口令：{rendered}"
         );
+    }
+
+    #[test]
+    fn nul_bytes_are_rejected() {
+        let v = MacosDeviceAccountVerifier;
+        assert!(v.verify("user\0x", "pw").is_err());
+        assert!(v.verify("user", "pw\0x").is_err());
     }
 }

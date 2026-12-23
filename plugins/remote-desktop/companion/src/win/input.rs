@@ -1,14 +1,41 @@
 //! Windows `SendInput` 注入后端（运行时动态加载 `user32.dll`，不静态链接）。
 
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::core::{s, w, PCSTR};
+use windows::Win32::Foundation::{POINT, RECT};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::UI::Controls::{
+    HSYNTHETICPOINTERDEVICE, POINTER_FEEDBACK_DEFAULT, POINTER_TYPE_INFO, POINTER_TYPE_INFO_0,
+};
+use windows::Win32::UI::Input::Pointer::{
+    POINTER_FLAGS, POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
+};
+use windows::Win32::UI::WindowsAndMessaging::{PT_PEN, PT_TOUCH};
 
-use crate::input::{dom_code_to_vk, DisplayGeometry, InputBackend, InputEvent, MouseButton};
+use crate::input::{
+    dom_code_to_vk, DisplayGeometry, InputBackend, InputEvent, MouseButton, PointerKind,
+    PointerPhase,
+};
 use crate::video::DisplayInfo;
+
+const POINTER_FLAG_INRANGE: u32 = 0x0000_0002;
+const POINTER_FLAG_INCONTACT: u32 = 0x0000_0004;
+const POINTER_FLAG_PRIMARY: u32 = 0x0000_2000;
+const POINTER_FLAG_CANCELED: u32 = 0x0000_8000;
+const POINTER_FLAG_DOWN: u32 = 0x0001_0000;
+const POINTER_FLAG_UPDATE: u32 = 0x0002_0000;
+const POINTER_FLAG_UP: u32 = 0x0004_0000;
+const TOUCH_MASK_CONTACTAREA: u32 = 0x0000_0001;
+const TOUCH_MASK_ORIENTATION: u32 = 0x0000_0002;
+const TOUCH_MASK_PRESSURE: u32 = 0x0000_0004;
+const PEN_MASK_PRESSURE: u32 = 0x0000_0001;
+const PEN_MASK_TILT_X: u32 = 0x0000_0004;
+const PEN_MASK_TILT_Y: u32 = 0x0000_0008;
+const MAX_SYNTHETIC_TOUCH: u32 = 10;
 
 const INPUT_MOUSE: u32 = 0;
 const INPUT_KEYBOARD: u32 = 1;
@@ -110,6 +137,17 @@ type SetThreadDpiCtxFn = unsafe extern "system" fn(isize) -> isize;
 type MonitorEnumProc = unsafe extern "system" fn(isize, isize, *const WinRect, isize) -> i32;
 type EnumDisplayMonitorsFn =
     unsafe extern "system" fn(isize, *const WinRect, MonitorEnumProc, isize) -> i32;
+type CreateSyntheticPointerDeviceFn = unsafe extern "system" fn(
+    windows::Win32::UI::WindowsAndMessaging::POINTER_INPUT_TYPE,
+    u32,
+    windows::Win32::UI::Controls::POINTER_FEEDBACK_MODE,
+) -> HSYNTHETICPOINTERDEVICE;
+type InjectSyntheticPointerInputFn = unsafe extern "system" fn(
+    HSYNTHETICPOINTERDEVICE,
+    *const POINTER_TYPE_INFO,
+    u32,
+) -> windows::core::BOOL;
+type DestroySyntheticPointerDeviceFn = unsafe extern "system" fn(HSYNTHETICPOINTERDEVICE);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -139,12 +177,32 @@ struct User32InputApi {
     close_desktop: Option<CloseDesktopFn>,
     set_thread_dpi_ctx: Option<SetThreadDpiCtxFn>,
     enum_display_monitors: Option<EnumDisplayMonitorsFn>,
+    create_synthetic_pointer: Option<CreateSyntheticPointerDeviceFn>,
+    inject_synthetic_pointer: Option<InjectSyntheticPointerInputFn>,
+    destroy_synthetic_pointer: Option<DestroySyntheticPointerDeviceFn>,
 }
 
+/// RAII 桌面句柄状态：线程退出（thread_local 析构）时自动 CloseDesktop，避免泄漏 HDESK。
+struct ThreadDesktop {
+    handle: usize,
+    close: Option<CloseDesktopFn>,
+}
+impl Drop for ThreadDesktop {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            if let Some(close) = self.close {
+                unsafe {
+                    let _ = close(self.handle);
+                }
+            }
+        }
+    }
+}
 thread_local! {
     /// 本线程当前附着的输入桌面句柄（0 表示尚未附着）。
     /// 锁屏/屏保/UAC/息屏唤醒后会切换桌面，旧句柄失效，失败时需重附着并关闭旧句柄。
-    static THREAD_DESKTOP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static THREAD_DESKTOP: std::cell::RefCell<ThreadDesktop> =
+        const { std::cell::RefCell::new(ThreadDesktop { handle: 0, close: None }) };
     /// 上次校验「线程桌面仍是当前输入桌面」的时刻（低频自检，避免每个输入事件都查）。
     static LAST_DESKTOP_CHECK: std::cell::Cell<Option<std::time::Instant>> =
         const { std::cell::Cell::new(None) };
@@ -167,15 +225,18 @@ fn reattach_thread_on_input_desktop(api: &User32InputApi) -> bool {
         return false;
     };
     unsafe {
-        // DESKTOP_ALL_ACCESS = 0x01FF
-        let desktop = open_input(0, 0, 0x01FF);
+        // 最小权限：DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_SWITCHDESKTOP。
+        let desktop = open_input(0, 0, 0x0181);
         if desktop == 0 {
             return false;
         }
         let ok = set_thread(desktop) != 0;
         if ok {
             THREAD_DESKTOP.with(|slot| {
-                let prev = slot.replace(desktop);
+                let mut state = slot.borrow_mut();
+                let prev = state.handle;
+                state.handle = desktop;
+                state.close = api.close_desktop;
                 if prev != 0 && prev != desktop {
                     if let Some(close_fn) = api.close_desktop {
                         let _ = close_fn(prev);
@@ -193,7 +254,7 @@ fn reattach_thread_on_input_desktop(api: &User32InputApi) -> bool {
 /// 是否仍与当前输入桌面一致（例如锁屏期间被剪贴板路径切到 Winlogon 桌面后，解锁即拉回
 /// Default），注入失败时仍由调用方立即触发重附着。
 fn ensure_thread_on_input_desktop(api: &User32InputApi) {
-    let already = THREAD_DESKTOP.with(|slot| slot.get() != 0);
+    let already = THREAD_DESKTOP.with(|slot| slot.borrow().handle != 0);
     if !already {
         let _ = reattach_thread_on_input_desktop(api);
         return;
@@ -248,6 +309,9 @@ fn api() -> Option<&'static User32InputApi> {
             close_desktop: sym(user, s!("CloseDesktop")),
             set_thread_dpi_ctx: sym(user, s!("SetThreadDpiAwarenessContext")),
             enum_display_monitors: sym(user, s!("EnumDisplayMonitors")),
+            create_synthetic_pointer: sym(user, s!("CreateSyntheticPointerDevice")),
+            inject_synthetic_pointer: sym(user, s!("InjectSyntheticPointerInput")),
+            destroy_synthetic_pointer: sym(user, s!("DestroySyntheticPointerDevice")),
         })
     })
     .as_ref()
@@ -281,8 +345,20 @@ pub fn execute_system_action(action: crate::session::SystemActionKind) -> Result
 }
 
 fn run_shutdown(args: &[&str], ok_msg: &str) -> Result<String, String> {
-    let sysdir = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-    let exe = format!("{sysdir}\\System32\\shutdown.exe");
+    // P1-20：不依赖可能被环境白名单清空的 SystemRoot，直接查系统目录。
+    extern "system" {
+        fn GetSystemDirectoryW(buf: *mut u16, len: u32) -> u32;
+    }
+    let mut buf = [0u16; 260];
+    let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let sysdir = if n > 0 && n < buf.len() {
+        String::from_utf16_lossy(&buf[..n])
+    } else {
+        std::env::var("SystemRoot")
+            .map(|r| format!("{r}\\System32"))
+            .unwrap_or_else(|_| "C:\\Windows\\System32".into())
+    };
+    let exe = format!("{sysdir}\\shutdown.exe");
     let status = std::process::Command::new(exe)
         .args(args)
         .status()
@@ -291,6 +367,38 @@ fn run_shutdown(args: &[&str], ok_msg: &str) -> Result<String, String> {
         Ok(ok_msg.into())
     } else {
         Err(format!("shutdown.exe exited with {:?}", status.code()))
+    }
+}
+
+/// Wave 4：单个活跃触点的最近一次坐标与压力（用于组提交时补全其余触点状态）。
+#[derive(Debug, Clone, Copy)]
+struct TouchContact {
+    remote_id: u32,
+    px: i32,
+    py: i32,
+    pressure: f64,
+}
+
+/// Wave 4：按笔当前是否处于接触态，计算本次合成指针 flags 与更新后的接触状态。
+///
+/// `InjectSyntheticPointerInput` 要求笔悬停（非接触）包不能带 `INCONTACT`，且
+/// `penMask=0 / pressure=0`；接触包才带压力/倾角数据。纯函数便于单测覆盖。
+fn pen_flags_for(phase: PointerPhase, in_contact: bool) -> (u32, bool) {
+    match phase {
+        PointerPhase::Down => (
+            POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+            true,
+        ),
+        PointerPhase::Move if in_contact => (
+            POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+            true,
+        ),
+        PointerPhase::Move | PointerPhase::Hover => {
+            (POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE, false)
+        }
+        PointerPhase::HoverEnd => (POINTER_FLAG_UPDATE, false),
+        PointerPhase::Up => (POINTER_FLAG_UP, false),
+        PointerPhase::Cancel => (POINTER_FLAG_UP | POINTER_FLAG_CANCELED, false),
     }
 }
 
@@ -309,6 +417,19 @@ pub struct WinInputBackend {
     last_layout: Option<(i32, i32, u32, u32, i32)>,
     /// 最近一次几何刷新时刻（兜底：即使签名相同也每 2s 复核一次布局）。
     last_refresh_at: Instant,
+    touch_device: Option<isize>,
+    pen_device: Option<isize>,
+    /// 查看器 pointerId → 合成触摸设备槽位（0..MAX_SYNTHETIC_TOUCH）。
+    touch_slots: HashMap<u32, u32>,
+    /// 当前主触点（合成设备要求第一个接触点标记 PRIMARY）。
+    primary_touch: Option<u32>,
+    /// Wave 4：活跃触点（槽位 → 坐标/压力），每次注入按整组提交所有触点状态。
+    touch_contacts: BTreeMap<u32, TouchContact>,
+    /// Wave 4：手写笔是否处于接触态（区分悬停与接触）。
+    pen_in_contact: bool,
+    /// 平滑滚轮累积余量（单位：滚轮 1/120 格）。
+    wheel_accum_x: f64,
+    wheel_accum_y: f64,
 }
 
 unsafe extern "system" fn collect_monitor_rect(
@@ -487,6 +608,14 @@ impl WinInputBackend {
             diag_left: 8,
             last_layout: Self::live_layout_signature(),
             last_refresh_at: Instant::now(),
+            touch_device: None,
+            pen_device: None,
+            touch_slots: HashMap::new(),
+            primary_touch: None,
+            touch_contacts: BTreeMap::new(),
+            pen_in_contact: false,
+            wheel_accum_x: 0.0,
+            wheel_accum_y: 0.0,
         })
     }
 
@@ -530,6 +659,14 @@ impl WinInputBackend {
             diag_left: 8,
             last_layout: Self::live_layout_signature(),
             last_refresh_at: Instant::now(),
+            touch_device: None,
+            pen_device: None,
+            touch_slots: HashMap::new(),
+            primary_touch: None,
+            touch_contacts: BTreeMap::new(),
+            pen_in_contact: false,
+            wheel_accum_x: 0.0,
+            wheel_accum_y: 0.0,
         })
     }
 
@@ -667,6 +804,356 @@ impl WinInputBackend {
             ));
         }
         self.geometry = geometry;
+    }
+
+    /// 归一化坐标 → 目标显示器物理像素坐标。
+    fn norm_to_pixel(&self, x: f64, y: f64) -> (i32, i32) {
+        let nx = x.clamp(0.0, 1.0);
+        let ny = y.clamp(0.0, 1.0);
+        (
+            (self.geometry.x as f64 + nx * self.geometry.width.saturating_sub(1) as f64).round()
+                as i32,
+            (self.geometry.y as f64 + ny * self.geometry.height.saturating_sub(1) as f64).round()
+                as i32,
+        )
+    }
+
+    /// 懒创建合成触摸/笔设备（依赖 Windows 10 1809+ 的 user32 导出；不可用时返回 None）。
+    fn ensure_pointer_device(&mut self, kind: PointerKind) -> Option<HSYNTHETICPOINTERDEVICE> {
+        let existing = match kind {
+            PointerKind::Touch => self.touch_device,
+            PointerKind::Pen => self.pen_device,
+        };
+        if let Some(raw) = existing {
+            return Some(HSYNTHETICPOINTERDEVICE(raw as *mut std::ffi::c_void));
+        }
+        let a = api()?;
+        let create = a.create_synthetic_pointer?;
+        let (pt, max) = match kind {
+            PointerKind::Touch => (PT_TOUCH, MAX_SYNTHETIC_TOUCH),
+            PointerKind::Pen => (PT_PEN, 1),
+        };
+        let dev = unsafe { create(pt, max, POINTER_FEEDBACK_DEFAULT) };
+        if dev.is_invalid() {
+            crate::log_diag(&format!(
+                "[rd-host-input] CreateSyntheticPointerDevice failed for {kind:?}: {}",
+                unsafe { windows::Win32::Foundation::GetLastError() }.0
+            ));
+            return None;
+        }
+        match kind {
+            PointerKind::Touch => self.touch_device = Some(dev.0 as isize),
+            PointerKind::Pen => self.pen_device = Some(dev.0 as isize),
+        }
+        Some(dev)
+    }
+
+    /// 注入触控/笔指针事件（Windows `CreateSyntheticPointerDevice` + `InjectSyntheticPointerInput`）。
+    ///
+    /// Wave 4：触控必须整组提交所有活跃触点（否则多指手势只看到单点）；笔区分悬停与接触态。
+    #[allow(clippy::too_many_arguments)]
+    fn inject_pointer(
+        &mut self,
+        kind: PointerKind,
+        pointer_id: u32,
+        phase: PointerPhase,
+        x: f64,
+        y: f64,
+        pressure: f64,
+        tilt_x: f64,
+        tilt_y: f64,
+    ) -> Result<(), String> {
+        match kind {
+            PointerKind::Touch => self.inject_touch(pointer_id, phase, x, y, pressure),
+            PointerKind::Pen => self.inject_pen(phase, x, y, pressure, tilt_x, tilt_y),
+        }
+    }
+
+    fn touch_pointer_info(
+        &self,
+        slot: u32,
+        flags: u32,
+        contact: TouchContact,
+    ) -> POINTER_TYPE_INFO {
+        let pixel = POINT {
+            x: contact.px,
+            y: contact.py,
+        };
+        let pressure_u32 = (contact.pressure.clamp(0.0, 1.0) * 1024.0).round() as u32;
+        let radius = (self.geometry.width.min(self.geometry.height) / 100).max(4) as i32;
+        POINTER_TYPE_INFO {
+            r#type: PT_TOUCH,
+            Anonymous: POINTER_TYPE_INFO_0 {
+                touchInfo: POINTER_TOUCH_INFO {
+                    pointerInfo: POINTER_INFO {
+                        pointerType: PT_TOUCH,
+                        pointerId: slot,
+                        pointerFlags: POINTER_FLAGS(flags),
+                        ptPixelLocation: pixel,
+                        ptPixelLocationRaw: pixel,
+                        ..Default::default()
+                    },
+                    touchFlags: 0,
+                    touchMask: TOUCH_MASK_CONTACTAREA
+                        | TOUCH_MASK_ORIENTATION
+                        | TOUCH_MASK_PRESSURE,
+                    rcContact: RECT {
+                        left: contact.px - radius,
+                        top: contact.py - radius,
+                        right: contact.px + radius,
+                        bottom: contact.py + radius,
+                    },
+                    rcContactRaw: RECT {
+                        left: contact.px - radius,
+                        top: contact.py - radius,
+                        right: contact.px + radius,
+                        bottom: contact.py + radius,
+                    },
+                    orientation: 90,
+                    pressure: pressure_u32,
+                },
+            },
+        }
+    }
+
+    fn refresh_primary_touch(&mut self) {
+        if let Some(p) = self.primary_touch {
+            if self.touch_contacts.values().any(|c| c.remote_id == p) {
+                return;
+            }
+        }
+        // 主触点抬起/失效后，由剩余触点中槽位最靠前者继任。
+        self.primary_touch = self.touch_contacts.values().next().map(|c| c.remote_id);
+    }
+
+    fn inject_touch(
+        &mut self,
+        pointer_id: u32,
+        phase: PointerPhase,
+        x: f64,
+        y: f64,
+        pressure: f64,
+    ) -> Result<(), String> {
+        // 触控没有悬停态：忽略笔专用的 Hover/HoverEnd。
+        if matches!(phase, PointerPhase::Hover | PointerPhase::HoverEnd) {
+            return Ok(());
+        }
+        let a = api().ok_or_else(|| "user32.dll unavailable".to_string())?;
+        ensure_thread_on_input_desktop(a);
+        let Some(inject) = a.inject_synthetic_pointer else {
+            // 旧系统没有合成指针 API：触控/笔事件静默忽略，鼠标键盘主路径不受影响。
+            return Ok(());
+        };
+        let (px, py) = self.norm_to_pixel(x, y);
+        let mut new_slot = false;
+        let slot = match phase {
+            PointerPhase::Down => {
+                if let Some(&s) = self.touch_slots.get(&pointer_id) {
+                    s
+                } else {
+                    let Some(free) = (0..MAX_SYNTHETIC_TOUCH)
+                        .find(|cand| !self.touch_slots.values().any(|v| v == cand))
+                    else {
+                        // 槽位已满：忽略新按下的触点，不影响已有触点。
+                        return Ok(());
+                    };
+                    self.touch_slots.insert(pointer_id, free);
+                    new_slot = true;
+                    free
+                }
+            }
+            PointerPhase::Move | PointerPhase::Up | PointerPhase::Cancel => {
+                match self.touch_slots.get(&pointer_id) {
+                    Some(&s) => s,
+                    None => return Ok(()),
+                }
+            }
+            _ => return Ok(()),
+        };
+        if matches!(phase, PointerPhase::Down | PointerPhase::Move) {
+            self.touch_contacts.insert(
+                slot,
+                TouchContact {
+                    remote_id: pointer_id,
+                    px,
+                    py,
+                    pressure,
+                },
+            );
+        } else {
+            // Up/Cancel 时缺失历史坐标（异常序列）：用本次坐标补一个临时触点以完成抬起注入。
+            self.touch_contacts.entry(slot).or_insert(TouchContact {
+                remote_id: pointer_id,
+                px,
+                py,
+                pressure,
+            });
+        }
+        if phase == PointerPhase::Down && self.primary_touch.is_none() {
+            self.primary_touch = Some(pointer_id);
+        }
+        let current_flags = match phase {
+            PointerPhase::Down => POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+            PointerPhase::Move => {
+                POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+            }
+            PointerPhase::Up => POINTER_FLAG_UP,
+            PointerPhase::Cancel => POINTER_FLAG_UP | POINTER_FLAG_CANCELED,
+            _ => return Ok(()),
+        };
+        // 整组提交：本次事件触点用当前 phase flags，其余活跃触点补 UPDATE/INRANGE/INCONTACT
+        // 及其最近坐标，主触点排数组首位并带 PRIMARY。
+        let primary = self.primary_touch;
+        let mut entries: Vec<(u32, TouchContact)> =
+            self.touch_contacts.iter().map(|(&s, &c)| (s, c)).collect();
+        entries.sort_by_key(|(s, c)| (Some(c.remote_id) != primary, *s));
+        let infos: Vec<POINTER_TYPE_INFO> = entries
+            .iter()
+            .map(|(s, c)| {
+                let mut flags = if *s == slot {
+                    current_flags
+                } else {
+                    POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+                };
+                if Some(c.remote_id) == primary {
+                    flags |= POINTER_FLAG_PRIMARY;
+                }
+                self.touch_pointer_info(*s, flags, *c)
+            })
+            .collect();
+        let Some(device) = self.ensure_pointer_device(PointerKind::Touch) else {
+            if new_slot {
+                self.touch_slots.remove(&pointer_id);
+                self.touch_contacts.remove(&slot);
+            }
+            self.refresh_primary_touch();
+            return Ok(());
+        };
+        let ok = unsafe { inject(device, infos.as_ptr(), infos.len() as u32) };
+        if !ok.as_bool() {
+            crate::log_diag(&format!(
+                "[rd-host-input] InjectSyntheticPointerInput failed kind=Touch phase={phase:?} err={}",
+                unsafe { windows::Win32::Foundation::GetLastError() }.0
+            ));
+            // 新按下的触点注入失败：回滚槽位与触点，避免留下永不抬起的幽灵触点。
+            if new_slot {
+                self.touch_slots.remove(&pointer_id);
+                self.touch_contacts.remove(&slot);
+                self.refresh_primary_touch();
+            }
+            return Ok(());
+        }
+        if matches!(phase, PointerPhase::Up | PointerPhase::Cancel) {
+            self.touch_slots.remove(&pointer_id);
+            self.touch_contacts.remove(&slot);
+            self.refresh_primary_touch();
+        }
+        Ok(())
+    }
+
+    fn inject_pen(
+        &mut self,
+        phase: PointerPhase,
+        x: f64,
+        y: f64,
+        pressure: f64,
+        tilt_x: f64,
+        tilt_y: f64,
+    ) -> Result<(), String> {
+        let a = api().ok_or_else(|| "user32.dll unavailable".to_string())?;
+        ensure_thread_on_input_desktop(a);
+        let Some(inject) = a.inject_synthetic_pointer else {
+            return Ok(());
+        };
+        let (px, py) = self.norm_to_pixel(x, y);
+        let (flags, new_contact) = pen_flags_for(phase, self.pen_in_contact);
+        let pixel = POINT { x: px, y: py };
+        let (pen_mask, pressure_u32) = if new_contact {
+            (
+                PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y,
+                (pressure.clamp(0.0, 1.0) * 1024.0).round() as u32,
+            )
+        } else {
+            // 悬停/离开：不携带压力与倾角数据。
+            (0, 0)
+        };
+        let info = POINTER_TYPE_INFO {
+            r#type: PT_PEN,
+            Anonymous: POINTER_TYPE_INFO_0 {
+                penInfo: POINTER_PEN_INFO {
+                    pointerInfo: POINTER_INFO {
+                        pointerType: PT_PEN,
+                        pointerId: 0,
+                        pointerFlags: POINTER_FLAGS(flags),
+                        ptPixelLocation: pixel,
+                        ptPixelLocationRaw: pixel,
+                        ..Default::default()
+                    },
+                    penFlags: 0,
+                    penMask: pen_mask,
+                    pressure: pressure_u32,
+                    rotation: 0,
+                    tiltX: tilt_x.round().clamp(-90.0, 90.0) as i32,
+                    tiltY: tilt_y.round().clamp(-90.0, 90.0) as i32,
+                },
+            },
+        };
+        let Some(device) = self.ensure_pointer_device(PointerKind::Pen) else {
+            return Ok(());
+        };
+        let ok = unsafe { inject(device, &info as *const POINTER_TYPE_INFO, 1) };
+        if !ok.as_bool() {
+            crate::log_diag(&format!(
+                "[rd-host-input] InjectSyntheticPointerInput failed kind=Pen phase={phase:?} err={}",
+                unsafe { windows::Win32::Foundation::GetLastError() }.0
+            ));
+            return Ok(());
+        }
+        self.pen_in_contact = new_contact;
+        Ok(())
+    }
+
+    /// 平滑滚轮：把 CSS 像素增量累积成整数滚轮单位（120 为一格），按整数增量分片注入。
+    fn apply_wheel_smooth(&mut self, dx: f64, dy: f64) -> Result<(), String> {
+        const PX_PER_NOTCH: f64 = 100.0;
+        let ux = self.wheel_accum_x + dx.clamp(-2000.0, 2000.0) * 120.0 / PX_PER_NOTCH;
+        let uy = self.wheel_accum_y + dy.clamp(-2000.0, 2000.0) * 120.0 / PX_PER_NOTCH;
+        let ix = ux.trunc() as i32;
+        let iy = uy.trunc() as i32;
+        self.wheel_accum_x = ux - ix as f64;
+        self.wheel_accum_y = uy - iy as f64;
+        // 浏览器 deltaY 正方向为向下；现有 MouseWheel 约定正值向上，所以取负。
+        if iy != 0 {
+            self.send(WinInput {
+                r#type: INPUT_MOUSE,
+                u: InputUnion {
+                    mi: MouseInput {
+                        dx: 0,
+                        dy: 0,
+                        mouse_data: (-iy) as u32,
+                        dw_flags: MOUSEEVENTF_WHEEL,
+                        time: 0,
+                        dw_extra_info: 0,
+                    },
+                },
+            })?;
+        }
+        if ix != 0 {
+            self.send(WinInput {
+                r#type: INPUT_MOUSE,
+                u: InputUnion {
+                    mi: MouseInput {
+                        dx: 0,
+                        dy: 0,
+                        mouse_data: ix as u32,
+                        dw_flags: MOUSEEVENTF_HWHEEL,
+                        time: 0,
+                        dw_extra_info: 0,
+                    },
+                },
+            })?;
+        }
+        Ok(())
     }
 
     fn send(&self, input: WinInput) -> Result<(), String> {
@@ -858,6 +1345,26 @@ impl InputBackend for WinInputBackend {
                 }
                 Ok(())
             }
+            InputEvent::WheelSmooth { dx, dy } => self.apply_wheel_smooth(*dx, *dy),
+            InputEvent::Pointer {
+                pointer_kind,
+                pointer_id,
+                phase,
+                x,
+                y,
+                pressure,
+                tilt_x,
+                tilt_y,
+            } => self.inject_pointer(
+                *pointer_kind,
+                *pointer_id,
+                *phase,
+                *x,
+                *y,
+                *pressure,
+                *tilt_x,
+                *tilt_y,
+            ),
             InputEvent::Key { code, down } => {
                 let Some((vk, extended)) = dom_code_to_vk(code) else {
                     return Ok(()); // 未知键静默忽略，不中断会话
@@ -885,6 +1392,21 @@ impl InputBackend for WinInputBackend {
                         },
                     },
                 })
+            }
+        }
+    }
+}
+
+impl Drop for WinInputBackend {
+    fn drop(&mut self) {
+        if let Some(a) = api() {
+            if let Some(destroy) = a.destroy_synthetic_pointer {
+                for raw in [self.touch_device.take(), self.pen_device.take()]
+                    .into_iter()
+                    .flatten()
+                {
+                    unsafe { destroy(HSYNTHETICPOINTERDEVICE(raw as *mut std::ffi::c_void)) };
+                }
             }
         }
     }
@@ -918,14 +1440,18 @@ mod tests {
         if sig.4 != 1 {
             return; // 多显示器环境由真机验收覆盖，单元测试只断言单屏布局
         }
+        let (lx, ly, lw, lh, _) = sig;
+        // 从实时布局构造必然陈旧的快照，避免测试机真实分辨率恰好等于历史样例 2874×1458 时误报。
+        let stale_w = if lw == 2874 { lw + 128 } else { 2874 };
+        let stale_h = if lh == 1458 { lh + 64 } else { 1458 };
         let stale = DisplayInfo {
             index: 0,
             adapter_index: 0,
             output_index: 0,
             name: "\\\\.\\DISPLAY1".into(),
             adapter_name: "stale".into(),
-            width: 2874,
-            height: 1458,
+            width: stale_w,
+            height: stale_h,
             x: 0,
             y: 0,
             rotation: 0,
@@ -938,27 +1464,60 @@ mod tests {
                 .unwrap();
         // 模拟启动时拿到的陈旧快照与新布局签名不一致。
         backend.geometry = geometry_for_displays(std::slice::from_ref(&stale), &stale);
-        backend.last_layout = Some((0, 0, 2874, 1458, 1));
+        backend.last_layout = Some((0, 0, stale_w, stale_h, 1));
         backend.last_refresh_at = Instant::now() - Duration::from_secs(10);
         backend.refresh_geometry_live();
-        let (lx, ly, lw, lh, _) = sig;
-        assert_eq!(
-            (
-                backend.geometry.x,
-                backend.geometry.y,
-                backend.geometry.width,
-                backend.geometry.height
-            ),
-            (lx, ly, lw, lh)
-        );
+        // 实时布局签名必须已更新（可能按进程 DPI 感知缩放为逻辑像素，宽度/高度不超过物理尺寸）。
+        assert_eq!(backend.last_layout, Some((lx, ly, lw, lh, sig.4)));
+        assert!(backend.geometry.width <= lw && backend.geometry.height <= lh);
+        assert_eq!((backend.geometry.x, backend.geometry.y), (lx, ly));
         assert_ne!(
             (backend.geometry.width, backend.geometry.height),
-            (2874, 1458)
+            (stale_w, stale_h)
         );
         // 归一化坐标必须落在实时尺寸内（旧实现 0.79×2873=2269 会越过 2560 宽的实际屏幕缩放范围）。
         let nx = 0.7898f64;
         let px =
             (backend.geometry.x as f64 + nx * (backend.geometry.width as f64 - 1.0)).round() as i32;
         assert!(px < lx + lw as i32);
+    }
+
+    /// Wave 4：手写笔悬停（未接触）与接触态的 flags/状态必须分离，避免 hover 被当成按下拖动。
+    #[test]
+    fn pen_flags_separate_hover_and_contact() {
+        let (f, contact) = pen_flags_for(PointerPhase::Down, false);
+        assert!(contact);
+        assert_eq!(
+            f,
+            POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+        );
+        assert_eq!(
+            pen_flags_for(PointerPhase::Move, true),
+            (
+                POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+                true
+            )
+        );
+        // 未接触时 Move 即悬停：不能带 INCONTACT。
+        assert_eq!(
+            pen_flags_for(PointerPhase::Move, false),
+            (POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE, false)
+        );
+        assert_eq!(
+            pen_flags_for(PointerPhase::Hover, true),
+            (POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE, false)
+        );
+        assert_eq!(
+            pen_flags_for(PointerPhase::HoverEnd, false),
+            (POINTER_FLAG_UPDATE, false)
+        );
+        assert_eq!(
+            pen_flags_for(PointerPhase::Up, true),
+            (POINTER_FLAG_UP, false)
+        );
+        assert_eq!(
+            pen_flags_for(PointerPhase::Cancel, true),
+            (POINTER_FLAG_UP | POINTER_FLAG_CANCELED, false)
+        );
     }
 }

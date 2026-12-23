@@ -8,14 +8,21 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use crate::audio::{
-    decode_stereo_ima_adpcm, encode_stereo_ima_adpcm, is_silent_pcm16, AUDIO_FRAME_SAMPLES,
-    AUDIO_SAMPLE_RATE,
+    is_silent_pcm16, AudioPacket, AudioPlaybackDecoder, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE,
 };
 
-/// 启动 Linux `parec` 后台采集线程，每 20 ms 产出一条 IMA-ADPCM 编码包。
+/// 读取 `/proc/<pid>/stat` 第 22 字段（进程启动 tick），用于 pidfd 不可用时防 PID 复用误杀。
+fn proc_start_ticks(pid: i32) -> Option<u64> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let idx = text.rfind(')')?;
+    let rest = text.get(idx + 2..)?;
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// 启动 Linux `parec` 后台采集线程，每 20 ms 产出一条 PCM16 音频包（由 Host 侧决定编码）。
 pub fn spawn_loopback_capture(
     stop: Arc<AtomicBool>,
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: mpsc::Sender<AudioPacket>,
 ) -> Result<std::thread::JoinHandle<()>, String> {
     // 探测默认输出设备的 monitor 源
     let mut child = Command::new("parec")
@@ -36,6 +43,32 @@ pub fn spawn_loopback_capture(
         .take()
         .ok_or_else(|| "parec stdout unavailable".to_string())?;
 
+    // P1-21：静音挂起时 parec 不再写 stdout，阻塞的 read_exact 永不返回；
+    // 由看门狗在 stop 置位时主动 SIGTERM 子进程，保证线程能及时退出并回收进程。
+    let parec_pid = child.id() as i32;
+    let start_ticks = proc_start_ticks(parec_pid);
+    let mut pidfd = unsafe { libc::syscall(434, parec_pid, 0) } as i32; // SYS_pidfd_open
+    if pidfd < 0 {
+        pidfd = -1;
+    }
+    let stop_watch = stop.clone();
+    let _ = std::thread::Builder::new()
+        .name("mrd-linux-audio-wd".into())
+        .spawn(move || {
+            while !stop_watch.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            unsafe {
+                if pidfd >= 0 {
+                    // pidfd 固定进程身份，不会因 PID 复用误杀无关进程。
+                    let _ = libc::syscall(424, pidfd, libc::SIGTERM, std::ptr::null::<u8>(), 0);
+                    libc::close(pidfd);
+                } else if start_ticks.is_some() && proc_start_ticks(parec_pid) == start_ticks {
+                    let _ = libc::kill(parec_pid, libc::SIGTERM);
+                }
+            }
+        });
+
     std::thread::Builder::new()
         .name("mrd-linux-audio".into())
         .spawn(move || {
@@ -50,8 +83,7 @@ pub fn spawn_loopback_capture(
                     *dst = i16::from_le_bytes(*chunk);
                 }
                 if !is_silent_pcm16(&pcm) {
-                    let pkt = encode_stereo_ima_adpcm(&pcm);
-                    let _ = tx.try_send(pkt);
+                    let _ = tx.try_send(AudioPacket::Pcm16(pcm.clone()));
                 }
             }
             let _ = child.kill();
@@ -60,14 +92,14 @@ pub fn spawn_loopback_capture(
         .map_err(|e| format!("spawn linux audio thread failed: {e}"))
 }
 
-/// 启动远程麦克风播放线程（Phase 3，Linux）：接收主控端上行的 20 ms IMA-ADPCM 语音帧，
+/// 启动远程麦克风播放线程（Phase 3，Linux）：接收主控端上行的强类型音频包（Opus / 旧 IMA / PCM），
 /// 解码为 48 kHz 立体声 PCM16 后喂给系统播放管线（`pw-cat` → `pacat` → `aplay` 依次回退）。
 ///
 /// 搭配 PipeWire/PulseAudio 的虚拟 null-sink + loopback，可把远端语音桥接为被控端
 /// 虚拟麦克风输入（无需内核驱动）。`stop` 置位后线程退出并回收子进程。
 pub fn spawn_mic_player(
     stop: Arc<AtomicBool>,
-    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    rx: std::sync::mpsc::Receiver<AudioPacket>,
 ) -> Result<(std::thread::JoinHandle<()>, &'static str), String> {
     // 探测可用的播放命令（只检查可执行文件是否存在，不启动进程）
     let which = |name: &str| -> bool {
@@ -130,6 +162,8 @@ pub fn spawn_mic_player(
         );
     };
 
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    let stop_thread = Arc::clone(&stop);
     let handle = std::thread::Builder::new()
         .name("mrd-linux-mic-play".into())
         .spawn(move || {
@@ -140,12 +174,19 @@ pub fn spawn_mic_player(
                 .stderr(Stdio::null())
                 .spawn()
             {
-                Ok(c) => c,
-                Err(_) => return,
+                Ok(c) => {
+                    let _ = ready_tx.send(Ok(()));
+                    c
+                }
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("spawn {cmd} failed: {e}")));
+                    return;
+                }
             };
             let mut stdin = match child.stdin.take() {
                 Some(s) => s,
                 None => {
+                    let _ = ready_tx.send(Err(format!("{cmd} stdin unavailable")));
                     let _ = child.kill();
                     let _ = child.wait();
                     return;
@@ -153,13 +194,16 @@ pub fn spawn_mic_player(
             };
             use std::io::Write as _;
             let mut pcm_buf = vec![0i16; AUDIO_FRAME_SAMPLES * 2];
+            let mut decoder = AudioPlaybackDecoder::new();
             loop {
-                if stop.load(Ordering::Relaxed) {
+                if stop_thread.load(Ordering::Relaxed) {
                     break;
                 }
                 match rx.recv_timeout(std::time::Duration::from_millis(50)) {
                     Ok(pkt) => {
-                        if let Ok(samples) = decode_stereo_ima_adpcm(&pkt) {
+                        if let Ok(samples) =
+                            decoder.decode(&pkt, AUDIO_FRAME_SAMPLES, 2, AUDIO_SAMPLE_RATE)
+                        {
                             pcm_buf.clear();
                             pcm_buf.extend_from_slice(&samples);
                             // 丢弃过长帧，只播放标准 20ms 帧（960 samples/ch）
@@ -184,5 +228,16 @@ pub fn spawn_mic_player(
             let _ = child.wait();
         })
         .map_err(|e| format!("spawn linux mic player thread failed: {e}"))?;
-    Ok((handle, label))
+    // P1-21：等待播放端真正启动，不再把子进程启动失败静默吞在后台线程里。
+    match ready_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+        Ok(Ok(())) => Ok((handle, label)),
+        Ok(Err(e)) => {
+            let _ = handle.join();
+            Err(e)
+        }
+        Err(_) => {
+            stop.store(true, Ordering::Relaxed);
+            Err("linux mic playback backend startup timed out".into())
+        }
+    }
 }

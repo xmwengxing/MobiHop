@@ -1511,7 +1511,7 @@ async fn boot_load_plugin_once(state: &ApiState, plugin_id: &str) -> bool {
     }
 }
 
-async fn ensure_remote_desktop_host_synced(state: &ApiState, force_start: bool) -> bool {
+pub(crate) async fn ensure_remote_desktop_host_synced(state: &ApiState, force_start: bool) -> bool {
     const RD_PLUGIN_ID: &str = "com.mobihop.remote-desktop";
     let Some(lifecycle) = state.plugins.lifecycle() else {
         return true;
@@ -1555,7 +1555,7 @@ async fn ensure_remote_desktop_host_synced(state: &ApiState, force_start: bool) 
     // 收集组网内全部其它节点的虚拟 IP 作为互信直控名单
     let mut trusted_peers: Vec<String> = Vec::new();
     for desc in state.view.descriptors().await {
-        if desc.node_id == self_desc.node_id {
+        if desc.node_id == self_desc.node_id || state.view.is_relay_node(desc.node_id) {
             continue;
         }
         if let Some(ip) = desc.virtual_ipv4 {
@@ -1593,6 +1593,14 @@ async fn ensure_remote_desktop_host_synced(state: &ApiState, force_start: bool) 
         .get("auth_account")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let auth_password = cfg
+        .get("auth_password")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let prevent_sleep = cfg
+        .get("prevent_sleep")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
     let allow_assist = cfg
         .get("allow_assist")
         .and_then(Value::as_bool)
@@ -1601,6 +1609,15 @@ async fn ensure_remote_desktop_host_synced(state: &ApiState, force_start: bool) 
         .get("allow_power")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let dsu_enabled = cfg
+        .get("dsu_enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let dsu_port = cfg
+        .get("dsu_port")
+        .and_then(Value::as_u64)
+        .filter(|&p| (1024..=65535).contains(&p))
+        .unwrap_or(26760) as u16;
 
     // 1) 查询 companion 当前状态（首次调用会自动拉起 mobihop-rd-host.exe）
     let h1 = handler.clone();
@@ -1614,6 +1631,15 @@ async fn ensure_remote_desktop_host_synced(state: &ApiState, force_start: bool) 
 
     let host_running = status_val.get("host").is_some_and(|h| !h.is_null());
     if !host_running {
+        if !force_start
+            && status_val
+                .get("hostStoppedManually")
+                .and_then(Value::as_bool)
+                == Some(true)
+        {
+            // 用户手动停止了被控：后台巡检尊重该决定，不自动拉起（显式启用/打开时 force_start 可再拉起）。
+            return true;
+        }
         if let Some(blocker) = status_val.get("hostStartBlocker").filter(|b| !b.is_null()) {
             // 服务会话（session 0）下采集不可用：丢弃该 companion 进程，返回 false 交给重试；
             // 用户登录交互会话后，巡检/开机加载会重新拉起 companion 并 relaunch 到桌面会话。
@@ -1628,6 +1654,7 @@ async fn ensure_remote_desktop_host_synced(state: &ApiState, force_start: bool) 
         } else {
             format!("{local_vip}:{listen_port}")
         };
+        let want_device_auth = restrict_direct && auth_account;
         let start_args = json!({
             "bindAddr": bind_addr,
             "advertiseIp": local_vip,
@@ -1635,12 +1662,16 @@ async fn ensure_remote_desktop_host_synced(state: &ApiState, force_start: bool) 
             "preset": default_preset,
             "transport": "quic",
             "persistent": true,
-            "allowControl": if restrict_direct { auth_account } else { true },
+            "allowControl": if restrict_direct { auth_account || auth_password } else { true },
             "allowMeshTrust": !restrict_direct,
             "trustedPeerVips": if restrict_direct { Vec::<String>::new() } else { trusted_peers },
             "allowAssist": allow_assist,
-            "allowDeviceAccountAuth": auth_account,
+            "allowDeviceAccountAuth": want_device_auth,
             "allowPowerActions": allow_power,
+            "autoGeneratePassword": restrict_direct && auth_password,
+            "preventSleep": prevent_sleep,
+            "dsuEnabled": dsu_enabled,
+            "dsuPort": dsu_port,
         });
         let h2 = handler.clone();
         match tokio::task::spawn_blocking(move || {
@@ -1674,7 +1705,8 @@ async fn ensure_remote_desktop_host_synced(state: &ApiState, force_start: bool) 
             Err(_) => false,
         }
     } else {
-        // 已运行：仅当 trustedPeerCount 与当前组网对端数量不一致时热更新信任集（避免活跃会话守卫报错）。
+        // 已运行：与 app.js 同口径精确对账信任集/认证开关，只在确有差异且无入站会话时热更新，
+        // 避免 8s/15s 两套口径（是否过滤离线、是否含双栈、restrictDirect 门控）互相覆盖。
         let cur_count = status_val
             .pointer("/host/trusted_peer_count")
             .and_then(Value::as_u64)
@@ -1683,10 +1715,95 @@ async fn ensure_remote_desktop_host_synced(state: &ApiState, force_start: bool) 
             .pointer("/host/inbound")
             .and_then(Value::as_array)
             .is_some_and(|a| !a.is_empty());
-        if !has_inbound && !restrict_direct && cur_count != trusted_peers.len() {
-            let upd_args = json!({
-                "trustedPeerVips": trusted_peers,
+        let want_mesh_trust = !restrict_direct;
+        let want_trusted: Vec<String> = if restrict_direct {
+            Vec::new()
+        } else {
+            trusted_peers.clone()
+        };
+        let cur_trusted: Option<Vec<String>> = status_val
+            .pointer("/host/trusted_peer_vips")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                let mut v: Vec<String> = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| {
+                        s.trim()
+                            .parse::<std::net::IpAddr>()
+                            .map(|ip| ip.to_string())
+                            .unwrap_or_else(|_| s.trim().to_ascii_lowercase())
+                    })
+                    .collect();
+                v.sort();
+                v.dedup();
+                v
             });
+        let trusted_matches = match &cur_trusted {
+            Some(list) => *list == want_trusted,
+            None => cur_count == want_trusted.len(),
+        };
+        let cur_mesh_trust = status_val
+            .pointer("/host/allow_mesh_trust")
+            .and_then(Value::as_bool)
+            .unwrap_or(want_mesh_trust);
+        let want_device_auth = restrict_direct && auth_account;
+        let cur_device_auth = status_val
+            .pointer("/host/allow_device_account_auth")
+            .and_then(Value::as_bool)
+            .unwrap_or(want_device_auth);
+        let cur_password = status_val
+            .pointer("/host/direct_mode")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let want_password = restrict_direct && auth_password;
+        let mut upd_args = json!({});
+        let cur_assist = status_val
+            .pointer("/host/allow_assist")
+            .and_then(Value::as_bool);
+        let cur_power = status_val
+            .pointer("/host/allow_power_actions")
+            .and_then(Value::as_bool);
+        if !has_inbound
+            && (!trusted_matches
+                || cur_mesh_trust != want_mesh_trust
+                || cur_device_auth != want_device_auth
+                || cur_password != want_password
+                || cur_assist != Some(allow_assist)
+                || cur_power != Some(allow_power))
+        {
+            upd_args["trustedPeerVips"] = json!(if restrict_direct {
+                Vec::<String>::new()
+            } else {
+                trusted_peers
+            });
+            upd_args["allowMeshTrust"] = json!(want_mesh_trust);
+            upd_args["allowDeviceAccountAuth"] = json!(want_device_auth);
+            upd_args["authPassword"] = json!(want_password);
+            upd_args["allowAssist"] = json!(allow_assist);
+            upd_args["allowPowerActions"] = json!(allow_power);
+        }
+        // 以下两项允许活跃会话期间热更新（面板保存设置后的行为与此一致）。
+        let cur_prevent_sleep = status_val
+            .pointer("/host/prevent_sleep")
+            .and_then(Value::as_bool);
+        if cur_prevent_sleep != Some(prevent_sleep) {
+            upd_args["preventSleep"] = json!(prevent_sleep);
+        }
+        let want_preset = parse_preset_dims(&default_preset);
+        let cur_preset = status_val.pointer("/host/stream").and_then(|s| {
+            Some((
+                s.get("max_width")?.as_u64()? as u32,
+                s.get("max_height")?.as_u64()? as u32,
+                s.get("fps")?.as_u64()? as u32,
+            ))
+        });
+        if let (Some(want), Some(cur)) = (want_preset, cur_preset) {
+            if want != cur {
+                upd_args["preset"] = json!(default_preset);
+            }
+        }
+        if upd_args.as_object().is_some_and(|o| !o.is_empty()) {
             let h2 = handler.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 h2.call_native(RD_PLUGIN_ID, "desktop_host_settings_update", upd_args)
@@ -1695,6 +1812,26 @@ async fn ensure_remote_desktop_host_synced(state: &ApiState, force_start: bool) 
         }
         true
     }
+}
+
+/// 解析 `720p60` / `2k60` / `4k30` 形式的预设为编码目标尺寸与帧率，用于判断是否需要热更新。
+fn parse_preset_dims(name: &str) -> Option<(u32, u32, u32)> {
+    let lower = name.to_ascii_lowercase();
+    let (height_part, fps_part) = if let Some(rest) = lower.strip_prefix("2k") {
+        ("2k", rest)
+    } else if let Some(rest) = lower.strip_prefix("4k") {
+        ("4k", rest)
+    } else {
+        lower.split_once('p')?
+    };
+    let height = match height_part {
+        "2k" => 1440,
+        "4k" => 2160,
+        other => other.parse::<u32>().ok()?,
+    };
+    let fps = fps_part.parse::<u32>().ok()?;
+    let width = ((height as f64) * 16.0 / 9.0).round() as u32;
+    Some((width & !1, height, fps))
 }
 
 /// 文件传输插件：启用时立即拉起 Companion 与后台接收 daemon，不等用户打开界面。

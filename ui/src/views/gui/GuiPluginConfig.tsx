@@ -54,7 +54,7 @@ export function GuiPluginConfig({ plugin }: { plugin: PluginSummary }) {
 
   if (!plugin.hasConfig) return null;
 
-  const enumItems = snapshot?.items.filter((item) => item.type === 'enum') ?? [];
+  const enumItems = snapshot?.items.filter((item) => item.type === 'enum' && !item.hidden) ?? [];
 
   async function change(key: string, value: string) {
     if (!snapshot || saving) return;

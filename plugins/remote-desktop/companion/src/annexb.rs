@@ -15,6 +15,7 @@ pub const HEVC_NAL_CRA_NUT: u8 = 21;
 pub const HEVC_NAL_VPS: u8 = 32;
 pub const HEVC_NAL_SPS: u8 = 33;
 pub const HEVC_NAL_PPS: u8 = 34;
+pub const HEVC_NAL_SEI: u8 = 39;
 
 /// 返回每个 NAL 单元（不含起始码）的字节范围。
 pub fn nal_units(data: &[u8]) -> Vec<std::ops::Range<usize>> {
@@ -107,7 +108,59 @@ pub fn inspect_for_codec(codec: crate::video::VideoCodec, data: &[u8]) -> Stream
                 slices: h.slices,
             }
         }
+        crate::video::VideoCodec::Av1 => inspect_av1(data),
     }
+}
+
+/// 检查 AV1 低开销 OBU 临时单元：关键帧以随帧重复的 sequence header 判断。
+pub fn inspect_av1(data: &[u8]) -> StreamInfo {
+    let mut info = StreamInfo::default();
+    let mut i = 0usize;
+    while i < data.len() {
+        let b = data[i];
+        if b & 0x80 != 0 {
+            break;
+        }
+        let obu_type = (b >> 3) & 0x0f;
+        let has_ext = b & 0x04 != 0;
+        let has_size = b & 0x02 != 0;
+        i += 1 + usize::from(has_ext);
+        let mut size = None;
+        if has_size {
+            let mut value = 0usize;
+            let mut shift = 0;
+            let mut ok = false;
+            while i < data.len() && shift <= 28 {
+                let byte = data[i];
+                i += 1;
+                value |= ((byte & 0x7f) as usize) << shift;
+                if byte & 0x80 == 0 {
+                    ok = true;
+                    break;
+                }
+                shift += 7;
+            }
+            if !ok || value > data.len() - i {
+                break;
+            }
+            size = Some(value);
+        }
+        let payload_end = match size {
+            Some(n) => i + n,
+            None => data.len(),
+        };
+        match obu_type {
+            1 => {
+                info.has_sps = true;
+                info.has_pps = true;
+            }
+            3 | 6 => info.slices += 1,
+            _ => {}
+        }
+        i = payload_end;
+    }
+    info.has_idr = info.has_sps && info.slices > 0;
+    info
 }
 
 pub fn inspect(data: &[u8]) -> StreamInfo {
@@ -147,6 +200,97 @@ pub fn sps_facts(sps_nal: &[u8]) -> Option<(u8, u32)> {
         _ => 1,
     };
     Some((profile, chroma))
+}
+
+/// 从 HEVC SPS 读取 `(general_profile_idc, bit_depth_luma)`。
+/// Main10 应为 `(2, 10)`；用于验证硬件 MFT 是否真的协商出了 10 位输出而不是静默降级。
+pub fn hevc_sps_facts(sps_nal: &[u8]) -> Option<(u8, u32)> {
+    if sps_nal.len() < 4 || hevc_nal_type(sps_nal)? != HEVC_NAL_SPS {
+        return None;
+    }
+    let rbsp = unescape(&sps_nal[2..]);
+    let mut r = BitReader::new(&rbsp);
+    r.bits(4)?; // sps_video_parameter_set_id
+    let max_sub_layers_minus1 = r.bits(3)? as usize;
+    r.bits(1)?; // sps_temporal_id_nesting_flag
+    let profile_byte = r.bits(8)? as u8;
+    let profile_idc = profile_byte & 0x1f;
+    r.bits(32)?; // general_profile_compatibility_flags
+    r.bits(48)?; // general_constraint_indicator_flags
+    r.bits(8)?; // general_level_idc
+    let mut sub_profile_present = [false; 8];
+    let mut sub_level_present = [false; 8];
+    for i in 0..max_sub_layers_minus1 {
+        sub_profile_present[i] = r.bits(1)? == 1;
+        sub_level_present[i] = r.bits(1)? == 1;
+    }
+    if max_sub_layers_minus1 > 0 {
+        for _ in max_sub_layers_minus1..8 {
+            r.bits(2)?;
+        }
+    }
+    for i in 0..max_sub_layers_minus1 {
+        if sub_profile_present[i] {
+            // 2+1+5 profile + 32 compat + 48 constraint = 88 bits
+            r.bits(88)?;
+        }
+        if sub_level_present[i] {
+            r.bits(8)?;
+        }
+    }
+    r.ue()?; // sps_seq_parameter_set_id
+    let chroma = r.ue()?;
+    if chroma == 3 {
+        r.bits(1)?; // separate_colour_plane_flag
+    }
+    r.ue()?; // pic_width_in_luma_samples
+    r.ue()?; // pic_height_in_luma_samples
+    if r.bits(1)? == 1 {
+        r.ue()?;
+        r.ue()?;
+        r.ue()?;
+        r.ue()?;
+    }
+    let bit_depth_luma = r.ue()? + 8;
+    let _bit_depth_chroma = r.ue()? + 8;
+    Some((profile_idc, bit_depth_luma))
+}
+
+/// 从 HEVC SPS 读取 `chroma_format_idc`（4:2:0 = 1，4:4:4 = 3）。
+pub fn hevc_sps_chroma_format(sps_nal: &[u8]) -> Option<u32> {
+    if sps_nal.len() < 4 || hevc_nal_type(sps_nal)? != HEVC_NAL_SPS {
+        return None;
+    }
+    let rbsp = unescape(&sps_nal[2..]);
+    let mut r = BitReader::new(&rbsp);
+    r.bits(4)?;
+    let max_sub_layers_minus1 = r.bits(3)? as usize;
+    r.bits(1)?;
+    r.bits(8)?;
+    r.bits(32)?;
+    r.bits(48)?;
+    r.bits(8)?;
+    let mut sub_profile_present = [false; 8];
+    let mut sub_level_present = [false; 8];
+    for i in 0..max_sub_layers_minus1 {
+        sub_profile_present[i] = r.bits(1)? == 1;
+        sub_level_present[i] = r.bits(1)? == 1;
+    }
+    if max_sub_layers_minus1 > 0 {
+        for _ in max_sub_layers_minus1..8 {
+            r.bits(2)?;
+        }
+    }
+    for i in 0..max_sub_layers_minus1 {
+        if sub_profile_present[i] {
+            r.bits(88)?;
+        }
+        if sub_level_present[i] {
+            r.bits(8)?;
+        }
+    }
+    r.ue()?;
+    r.ue()
 }
 
 /// 从 SPS 中解析宽高（仅支持 baseline/main/high 常见子集，不处理缩放表以外的特殊 profile 分支）。
@@ -402,5 +546,19 @@ mod tests {
         let p_frame = [0, 0, 1, (1 << 1), 0x01, 0xee]; // TRAIL_R (1)
         let p_info = inspect_hevc(&p_frame);
         assert!(!p_info.has_idr && p_info.slices == 1);
+    }
+
+    #[test]
+    fn av1_inspect_detects_sequence_header_and_frame_obus() {
+        // OBU header: type<<3 | has_size(0x02)；keyframe 临时单元含 seq(1)+frame(6)。
+        let key = [0x0a, 0x02, 0xaa, 0xbb, 0x32, 0x01, 0xcc];
+        let info = inspect_for_codec(crate::video::VideoCodec::Av1, &key);
+        assert!(info.has_sps && info.has_pps && info.has_idr);
+        assert_eq!(info.slices, 1);
+        // P 帧只有 frame OBU，不带 sequence header。
+        let p = [0x32, 0x01, 0xdd];
+        let p_info = inspect_for_codec(crate::video::VideoCodec::Av1, &p);
+        assert!(!p_info.has_idr);
+        assert_eq!(p_info.slices, 1);
     }
 }

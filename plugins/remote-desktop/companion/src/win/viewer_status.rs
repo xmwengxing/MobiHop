@@ -21,14 +21,15 @@ use windows::Win32::Graphics::Gdi::{
     MONITORINFO, MONITOR_DEFAULTTOPRIMARY, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
     GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    TranslateMessage, GWLP_USERDATA, HWND_TOP, IDC_ARROW, MSG, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SW_SHOW, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_PAINT, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_SYSMENU, WS_VISIBLE,
+    TranslateMessage, GWLP_USERDATA, HWND_TOP, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOW, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_PAINT, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN,
+    WS_SYSMENU, WS_VISIBLE,
 };
 
 const STATUS_CLASS_NAME: PCWSTR = w!("MobiHopViewerStatusClass");
@@ -229,8 +230,10 @@ fn run_status_window(
 }
 
 fn centered_geometry() -> (i32, i32, i32, i32) {
-    const WIN_W: i32 = 640;
-    const WIN_H: i32 = 300;
+    // P1-18：按系统 DPI 换算逻辑尺寸，高 DPI 下不再固定 640×300 物理像素导致文本重叠。
+    let scale = unsafe { GetDpiForSystem() }.max(96) as f32 / 96.0;
+    let win_w = (640.0 * scale).round() as i32;
+    let win_h = (300.0 * scale).round() as i32;
     let (left, top, right, bottom) = unsafe {
         let mon = MonitorFromPoint(
             windows::Win32::Foundation::POINT { x: 0, y: 0 },
@@ -247,11 +250,11 @@ fn centered_geometry() -> (i32, i32, i32, i32) {
             (0, 0, 1280, 720)
         }
     };
-    let wa_w = (right - left).max(WIN_W);
-    let wa_h = (bottom - top).max(WIN_H);
-    let x = left + (wa_w - WIN_W) / 2;
-    let y = top + (wa_h - WIN_H) / 2;
-    (x, y, WIN_W, WIN_H)
+    let wa_w = (right - left).max(win_w);
+    let wa_h = (bottom - top).max(win_h);
+    let x = left + (wa_w - win_w) / 2;
+    let y = top + (wa_h - win_h) / 2;
+    (x, y, win_w, win_h)
 }
 
 unsafe extern "system" fn status_wnd_proc(
@@ -306,6 +309,23 @@ unsafe extern "system" fn status_wnd_proc(
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
+        WM_DPICHANGED => {
+            let suggested = lparam.0 as *const RECT;
+            if !suggested.is_null() {
+                let r = *suggested;
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOP),
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOACTIVATE,
+                );
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
         WM_PAINT => {
             if !ptr.is_null() {
                 paint_status(hwnd, &*ptr);

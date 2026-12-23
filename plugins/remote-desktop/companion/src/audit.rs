@@ -121,7 +121,9 @@ pub fn sanitize_text(input: &str) -> String {
     }
     let trimmed = input.trim();
     if trimmed.len() > 256 {
-        format!("{}...", &trimmed[..256])
+        // 按 UTF-8 字符边界安全截断，绝不在多字节字符中间切片导致 panic。
+        let end = trimmed.floor_char_boundary(256);
+        format!("{}...", &trimmed[..end])
     } else {
         trimmed.to_string()
     }
@@ -170,5 +172,21 @@ mod tests {
         assert_eq!(second["bytes_sent"], 500_000);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_text_truncates_multibyte_without_panic() {
+        // 300 字节中文（100 个 3 字节字符），256 不是字符边界。
+        let input = "中".repeat(100);
+        let out = sanitize_text(&input);
+        assert!(out.ends_with("..."));
+        assert!(out.len() <= 259);
+        assert!(std::str::from_utf8(out.as_bytes()).is_ok());
+        // 混合长度边界同样安全
+        for pad in 0..8 {
+            let s = format!("{}{}", "a".repeat(pad), "错".repeat(120));
+            let out = sanitize_text(&s);
+            assert!(out.ends_with("..."));
+        }
     }
 }

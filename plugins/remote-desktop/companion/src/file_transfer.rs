@@ -18,8 +18,28 @@ use sha2::{Digest, Sha256};
 pub const FILE_CHUNK_BYTES: usize = 48 * 1024;
 /// 单文件上限（512 MiB）。
 pub const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
+/// 收件箱总容量配额（2 GiB，含进行中上传的已声明大小）。
+pub const MAX_INBOX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// 最多同时进行的上传任务数。
 pub const MAX_CONCURRENT_UPLOADS: usize = 4;
+
+/// 判断路径是否符号链接或 Windows Reparse Point（含目录联接 / 挂载点）。
+pub fn path_is_link_or_reparse(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    let is_symlink = meta.file_type().is_symlink();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        is_symlink || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        is_symlink
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileEntry {
@@ -34,7 +54,7 @@ pub fn sanitize_filename(raw: &str) -> Result<String, String> {
     if name.is_empty() || name.len() > 180 {
         return Err("filename must be 1..=180 bytes".into());
     }
-    if name == "." || name == ".." || name.contains("..") {
+    if name == "." || name == ".." || name.contains("..") || name.ends_with('.') {
         return Err("path traversal is not allowed".into());
     }
     if name.chars().any(|c| {
@@ -73,22 +93,22 @@ pub fn sanitize_filename(raw: &str) -> Result<String, String> {
     Ok(name.to_string())
 }
 
-/// 默认安全收件箱目录：优先当前交互用户桌面 `MobiHop-Inbox`，服务账户回退公共目录，否则临时目录。
+/// 默认安全收件箱目录：优先当前交互用户桌面 `MobiHop-Inbox`，服务账户回退当前用户
+/// 私有目录（`%LOCALAPPDATA%\MobiHop\Inbox`），否则临时目录。
+///
+/// P0-3：绝不回退到全体用户可写的 `%PUBLIC%\Downloads`，避免本地低权用户预置
+/// Junction / Symlink 诱导高完整性进程读写任意文件。
 pub fn default_inbox_dir() -> PathBuf {
     #[cfg(windows)]
     {
         if let Ok(profile) = std::env::var("USERPROFILE") {
             let lower = profile.to_ascii_lowercase();
-            // 服务重拉起进程若继承了 systemprofile，桌面用户资源管理器无法访问/粘贴其中文件，
-            // 改落公共下载目录确保双端文件剪贴板粘贴可读。
             if !lower.contains("systemprofile") {
                 return PathBuf::from(profile).join("Desktop").join("MobiHop-Inbox");
             }
         }
-        if let Ok(public_dir) = std::env::var("PUBLIC") {
-            return PathBuf::from(public_dir)
-                .join("Downloads")
-                .join("MobiHop-Inbox");
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            return PathBuf::from(local).join("MobiHop").join("Inbox");
         }
     }
     #[cfg(not(windows))]
@@ -97,7 +117,7 @@ pub fn default_inbox_dir() -> PathBuf {
             return PathBuf::from(home).join("Downloads").join("MobiHop-Inbox");
         }
     }
-    std::env::temp_dir().join("MobiHop-Inbox")
+    std::env::temp_dir().join(format!("MobiHop-Inbox-{}", std::process::id()))
 }
 
 struct ActiveUpload {
@@ -113,6 +133,16 @@ pub struct FileTransferManager {
     uploads: HashMap<String, ActiveUpload>,
 }
 
+impl Drop for FileTransferManager {
+    fn drop(&mut self) {
+        // P1-13：断线/析构时清理所有未完成上传的 `.part` 文件。
+        for (_, up) in self.uploads.drain() {
+            drop(up.file);
+            let _ = fs::remove_file(&up.part_path);
+        }
+    }
+}
+
 impl FileTransferManager {
     pub fn new(root: PathBuf) -> Self {
         Self {
@@ -125,8 +155,45 @@ impl FileTransferManager {
         &self.root
     }
 
-    fn ensure_root(&self) -> Result<(), String> {
-        fs::create_dir_all(&self.root).map_err(|e| format!("create inbox dir failed: {e}"))
+    /// 创建并校验收件箱根目录：拒绝符号链接 / Reparse Point，返回规范化后的真实路径。
+    fn ensure_root(&self) -> Result<PathBuf, String> {
+        fs::create_dir_all(&self.root).map_err(|e| format!("create inbox dir failed: {e}"))?;
+        if path_is_link_or_reparse(&self.root) {
+            return Err("inbox dir must not be a symlink/reparse point".into());
+        }
+        let canonical =
+            fs::canonicalize(&self.root).map_err(|e| format!("canonicalize inbox dir: {e}"))?;
+        Ok(canonical)
+    }
+
+    fn root_file_path(&self, raw_name: &str) -> Result<(PathBuf, String), String> {
+        let canonical = self.ensure_root()?;
+        let safe_name = sanitize_filename(raw_name)?;
+        let path = canonical.join(&safe_name);
+        if path.parent() != Some(canonical.as_path()) {
+            return Err("resolved path escapes inbox dir".into());
+        }
+        if path_is_link_or_reparse(&path) {
+            return Err("target path is a symlink/reparse point".into());
+        }
+        Ok((path, safe_name))
+    }
+
+    fn existing_inbox_bytes(&self) -> u64 {
+        let mut total = 0u64;
+        if let Ok(rd) = fs::read_dir(&self.root) {
+            for entry in rd.flatten() {
+                if let Ok(meta) = entry.metadata() {
+                    if meta.is_file() {
+                        total = total.saturating_add(meta.len());
+                    }
+                }
+            }
+        }
+        for up in self.uploads.values() {
+            total = total.saturating_add(up.total_bytes);
+        }
+        total
     }
 
     /// 列出安全收件箱目录内的普通文件（跳过 `.part` 临时文件与子目录）。
@@ -171,9 +238,11 @@ impl FileTransferManager {
         total_bytes: u64,
         resume: bool,
     ) -> Result<u64, String> {
-        if self.uploads.len() >= MAX_CONCURRENT_UPLOADS && !self.uploads.contains_key(&transfer_id)
-        {
+        if self.uploads.len() >= MAX_CONCURRENT_UPLOADS {
             return Err("too many concurrent file uploads".into());
+        }
+        if self.uploads.contains_key(&transfer_id) {
+            return Err("duplicate transfer_id".into());
         }
         if total_bytes > MAX_FILE_BYTES {
             return Err(format!(
@@ -182,24 +251,54 @@ impl FileTransferManager {
             ));
         }
         let safe_name = sanitize_filename(raw_name)?;
-        self.ensure_root()?;
-        let part_path = self.root.join(format!("{safe_name}.part"));
+        let root = self.ensure_root()?;
+        if self.existing_inbox_bytes().saturating_add(total_bytes) > MAX_INBOX_BYTES {
+            return Err("inbox storage quota exceeded".into());
+        }
+        // 同名并发上传禁止同时进行，避免互相踩踏同一 `<name>.part`；断线后新 transfer_id
+        // 仍可凭 `resume=true` 续传同一 `.part`。
+        if self.uploads.values().any(|u| u.safe_name == safe_name) {
+            return Err("another upload with the same filename is in progress".into());
+        }
+        let part_path = root.join(format!("{safe_name}.part"));
+        if part_path.parent() != Some(root.as_path()) || path_is_link_or_reparse(&part_path) {
+            return Err("invalid part path".into());
+        }
 
         let (mut file, written_bytes) = if resume && part_path.exists() {
-            let f = OpenOptions::new()
-                .read(true)
-                .write(true)
+            let mut part_opts = OpenOptions::new();
+            part_opts.read(true).write(true).create(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                part_opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                part_opts.custom_flags(0x0020_0000);
+            }
+            let f = part_opts
+                .truncate(false)
                 .open(&part_path)
                 .map_err(|e| format!("open part file failed: {e}"))?;
             let existing = f.metadata().map(|m| m.len()).unwrap_or(0);
             let offset = existing.min(total_bytes);
             (f, offset)
         } else {
-            let f = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .read(true)
-                .write(true)
+            let mut part_opts = OpenOptions::new();
+            part_opts.read(true).write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                part_opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                part_opts.custom_flags(0x0020_0000);
+            }
+            let f = part_opts
                 .open(&part_path)
                 .map_err(|e| format!("create part file failed: {e}"))?;
             (f, 0)
@@ -280,11 +379,23 @@ impl FileTransferManager {
             }
         }
 
-        let final_name = unique_filename(&self.root, &up.safe_name);
-        let final_path = self.root.join(&final_name);
+        let final_name = unique_filename(&self.root, &up.safe_name)?;
+        let (final_path, _) = self.root_file_path(&final_name)?;
+        if final_path.exists() {
+            let _ = fs::remove_file(&up.part_path);
+            return Err("target file already exists".into());
+        }
         fs::rename(&up.part_path, &final_path)
             .map_err(|e| format!("finalize file rename failed: {e}"))?;
         Ok((final_name, up.total_bytes, actual_sha))
+    }
+
+    /// 取消所有进行中的上传并清理 `.part` 临时文件（权限收回 / 会话结束时调用）。
+    pub fn cancel_all_uploads(&mut self) {
+        for (_, up) in self.uploads.drain() {
+            drop(up.file);
+            let _ = fs::remove_file(&up.part_path);
+        }
     }
 
     /// 取消上传并删除 `.part` 临时文件。
@@ -300,13 +411,19 @@ impl FileTransferManager {
 
     /// 打开收件箱中的文件供下载，返回 `(File, total_bytes, sha256_hex)`。
     pub fn open_download(&self, raw_name: &str) -> Result<(File, u64, String), String> {
-        let safe_name = sanitize_filename(raw_name)?;
-        let path = self.root.join(&safe_name);
-        let mut file = File::open(&path).map_err(|e| format!("open download file failed: {e}"))?;
-        let total = file
+        let (path, _) = self.root_file_path(raw_name)?;
+        let mut file =
+            open_read_nofollow(&path).map_err(|e| format!("open download file failed: {e}"))?;
+        let meta = file
             .metadata()
-            .map_err(|e| format!("stat download file failed: {e}"))?
-            .len();
+            .map_err(|e| format!("stat download file failed: {e}"))?;
+        if !meta.is_file() {
+            return Err("not a regular file".into());
+        }
+        if path_is_link_or_reparse(&path) {
+            return Err("download path is a symlink/reparse point".into());
+        }
+        let total = meta.len();
         if total > MAX_FILE_BYTES {
             return Err("file exceeds download size limit".into());
         }
@@ -319,14 +436,17 @@ impl FileTransferManager {
     /// 将被控端剪贴板中的普通文件安全复制到收件箱目录（过滤目录、超限文件与非法文件名），
     /// 返回本次可直接供主控端下载的文件名列表。若文件已在收件箱内则直接复用，不重复复制。
     pub fn stage_clipboard_files(&self, paths: &[PathBuf]) -> Result<Vec<String>, String> {
-        self.ensure_root()?;
-        let canonical_root = fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
+        let canonical_root = self.ensure_root()?;
         let mut staged = Vec::new();
         for src in paths.iter().take(crate::clipboard::MAX_CLIPBOARD_FILES) {
+            // 拒绝符号链接 / Reparse Point 源文件，防止被诱导读取任意文件。
+            if path_is_link_or_reparse(src) {
+                continue;
+            }
             let Ok(meta) = fs::metadata(src) else {
                 continue;
             };
-            if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+            if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_FILE_BYTES {
                 continue;
             }
             let Some(raw_name) = src.file_name().and_then(|n| n.to_str()) else {
@@ -342,14 +462,50 @@ impl FileTransferManager {
                     continue;
                 }
             }
-            let target_name = unique_filename(&self.root, &safe_name);
-            let dst = self.root.join(&target_name);
-            if fs::copy(src, &dst).is_ok() {
+            if self.existing_inbox_bytes().saturating_add(meta.len()) > MAX_INBOX_BYTES {
+                continue;
+            }
+            let target_name = unique_filename(&self.root, &safe_name)?;
+            let dst = canonical_root.join(&target_name);
+            if dst.parent() != Some(canonical_root.as_path()) || path_is_link_or_reparse(&dst) {
+                continue;
+            }
+            let Ok(mut out) = OpenOptions::new().write(true).create_new(true).open(&dst) else {
+                continue;
+            };
+            let mut src_file = match open_read_nofollow(src) {
+                Ok(f) => f,
+                Err(_) => {
+                    let _ = fs::remove_file(&dst);
+                    continue;
+                }
+            };
+            if std::io::copy(&mut src_file, &mut out).is_ok() {
                 staged.push(target_name);
+            } else {
+                let _ = fs::remove_file(&dst);
             }
         }
         Ok(staged)
     }
+}
+
+/// 以不可跟随符号链接/重解析点的方式只读打开文件。
+pub fn open_read_nofollow(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    opts.open(path)
 }
 
 fn sha256_file(file: &mut File) -> Result<String, String> {
@@ -375,9 +531,9 @@ fn sha256_file(file: &mut File) -> Result<String, String> {
     Ok(hex)
 }
 
-fn unique_filename(dir: &Path, safe_name: &str) -> String {
+fn unique_filename(dir: &Path, safe_name: &str) -> Result<String, String> {
     if !dir.join(safe_name).exists() {
-        return safe_name.to_string();
+        return Ok(safe_name.to_string());
     }
     let (stem, ext) = match safe_name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
@@ -386,10 +542,10 @@ fn unique_filename(dir: &Path, safe_name: &str) -> String {
     for i in 1..=999 {
         let candidate = format!("{stem} ({i}){ext}");
         if !dir.join(&candidate).exists() {
-            return candidate;
+            return Ok(candidate);
         }
     }
-    safe_name.to_string()
+    Err("too many duplicate filenames in inbox".into())
 }
 
 #[cfg(test)]

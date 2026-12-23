@@ -222,6 +222,267 @@ impl<B: MuteBackend> Drop for HostMuteGuard<B> {
     }
 }
 
+/// Phase 2：静音保活间隔（毫秒）。
+pub const SILENCE_KEEPALIVE_MS: u64 = 100;
+/// Phase 2：Opus 每 20ms 默认目标码率（立体声 64 kbps，单声道 32 kbps）。
+pub const OPUS_STEREO_BITRATE_BPS: i32 = 64_000;
+pub const OPUS_MONO_BITRATE_BPS: i32 = 32_000;
+
+use rusty_opus::multistream::{OpusMSDecoder, OpusMSEncoder};
+
+enum OpusEncInner {
+    Channel2(Box<rusty_opus::OpusEncoder>),
+    Multi(OpusMSEncoder),
+}
+
+/// 有状态 Opus 编码器（支持 1/2 声道与映射族 1 多声道）。
+pub struct OpusStreamEncoder {
+    inner: OpusEncInner,
+    pub sample_rate: u32,
+    pub channels: usize,
+    out_buf: Vec<u8>,
+}
+
+impl OpusStreamEncoder {
+    pub fn new(sample_rate: u32, channels: u8, bitrate_bps: Option<i32>) -> Result<Self, String> {
+        let channels = channels.max(1) as usize;
+        if !(1..=8).contains(&channels) {
+            return Err(format!("unsupported audio channel count: {channels}"));
+        }
+        let rate = sample_rate as i32;
+        let bitrate = bitrate_bps.unwrap_or(if channels >= 2 {
+            OPUS_STEREO_BITRATE_BPS
+        } else {
+            OPUS_MONO_BITRATE_BPS
+        });
+        let inner = if channels <= 2 {
+            let mut enc =
+                rusty_opus::OpusEncoder::new(rate, channels, rusty_opus::Application::Audio)
+                    .map_err(|e| format!("opus encoder init: {e:?}"))?;
+            enc.bitrate_bps = bitrate;
+            enc.use_inband_fec = true;
+            enc.use_dtx = true;
+            enc.packet_loss_perc = 10;
+            enc.complexity = 5;
+            OpusEncInner::Channel2(Box::new(enc))
+        } else {
+            let mut enc = OpusMSEncoder::new(rate, channels, 1, rusty_opus::Application::Audio)
+                .map_err(|e| format!("opus multistream encoder init: {e:?}"))?;
+            enc.set_bitrate(bitrate.saturating_mul(channels as i32 / 2).max(32_000));
+            OpusEncInner::Multi(enc)
+        };
+        Ok(Self {
+            inner,
+            sample_rate,
+            channels,
+            out_buf: vec![0u8; 4000],
+        })
+    }
+
+    /// 编码一段交错 PCM16（帧长 = pcm.len() / channels）。
+    pub fn encode_pcm16(&mut self, pcm_interleaved: &[i16]) -> Result<Vec<u8>, String> {
+        let frame_size = pcm_interleaved.len() / self.channels;
+        if frame_size == 0 {
+            return Ok(Vec::new());
+        }
+        let mut f32_buf = Vec::with_capacity(pcm_interleaved.len());
+        for &s in pcm_interleaved {
+            f32_buf.push(s as f32 / 32768.0);
+        }
+        match &mut self.inner {
+            OpusEncInner::Channel2(enc) => {
+                let n = enc
+                    .encode(&f32_buf, frame_size, &mut self.out_buf)
+                    .map_err(|e| format!("opus encode: {e:?}"))?;
+                Ok(self.out_buf[..n].to_vec())
+            }
+            OpusEncInner::Multi(enc) => enc
+                .encode(&f32_buf, frame_size)
+                .map_err(|e| format!("opus multistream encode: {e:?}")),
+        }
+    }
+
+    /// 编码一帧静音作为 DTX/舒适噪声保活包。
+    pub fn encode_silence(&mut self, frame_samples: usize) -> Result<Vec<u8>, String> {
+        let zeros = vec![0i16; frame_samples * self.channels];
+        self.encode_pcm16(&zeros)
+    }
+}
+
+enum OpusDecInner {
+    Channel2(Box<rusty_opus::OpusDecoder>),
+    Multi(OpusMSDecoder),
+}
+
+/// 有状态 Opus 解码器（空包走 PLC 丢包隐藏）。
+pub struct OpusStreamDecoder {
+    inner: OpusDecInner,
+    pub sample_rate: u32,
+    pub channels: usize,
+}
+
+impl OpusStreamDecoder {
+    pub fn new(sample_rate: u32, channels: u8) -> Result<Self, String> {
+        let channels = channels.max(1) as usize;
+        if !(1..=8).contains(&channels) {
+            return Err(format!("unsupported audio channel count: {channels}"));
+        }
+        let inner = if channels <= 2 {
+            OpusDecInner::Channel2(Box::new(
+                rusty_opus::OpusDecoder::new(sample_rate as i32, channels)
+                    .map_err(|e| format!("opus decoder init: {e:?}"))?,
+            ))
+        } else {
+            OpusDecInner::Multi(
+                OpusMSDecoder::new(sample_rate as i32, channels, 1)
+                    .map_err(|e| format!("opus multistream decoder init: {e:?}"))?,
+            )
+        };
+        Ok(Self {
+            inner,
+            sample_rate,
+            channels,
+        })
+    }
+
+    /// 解码 Opus 包；`packet` 为空表示丢包，调用 PLC 隐藏。
+    pub fn decode_pcm16(
+        &mut self,
+        packet: &[u8],
+        frame_samples: usize,
+    ) -> Result<Vec<i16>, String> {
+        let mut out = vec![0f32; frame_samples * self.channels];
+        let n = match &mut self.inner {
+            OpusDecInner::Channel2(dec) => dec
+                .decode(packet, frame_samples, &mut out)
+                .map_err(|e| format!("opus decode: {e:?}"))?,
+            OpusDecInner::Multi(dec) => dec
+                .decode(packet, frame_samples, &mut out)
+                .map_err(|e| format!("opus multistream decode: {e:?}"))?,
+        };
+        let mut pcm = Vec::with_capacity(n * self.channels);
+        for &s in &out[..n * self.channels] {
+            pcm.push((s.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+        }
+        Ok(pcm)
+    }
+}
+
+/// Wave 4：强类型音频包（采集/播放/传输统一载体）。
+///
+/// 以前内部管道把 PCM 先编成 IMA-ADPCM，再在 Host 侧解回 PCM 重编 Opus，造成二次有损；
+/// 现在采集端直接产出 `Pcm16`，由 Host 视对端能力直编 Opus（或兼容旧端编 IMA），
+/// 协议层收到的包用 `from_wire` 还原为强类型，不再依赖魔术前缀嗅探。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioPacket {
+    /// 交错 PCM16（立体声 `[L0, R0, L1, R1, ...]`）。
+    Pcm16(Vec<i16>),
+    /// 裸 Opus 包（无内部前缀，可直接上线协议 `codec: "opus"`）。
+    Opus(Vec<u8>),
+    /// 旧版 IMA-ADPCM 包（自包含 8 字节头 + nibble 本帧）。
+    ImaAdpcm(Vec<u8>),
+}
+
+impl AudioPacket {
+    /// 按协议 `codec` 字段构造音频包：`opus`（忽略大小写）→ Opus，其余/空 → 旧版 IMA 兼容。
+    pub fn from_wire(codec: &str, data: Vec<u8>) -> Self {
+        if codec.eq_ignore_ascii_case("opus") {
+            Self::Opus(data)
+        } else {
+            Self::ImaAdpcm(data)
+        }
+    }
+
+    /// 协议上线时使用的 codec 名称。
+    pub fn codec_name(&self) -> &'static str {
+        match self {
+            Self::Pcm16(_) => "pcm16",
+            Self::Opus(_) => "opus",
+            Self::ImaAdpcm(_) => "ima_adpcm",
+        }
+    }
+}
+
+/// 播放线程内有状态音频解码器：按强类型包分派 Opus / IMA-ADPCM / 直通 PCM。
+pub enum AudioPlaybackDecoder {
+    Opus {
+        decoder: Box<OpusStreamDecoder>,
+        channels: u8,
+        sample_rate: u32,
+    },
+    Ima,
+}
+
+impl AudioPlaybackDecoder {
+    pub fn new() -> Self {
+        Self::Ima
+    }
+
+    pub fn decode(
+        &mut self,
+        packet: &AudioPacket,
+        frame_samples: usize,
+        channels: u8,
+        sample_rate: u32,
+    ) -> Result<Vec<i16>, String> {
+        match packet {
+            AudioPacket::Pcm16(pcm) => Ok(pcm.clone()),
+            AudioPacket::Opus(data) => {
+                let channels = if channels == 0 { 2 } else { channels };
+                let need_rebuild = !matches!(
+                    self,
+                    Self::Opus { decoder, .. }
+                        if decoder.channels == channels as usize && decoder.sample_rate == sample_rate
+                );
+                if need_rebuild {
+                    *self = Self::Opus {
+                        decoder: Box::new(OpusStreamDecoder::new(sample_rate, channels)?),
+                        channels,
+                        sample_rate,
+                    };
+                }
+                match self {
+                    Self::Opus { decoder, .. } => decoder.decode_pcm16(data, frame_samples),
+                    Self::Ima => unreachable!(),
+                }
+            }
+            AudioPacket::ImaAdpcm(data) => decode_stereo_ima_adpcm(data),
+        }
+    }
+}
+
+impl Default for AudioPlaybackDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 静音保活节拍器：音频开启且长期无采集数据时，每 100ms 提示补发一帧 Opus 静音。
+#[derive(Debug, Default)]
+pub struct SilenceKeepalive {
+    last_emit_ms: u64,
+}
+
+impl SilenceKeepalive {
+    /// 记录一次真实音频发送时间，静音保活从该时刻重新计时。
+    pub fn mark(&mut self, now_ms: u64) {
+        self.last_emit_ms = now_ms;
+    }
+
+    pub fn due(&mut self, now_ms: u64) -> bool {
+        if self.last_emit_ms == 0 {
+            self.last_emit_ms = now_ms;
+            return false;
+        }
+        if now_ms.saturating_sub(self.last_emit_ms) >= SILENCE_KEEPALIVE_MS {
+            self.last_emit_ms = now_ms;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,5 +565,90 @@ mod tests {
             !muted.load(Ordering::Acquire),
             "must restore unmuted on drop"
         );
+    }
+
+    #[test]
+    fn opus_stereo_roundtrip_and_plc_fill_frame() {
+        let mut pcm = Vec::with_capacity(AUDIO_FRAME_SAMPLES * 2);
+        for i in 0..AUDIO_FRAME_SAMPLES {
+            let t = i as f64 / AUDIO_SAMPLE_RATE as f64;
+            pcm.push((f64::sin(2.0 * std::f64::consts::PI * 440.0 * t) * 16000.0) as i16);
+            pcm.push((f64::sin(2.0 * std::f64::consts::PI * 660.0 * t) * 16000.0) as i16);
+        }
+        let mut enc = OpusStreamEncoder::new(AUDIO_SAMPLE_RATE, 2, None).unwrap();
+        let pkt = enc.encode_pcm16(&pcm).unwrap();
+        assert!(
+            !pkt.is_empty() && pkt.len() < 1500,
+            "packet len {}",
+            pkt.len()
+        );
+        let mut dec = OpusStreamDecoder::new(AUDIO_SAMPLE_RATE, 2).unwrap();
+        let decoded = dec.decode_pcm16(&pkt, AUDIO_FRAME_SAMPLES).unwrap();
+        assert_eq!(decoded.len(), AUDIO_FRAME_SAMPLES * 2);
+        assert!(decoded.iter().any(|&s| s.abs() > 100));
+        // 空包触发 PLC，仍输出完整 20ms 帧而不报错。
+        let concealed = dec.decode_pcm16(&[], AUDIO_FRAME_SAMPLES).unwrap();
+        assert_eq!(concealed.len(), AUDIO_FRAME_SAMPLES * 2);
+    }
+
+    #[test]
+    fn opus_multichannel_roundtrip() {
+        let mut pcm = vec![0i16; AUDIO_FRAME_SAMPLES * 6];
+        for i in 0..AUDIO_FRAME_SAMPLES {
+            pcm[i * 6] = (f64::sin(i as f64 / 20.0) * 12000.0) as i16;
+            pcm[i * 6 + 5] = (f64::sin(i as f64 / 35.0) * 9000.0) as i16;
+        }
+        let mut enc = OpusStreamEncoder::new(AUDIO_SAMPLE_RATE, 6, None).unwrap();
+        let pkt = enc.encode_pcm16(&pcm).unwrap();
+        let mut dec = OpusStreamDecoder::new(AUDIO_SAMPLE_RATE, 6).unwrap();
+        let decoded = dec.decode_pcm16(&pkt, AUDIO_FRAME_SAMPLES).unwrap();
+        assert_eq!(decoded.len(), pcm.len());
+        assert!(decoded.iter().any(|&s| s.abs() > 50));
+    }
+
+    #[test]
+    fn playback_decoder_handles_opus_ima_and_pcm_packets() {
+        let mut enc = OpusStreamEncoder::new(AUDIO_SAMPLE_RATE, 2, None).unwrap();
+        let pcm = vec![0i16; AUDIO_FRAME_SAMPLES * 2];
+        let silence = enc.encode_silence(AUDIO_FRAME_SAMPLES).unwrap();
+        let opus_pkt = AudioPacket::from_wire("Opus", silence);
+        assert_eq!(opus_pkt.codec_name(), "opus");
+        let mut decoder = AudioPlaybackDecoder::new();
+        let out = decoder
+            .decode(&opus_pkt, AUDIO_FRAME_SAMPLES, 2, AUDIO_SAMPLE_RATE)
+            .unwrap();
+        assert_eq!(out.len(), pcm.len());
+        // 旧 IMA 包仍按 IMA 解码，保持后向兼容。
+        let ima = encode_stereo_ima_adpcm(&pcm);
+        let ima_pkt = AudioPacket::from_wire("ima_adpcm", ima);
+        assert_eq!(ima_pkt.codec_name(), "ima_adpcm");
+        let mut decoder2 = AudioPlaybackDecoder::new();
+        let out2 = decoder2
+            .decode(&ima_pkt, AUDIO_FRAME_SAMPLES, 2, AUDIO_SAMPLE_RATE)
+            .unwrap();
+        assert_eq!(out2.len(), pcm.len());
+        // 未知/空 codec 回落旧 IMA（兼容老版本 Host）。
+        assert!(matches!(
+            AudioPacket::from_wire("", vec![1, 2, 3]),
+            AudioPacket::ImaAdpcm(v) if v == vec![1, 2, 3]
+        ));
+        // PCM 包直通，不经过有损编解码。
+        let pcm_pkt = AudioPacket::Pcm16(vec![123, -456, 0, 7]);
+        assert_eq!(
+            decoder2
+                .decode(&pcm_pkt, AUDIO_FRAME_SAMPLES, 2, AUDIO_SAMPLE_RATE)
+                .unwrap(),
+            vec![123, -456, 0, 7]
+        );
+    }
+
+    #[test]
+    fn silence_keepalive_emits_once_per_interval() {
+        let mut k = SilenceKeepalive::default();
+        assert!(!k.due(1_000));
+        assert!(!k.due(1_050));
+        assert!(k.due(1_100));
+        assert!(!k.due(1_150));
+        assert!(k.due(1_200));
     }
 }

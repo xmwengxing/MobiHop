@@ -55,12 +55,6 @@ fn main() {
         std::process::exit(2);
     }
 
-    // 最早声明进程 DPI 感知：之后 DXGI 显示器矩形 / GetSystemMetrics / 窗口客户区
-    // 全部是物理像素，杜绝「一份物理、一份虚拟化逻辑」的混算错位（此前只在
-    // 被控启动/列显示器时才声明，主控查看器路径可能整程未声明）。
-    #[cfg(windows)]
-    mrd_companion::win::dxgi::enable_dpi_awareness();
-
     // RD18：MobiHop 以系统服务（session 0）运行时，Companion 会被拉在 session 0，
     // 而 DXGI 采集在 session 0 不可用（`not_interactive_session`）。先尝试把自己
     // 重新拉进交互会话（stdio JSON-RPC 由父进程原样代理，宿主侧语义不变）。
@@ -68,20 +62,27 @@ fn main() {
     // 还能拿到明确的错误码），但绝不能「静默降级」——`desktop_host_start` 会带
     // `not_interactive_session` 明确失败，并把这里的失败原因带给面板。
     // 成功时本函数**不返回**（父进程被交互会话里的子进程接管）。
+    //
+    // Wave 5：DPI 感知依赖 user32.dll，必须放在 session 0 判定之后；否则服务进程
+    // 在进入重拉逻辑前就会把 user32 提前加载进地址空间。
     #[cfg(windows)]
-    if mrd_companion::win::session::is_session_zero() {
-        if let Err(e) = mrd_companion::win::session::relaunch_in_interactive_session() {
-            mrd_companion::session::record_relaunch_failure(e.clone());
-            eprintln!("[rd] 重新拉进交互会话失败，继续在 session 0 运行（采集不可用）：{e}");
-        }
-    }
-
-    // RD21.11：重拉起的子进程显式绑到交互窗口站/桌面（见 attach_to_interactive_desktop）。
-    // 失败只留痕不中断：采集仍可借助会话级 duplication 工作，注入路径靠诊断定位。
-    #[cfg(windows)]
-    if !mrd_companion::win::session::is_session_zero() {
-        if let Err(e) = mrd_companion::win::session::attach_to_interactive_desktop() {
-            eprintln!("[rd] 附着到交互窗口站/桌面失败（注入可能落到错误桌面）：{e}");
+    {
+        let session_zero = mrd_companion::win::session::is_session_zero();
+        if session_zero {
+            if let Err(e) = mrd_companion::win::session::relaunch_in_interactive_session() {
+                mrd_companion::session::record_relaunch_failure(e.clone());
+                eprintln!("[rd] 重新拉进交互会话失败，继续在 session 0 运行（采集不可用）：{e}");
+            }
+        } else {
+            // 最早声明进程 DPI 感知：之后 DXGI 显示器矩形 / GetSystemMetrics / 窗口客户区
+            // 全部是物理像素，杜绝「一份物理、一份虚拟化逻辑」的混算错位（此前只在
+            // 被控启动/列显示器时才声明，主控查看器路径可能整程未声明）。
+            mrd_companion::win::dxgi::enable_dpi_awareness();
+            // RD21.11：重拉起的子进程显式绑到交互窗口站/桌面（见 attach_to_interactive_desktop）。
+            // 失败只留痕不中断：采集仍可借助会话级 duplication 工作，注入路径靠诊断定位。
+            if let Err(e) = mrd_companion::win::session::attach_to_interactive_desktop() {
+                eprintln!("[rd] 附着到交互窗口站/桌面失败（注入可能落到错误桌面）：{e}");
+            }
         }
     }
 

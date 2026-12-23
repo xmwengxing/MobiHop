@@ -34,7 +34,14 @@ const PAM_IGNORE: c_int = 25;
 const PAM_ABORT: c_int = 26;
 
 // ── pam_item 类型（libpam 的 pam_appl.h） ─────────────────────────────────
+#[allow(dead_code)]
 const PAM_AUTHTOK: c_int = 6;
+
+// ── PAM 对话消息样式（libpam 的 pam_appl.h） ──────────────────────────────
+const PAM_PROMPT_ECHO_OFF: c_int = 1;
+const PAM_PROMPT_ECHO_ON: c_int = 2;
+const PAM_ERROR_MSG: c_int = 3;
+const PAM_TEXT_INFO: c_int = 4;
 
 /// PAM 服务名：标准本地登录服务（`/etc/pam.d/login`），校验系统本地账号口令。
 const PAM_SERVICE: &str = "login";
@@ -60,24 +67,76 @@ struct PamMessage {
     msg: *const c_char,
 }
 
-/// `struct pam_response`。
+/// `struct pam_response`（P0-10：必须补全 `resp_retcode` 字段以匹配 libpam ABI）。
 #[repr(C)]
 struct PamResponse {
     resp: *mut c_char,
+    resp_retcode: c_int,
 }
 
-/// PAM 会话对话回调：**永不提示**。
-///
-/// 一旦某个模块试图交互式提问（例如要求改密码），直接回 `PAM_CONV_ERR`，
-/// 绝不阻塞宿主的事件循环，也绝不把口令回显到任何终端。
-unsafe extern "C" fn no_conversation(
-    _num_msg: c_int,
-    _msg: *mut *mut PamMessage,
-    _resp: *mut *mut PamResponse,
-    _appdata: *mut c_void,
+/// PAM 会话对话回调：仅响应 `PAM_PROMPT_ECHO_OFF`（口令提示），用 `strdup` 分配一份
+/// 口令交给 libpam 释放；其他交互式提示一律拒绝，绝不阻塞宿主事件循环。
+/// `appdata` 指向本函数调用方栈上的 NUL 结尾口令缓冲（仅在 `pam_authenticate` 期间有效）。
+unsafe extern "C" fn pam_conversation(
+    num_msg: c_int,
+    msg: *mut *mut PamMessage,
+    resp: *mut *mut PamResponse,
+    appdata: *mut c_void,
 ) -> c_int {
-    // PAM_CONV_ERR == 19
-    19
+    if num_msg <= 0 || msg.is_null() || resp.is_null() || appdata.is_null() {
+        return 19; // PAM_CONV_ERR
+    }
+    let n = num_msg as usize;
+    let replies = libc::calloc(n, std::mem::size_of::<PamResponse>()) as *mut PamResponse;
+    if replies.is_null() {
+        return PAM_BUF_ERR;
+    }
+    for i in 0..n {
+        let m = *msg.add(i);
+        if m.is_null() {
+            for j in 0..i {
+                let r = (*replies.add(j)).resp;
+                if !r.is_null() {
+                    libc::free(r as *mut c_void);
+                }
+            }
+            libc::free(replies as *mut c_void);
+            return 19;
+        }
+        match (*m).msg_style {
+            PAM_PROMPT_ECHO_OFF => {
+                let dup = libc::strdup(appdata as *const c_char);
+                if dup.is_null() {
+                    for j in 0..i {
+                        let r = (*replies.add(j)).resp;
+                        if !r.is_null() {
+                            libc::free(r as *mut c_void);
+                        }
+                    }
+                    libc::free(replies as *mut c_void);
+                    return PAM_BUF_ERR;
+                }
+                (*replies.add(i)).resp = dup;
+                (*replies.add(i)).resp_retcode = 0;
+            }
+            PAM_ERROR_MSG | PAM_TEXT_INFO | PAM_PROMPT_ECHO_ON => {
+                (*replies.add(i)).resp = ptr::null_mut();
+                (*replies.add(i)).resp_retcode = 0;
+            }
+            _ => {
+                for j in 0..i {
+                    let r = (*replies.add(j)).resp;
+                    if !r.is_null() {
+                        libc::free(r as *mut c_void);
+                    }
+                }
+                libc::free(replies as *mut c_void);
+                return 19;
+            }
+        }
+    }
+    *resp = replies;
+    PAM_SUCCESS
 }
 
 type PamStartFn = unsafe extern "C" fn(
@@ -87,6 +146,7 @@ type PamStartFn = unsafe extern "C" fn(
     pamh: *mut *mut c_void,
 ) -> c_int;
 type PamAuthenticateFn = unsafe extern "C" fn(pamh: *mut c_void, flags: c_int) -> c_int;
+type PamAcctMgmtFn = unsafe extern "C" fn(pamh: *mut c_void, flags: c_int) -> c_int;
 type PamSetItemFn =
     unsafe extern "C" fn(pamh: *mut c_void, item_type: c_int, item: *const c_void) -> c_int;
 type PamEndFn = unsafe extern "C" fn(pamh: *mut c_void, status: c_int) -> c_int;
@@ -94,6 +154,8 @@ type PamEndFn = unsafe extern "C" fn(pamh: *mut c_void, status: c_int) -> c_int;
 struct PamApi {
     pam_start: PamStartFn,
     pam_authenticate: PamAuthenticateFn,
+    pam_acct_mgmt: PamAcctMgmtFn,
+    #[allow(dead_code)]
     pam_set_item: PamSetItemFn,
     pam_end: PamEndFn,
 }
@@ -125,6 +187,7 @@ fn pam_api() -> Option<&'static PamApi> {
             Some(PamApi {
                 pam_start: dl_sym(handle, b"pam_start\0")?,
                 pam_authenticate: dl_sym(handle, b"pam_authenticate\0")?,
+                pam_acct_mgmt: dl_sym(handle, b"pam_acct_mgmt\0")?,
                 pam_set_item: dl_sym(handle, b"pam_set_item\0")?,
                 pam_end: dl_sym(handle, b"pam_end\0")?,
             })
@@ -150,17 +213,19 @@ impl DeviceAccountVerifier for LinuxDeviceAccountVerifier {
             });
         };
         let user = username.trim();
-        if user.is_empty() {
-            // 空账号按凭据无效处理（协议层已拦，这里只是兜底）。
+        // P0-10：拒绝内嵌 NUL 的账号/口令，防止 C 字符串截断成空口令或另一账号。
+        if user.is_empty() || user.contains('\0') || password.contains('\0') {
             return Err(DeviceAccountError::InvalidCredentials);
         }
         let service = cstr(PAM_SERVICE);
         let user_c = cstr(user);
-        // 口令只以 C 字符串缓冲存在于栈上，调用结束前立刻清零。
+        // 口令只以 C 字符串缓冲形式短暂存在，调用结束前立刻清零。
         let mut pw = cstr(password);
         let conv = PamConv {
-            conv: Some(no_conversation),
-            appdata_ptr: ptr::null_mut(),
+            conv: Some(pam_conversation),
+            // pam_unix 等模块通过对话回调（PAM_PROMPT_ECHO_OFF）读取口令；
+            // Linux-PAM 不允许应用直接 pam_set_item(PAM_AUTHTOK)，旧实现因此恒败。
+            appdata_ptr: pw.as_ptr() as *mut c_void,
         };
         let mut pamh: *mut c_void = ptr::null_mut();
         // SAFETY: 指针均指向本函数栈上的 NUL 结尾缓冲；`pamh` 由 `pam_start` 写入。
@@ -176,27 +241,31 @@ impl DeviceAccountVerifier for LinuxDeviceAccountVerifier {
             pw.zeroize();
             return Err(map_pam_error(rc));
         }
-        // 用 pam_set_item 交接口令（不走对话回调，避免任何交互式提示）。
-        // SAFETY: `pamh` 由 `pam_start` 成功返回；`pw` 是有效的 NUL 结尾 C 字符串。
-        let set_rc = unsafe { (api.pam_set_item)(pamh, PAM_AUTHTOK, pw.as_ptr() as *const c_void) };
-        pw.zeroize();
-        if set_rc != PAM_SUCCESS {
-            // SAFETY: 与上面配对的 `pam_start`。
-            unsafe {
-                (api.pam_end)(pamh, set_rc);
-            }
-            return Err(map_pam_error(set_rc));
-        }
-        // SAFETY: `pamh` 有效；flags = 0（不进入静默模式，保持标准语义）。
+        // SAFETY: `pamh` 有效；口令经对话回调以 strdup 副本移交 libpam。
         let auth_rc = unsafe { (api.pam_authenticate)(pamh, 0) };
+        // 认证通过后必须再做账号管理检查：拒绝过期、锁定或被禁登录的账号（pam_acct_mgmt）。
+        let acct_rc = if auth_rc == PAM_SUCCESS {
+            unsafe { (api.pam_acct_mgmt)(pamh, 0) }
+        } else {
+            auth_rc
+        };
         // SAFETY: 与上面配对的 `pam_start`；结束时一并释放 PAM 会话。
         unsafe {
-            (api.pam_end)(pamh, auth_rc);
+            (api.pam_end)(pamh, acct_rc);
         }
-        if auth_rc == PAM_SUCCESS {
-            Ok(())
-        } else {
+        pw.zeroize();
+        if auth_rc != PAM_SUCCESS {
             Err(map_pam_error(auth_rc))
+        } else if acct_rc != PAM_SUCCESS {
+            // 账号被锁定/过期/禁止登录：按不可枚举原则归为凭据无效。
+            match acct_rc {
+                PAM_AUTHINFO_UNAVAIL | PAM_SYSTEM_ERR | PAM_BUF_ERR | PAM_ABORT | PAM_IGNORE => {
+                    Err(map_pam_error(acct_rc))
+                }
+                _ => Err(DeviceAccountError::InvalidCredentials),
+            }
+        } else {
+            Ok(())
         }
     }
 }

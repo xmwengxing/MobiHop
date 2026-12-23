@@ -98,6 +98,9 @@ unsafe extern "C" {
 
     static kVTCompressionPropertyKey_RealTime: CFStringRef;
     static kVTCompressionPropertyKey_AllowFrameReordering: CFStringRef;
+    static kVTCompressionPropertyKey_AverageBitRate: CFStringRef;
+    static kVTCompressionPropertyKey_ExpectedFrameRate: CFStringRef;
+    static kVTCompressionPropertyKey_MaxKeyFrameInterval: CFStringRef;
     static kVTEncodeFrameOptionKey_ForceKeyFrame: CFStringRef;
     static kCFBooleanTrue: CFTypeRef;
     static kCFBooleanFalse: CFTypeRef;
@@ -105,6 +108,12 @@ unsafe extern "C" {
     static kCFTypeDictionaryValueCallBacks: c_void;
 
     fn CFRelease(obj: *const c_void);
+    fn CFNumberCreate(
+        allocator: *const c_void,
+        the_type: c_int,
+        value_ptr: *const c_void,
+    ) -> CFTypeRef;
+    fn CMSampleBufferGetOutputPresentationTimeStamp(sbuf: *mut c_void) -> CMTime;
     fn CFDictionaryCreate(
         allocator: *const c_void,
         keys: *const *const c_void,
@@ -181,6 +190,11 @@ struct CallbackSink {
     parameter_sets: Option<(Vec<u8>, Vec<u8>)>,
 }
 
+struct CallbackCtx {
+    sink: Arc<Mutex<CallbackSink>>,
+    sps: Arc<Mutex<Option<(u8, u32)>>>,
+}
+
 extern "C" fn output_callback(
     ref_con: *mut c_void,
     _source: *mut c_void,
@@ -193,8 +207,10 @@ extern "C" fn output_callback(
     if ref_con.is_null() {
         return;
     }
-    let enc = unsafe { &*(ref_con as *const VtEncoder) };
-    let Ok(mut sink) = enc.sink.lock() else {
+    // P1-22：refCon 指向 Arc 堆上的 CallbackCtx，而不是可移动的 VtEncoder 本身，
+    // 避免 `Box<VtEncoder>` 移动后回调访问悬空指针造成 UB。
+    let ctx = unsafe { &*(ref_con as *const CallbackCtx) };
+    let Ok(mut sink) = ctx.sink.lock() else {
         return;
     };
     if status != 0 {
@@ -218,7 +234,7 @@ extern "C" fn output_callback(
             .unwrap_or(true);
         if changed {
             if let Some((profile, chroma)) = crate::annexb::sps_facts(&sps) {
-                if let Ok(mut guard) = enc.sps.lock() {
+                if let Ok(mut guard) = ctx.sps.lock() {
                     *guard = Some((profile, chroma));
                 }
             }
@@ -279,7 +295,14 @@ extern "C" fn output_callback(
     sink.frames.push(EncodedFrame {
         data: annexb,
         keyframe,
-        pts_100ns: 0,
+        pts_100ns: {
+            let t = unsafe { CMSampleBufferGetOutputPresentationTimeStamp(sample_buffer) };
+            if t.timescale > 0 && t.flags & CM_TIME_FLAGS_VALID != 0 {
+                (t.value as i128 * 10_000_000 / t.timescale as i128) as i64
+            } else {
+                0
+            }
+        },
     });
 }
 
@@ -290,7 +313,8 @@ pub struct VtEncoder {
     height: c_int,
     sink: Arc<Mutex<CallbackSink>>,
     /// 从真实 SPS 解析出的 `(profile_idc, chroma_format_idc)`，首帧编码后可用。
-    sps: Mutex<Option<(u8, u32)>>,
+    sps: Arc<Mutex<Option<(u8, u32)>>>,
+    callback_ctx: Arc<CallbackCtx>,
     force_keyframe: bool,
 }
 
@@ -394,8 +418,10 @@ impl Encoder for VtEncoder {
         } else {
             std::ptr::null()
         };
-        // 回调上下文 = 编码器自身地址（`Box` 持有，生命周期覆盖会话）。
-        let ref_con: *mut c_void = (self as *mut VtEncoder).cast();
+        // P1-22：先解锁像素缓冲再送入编码器，避免 VT 异步读取期间仍处于写锁状态。
+        unsafe { CVPixelBufferUnlockBaseAddress(pixbuf, 0) };
+        // 回调上下文 = Arc<CallbackCtx> 稳定堆地址（不会随 Box 移动而失效）。
+        let ref_con: *mut c_void = Arc::as_ptr(&self.callback_ctx).cast_mut().cast();
         let status = unsafe {
             VTCompressionSessionEncodeFrame(
                 self.session,
@@ -410,8 +436,7 @@ impl Encoder for VtEncoder {
         if !frame_properties.is_null() {
             unsafe { CFRelease(frame_properties) };
         }
-        // VT 在调用返回前已 retain 像素缓冲；此处再解锁并释放本地引用。
-        unsafe { CVPixelBufferUnlockBaseAddress(pixbuf, 0) };
+        // VT 在调用返回前已 retain 像素缓冲，这里释放本地引用。
         unsafe { CFRelease(pixbuf) };
         if status != 0 {
             return Err(EncodeError::Os(format!(
@@ -477,15 +502,22 @@ pub fn open_encoder(config: &EncoderConfig) -> Result<Box<dyn Encoder>, EncodeEr
     config
         .validate()
         .map_err(|e| EncodeError::InvalidConfig(e.to_string()))?;
+    let sink = Arc::new(Mutex::new(CallbackSink::default()));
+    let sps = Arc::new(Mutex::new(None));
+    let callback_ctx = Arc::new(CallbackCtx {
+        sink: sink.clone(),
+        sps: sps.clone(),
+    });
     let mut enc = Box::new(VtEncoder {
         session: std::ptr::null_mut(),
         width: config.width as c_int,
         height: config.height as c_int,
-        sink: Arc::new(Mutex::new(CallbackSink::default())),
-        sps: Mutex::new(None),
+        sink,
+        sps,
+        callback_ctx: callback_ctx.clone(),
         force_keyframe: false,
     });
-    let ref_con: *mut c_void = (&mut *enc as *mut VtEncoder).cast();
+    let ref_con: *mut c_void = Arc::as_ptr(&callback_ctx).cast_mut().cast();
     let mut session: VTCompressionSessionRef = std::ptr::null_mut();
     let status = unsafe {
         VTCompressionSessionCreate(
@@ -513,6 +545,26 @@ pub fn open_encoder(config: &EncoderConfig) -> Result<Box<dyn Encoder>, EncodeEr
             session,
             kVTCompressionPropertyKey_AllowFrameReordering,
             kCFBooleanFalse,
+        );
+        // P1-22：真正下发码率/帧率/GOP 约束，而不是完全依赖 VideoToolbox 默认值。
+        let set_i32 = |key: CFStringRef, val: i32| {
+            let num = CFNumberCreate(std::ptr::null(), 9, (&val as *const i32).cast::<c_void>());
+            if !num.is_null() {
+                let _ = VTSessionSetProperty(session, key, num);
+                CFRelease(num);
+            }
+        };
+        set_i32(
+            kVTCompressionPropertyKey_AverageBitRate,
+            config.bitrate_bps as i32,
+        );
+        set_i32(
+            kVTCompressionPropertyKey_ExpectedFrameRate,
+            config.fps as i32,
+        );
+        set_i32(
+            kVTCompressionPropertyKey_MaxKeyFrameInterval,
+            config.gop as i32,
         );
     }
     enc.session = session;

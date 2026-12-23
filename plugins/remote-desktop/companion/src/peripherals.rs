@@ -8,8 +8,57 @@ use serde::{Deserialize, Serialize};
 
 use crate::session::DisplayDescriptor;
 
+/// Phase 4：Viewer 设备方向传感器帧（DSU/Cemuhook 体感转发）。
+///
+/// 单位：`gyro` 为 rad/s，`accel` 为 m/s²（含重力，浏览器 `accelerationIncludingGravity` 同单位）。
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct MotionSample {
+    #[serde(default)]
+    pub gyro: [f32; 3],
+    #[serde(default)]
+    pub accel: [f32; 3],
+}
+
+impl MotionSample {
+    pub fn neutral() -> Self {
+        Self::default()
+    }
+}
+
+fn clamp_finite(value: f32, limit: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(-limit, limit)
+    } else {
+        0.0
+    }
+}
+
+/// 对远端传入的运动采样做有限性与范围钳制，避免 NaN/Inf/异常值污染 DSU 输出。
+pub fn sanitize_motion_sample(sample: MotionSample) -> MotionSample {
+    const GYRO_LIMIT: f32 = 40.0; // rad/s
+    const ACCEL_LIMIT: f32 = 200.0; // m/s²
+    MotionSample {
+        gyro: [
+            clamp_finite(sample.gyro[0], GYRO_LIMIT),
+            clamp_finite(sample.gyro[1], GYRO_LIMIT),
+            clamp_finite(sample.gyro[2], GYRO_LIMIT),
+        ],
+        accel: [
+            clamp_finite(sample.accel[0], ACCEL_LIMIT),
+            clamp_finite(sample.accel[1], ACCEL_LIMIT),
+            clamp_finite(sample.accel[2], ACCEL_LIMIT),
+        ],
+    }
+}
+
+/// 标准手柄布局只用低 17 位；高位保留会被后端/DSU 当成未知按键。
+pub fn sanitize_gamepad_state(mut state: GamepadState) -> GamepadState {
+    state.buttons &= 0x1_FFFF;
+    state
+}
+
 /// 浏览器 `Gamepad API` 标准化状态帧（60Hz 变化驱动发送）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct GamepadState {
     pub index: u8,
     /// 标准 16 按键位掩码（A/B/X/Y/LB/RB/LT/RT/Back/Start/LS/RS/DPad）。
@@ -38,6 +87,36 @@ pub struct HostPeripheralCapabilities {
     /// 避免出现「勾选后后端丢弃」的假开关。
     pub gamepad_injection_supported: bool,
     pub remote_agent_hint: String,
+    /// Phase 4：本机是否检测到 ZakoDisplay（或同类 IddCx VDD 适配器）及其控制能力。
+    #[serde(default)]
+    pub zako_display_detected: bool,
+    #[serde(default)]
+    pub zako_display_mode_control_ready: bool,
+    #[serde(default)]
+    pub zako_physical_blackout_supported: bool,
+    #[serde(default)]
+    pub zako_direct_capture_supported: bool,
+    /// Phase 4：usbip-win2 与虚拟 USB 麦克风端点的只读探测结果。
+    #[serde(default)]
+    pub usbip_win2_detected: bool,
+    #[serde(default)]
+    pub usbip_microphone_supported: bool,
+    #[serde(default)]
+    pub usbip_microphone_name: Option<String>,
+    /// Phase 4：DSU/Cemuhook 体感与手柄直连服务状态（默认关闭，按需开启）。
+    #[serde(default)]
+    pub dsu_enabled: bool,
+    #[serde(default)]
+    pub dsu_port: Option<u16>,
+}
+
+impl HostPeripheralCapabilities {
+    /// 将 Host 运行参数中的 DSU 状态写入能力快照（供 Viewer 显示开关/端口）。
+    pub fn with_dsu(mut self, enabled: bool, port: Option<u16>) -> Self {
+        self.dsu_enabled = enabled;
+        self.dsu_port = if enabled { port } else { None };
+        self
+    }
 }
 
 /// 判定显示设备名或显卡适配器描述是否属于常见虚拟显示器（VDD/IDD）驱动。
@@ -77,6 +156,7 @@ pub fn probe_host_capabilities_with_adapters(
             .any(|desc| is_virtual_display_name(desc));
 
     let (gamepad_driver_detected, gamepad_driver_name) = probe_gamepad_driver();
+    let interop = crate::interop::probe_interop();
 
     HostPeripheralCapabilities {
         virtual_display_detected,
@@ -84,10 +164,19 @@ pub fn probe_host_capabilities_with_adapters(
         gamepad_driver_name,
         gamepad_injection_supported: crate::gamepad::injection_supported(),
         remote_agent_hint: "可在 MobiHop 控制台「智能体协同 / 远程智能体」打开远端终端".into(),
+        zako_display_detected: interop.zako_display.detected,
+        zako_display_mode_control_ready: interop.zako_display.detected,
+        zako_physical_blackout_supported: interop.zako_display.detected,
+        zako_direct_capture_supported: false,
+        usbip_win2_detected: interop.usbip.detected,
+        usbip_microphone_supported: interop.usbip.microphone_supported,
+        usbip_microphone_name: interop.usbip.microphone_name,
+        dsu_enabled: false,
+        dsu_port: None,
     }
 }
 
-fn probe_system_display_adapters() -> Vec<String> {
+pub(crate) fn probe_system_display_adapters() -> Vec<String> {
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Gdi::{EnumDisplayDevicesW, DISPLAY_DEVICEW};

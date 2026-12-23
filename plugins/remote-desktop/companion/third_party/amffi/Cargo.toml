@@ -1,0 +1,27 @@
+[package]
+name = "amffi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88.0"
+license = "MIT"
+description = "Rust bindings to Advanced Media Framework (vendored local patch)"
+keywords = ["amd", "graphics", "audio", "video", "ffi"]
+categories = ["multimedia", "external-ffi-bindings"]
+
+[lib]
+
+[features]
+default = []
+# Kept as empty feature names only so the vendored `cfg(feature = ...)` checks stay valid;
+# the optional ash/opencl3 crates are intentionally not pulled in (unused by MobiHop).
+ash = []
+opencl3 = []
+
+# Local patch for MobiHop: the upstream `windows` 0.62 optional helpers in
+# src/core/context.rs (init_dx11 / create_surface_from_dx11_native) are removed so the
+# project keeps a single `windows` dependency tree. The optional ash/opencl3 bindings are
+# also dropped (unused by MobiHop and not required for the AMF/D3D11 paths). Behavior of
+# the AMF bindings used by MobiHop is unchanged.
+[dependencies]
+libloading = { version = "0.9.0", default-features = false }
+widestring = { version = "1.2.1" }

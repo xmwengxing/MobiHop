@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>远程桌面 · v0.11.69</title>
+<title>远程桌面 · v0.11.70</title>
 <style>
   :root {
     color-scheme: dark;
@@ -227,7 +227,7 @@
   <aside class="sidenav">
     <div class="brand">
       <h1>远程桌面</h1>
-      <div class="sub" id="plugin-version">v0.11.69</div>
+      <div class="sub" id="plugin-version">v0.11.70</div>
     </div>
     <nav class="nav" id="side-nav">
       <button type="button" data-page="wall" class="active">桌面墙</button>
@@ -296,8 +296,8 @@
 
     <section class="page hidden" id="page-settings">
       <h1>设置</h1>
-      <p class="lede">保存后立即生效：画质在下次连接时生效；鉴权、协助、电源与防止休眠开关对运行中的被控热更新（需对方下次连接时验证）；端口变更需重启被控。</p>
-      <div class="guard-banner hidden" id="guard-banner">远程会话进行中：鉴权类设置与监听端口已锁定，会话结束后再改。画质预设可改，下次连接生效。</div>
+      <p class="lede">保存后立即生效：画质预设与防止休眠随时可改；鉴权、协助、电源开关对运行中的被控热更新（需对方下次连接时验证，有入站会话时暂缓到会话结束）；监听端口、DSU/Cemuhook、多端观摩、分辨率跟随、Away Mode、隐私背景、共享目录与 ZakoDisplay 变更需重启被控。</p>
+      <div class="guard-banner hidden" id="guard-banner">远程会话进行中：鉴权类设置、协助/电源开关、监听端口、DSU/Cemuhook 与多端观摩/分辨率跟随/Away Mode/隐私背景/共享目录/ZakoDisplay 已锁定，会话结束后再改；画质预设与防止休眠可改，保存后立即生效。</div>
       <div class="card">
         <h2>被控设置</h2>
         <div class="form-row">
@@ -366,12 +366,59 @@
           <div class="hint">被控运行期间阻止本机进入睡眠 / 息屏 / 空闲锁屏（默认开启）。关闭后本机按系统电源计划休眠，查看器闲置或最小化一段时间后可能画面冻结、无法控制。</div></div>
         </div>
 
+        <div class="check-row">
+          <input type="checkbox" id="cfg-dsu-enabled" />
+          <div><div class="lab">DSU/Cemuhook 体感与手柄直连（UDP，默认关闭）</div>
+          <div class="hint">仅监听本机回环地址；开启后本机模拟器（Cemu / Ryujinx / yuzu 等）可经 UDP 直连读取主控端上报的手柄与 DeviceMotion 体感数据。修改后需重启被控生效。</div></div>
+        </div>
+        <div class="form-row">
+          <label for="cfg-dsu-port">DSU/Cemuhook 端口</label>
+          <input type="number" id="cfg-dsu-port" class="mono" min="1024" max="65535" step="1" value="26760" />
+        </div>
+
+        <div class="check-row">
+          <input type="checkbox" id="cfg-multi-view" />
+          <div><div class="lab">允许多端只读观摩（默认关闭）</div>
+          <div class="hint">开启后允许 1 个主控 + 多个只读观摩端共享同一路编码流；观摩端只看画面、不能输入，也不接收剪贴板/共享目录等私有数据。修改后需重启被控生效。</div></div>
+        </div>
+        <div class="check-row">
+          <input type="checkbox" id="cfg-follow-res" />
+          <div><div class="lab">允许主控端临时切换本机分辨率（默认关闭）</div>
+          <div class="hint">开启后持有控制权的主控可在会话中请求调整被控端显示器分辨率（会话结束或异常退出时自动恢复原布局）。修改后需重启被控生效。</div></div>
+        </div>
+        <div class="check-row">
+          <input type="checkbox" id="cfg-away-mode" />
+          <div><div class="lab">Away Mode 熄屏待命（默认关闭）</div>
+          <div class="hint">被控运行且「防止休眠」开启时允许显示器按系统电源计划关闭，但保持系统与网络运行，适合本机无人值守。修改后需重启被控生效。</div></div>
+        </div>
+        <div class="form-row">
+          <div class="field" style="flex:1;min-width:260px">
+            <label for="cfg-privacy-image">隐私屏保背景图片路径（可选）</label>
+            <input type="text" id="cfg-privacy-image" class="mono" maxlength="512" placeholder="留空使用默认深色卡片；支持 BMP/PNG 本地绝对路径" autocomplete="off" />
+            <div class="hint">仅在本机被控启用「隐私屏保」模式时显示；路径只保存在本机插件配置。修改后需重启被控生效。</div>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="field" style="flex:1;min-width:260px">
+            <label for="cfg-share-dirs">受控只读共享目录（每行一条）</label>
+            <textarea id="cfg-share-dirs" rows="3" maxlength="1024" placeholder="例如：游戏资料=D:\Share\Game@192.168.10.2,192.168.10.3"></textarea>
+            <div class="hint">格式：<span class="mono">名称=本机绝对路径@设备IP[,设备IP]</span>，设备填 <span class="mono">*</span> 表示任意已认证主控（仍需主控显式申请授权）。共享目录只读，主控可按授权下载文件；留空表示不共享任何目录。修改后需重启被控生效。</div>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="field" style="flex:1;min-width:260px">
+            <label for="cfg-zako-mode">ZakoDisplay 显示模式（可选）</label>
+            <input type="text" id="cfg-zako-mode" class="mono" maxlength="32" placeholder="例如 1080x1920@60；留空保持系统当前模式" autocomplete="off" />
+            <div class="hint">仅在检测到 ZakoDisplay 虚拟显示器时生效，格式 <span class="mono">WIDTHxHEIGHT@HZ</span>（宽高 320–7680、刷新率 24–240Hz）；设置后启动被控会切换其显示模式并在退出/异常恢复时回滚。非 ZakoDisplay 环境请留空。修改后需重启被控生效。</div>
+          </div>
+        </div>
+
         <div class="form-row" style="margin-top:14px">
           <button type="button" class="primary" id="btn-save-settings">保存设置</button>
           <span class="muted" id="cfg-saved-note"></span>
         </div>
         <div class="form-row hidden" id="port-restart-row">
-          <span class="muted">监听端口已变更，当前被控仍在监听旧端口。</span>
+          <span class="muted" id="port-restart-text">监听端口已变更，当前被控仍在监听旧端口。</span>
           <button type="button" class="ghost" id="btn-restart-host">重启被控使端口生效</button>
         </div>
       </div>

@@ -185,6 +185,8 @@ struct GstEncoder {
     pps: Option<Vec<u8>>,
     /// reader 线程交付 SPS 的通道（第一次拿到后置空）。
     sps_rx: Option<Receiver<Vec<u8>>>,
+    /// reader 线程交付 PPS 的通道（P1-21：关键帧补参数集用）。
+    pps_rx: Option<Receiver<Vec<u8>>>,
 }
 
 impl GstEncoder {
@@ -218,7 +220,7 @@ impl GstEncoder {
 
     /// 从一帧码流里记住第一个 SPS NAL。
     fn note_sps(&mut self, data: &[u8]) {
-        if self.sps.is_some() {
+        if self.sps.is_some() && self.pps.is_some() {
             return;
         }
         for range in annexb::nal_units(data) {
@@ -295,7 +297,7 @@ impl GstEncoder {
             // Phase 4：P010 由 x264 的 10 位档承接（format=P010 + high-10-4:2:0），
             // 硬件元素多半不收，协商失败在 open 时三级回落 NV12 处理（见上 open_encoder）。
             PixelFormat::P010 => Some(format!(
-                "video/x-raw,format=P010,width={},height={},framerate={}/1",
+                "video/x-raw,format=P010_10LE,width={},height={},framerate={}/1",
                 config.width, config.height, config.fps
             )),
             PixelFormat::Nv12 => None,
@@ -308,8 +310,9 @@ impl GstEncoder {
         // Phase 4：P010 解析格式需与缓冲长度对齐（rawvideoparse format=p010，每采样 2 字节）；
         // 其余格式沿用 nv12 解析（换算后的帧长由调用方按 config 决定）。
         let parse_fmt = match config.pixel_format {
-            PixelFormat::P010 => "p010",
-            _ => "nv12",
+            PixelFormat::P010 => "p010-10le",
+            PixelFormat::Yuv444 => "y444",
+            PixelFormat::Nv12 => "nv12",
         };
         let mut args: Vec<String> = vec![
             "-q".into(),
@@ -394,6 +397,7 @@ impl GstEncoder {
         // 留进下一个 AU，导致首帧根本没有 SPS。这里另开一路：reader 线程把见到的第一个
         // SPS 直接交付，回读 profile 不再依赖“哪一帧刚好带着它”。
         let (sps_tx, sps_rx) = mpsc::channel::<Vec<u8>>();
+        let (pps_tx, pps_rx) = mpsc::channel::<Vec<u8>>();
         let frame_duration = 10_000_000 / config.fps as i64;
         let reader = std::thread::Builder::new()
             .name("mrd-gst-read".into())
@@ -402,6 +406,7 @@ impl GstEncoder {
                 let mut buf = [0u8; 16 * 1024];
                 let mut seq = 0i64;
                 let mut sps_seen = false;
+                let mut pps_seen = false;
                 // 只扫描「本次新到的字节」找 SPS：旧字节里没找到的，留着不算数。
                 let mut scanned = 0usize;
                 loop {
@@ -409,13 +414,21 @@ impl GstEncoder {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             acc.extend_from_slice(&buf[..n]);
-                            if !sps_seen {
+                            if !sps_seen || !pps_seen {
                                 // 从上一轮扫描位置回退 4 字节（起始码最长 4B，可能跨块）。
                                 let from = scanned.saturating_sub(4);
                                 let window: Vec<u8> = acc[from..].to_vec();
-                                if let Some(sps) = find_sps(&window) {
-                                    sps_seen = true;
-                                    let _ = sps_tx.send(sps);
+                                if !sps_seen {
+                                    if let Some(sps) = find_sps(&window) {
+                                        sps_seen = true;
+                                        let _ = sps_tx.send(sps);
+                                    }
+                                }
+                                if !pps_seen {
+                                    if let Some(pps) = find_nal(&window, annexb::NAL_PPS) {
+                                        pps_seen = true;
+                                        let _ = pps_tx.send(pps);
+                                    }
                                 }
                                 scanned = acc.len();
                             }
@@ -433,6 +446,11 @@ impl GstEncoder {
                                 if tx.send(frame).is_err() {
                                     return;
                                 }
+                            }
+                            // P1-21：drain 会消费 acc 前缀，扫描游标必须回落到消费后的长度，
+                            // 否则下一块 `acc[from..]` 会越界 panic。
+                            if !sps_seen || !pps_seen {
+                                scanned = acc.len();
                             }
                         }
                     }
@@ -462,17 +480,23 @@ impl GstEncoder {
             sps: None,
             pps: None,
             sps_rx: Some(sps_rx),
+            pps_rx: Some(pps_rx),
         })
     }
 
     /// 收 reader 线程交付的第一个 SPS（非阻塞）。
     fn poll_sps(&mut self) {
-        if self.sps.is_some() {
+        if self.sps.is_some() && self.pps.is_some() {
             return;
         }
         if let Some(rx) = self.sps_rx.as_ref() {
             if let Ok(sps) = rx.try_recv() {
                 self.sps = Some(sps);
+            }
+        }
+        if let Some(rx) = self.pps_rx.as_ref() {
+            if let Ok(pps) = rx.try_recv() {
+                self.pps = Some(pps);
             }
         }
     }
@@ -482,6 +506,18 @@ impl GstEncoder {
 ///
 /// 最后一个 NAL 的长度未知（可能只到一半），一律跳过；只有后面还跟着下一个
 /// 起始码时，它才算收全了。没有下一个起始码 = 等下一批字节再来。
+fn find_nal(data: &[u8], wanted: u8) -> Option<Vec<u8>> {
+    let ranges = annexb::nal_units(data);
+    for range in ranges.iter().take(ranges.len().saturating_sub(1)) {
+        let nal = &data[range.clone()];
+        if annexb::nal_type(nal) != Some(wanted) {
+            continue;
+        }
+        return Some(nal.to_vec());
+    }
+    None
+}
+
 fn find_sps(data: &[u8]) -> Option<Vec<u8>> {
     let ranges = annexb::nal_units(data);
     for range in ranges.iter().take(ranges.len().saturating_sub(1)) {

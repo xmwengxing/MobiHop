@@ -1,6 +1,14 @@
 [workspace]
 resolver = "2"
 members = ["companion"]
+exclude = [
+    "companion/third_party/rusty_nvenc",
+    "companion/third_party/amffi",
+]
 
-# 独立 Cargo workspace：不与 E:/Projects/MobiHop 共享 target/、lockfile 或 feature 组合。
+# 独立 Cargo workspace：不与主仓库共享 target/、lockfile 或 feature 组合。
 # 这样在 UI 重构期间开发插件不会争用主仓库的 cargo 锁与 target/ 磁盘。
+
+[patch.crates-io]
+# 本地补丁：为 NVENC 增加 YUV 4:4:4 输入（保留上游 LICENSE/NOTICE）。
+rusty_nvenc = { path = "companion/third_party/rusty_nvenc" }

@@ -73,8 +73,8 @@
     {
       "id": "com.mobihop.remote-desktop",
       "name": "Remote Desktop",
-      "version": "0.11.69",
-      "description": "Official low-latency remote desktop plugin over the MobiHop mesh, with adaptive bitrate, audio, clipboard, and multi-monitor support.",
+      "version": "0.11.70",
+      "description": "Official low-latency remote desktop plugin over the MobiHop mesh, with HDR/AV1/4:4:4 streaming, adaptive bitrate, multi-viewer collaboration, audio, clipboard, shared folders, DSU gamepad/motion and ZakoDisplay support.",
       "publisher": "MobiHop",
       "homepage": "https://github.com/xmwengxing/MobiHop",
       "permissions": [],
@@ -95,8 +95,8 @@
         "streaming"
       ],
       "descriptionI18n": {
-        "en": "Official low-latency remote desktop plugin over the MobiHop mesh, with adaptive bitrate, audio, clipboard, and multi-monitor support.",
-        "zh-CN": "MobiHop 官方远程桌面插件，基于加密网格提供低延迟画面、自适应码率、音频、剪贴板与多显示器支持。"
+        "en": "Official low-latency remote desktop plugin over the MobiHop mesh, with HDR/AV1/4:4:4 streaming, adaptive bitrate, multi-viewer collaboration, audio, clipboard, shared folders, DSU gamepad/motion and ZakoDisplay support.",
+        "zh-CN": "MobiHop 官方远程桌面插件，基于加密网格提供低延迟画面、HDR/AV1/4:4:4 推流、自适应码率、多端观摩、音频与麦克风、剪贴板、受控共享目录、DSU 体感与 ZakoDisplay 支持。"
       },
       "official": true,
       "signatureKeyId": "8304D000B4C801E9",

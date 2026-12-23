@@ -19,8 +19,8 @@ use windows::Win32::System::Variant::{
 
 use crate::annexb;
 use crate::video::{
-    EncodeError, EncodedFrame, Encoder, EncoderConfig, EncoderKind, EncoderPreference, PixelFormat,
-    VideoCodec,
+    EncodeError, EncodedFrame, Encoder, EncoderConfig, EncoderKind, EncoderPreference, HdrTransfer,
+    PixelFormat, VideoCodec,
 };
 
 fn os(context: &str, e: windows::core::Error) -> EncodeError {
@@ -77,16 +77,38 @@ pub fn enumerate_encoders_for(codec: VideoCodec) -> Result<Vec<Candidate>, Encod
                     MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
                 ),
             ] {
-                all.extend(enumerate_kind_for(codec, kind, flags, None)?);
+                all.extend(enumerate_kind_for(
+                    codec,
+                    kind,
+                    flags,
+                    None,
+                    MFVideoFormat_NV12,
+                )?);
             }
         }
+        VideoCodec::Av1 => {
+            // Windows Media Foundation 没有标准 AV1 编码 MFT；AV1 编码由原生 NVENC 承担。
+        }
         VideoCodec::Hevc => {
-            all.extend(enumerate_kind_for(
-                codec,
-                EncoderKind::Hardware,
-                MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
-                None,
-            )?);
+            // HEVC 同时按 NV12 与 P010 枚举，去重后保证只列出支持硬件编码的 MFT；
+            // 同一 MFT 通常同时声明两种输入，后续由 `negotiate` 按请求格式精确协商。
+            for subtype in [MFVideoFormat_NV12, MFVideoFormat_P010] {
+                let found = enumerate_kind_for(
+                    codec,
+                    EncoderKind::Hardware,
+                    MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+                    None,
+                    subtype,
+                )?;
+                for c in found {
+                    if !all
+                        .iter()
+                        .any(|seen: &Candidate| seen.activate.as_raw() == c.activate.as_raw())
+                    {
+                        all.push(c);
+                    }
+                }
+            }
         }
     }
     Ok(all)
@@ -97,16 +119,18 @@ fn enumerate_kind_for(
     kind: EncoderKind,
     flags: MFT_ENUM_FLAG,
     adapter: Option<&IMFAttributes>,
+    input_subtype: windows::core::GUID,
 ) -> Result<Vec<Candidate>, EncodeError> {
     let input = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
-        guidSubtype: MFVideoFormat_NV12,
+        guidSubtype: input_subtype,
     };
     let output = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
         guidSubtype: match codec {
             VideoCodec::H264 => MFVideoFormat_H264,
             VideoCodec::Hevc => MFVideoFormat_HEVC,
+            VideoCodec::Av1 => MFVideoFormat_AV1,
         },
     };
     let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
@@ -172,6 +196,14 @@ fn friendly_name(activate: &IMFActivate) -> Option<String> {
 /// 打开满足偏好的第一个能成功配置的编码器（按 `config.codec` 选择 H.264 或 HEVC）。
 pub fn open_encoder(config: &EncoderConfig) -> Result<Box<dyn Encoder>, EncodeError> {
     config.validate()?;
+    // Phase 2：优先尝试运行时动态加载的原生硬件编码器（NVENC），不可用时回退 MF。
+    if config.preference != EncoderPreference::Software
+        && std::env::var("MRD_DISABLE_NATIVE_ENC").as_deref() != Ok("1")
+    {
+        if let Ok(enc) = super::native_enc::open_native(config) {
+            return Ok(enc);
+        }
+    }
     let candidates = enumerate_encoders_for(config.codec)?;
     let mut errors = Vec::new();
     for candidate in candidates {
@@ -200,12 +232,11 @@ pub fn open_encoder(config: &EncoderConfig) -> Result<Box<dyn Encoder>, EncodeEr
 
 /// Phase 5：实测本机 Media Foundation HEVC 硬件编码器是否可用（真编码并校验 IDR 输出，结果进程内缓存）。
 ///
-/// 默认需显式设置 `MRD_ENABLE_HEVC=1` 启用（避免在部分缺 HEVC 扩展或异构显卡机器上同步探测
-/// HEVC MFT 时卡死/崩溃导致 companion 退出）；未开启时稳定使用 H.264 High Profile + CABAC。
+/// HEVC Main 硬件编码默认开启（HDR10/HLG 依赖 10 位 P010 与 VUI/SEI 标记）；
+/// 仅当显式设置 `MRD_DISABLE_HEVC=1` 时跳过。探测失败或异常时返回 false，由调用方回退
+/// H.264 NV12，不会阻塞或影响 SDR 基础串流。
 pub fn probe_hevc_hardware_encode_verified() -> bool {
-    if std::env::var("MRD_ENABLE_HEVC").as_deref() != Ok("1")
-        || std::env::var("MRD_DISABLE_HEVC").as_deref() == Ok("1")
-    {
+    if std::env::var("MRD_DISABLE_HEVC").as_deref() == Ok("1") {
         return false;
     }
     static VERIFIED: OnceLock<bool> = OnceLock::new();
@@ -222,11 +253,65 @@ pub fn probe_hevc_hardware_encode_verified() -> bool {
             preference: EncoderPreference::Hardware,
             pixel_format: PixelFormat::Nv12,
             codec: VideoCodec::Hevc,
+            hdr_transfer: crate::video::HdrTransfer::Sdr,
+            sdr_white_nits: 80.0,
+            max_display_nits: 1000.0,
         };
         let Ok(mut enc) = open_encoder(&cfg) else {
             return false;
         };
         let blank = vec![16u8; PixelFormat::Nv12.frame_len(cfg.width, cfg.height)];
+        for i in 0..4i64 {
+            if let Ok(frames) = enc.encode(&blank, i * 333_333) {
+                if frames.iter().any(|f| annexb::inspect_hevc(&f.data).has_idr) {
+                    return true;
+                }
+            }
+        }
+        if let Ok(frames) = enc.flush() {
+            if frames.iter().any(|f| annexb::inspect_hevc(&f.data).has_idr) {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+/// Phase 1：实测本机 Media Foundation HEVC 硬件编码器是否真正接受 P010/Main10 输入并输出
+/// 10 位 IDR（结果进程内缓存）。Host 仅在二者（HEVC 与 P010）都验证通过且显示器为 HDR 时
+/// 才声明 p010，否则协商阶段直接走 NV12 SDR，避免握手后才回落导致 Viewer 期待 10 位流。
+pub fn probe_hevc_hardware_encode_p010_verified() -> bool {
+    if std::env::var("MRD_DISABLE_HEVC").as_deref() == Ok("1") {
+        return false;
+    }
+    static VERIFIED: OnceLock<bool> = OnceLock::new();
+    *VERIFIED.get_or_init(|| {
+        if !probe_hevc_hardware_encode_verified() {
+            return false;
+        }
+        let Ok(_rt) = MfRuntime::init() else {
+            return false;
+        };
+        let cfg = EncoderConfig {
+            width: 640,
+            height: 360,
+            fps: 30,
+            bitrate_bps: 2_000_000,
+            gop: 30,
+            preference: EncoderPreference::Hardware,
+            pixel_format: PixelFormat::P010,
+            codec: VideoCodec::Hevc,
+            hdr_transfer: HdrTransfer::Pq,
+            sdr_white_nits: 203.0,
+            max_display_nits: 1000.0,
+        };
+        let Ok(mut enc) = open_encoder(&cfg) else {
+            return false;
+        };
+        if enc.pixel_format() != PixelFormat::P010 {
+            return false;
+        }
+        let blank = vec![0u8; PixelFormat::P010.frame_len(cfg.width, cfg.height)];
         for i in 0..4i64 {
             if let Ok(frames) = enc.encode(&blank, i * 333_333) {
                 if frames.iter().any(|f| annexb::inspect_hevc(&f.data).has_idr) {
@@ -282,6 +367,105 @@ pub fn probe_sps_format(candidate: &Candidate, config: &EncoderConfig) -> Option
     facts
 }
 
+/// 独立探测实例编码一帧，读 HEVC SPS 的真实 `(profile_idc, bit_depth_luma)`。
+fn probe_hevc_sps_facts(candidate: &Candidate, config: &EncoderConfig) -> Option<(u8, u32)> {
+    let fresh = enumerate_kind_for(
+        VideoCodec::Hevc,
+        EncoderKind::Hardware,
+        MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+        None,
+        MFVideoFormat_P010,
+    )
+    .ok()?;
+    let cand = fresh.into_iter().find(|c| c.name == candidate.name)?;
+    let mut probe = MfEncoder::open_inner(cand, config, None, false).ok()?;
+    let actual = probe.input_format;
+    if actual != PixelFormat::P010 {
+        return None;
+    }
+    let w = config.width & !1;
+    let h = config.height & !1;
+    let blank = vec![0u8; actual.frame_len(w.max(2), h.max(2))];
+    let _ = probe.encode(&blank, 0);
+    probe.refresh_parameter_sets();
+    let (_, sps, _) = probe.hevc_parameter_sets.as_ref()?;
+    let facts = annexb::hevc_sps_facts(sps);
+    if std::env::var_os("MRD_DEBUG_PROBE").is_some() {
+        eprintln!(
+            "[probe] {} hevc input={:?} facts={facts:?}",
+            candidate.name, probe.input_format
+        );
+    }
+    facts
+}
+
+/// Annex-B RBSP→EBSP：连续两个 0 字节后若下一字节 ≤ 3 则插入 0x03。
+fn escape_rbsp(rbsp: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rbsp.len() + 8);
+    let mut zeros = 0usize;
+    for &b in rbsp {
+        if zeros >= 2 && b <= 3 {
+            out.push(0x03);
+            zeros = 0;
+        }
+        out.push(b);
+        if b == 0 {
+            zeros += 1;
+        } else {
+            zeros = 0;
+        }
+    }
+    out
+}
+
+/// 构造 HEVC 前缀 SEI（NAL type 39），含 ST 2086 主显示色彩容量(type 137, 24B)
+/// 与内容光级(type 144, 4B)。仅 PQ P010 输出注入；HLG 不携带 HDR10 静态元数据。
+pub(crate) fn hdr10_sei_nal(config: &EncoderConfig) -> Option<Vec<u8>> {
+    if config.codec != VideoCodec::Hevc
+        || config.pixel_format != PixelFormat::P010
+        || config.hdr_transfer != HdrTransfer::Pq
+    {
+        return None;
+    }
+    // BT.2020 原色 + D65 白点（单位 0.00002），按 G/B/R 顺序。
+    let primaries: [(u16, u16); 3] = [
+        (8500, 39850),  // G x=0.170 y=0.797
+        (6550, 2300),   // B x=0.131 y=0.046
+        (35400, 14600), // R x=0.708 y=0.292
+    ];
+    let mut mdcv = Vec::with_capacity(24);
+    for (x, y) in primaries {
+        mdcv.extend_from_slice(&x.to_be_bytes());
+        mdcv.extend_from_slice(&y.to_be_bytes());
+    }
+    mdcv.extend_from_slice(&15635u16.to_be_bytes()); // white x
+    mdcv.extend_from_slice(&16450u16.to_be_bytes()); // white y
+    let max_nits = config.max_display_nits.clamp(80.0, 10_000.0);
+    let max_lum = (max_nits * 10_000.0).min(u32::MAX as f32) as u32;
+    let min_lum = 50u32; // 0.005 nits
+    mdcv.extend_from_slice(&max_lum.to_be_bytes());
+    mdcv.extend_from_slice(&min_lum.to_be_bytes());
+    let mut cll = Vec::with_capacity(4);
+    let max_cll = max_nits.round().clamp(1.0, 65535.0) as u16;
+    let max_fall = max_nits.min(400.0).round().clamp(1.0, 65535.0) as u16;
+    cll.extend_from_slice(&max_cll.to_be_bytes());
+    cll.extend_from_slice(&max_fall.to_be_bytes());
+
+    let mut rbsp = Vec::with_capacity(48);
+    rbsp.push(137); // SEI payload type: mastering_display_colour_volume
+    rbsp.push(24);
+    rbsp.extend_from_slice(&mdcv);
+    rbsp.push(144); // SEI payload type: content_light_level_info
+    rbsp.push(4);
+    rbsp.extend_from_slice(&cll);
+    rbsp.push(0x80); // rbsp_trailing_bits
+    let mut nal = Vec::with_capacity(2 + rbsp.len() + 8);
+    nal.push(annexb::HEVC_NAL_SEI << 1);
+    nal.push(1); // nuh_layer_id=0, nuh_temporal_id_plus1=1
+    nal.extend_from_slice(&escape_rbsp(&rbsp));
+    Some(nal)
+}
+
 pub struct MfEncoder {
     gpu: Option<super::gpu::Converter>,
     activate: IMFActivate,
@@ -305,6 +489,9 @@ pub struct MfEncoder {
     hevc_parameter_sets: Option<(Vec<u8>, Vec<u8>, Vec<u8>)>,
     ready: VecDeque<EncodedFrame>,
     draining: bool,
+    pending_sei: Vec<Vec<u8>>,
+    dynamic_hdr_enabled: bool,
+    hdr_target_peak_nits: u32,
     _runtime: MfRuntime,
 }
 
@@ -319,6 +506,14 @@ impl MfEncoder {
         candidate: Candidate,
         config: &EncoderConfig,
         texture: Option<&windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
+    ) -> Result<Self, EncodeError> {
+        Self::open_inner(candidate, config, texture, true)
+    }
+    fn open_inner(
+        candidate: Candidate,
+        config: &EncoderConfig,
+        texture: Option<&windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
+        verify_hevc_main10: bool,
     ) -> Result<Self, EncodeError> {
         let runtime = MfRuntime::init()?;
         let transform: IMFTransform =
@@ -336,12 +531,7 @@ impl MfEncoder {
                 }
             }
         }
-        let gpu = texture
-            .map(|t| {
-                super::gpu::Converter::bind(t, &transform, config.width, config.height, config.fps)
-                    .map_err(|e| os("D3D11 manager/processor", e))
-            })
-            .transpose()?;
+
         let events = if is_async {
             Some(
                 transform
@@ -365,6 +555,11 @@ impl MfEncoder {
             let out_subtype = match cfg.codec {
                 VideoCodec::H264 => MFVideoFormat_H264,
                 VideoCodec::Hevc => MFVideoFormat_HEVC,
+                VideoCodec::Av1 => {
+                    return Err(EncodeError::InvalidConfig(
+                        "MF encoder does not support av1".into(),
+                    ))
+                }
             };
             let (out_profiles, in_subtype, format): (&[Option<u32>], GUID, PixelFormat) =
                 match cfg.codec {
@@ -383,13 +578,17 @@ impl MfEncoder {
                             MFVideoFormat_NV12,
                             PixelFormat::Nv12,
                         ),
-                        // Phase 4：HDR10 透传 —— High10 profile + P010 输入 + BT.2020/PQ。
-                        PixelFormat::P010 => (
-                            &[Some(eAVEncH264VProfile_High10.0 as u32)],
-                            MFVideoFormat_P010,
-                            PixelFormat::P010,
-                        ),
+                        // HDR10/10 位透传只允许在 HEVC Main10 上协商；H.264 固定 8 位 NV12，
+                        // 绝不把 P010/High10 能力错误地挂在 H.264 上。
+                        PixelFormat::P010 => {
+                            return Err(EncodeError::InvalidConfig("p010/hdr requires hevc".into()))
+                        }
                     },
+                    VideoCodec::Av1 => {
+                        return Err(EncodeError::InvalidConfig(
+                            "MF encoder does not support av1".into(),
+                        ))
+                    }
                     VideoCodec::Hevc => match cfg.pixel_format {
                         PixelFormat::P010 => (
                             &[Some(eAVEncH265VProfile_Main_420_10.0 as u32), None],
@@ -405,6 +604,11 @@ impl MfEncoder {
                     },
                 };
             let is_p010 = format == PixelFormat::P010;
+            let transfer = if cfg.hdr_transfer == HdrTransfer::Hlg {
+                MFVideoTransFunc_HLG
+            } else {
+                MFVideoTransFunc_2084
+            };
             unsafe {
                 let mut last_err = None;
                 for &out_profile in out_profiles {
@@ -425,16 +629,18 @@ impl MfEncoder {
                             .map_err(|e| os("out profile", e))?;
                     }
                     if is_p010 {
-                        // Phase 4：HDR10 输出色彩标记（BT.2020 色彩空间 + PQ 传递函数）。
+                        // HDR 输出色彩标记：BT.2020 + PQ（HDR10）或 HLG，10 位 limited。
                         out_type
                             .SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT2020.0 as u32)
                             .map_err(|e| os("out primaries", e))?;
                         out_type
-                            .SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_2084.0 as u32)
+                            .SetUINT32(&MF_MT_TRANSFER_FUNCTION, transfer.0 as u32)
                             .map_err(|e| os("out transfer", e))?;
                         out_type
                             .SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT2020_10.0 as u32)
                             .map_err(|e| os("out yuv matrix", e))?;
+                        let _ = out_type
+                            .SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
                     } else {
                         // SDR 全链路统一 BT.709 Limited 色彩标记，消除发灰与色偏。
                         let _ = out_type
@@ -471,11 +677,13 @@ impl MfEncoder {
                         .SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT2020.0 as u32)
                         .map_err(|e| os("in primaries", e))?;
                     in_type
-                        .SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_2084.0 as u32)
+                        .SetUINT32(&MF_MT_TRANSFER_FUNCTION, transfer.0 as u32)
                         .map_err(|e| os("in transfer", e))?;
                     in_type
                         .SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT2020_10.0 as u32)
                         .map_err(|e| os("in yuv matrix", e))?;
+                    let _ = in_type
+                        .SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
                 } else {
                     let _ =
                         in_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
@@ -496,34 +704,31 @@ impl MfEncoder {
         // RD17：协商「被接受」不等于「真的输出 4:4:4」——本机实测 NVIDIA H.264 Encoder MFT
         // 与 Windows 自带 H264 Encoder MFT 都会接受 I444 输入却在 SPS 里写 4:2:0。
         // 因此 4:4:4 必须靠 SPS 回读验证，验证不过就回落，绝不把请求值当成结果。
+        let mut final_config = *config;
         let input_format = match negotiate(config) {
             Ok(f) => {
-                if config.codec == VideoCodec::Hevc {
-                    f
-                } else if f == PixelFormat::P010 {
-                    // Phase 4：P010 同样必须看 SPS 真实 profile（110 = High10）与位深，
-                    // MFT 可能接受请求却静默写 8 位；或协商成功但不输出 10 位时回落 NV12。
-                    let emits_10bit = matches!(
-                        probe_sps_format(&candidate, config),
-                        Some((110, 1)) | Some((110, _))
-                    );
-                    if !emits_10bit {
-                        negotiate(&EncoderConfig {
-                            pixel_format: PixelFormat::Nv12,
-                            ..*config
-                        })?
-                    } else {
-                        f
-                    }
-                } else if f == PixelFormat::Yuv444 {
+                if f == PixelFormat::Yuv444 {
                     // 尚未进入 streaming，可以安全地重新协商输入类型；
                     // 拿到真实 SPS 后若并不是 4:4:4，就回落 4:2:0 再协商一次。
                     let emits_444 = matches!(probe_sps_format(&candidate, config), Some((_, 3)));
                     if !emits_444 {
-                        negotiate(&EncoderConfig {
-                            pixel_format: PixelFormat::Nv12,
-                            ..*config
-                        })?
+                        final_config.pixel_format = PixelFormat::Nv12;
+                        negotiate(&final_config)?
+                    } else {
+                        f
+                    }
+                } else if verify_hevc_main10
+                    && config.codec == VideoCodec::Hevc
+                    && config.pixel_format == PixelFormat::P010
+                    && f == PixelFormat::P010
+                {
+                    // HEVC Main10 必须回读 SPS 确认确实写出 10 位 profile，否则回落 8 位 NV12。
+                    let emits_main10 = probe_hevc_sps_facts(&candidate, &final_config)
+                        .is_some_and(|(profile, bit_depth)| profile == 2 && bit_depth == 10);
+                    if !emits_main10 {
+                        final_config.pixel_format = PixelFormat::Nv12;
+                        final_config.hdr_transfer = HdrTransfer::Sdr;
+                        negotiate(&final_config)?
                     } else {
                         f
                     }
@@ -535,13 +740,25 @@ impl MfEncoder {
                 if config.pixel_format == PixelFormat::Nv12 {
                     return Err(e);
                 }
-                // 4:4:4 组合不被该 MFT 接受：回落到 4:2:0 再协商一次（绝不静默错配）。
-                negotiate(&EncoderConfig {
-                    pixel_format: PixelFormat::Nv12,
-                    ..*config
-                })?
+                // P010 / 4:4:4 组合不被该 MFT 接受：回落到 4:2:0 NV12 再协商一次。
+                final_config.pixel_format = PixelFormat::Nv12;
+                final_config.hdr_transfer = HdrTransfer::Sdr;
+                negotiate(&final_config)?
             }
         };
+        final_config.pixel_format = input_format;
+        if input_format != PixelFormat::P010 {
+            final_config.hdr_transfer = HdrTransfer::Sdr;
+        }
+
+        // 类型协商完成后、进入 streaming 前绑定 GPU 转换器：按最终实际接受的格式创建
+        // 对应类型的分配器（NV12/P010），确保不把 P010 表面喂给回落为 NV12 的 MFT。
+        let gpu = texture
+            .map(|t| {
+                super::gpu::Converter::bind(t, &transform, &final_config)
+                    .map_err(|e| os("D3D11 manager/processor", e))
+            })
+            .transpose()?;
         // 部分硬件 MFT 会在 SetOutputType/SetInputType 时重置 ICodecAPI，协商后幂等补设一次。
         if let Some(api) = &codec_api {
             apply_codec_api(api, config);
@@ -561,7 +778,7 @@ impl MfEncoder {
             codec_api,
             kind: candidate.kind,
             name: candidate.name,
-            config: *config,
+            config: final_config,
             input_format,
             sps_profile: None,
             sps_chroma_format: None,
@@ -573,6 +790,9 @@ impl MfEncoder {
             hevc_parameter_sets: None,
             ready: VecDeque::new(),
             draining: false,
+            pending_sei: Vec::new(),
+            dynamic_hdr_enabled: false,
+            hdr_target_peak_nits: 0,
             _runtime: runtime,
         };
         encoder.refresh_parameter_sets();
@@ -729,7 +949,7 @@ impl MfEncoder {
         }
     }
 
-    fn convert_sample(&self, sample: &IMFSample) -> Result<EncodedFrame, EncodeError> {
+    fn convert_sample(&mut self, sample: &IMFSample) -> Result<EncodedFrame, EncodeError> {
         unsafe {
             let buffer = sample
                 .ConvertToContiguousBuffer()
@@ -776,7 +996,20 @@ impl MfEncoder {
                             ));
                         }
                     }
+                    if kf {
+                        if let Some(sei) = hdr10_sei_nal(&self.config) {
+                            // 静态 HDR10 SEI 必须位于 VPS/SPS/PPS 之后、IDR slice 之前。
+                            data = crate::hdr_meta::insert_hevc_prefix_sei(&data, &sei);
+                        }
+                    }
+                    // Phase 2：插入本帧动态 HDR 元数据 SEI（参数集之后）。
+                    for sei in self.pending_sei.drain(..) {
+                        data = crate::hdr_meta::insert_hevc_prefix_sei(&data, &sei);
+                    }
                     kf
+                }
+                VideoCodec::Av1 => {
+                    return Err(EncodeError::BadStream("MF encoder does not support av1"))
                 }
             };
             Ok(EncodedFrame {
@@ -969,6 +1202,25 @@ pub(crate) fn open_gpu(
 ) -> Result<Box<dyn Encoder>, EncodeError> {
     config.validate()?;
     let mut errors = Vec::new();
+    // 所有 4:4:4 / P010 / NV12 / BGRA 采集纹理都优先走原生硬件纹理直输（NVENC D3D11），
+    // 不可用时再回退 MF 硬件 MFT；AMD 等无 NVENC 平台由 MF 承担。
+    if config.preference != EncoderPreference::Software
+        && std::env::var("MRD_DISABLE_NATIVE_ENC").as_deref() != Ok("1")
+    {
+        match super::native_enc::open_native_gpu(config, texture) {
+            Ok(enc) => return Ok(enc),
+            Err(e) => {
+                if config.pixel_format == PixelFormat::Yuv444 {
+                    return Err(EncodeError::NoEncoder(format!("D3D11 YUV444: {e}")));
+                }
+                errors.push(format!("native GPU: {e}"));
+            }
+        }
+    } else if config.pixel_format == PixelFormat::Yuv444 {
+        return Err(EncodeError::NoEncoder(
+            "D3D11 YUV444: native encoder disabled".into(),
+        ));
+    }
     let _runtime = MfRuntime::init()?;
     let attrs = unsafe {
         (|| -> windows::core::Result<IMFAttributes> {
@@ -990,6 +1242,11 @@ pub(crate) fn open_gpu(
         EncoderKind::Hardware,
         MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
         Some(&attrs),
+        if config.pixel_format == PixelFormat::P010 {
+            MFVideoFormat_P010
+        } else {
+            MFVideoFormat_NV12
+        },
     )? {
         match MfEncoder::open_with_surface(c, config, Some(texture)) {
             Ok(enc) => return Ok(Box::new(enc)),
@@ -1014,6 +1271,28 @@ impl Encoder for MfEncoder {
     }
     fn kind(&self) -> EncoderKind {
         self.kind
+    }
+
+    fn configure_dynamic_hdr(&mut self, enabled: bool, target_peak_nits: u32) {
+        self.dynamic_hdr_enabled = enabled;
+        self.hdr_target_peak_nits = target_peak_nits;
+    }
+
+    fn push_sei(&mut self, sei_nal: Vec<u8>) {
+        if sei_nal.len() <= 4096 {
+            self.pending_sei.push(sei_nal);
+            if self.pending_sei.len() > 4 {
+                self.pending_sei.remove(0);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn analyze_texture(
+        &mut self,
+        texture: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    ) -> Option<crate::hdr_meta::HistogramStats> {
+        self.gpu.as_ref()?.analyze_texture(texture)
     }
 
     fn name(&self) -> &str {

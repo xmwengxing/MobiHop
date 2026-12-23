@@ -8,7 +8,7 @@ Submit plugins via YAML-only pull requests. Every package is installed only afte
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | [File Transfer](https://github.com/xmwengxing/MobiHop) | `com.mobihop.file-transfer` | 0.6.2 | file-transfer | native-companion | windows, linux, macos | Official | npm:@mobihop/plugin-file-transfer |
 | [Relay Deploy](https://github.com/xmwengxing/MobiHop) | `com.mobihop.relay-deploy` | 0.1.0 | networking | native-companion | windows, linux, macos | Official | npm:@mobihop/plugin-relay-deploy |
-| [Remote Desktop](https://github.com/xmwengxing/MobiHop) | `com.mobihop.remote-desktop` | 0.11.69 | remote-access | native-companion | windows, linux, macos | Official | npm:@mobihop/plugin-remote-desktop |
+| [Remote Desktop](https://github.com/xmwengxing/MobiHop) | `com.mobihop.remote-desktop` | 0.11.70 | remote-access | native-companion | windows, linux, macos | Official | npm:@mobihop/plugin-remote-desktop |
 
 ## Install
 

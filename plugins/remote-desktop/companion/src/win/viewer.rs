@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Once};
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::Sender;
@@ -16,27 +16,33 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
-    ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor,
-    ID3D11VideoProcessorEnumerator, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_TEX2D_VPIV, D3D11_VIDEO_COLOR,
-    D3D11_VIDEO_COLOR_0, D3D11_VIDEO_COLOR_RGBA, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
-    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
+    ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VideoContext,
+    ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_RENDER_TARGET_VIEW_DESC,
+    D3D11_RENDER_TARGET_VIEW_DESC_0, D3D11_RTV_DIMENSION_TEXTURE2D, D3D11_SDK_VERSION,
+    D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_RTV,
+    D3D11_TEX2D_SRV, D3D11_TEX2D_VPIV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0, D3D11_VIDEO_COLOR_RGBA,
+    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_STREAM,
+    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VIEWPORT, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_IGNORE, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
-    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN,
-    DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    DXGI_ALPHA_MODE_IGNORE, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16_UNORM,
+    DXGI_FORMAT_UNKNOWN, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIFactory2, IDXGIFactory5, IDXGISwapChain1, IDXGISwapChain2,
     DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
-    DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
-    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    DXGI_HDR_METADATA_HDR10, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateBitmap, CreateDIBSection, CreatePen, CreateSolidBrush, DeleteObject,
@@ -59,29 +65,29 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::Input::{
-    GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
-    RIDEV_CAPTUREMOUSE, RIDEV_REMOVE, RID_INPUT, RIM_TYPEMOUSE,
+    GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
+    RAWINPUTDEVICE_FLAGS, RAWINPUTHEADER, RIDEV_REMOVE, RID_INPUT, RIM_TYPEMOUSE,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    CallNextHookEx, ClipCursor, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetDlgCtrlID,
     GetForegroundWindow, GetParent, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, IsChild,
     IsIconic, IsZoomed, KillTimer, LoadCursorW, MessageBoxW, PeekMessageW, PostMessageW,
     PostQuitMessage, RegisterClassW, SendMessageW, SetCursor, SetLayeredWindowAttributes, SetTimer,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, SetWindowsHookExW, ShowWindow,
     TranslateMessage, UnhookWindowsHookEx, BS_OWNERDRAW, CW_USEDEFAULT, GWLP_USERDATA, GWL_STYLE,
-    HCURSOR, HHOOK, HICON, HMENU, HWND_TOP, HWND_TOPMOST, ICONINFO, IDC_ARROW, KBDLLHOOKSTRUCT,
-    LWA_ALPHA, MB_YESNO, MINMAXINFO, MSG, PM_REMOVE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    HCURSOR, HICON, HMENU, HWND_TOP, HWND_TOPMOST, ICONINFO, IDC_ARROW, KBDLLHOOKSTRUCT, LWA_ALPHA,
+    MB_YESNO, MINMAXINFO, MSG, PM_NOREMOVE, PM_REMOVE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOOWNERZORDER, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
     WH_KEYBOARD_LL, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_DROPFILES, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_HSCROLL, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_MOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP,
-    WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DRAWITEM, WM_DROPFILES,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HSCROLL, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN,
+    WM_XBUTTONUP, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::input::{InputEvent, MouseButton};
@@ -96,6 +102,8 @@ use crate::win::viewer_ui::{
 
 /// WM_MOUSELEAVE（0x02A3）在 windows 0.101 的 WindowsAndMessaging 模块未导出常量，手边定义。
 const WM_MOUSELEAVE: u32 = 0x02A3;
+/// Wave 4：RAWMOUSE.usFlags 的 MOUSE_MOVE_ABSOLUTE 位（远程桌面/数位板等绝对坐标设备会置位）。
+const MOUSE_MOVE_ABSOLUTE_BIT: u16 = 0x0001;
 const WM_APP_FRAME: u32 = WM_APP + 1;
 const WM_APP_STOP: u32 = WM_APP + 2;
 const WM_APP_VIDEO_SIZE: u32 = WM_APP + 3;
@@ -103,19 +111,149 @@ const WM_APP_CURSOR: u32 = WM_APP + 4;
 const WM_APP_HOOK_KEY: u32 = WM_APP + 5;
 const TIMER_WATCHDOG_ID: usize = 1;
 
-/// 低级键盘钩子（WH_KEYBOARD_LL）共享状态：仅在原生查看器处于前台且「快捷键锁定：被控端」开启时，
-/// 拦截 Win / Alt+Tab / Alt+F4 / Win+组合键 等系统热键并转发给被控端，阻止主控端误触发。
-static HOOK_VIEWER_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
-static HOOK_CAPTURE_HOTKEYS: AtomicBool = AtomicBool::new(false);
-static HOOK_WIN_HELD: AtomicBool = AtomicBool::new(false);
+/// 低级键盘钩子（WH_KEYBOARD_LL）采用进程级单钩子 + HWND 槽位表：
+/// 独立钩子线程只安装一次，各查看器窗口通过 RAII 守卫登记/注销自己的槽位，
+/// 仅在对应窗口位于前台且开启「快捷键锁定：被控端」时拦截系统组合键。
+const MAX_HOOK_VIEWERS: usize = 16;
+static HOOK_SLOT_HWND: [std::sync::atomic::AtomicIsize; MAX_HOOK_VIEWERS] =
+    [const { std::sync::atomic::AtomicIsize::new(0) }; MAX_HOOK_VIEWERS];
+static HOOK_SLOT_CAPTURE: [AtomicBool; MAX_HOOK_VIEWERS] =
+    [const { AtomicBool::new(false) }; MAX_HOOK_VIEWERS];
+static HOOK_SLOT_WIN_HELD: [AtomicBool; MAX_HOOK_VIEWERS] =
+    [const { AtomicBool::new(false) }; MAX_HOOK_VIEWERS];
+
+struct HookRuntime {
+    thread_id: u32,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+static HOOK_RUNTIME: std::sync::Mutex<Option<HookRuntime>> = std::sync::Mutex::new(None);
+
+struct KeyboardHookGuard {
+    slot: usize,
+}
+
+impl KeyboardHookGuard {
+    fn register(hwnd: HWND, capture: bool) -> Option<Self> {
+        let mut rt = HOOK_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+        let mut found = None;
+        for (i, slot_hwnd) in HOOK_SLOT_HWND.iter().enumerate() {
+            if slot_hwnd
+                .compare_exchange(0, hwnd.0 as isize, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                found = Some(i);
+                break;
+            }
+        }
+        let slot = found?;
+        HOOK_SLOT_CAPTURE[slot].store(capture, Ordering::SeqCst);
+        HOOK_SLOT_WIN_HELD[slot].store(false, Ordering::SeqCst);
+        if rt.is_none() {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Result<u32, String>>(1);
+            let spawn = std::thread::Builder::new()
+                .name("mrd-kbd-hook".into())
+                .spawn(move || hook_thread_main(tx));
+            let res = spawn.ok().and_then(|join| {
+                rx.recv_timeout(Duration::from_secs(2))
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .map(|tid| (tid, join))
+            });
+            match res {
+                Some((thread_id, join)) => {
+                    *rt = Some(HookRuntime {
+                        thread_id,
+                        join: Some(join),
+                    });
+                }
+                None => {
+                    HOOK_SLOT_HWND[slot].store(0, Ordering::SeqCst);
+                    return None;
+                }
+            }
+        }
+        Some(Self { slot })
+    }
+
+    fn set_capture(&self, capture: bool) {
+        HOOK_SLOT_CAPTURE[self.slot].store(capture, Ordering::SeqCst);
+        if !capture {
+            HOOK_SLOT_WIN_HELD[self.slot].store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for KeyboardHookGuard {
+    fn drop(&mut self) {
+        let mut rt = HOOK_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+        HOOK_SLOT_HWND[self.slot].store(0, Ordering::SeqCst);
+        HOOK_SLOT_CAPTURE[self.slot].store(false, Ordering::SeqCst);
+        HOOK_SLOT_WIN_HELD[self.slot].store(false, Ordering::SeqCst);
+        let any = (0..MAX_HOOK_VIEWERS).any(|i| HOOK_SLOT_HWND[i].load(Ordering::SeqCst) != 0);
+        if !any {
+            if let Some(mut r) = rt.take() {
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                        r.thread_id,
+                        windows::Win32::UI::WindowsAndMessaging::WM_QUIT,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+                if let Some(join) = r.join.take() {
+                    let _ = join.join();
+                }
+            }
+        }
+    }
+}
+
+fn hook_thread_main(ready: std::sync::mpsc::SyncSender<Result<u32, String>>) {
+    // Wave 4：先创建线程消息队列再安装钩子/上报线程 ID。否则 ready 发出后若立即 Drop
+    // `PostThreadMessageW(WM_QUIT)`，队列尚未建立会失败，消息循环将永远收不到退出消息。
+    let mut msg = MSG::default();
+    unsafe {
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+    }
+    let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) };
+    match hook {
+        Ok(h) => {
+            let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+            let _ = ready.send(Ok(tid));
+            unsafe {
+                // GetMessageW 返回 -1（错误）或 0（WM_QUIT）都必须退出循环并卸载钩子。
+                while windows::Win32::UI::WindowsAndMessaging::GetMessageW(&mut msg, None, 0, 0).0
+                    > 0
+                {}
+                let _ = UnhookWindowsHookEx(h);
+            }
+        }
+        Err(e) => {
+            let _ = ready.send(Err(format!("SetWindowsHookExW failed: {e}")));
+        }
+    }
+}
 
 unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == 0 && HOOK_CAPTURE_HOTKEYS.load(Ordering::Relaxed) {
-        let raw_hwnd = HOOK_VIEWER_HWND.load(Ordering::Relaxed);
-        if raw_hwnd != 0 {
-            let viewer_hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
-            let fg = GetForegroundWindow();
+    if code == 0 {
+        let fg = GetForegroundWindow();
+        let mut matched: Option<(usize, HWND)> = None;
+        for i in 0..MAX_HOOK_VIEWERS {
+            let raw = HOOK_SLOT_HWND[i].load(Ordering::Relaxed);
+            if raw == 0 {
+                continue;
+            }
+            let viewer_hwnd = HWND(raw as *mut core::ffi::c_void);
             if fg == viewer_hwnd || IsChild(viewer_hwnd, fg).as_bool() {
+                matched = Some((i, viewer_hwnd));
+                break;
+            } else if HOOK_SLOT_WIN_HELD[i].load(Ordering::Relaxed) {
+                // Wave 5：先无锁读取再按需 swap，避免每个按键对全部槽位无条件写入。
+                HOOK_SLOT_WIN_HELD[i].swap(false, Ordering::Relaxed);
+            }
+        }
+        if let Some((slot, viewer_hwnd)) = matched {
+            if HOOK_SLOT_CAPTURE[slot].load(Ordering::Relaxed) {
                 let kb = *(lparam.0 as *const KBDLLHOOKSTRUCT);
                 let injected = (kb.flags.0 & 0x10) != 0;
                 if !injected {
@@ -133,10 +271,12 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                     if !local_reserved {
                         let is_win_key = vk == 0x5B || vk == 0x5C;
                         let win_held = if is_win_key {
-                            HOOK_WIN_HELD.store(down, Ordering::Relaxed);
+                            if HOOK_SLOT_WIN_HELD[slot].load(Ordering::Relaxed) != down {
+                                HOOK_SLOT_WIN_HELD[slot].store(down, Ordering::Relaxed);
+                            }
                             true
                         } else {
-                            HOOK_WIN_HELD.load(Ordering::Relaxed)
+                            HOOK_SLOT_WIN_HELD[slot].load(Ordering::Relaxed)
                         };
                         let is_sys_combo = is_win_key
                             || win_held
@@ -155,8 +295,6 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                         }
                     }
                 }
-            } else {
-                HOOK_WIN_HELD.store(false, Ordering::Relaxed);
             }
         }
     }
@@ -223,6 +361,10 @@ const ID_HUD_DETAIL: usize = 9243;
 const ID_MIC_TOGGLE: usize = 9244;
 const ID_RES0: usize = 9245;
 const ID_TOUCH0: usize = 9250;
+/// D2D 工具菜单：刷新受控共享目录 / 下载列表项（避免与 9250..9261 触控键冲突）。
+const ID_SHARED_REFRESH: usize = 9261;
+const ID_SHARED_FILE0: usize = 9262;
+const MAX_SHARED_MENU_FILES: usize = 12;
 /// 画质菜单分辨率档位（与帧率上限 6 档正交组合，覆盖 720p/1080p/2K/4K 全档位）。
 const PANEL_RESOLUTIONS: [(&str, &str, u32, u32); 4] = [
     ("720p", "1280×720", 1280, 720),
@@ -946,6 +1088,9 @@ struct RenderShared {
     decoded_total: AtomicU64,
     keyframes_total: AtomicU64,
     ui_hwnd_raw: AtomicU64,
+    /// Wave 5：仅在启动、WM_MOVE、WM_DISPLAYCHANGE 由后台线程刷新；
+    /// 渲染线程/呈现器只读快照，不再每次呈现或每秒枚举 DXGI。
+    local_hdr: Mutex<crate::video::HdrDisplayInfo>,
 }
 
 /// 固定容量耗时滑动窗口（用于计算 decode / Present 等待 P95）。
@@ -993,6 +1138,8 @@ pub struct NativeViewerMetrics {
     pub present_wait_p95_ms: Mutex<Option<f64>>,
     pub rtt_ms: Mutex<Option<u64>>,
     pub allow_control: AtomicBool,
+    /// P1-11：本会话独立的播放音量/静音控制，跨窗口互不污染。
+    pub audio_control: Arc<crate::win::audio::PlayerControl>,
     pub active_windows: AtomicU32,
     /// Host 上报的显示器列表 `(index, width, height)`（控制中心菜单切屏用），
     /// 由 `run_native_session` 收到 `DisplaysList` 时写入。
@@ -1005,6 +1152,11 @@ pub struct NativeViewerMetrics {
     /// `None` = 固定档位/自定义分辨率。用于显示菜单两项的勾选状态并互斥。
     pub resolution_mode: Mutex<Option<String>>,
     pub pixel_format: Mutex<Option<String>>,
+    /// Phase 1：Host 实际生效的 HDR 状态与色彩空间（StreamConfigApplied 写入）。
+    pub stream_hdr_active: AtomicBool,
+    pub stream_color_space: Mutex<Option<String>>,
+    /// 当前帧是否正以本地 HDR10 交换链呈现（HUD/诊断用）。
+    pub hdr_presenting: AtomicBool,
     /// HUD 补全字段：目标帧率/码率/通道（同由 StreamConfigApplied 写入）。
     pub target_fps: Mutex<Option<u32>>,
     pub bitrate_bps: Mutex<Option<u32>>,
@@ -1012,10 +1164,24 @@ pub struct NativeViewerMetrics {
     /// 面板工具页状态：远端剪贴板文本+版本、收件箱列表+版本、上传续传回执、动作提示、音频/麦克风状态行。
     pub clipboard: Mutex<(String, u64)>,
     pub file_list: Mutex<FileListState>,
-    pub upload_ack: Mutex<Option<(String, u64)>>,
+    /// 按 transfer_id 保存的上传续传回执，避免多文件并发上传互相覆盖。
+    pub upload_ack: Mutex<std::collections::HashMap<String, u64>>,
     pub action_hint: Mutex<String>,
     pub audio_state_text: Mutex<String>,
     pub mic_state_text: Mutex<String>,
+    /// 原生查看器本地发起的文件下载请求 `(transfer_id, name)`，供会话泵按请求归属校验来包。
+    pub download_requests: Mutex<Vec<(String, String)>>,
+    /// 原生查看器本地发起的共享目录下载请求 `(transfer_id, rel_path)`，供会话泵校验归属后落盘。
+    pub shared_dir_download_requests: Mutex<Vec<(String, String)>>,
+    /// Phase 3：远端剪贴板清单（延迟拉取）与受控共享目录列表。
+    pub remote_clipboard_offer: Mutex<Option<crate::clipboard_offer::ClipboardOffer>>,
+    pub shared_dirs: Mutex<Vec<crate::shared_dirs::SharedDirSummary>>,
+    /// Phase 3：本机剪贴板清单（复制时只发清单，Ctrl+V 时才上传真实内容）。
+    pub local_clipboard_offer: Mutex<Option<Arc<crate::clipboard_offer::LocalClipboardOffer>>>,
+    /// 原生窗口收到 Ctrl+V 时递增，由会话泵读走并在上传完成后补发 Ctrl+V。
+    pub clipboard_paste_seq: AtomicU64,
+    /// 原生面板点击“拉取远端剪贴板”时递增，由会话泵发起延迟拉取。
+    pub clipboard_pull_seq: AtomicU64,
 }
 
 /// 启动原生查看器所需的上下文。
@@ -1028,6 +1194,12 @@ pub struct NativeViewerLaunch {
     pub stop: Arc<AtomicBool>,
     pub host_dead: Arc<AtomicBool>,
     pub metrics: Arc<NativeViewerMetrics>,
+    /// Phase 1：Welcome / 首份配置回报中的真实流格式，用于首帧前选择解码与呈现路径。
+    pub pixel_format: String,
+    pub color_space: String,
+    pub hdr_active: bool,
+    /// Wave 4：Host 在 Welcome 能力里声明支持 Opus 音频（决定麦克风上行编码方式）。
+    pub host_opus_audio: bool,
 }
 
 /// 原生查看器句柄：供 `viewer.rs` 泵任务直接投递压缩帧与光标形状更新。
@@ -1080,6 +1252,254 @@ impl NativeViewerHandle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HdrOutputMode {
+    Pq,
+    Hlg,
+}
+
+const P010_PRESENT_SHADER: &str = r#"
+cbuffer P : register(b0) {
+    float4 dst_ndc;   // x0,y0,x1,y1
+    float4 src_norm;  // l,t,w,h normalized to the actual texture allocation
+    float4 params;    // x=mode(0 SDR BGRA8, 1 HDR RGB10), y=sdr_white_nits, z=peak_nits, w=hlg(0 PQ,1 HLG)
+};
+Texture2D<float> y_tex : register(t0);
+Texture2D<float2> uv_tex : register(t1);
+SamplerState lin_sampler : register(s0);
+
+struct VsOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+
+VsOut vs_main(uint id : SV_VertexID) {
+    float2 t = float2((id << 1u) & 2u, id & 2u);
+    VsOut o;
+    o.pos = float4(lerp(dst_ndc.x, dst_ndc.z, t.x), lerp(dst_ndc.y, dst_ndc.w, t.y), 0.0, 1.0);
+    o.uv = t;
+    return o;
+}
+
+float3 yuv_to_rgb(float3 ycc) {
+    float y = ycc.x, cb = ycc.y, cr = ycc.z;
+    return float3(y + 1.4746 * cr, y - 0.5714 * cr - 0.1646 * cb, y + 1.8814 * cb);
+}
+float pq_eotf(float e) {
+    e = clamp(e, 0.0, 1.0);
+    float m1 = 0.1593017578125, m2 = 78.84375;
+    float c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
+    float p = pow(e, 1.0 / m2);
+    return pow(max(p - c1, 0.0) / max(c2 - c3 * p, 1e-6), 1.0 / m1);
+}
+float hlg_inverse(float e) {
+    e = max(e, 0.0);
+    if (e <= 0.5) return e * e / 3.0;
+    return (exp((e - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
+}
+float pq_oetf(float x) {
+    x = clamp(x, 0.0, 1.0);
+    float m1 = 0.1593017578125, m2 = 78.84375;
+    float c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
+    float l = pow(x, m1);
+    return pow((c1 + c2 * l) / (1.0 + c3 * l), m2);
+}
+float tonemap_shoulder(float x) {
+    const float knee = 0.8;
+    if (x <= knee) return x;
+    return knee + (1.0 - knee) * tanh((x - knee) / (1.0 - knee) * 0.8);
+}
+
+float4 ps_main(VsOut i) : SV_Target {
+    float2 uv = src_norm.xy + i.uv * src_norm.zw;
+    float yv = y_tex.Sample(lin_sampler, uv);
+    float2 uvv = uv_tex.Sample(lin_sampler, uv);
+    float3 ycc = float3((yv * 1023.984375 - 64.0) / 876.0,
+                        (uvv.x * 1023.984375 - 512.0) / 896.0,
+                        (uvv.y * 1023.984375 - 512.0) / 896.0);
+    float3 enc = saturate(yuv_to_rgb(ycc));
+    bool hlg = params.w > 0.5;
+    if (params.x > 0.5 && !hlg) return float4(enc, 1.0);
+    float3 lin = float3(hlg ? hlg_inverse(enc.r) : pq_eotf(enc.r),
+                        hlg ? hlg_inverse(enc.g) : pq_eotf(enc.g),
+                        hlg ? hlg_inverse(enc.b) : pq_eotf(enc.b));
+    if (params.x > 0.5) {
+        // HLG 输入写 PQ 交换链：解码到显示线性光后重新按 PQ/10000nits 编码。
+        float3 nits = pow(max(lin, 0.0), 1.2) * max(params.z, 80.0);
+        return float4(pq_oetf(nits.r / 10000.0), pq_oetf(nits.g / 10000.0),
+                      pq_oetf(nits.b / 10000.0), 1.0);
+    }
+    float3 nits = hlg ? pow(max(lin, 0.0), 1.2) * max(params.z, 80.0) : lin * 10000.0;
+    float3 x = max(nits, 0.0) / max(params.y, 80.0);
+    x = float3(tonemap_shoulder(x.r), tonemap_shoulder(x.g), tonemap_shoulder(x.b));
+    // BT.2020 -> BT.709 线性光（保持 SDR 白点后按 2.2 gamma 输出到 BGRA8）。
+    float3 l709 = float3(dot(x, float3(1.6605, -0.5876, -0.0728)),
+                         dot(x, float3(-0.1246, 1.1329, -0.0083)),
+                         dot(x, float3(-0.0182, -0.1006, 1.1187)));
+    l709 = saturate(l709);
+    return float4(pow(l709, 1.0 / 2.2), 1.0);
+}
+"#;
+
+/// Phase 1：P010 10 位平面（解码器输出）→ SwapChain 的 GPU 着色器呈现器。
+///
+/// HDR 交换链（R10G10B10A2）直接输出 BT.2020 PQ/HLG 编码信号；SDR 交换链（BGRA8）在
+/// 同一着色器内完成 PQ/HLG 解码与 BT.2020→BT.709 连续保色肩部色调映射。
+struct P010Blitter {
+    vs: windows::Win32::Graphics::Direct3D11::ID3D11VertexShader,
+    ps: windows::Win32::Graphics::Direct3D11::ID3D11PixelShader,
+    cb: windows::Win32::Graphics::Direct3D11::ID3D11Buffer,
+    raster: windows::Win32::Graphics::Direct3D11::ID3D11RasterizerState,
+    sampler: windows::Win32::Graphics::Direct3D11::ID3D11SamplerState,
+}
+
+impl P010Blitter {
+    fn new(device: &ID3D11Device) -> Result<Self, String> {
+        use windows::Win32::Graphics::Direct3D11::*;
+        static VS_CACHE: crate::win::gpu::ShaderCache = OnceLock::new();
+        static PS_CACHE: crate::win::gpu::ShaderCache = OnceLock::new();
+        let vs_bytes = crate::win::gpu::compile_hlsl_cached(
+            &VS_CACHE,
+            P010_PRESENT_SHADER,
+            "vs_main",
+            "vs_5_0",
+        )?;
+        let ps_bytes = crate::win::gpu::compile_hlsl_cached(
+            &PS_CACHE,
+            P010_PRESENT_SHADER,
+            "ps_main",
+            "ps_5_0",
+        )?;
+        let mut vs = None;
+        unsafe { device.CreateVertexShader(vs_bytes, None, Some(&mut vs)) }
+            .map_err(|e| format!("CreateVertexShader(present): {e}"))?;
+        let vs = vs.ok_or_else(|| "CreateVertexShader returned null".to_string())?;
+        let mut ps = None;
+        unsafe { device.CreatePixelShader(ps_bytes, None, Some(&mut ps)) }
+            .map_err(|e| format!("CreatePixelShader(present): {e}"))?;
+        let ps = ps.ok_or_else(|| "CreatePixelShader returned null".to_string())?;
+        let mut cb = None;
+        unsafe {
+            device.CreateBuffer(
+                &D3D11_BUFFER_DESC {
+                    ByteWidth: 48,
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                    StructureByteStride: 0,
+                },
+                None,
+                Some(&mut cb),
+            )
+        }
+        .map_err(|e| format!("CreateBuffer(present cb): {e}"))?;
+        let cb = cb.ok_or_else(|| "CreateBuffer returned null".to_string())?;
+        let mut raster = None;
+        unsafe {
+            device.CreateRasterizerState(
+                &D3D11_RASTERIZER_DESC {
+                    FillMode: D3D11_FILL_SOLID,
+                    CullMode: D3D11_CULL_NONE,
+                    ScissorEnable: true.into(),
+                    ..Default::default()
+                },
+                Some(&mut raster),
+            )
+        }
+        .map_err(|e| format!("CreateRasterizerState(present): {e}"))?;
+        let raster = raster.ok_or_else(|| "CreateRasterizerState returned null".to_string())?;
+        let sd = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            ComparisonFunc: D3D11_COMPARISON_NEVER,
+            ..Default::default()
+        };
+        let mut sampler = None;
+        unsafe { device.CreateSamplerState(&sd, Some(&mut sampler)) }
+            .map_err(|e| format!("CreateSamplerState(present): {e}"))?;
+        let sampler = sampler.ok_or_else(|| "CreateSamplerState returned null".to_string())?;
+        Ok(Self {
+            vs,
+            ps,
+            cb,
+            raster,
+            sampler,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw(
+        &self,
+        context: &ID3D11DeviceContext,
+        ysrv: &ID3D11ShaderResourceView,
+        uvsrv: &ID3D11ShaderResourceView,
+        rtv: &ID3D11RenderTargetView,
+        out_w: u32,
+        out_h: u32,
+        tex_w: u32,
+        tex_h: u32,
+        src: RECT,
+        dst: RECT,
+        hdr: bool,
+        hlg: bool,
+        white_nits: f32,
+        peak_nits: f32,
+    ) {
+        let ow = out_w.max(1) as f32;
+        let oh = out_h.max(1) as f32;
+        let tw = tex_w.max(1) as f32;
+        let th = tex_h.max(1) as f32;
+        let params: [f32; 12] = [
+            -1.0 + 2.0 * dst.left as f32 / ow,
+            1.0 - 2.0 * dst.top as f32 / oh,
+            -1.0 + 2.0 * dst.right as f32 / ow,
+            1.0 - 2.0 * dst.bottom as f32 / oh,
+            src.left as f32 / tw,
+            src.top as f32 / th,
+            (src.right - src.left) as f32 / tw,
+            (src.bottom - src.top) as f32 / th,
+            if hdr { 1.0 } else { 0.0 },
+            white_nits.max(80.0),
+            peak_nits.max(80.0),
+            if hlg { 1.0 } else { 0.0 },
+        ];
+        unsafe {
+            context.UpdateSubresource(&self.cb, 0, None, params.as_ptr().cast(), 0, 0);
+            context.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
+            context.RSSetState(&self.raster);
+            context.IASetPrimitiveTopology(
+                windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+            );
+            context.VSSetShader(&self.vs, None);
+            context.PSSetShader(&self.ps, None);
+            context.VSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+            context.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+            context.PSSetShaderResources(0, Some(&[Some(ysrv.clone()), Some(uvsrv.clone())]));
+            context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: ow,
+                Height: oh,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]));
+            let scissor = RECT {
+                left: dst.left.clamp(0, out_w as i32),
+                top: dst.top.clamp(0, out_h as i32),
+                right: dst.right.clamp(0, out_w as i32),
+                bottom: dst.bottom.clamp(0, out_h as i32),
+            };
+            context.RSSetScissorRects(Some(&[scissor]));
+            context.Draw(3, 0);
+            context.OMSetRenderTargets(None, None);
+            let nulls: [Option<ID3D11ShaderResourceView>; 2] = [None, None];
+            context.PSSetShaderResources(0, Some(&nulls));
+        }
+    }
+}
+
 #[derive(Debug)]
 enum PresentError {
     DeviceLost,
@@ -1101,10 +1521,35 @@ struct D3dPresenter {
     vp_key: (u32, u32, u32, u32),
     enumerator: Option<ID3D11VideoProcessorEnumerator>,
     processor: Option<ID3D11VideoProcessor>,
+    hdr_mode: Option<HdrOutputMode>,
+    blitter: Option<P010Blitter>,
+    p010_copy: Option<(u32, u32, ID3D11Texture2D)>,
+    /// 当前 P010 码流是否为 HLG（由 Host StreamConfigApplied 提供，而不是由本地交换链模式推断）。
+    source_hlg: bool,
+    /// 后台线程最近一次探测到的本地显示器 HDR 能力。
+    local_hdr: crate::video::HdrDisplayInfo,
 }
 
 impl D3dPresenter {
     fn create(hwnd: HWND, client_w: u32, client_h: u32) -> Result<Self, String> {
+        Self::create_inner(hwnd, client_w, client_h, None)
+    }
+
+    fn create_hdr(
+        hwnd: HWND,
+        client_w: u32,
+        client_h: u32,
+        mode: HdrOutputMode,
+    ) -> Result<Self, String> {
+        Self::create_inner(hwnd, client_w, client_h, Some(mode))
+    }
+
+    fn create_inner(
+        hwnd: HWND,
+        client_w: u32,
+        client_h: u32,
+        hdr_mode: Option<HdrOutputMode>,
+    ) -> Result<Self, String> {
         let w = client_w.max(1);
         let h = client_h.max(1);
         let mut device = None;
@@ -1174,7 +1619,11 @@ impl D3dPresenter {
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: w,
             Height: h,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Format: if hdr_mode.is_some() {
+                DXGI_FORMAT_R10G10B10A2_UNORM
+            } else {
+                DXGI_FORMAT_B8G8R8A8_UNORM
+            },
             Stereo: false.into(),
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
@@ -1199,6 +1648,40 @@ impl D3dPresenter {
             .map_err(|e| format!("SetMaximumFrameLatency(1): {e}"))?;
         let waitable = unsafe { sc2.GetFrameLatencyWaitableObject() };
 
+        // Phase 1：真 HDR10 交换链 —— 声明 PQ/HLG 色彩空间并写入 BT.2020 静态元数据。
+        if let Some(mode) = hdr_mode {
+            let sc3: windows::Win32::Graphics::Dxgi::IDXGISwapChain3 = swap_chain
+                .cast()
+                .map_err(|e| format!("cast IDXGISwapChain3: {e}"))?;
+            let cs = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+            let _ = mode;
+            unsafe { sc3.SetColorSpace1(cs) }.map_err(|e| format!("SetColorSpace1(HDR): {e}"))?;
+            let meta = DXGI_HDR_METADATA_HDR10 {
+                RedPrimary: [35400, 14600],
+                GreenPrimary: [8500, 39850],
+                BluePrimary: [6550, 2300],
+                WhitePoint: [15635, 16450],
+                MaxMasteringLuminance: 1000 * 10000,
+                MinMasteringLuminance: 50,
+                MaxContentLightLevel: 1000,
+                MaxFrameAverageLightLevel: 400,
+            };
+            if let Ok(sc4) = swap_chain.cast::<windows::Win32::Graphics::Dxgi::IDXGISwapChain4>() {
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        (&meta as *const DXGI_HDR_METADATA_HDR10).cast::<u8>(),
+                        std::mem::size_of::<DXGI_HDR_METADATA_HDR10>(),
+                    )
+                };
+                let _ = unsafe {
+                    sc4.SetHDRMetaData(
+                        windows::Win32::Graphics::Dxgi::DXGI_HDR_METADATA_TYPE_HDR10,
+                        Some(bytes),
+                    )
+                };
+            }
+        }
+
         Ok(Self {
             device,
             _context: context,
@@ -1214,6 +1697,11 @@ impl D3dPresenter {
             vp_key: (0, 0, 0, 0),
             enumerator: None,
             processor: None,
+            hdr_mode,
+            blitter: None,
+            p010_copy: None,
+            source_hlg: false,
+            local_hdr: crate::video::HdrDisplayInfo::sdr(),
         })
     }
 
@@ -1254,8 +1742,18 @@ impl D3dPresenter {
         }
     }
 
-    fn ensure_video_processor(&mut self, src_w: u32, src_h: u32) -> Result<(), PresentError> {
-        let key = (src_w, src_h, self.swap_w, self.swap_h);
+    fn ensure_video_processor(
+        &mut self,
+        src_w: u32,
+        src_h: u32,
+        src_fmt: crate::video::PixelFormat,
+    ) -> Result<(), PresentError> {
+        let mode_code = match self.hdr_mode {
+            None => 0,
+            Some(HdrOutputMode::Pq) => 1,
+            Some(HdrOutputMode::Hlg) => 2,
+        };
+        let key = (src_w, src_h, src_fmt.code(), mode_code);
         if self.vp_key == key && self.processor.is_some() && self.enumerator.is_some() {
             return Ok(());
         }
@@ -1292,17 +1790,31 @@ impl D3dPresenter {
             };
             self.video_context
                 .VideoProcessorSetOutputBackgroundColor(&processor, false, &bg);
-            // 统一色彩管线为 BT.709 Limited NV12 -> Full sRGB BGRA，消除发灰与色偏。
+            // SDR：BT.709 Limited NV12/P010 → Full sRGB BGRA；
+            // HDR：BT.2020 PQ/HLG P010 → Full PQ R10G10B10A2（交给 HDR10 交换链直出）。
             if let Ok(vc1) = self.video_context.cast::<ID3D11VideoContext1>() {
-                vc1.VideoProcessorSetStreamColorSpace1(
-                    &processor,
-                    0,
-                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
-                );
-                vc1.VideoProcessorSetOutputColorSpace1(
-                    &processor,
-                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
-                );
+                let (stream_cs, output_cs) = match (self.hdr_mode, src_fmt) {
+                    (
+                        Some(HdrOutputMode::Pq),
+                        crate::video::PixelFormat::P010,
+                    ) => (
+                        windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020,
+                        windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+                    ),
+                    (
+                        Some(HdrOutputMode::Hlg),
+                        crate::video::PixelFormat::P010,
+                    ) => (
+                        windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020,
+                        windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+                    ),
+                    _ => (
+                        windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+                        windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                    ),
+                };
+                vc1.VideoProcessorSetStreamColorSpace1(&processor, 0, stream_cs);
+                vc1.VideoProcessorSetOutputColorSpace1(&processor, output_cs);
             }
         }
         self.enumerator = Some(enumerator);
@@ -1320,8 +1832,16 @@ impl D3dPresenter {
         client_h: u32,
         plan: ViewportPlan,
     ) -> Result<f64, PresentError> {
+        // HDR10/HLG 10 位流由硬件 VideoProcessor 直接输出到 R10G10B10A2 HDR10 交换链；
+        // 本地 SDR 显示器仍走自定义着色器做 PQ/HLG→BT.709 色调映射。
+        if surface.pixel_format == crate::video::PixelFormat::P010 && self.hdr_mode.is_none() {
+            return self.present_p010(surface, client_w, client_h, plan);
+        }
+        if surface.pixel_format != crate::video::PixelFormat::P010 && self.hdr_mode.is_some() {
+            return Err(PresentError::Other);
+        }
         self.ensure_size(client_w, client_h)?;
-        self.ensure_video_processor(surface.width, surface.height)?;
+        self.ensure_video_processor(surface.width, surface.height, surface.pixel_format)?;
 
         let wait_start = Instant::now();
         if !self.waitable.is_invalid() {
@@ -1459,6 +1979,206 @@ impl D3dPresenter {
 }
 
 impl D3dPresenter {
+    fn make_p010_views(
+        device: &ID3D11Device,
+        texture: &ID3D11Texture2D,
+        subresource: u32,
+    ) -> Result<(ID3D11ShaderResourceView, ID3D11ShaderResourceView), String> {
+        let mut td = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut td) };
+        let srv = |fmt: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT| {
+            let desc = if td.ArraySize > 1 {
+                D3D11_SHADER_RESOURCE_VIEW_DESC {
+                    Format: fmt,
+                    ViewDimension:
+                        windows::Win32::Graphics::Direct3D::D3D_SRV_DIMENSION_TEXTURE2DARRAY,
+                    Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2DArray:
+                            windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_ARRAY_SRV {
+                                MostDetailedMip: 0,
+                                MipLevels: 1,
+                                FirstArraySlice: subresource.min(td.ArraySize.saturating_sub(1)),
+                                ArraySize: 1,
+                            },
+                    },
+                }
+            } else {
+                D3D11_SHADER_RESOURCE_VIEW_DESC {
+                    Format: fmt,
+                    ViewDimension: windows::Win32::Graphics::Direct3D::D3D_SRV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_SRV {
+                            MostDetailedMip: 0,
+                            MipLevels: 1,
+                        },
+                    },
+                }
+            };
+            let mut view = None;
+            unsafe { device.CreateShaderResourceView(texture, Some(&desc), Some(&mut view)) }
+                .map_err(|e| format!("CreateSRV(P010 plane {fmt:?}): {e}"))?;
+            view.ok_or_else(|| format!("CreateSRV(P010 plane {fmt:?}) returned null"))
+        };
+        Ok((srv(DXGI_FORMAT_R16_UNORM)?, srv(DXGI_FORMAT_R16G16_UNORM)?))
+    }
+
+    /// Phase 1：P010 解码表面经 GPU 着色器呈现。HDR 交换链直接输出 PQ/HLG 信号；
+    /// SDR 交换链（本地非 HDR 显示器或流已回落）输出 BT.709 色调映射结果。
+    fn present_p010(
+        &mut self,
+        surface: &DecodedSurface,
+        client_w: u32,
+        client_h: u32,
+        plan: ViewportPlan,
+    ) -> Result<f64, PresentError> {
+        self.ensure_size(client_w, client_h)?;
+        if self.blitter.is_none() {
+            self.blitter = Some(P010Blitter::new(&self.device).map_err(|e| {
+                crate::log_diag(&format!("[rd-viewer] P010 blitter init failed: {e}"));
+                PresentError::Other
+            })?);
+        }
+        let wait_start = Instant::now();
+        if !self.waitable.is_invalid() {
+            unsafe {
+                let _ = WaitForSingleObjectEx(self.waitable, 4, false);
+            }
+        }
+
+        // 解码器表面未必带 SHADER_RESOURCE 绑定；失败时先拷贝到自己的 P010 纹理再建 SRV。
+        let (ysrv, uvsrv) =
+            match Self::make_p010_views(&self.device, &surface.texture, surface.subresource) {
+                Ok(v) => v,
+                Err(first_err) => {
+                    let mut td = D3D11_TEXTURE2D_DESC::default();
+                    unsafe { surface.texture.GetDesc(&mut td) };
+                    let need_new = self
+                        .p010_copy
+                        .as_ref()
+                        .is_none_or(|(w, h, _)| *w != td.Width || *h != td.Height);
+                    if need_new {
+                        td.ArraySize = 1;
+                        td.MipLevels = 1;
+                        td.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+                        td.Usage = D3D11_USAGE_DEFAULT;
+                        td.CPUAccessFlags = 0;
+                        td.MiscFlags = 0;
+                        let mut copy = None;
+                        unsafe { self.device.CreateTexture2D(&td, None, Some(&mut copy)) }
+                            .map_err(|_| PresentError::Other)?;
+                        self.p010_copy = Some((td.Width, td.Height, copy.unwrap()));
+                    }
+                    let (_, _, copy) = self.p010_copy.as_ref().unwrap();
+                    unsafe {
+                        self._context.CopySubresourceRegion(
+                            copy,
+                            0,
+                            0,
+                            0,
+                            0,
+                            &surface.texture,
+                            surface.subresource,
+                            None,
+                        );
+                    }
+                    Self::make_p010_views(&self.device, copy, 0).map_err(|e| {
+                        crate::log_diag(&format!(
+                            "[rd-viewer] P010 SRV failed ({first_err}); copy fallback failed: {e}"
+                        ));
+                        PresentError::Other
+                    })?
+                }
+            };
+
+        let backbuffer: ID3D11Texture2D =
+            unsafe { self.swap_chain.GetBuffer(0) }.map_err(|_| PresentError::Other)?;
+        let rtv_desc = D3D11_RENDER_TARGET_VIEW_DESC {
+            Format: if self.hdr_mode.is_some() {
+                DXGI_FORMAT_R10G10B10A2_UNORM
+            } else {
+                DXGI_FORMAT_B8G8R8A8_UNORM
+            },
+            ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_RTV { MipSlice: 0 },
+            },
+        };
+        let mut rtv = None;
+        unsafe {
+            self.device
+                .CreateRenderTargetView(&backbuffer, Some(&rtv_desc), Some(&mut rtv))
+        }
+        .map_err(|_| PresentError::Other)?;
+        let rtv = rtv.ok_or(PresentError::Other)?;
+
+        let mut td = D3D11_TEXTURE2D_DESC::default();
+        unsafe { surface.texture.GetDesc(&mut td) };
+
+        let sw_i = surface.width.max(1) as i32;
+        let sh_i = surface.height.max(1) as i32;
+        let src_rect = if plan.src_l >= 0
+            && plan.src_t >= 0
+            && plan.src_w > 0
+            && plan.src_h > 0
+            && plan.src_l + plan.src_w <= sw_i
+            && plan.src_t + plan.src_h <= sh_i
+        {
+            RECT {
+                left: plan.src_l,
+                top: plan.src_t,
+                right: plan.src_l + plan.src_w,
+                bottom: plan.src_t + plan.src_h,
+            }
+        } else {
+            RECT {
+                left: 0,
+                top: 0,
+                right: sw_i,
+                bottom: sh_i,
+            }
+        };
+        let dst_rect = plan.dst.to_rect();
+        let (hdr, hlg) = match self.hdr_mode {
+            Some(HdrOutputMode::Pq) => (true, self.source_hlg),
+            Some(HdrOutputMode::Hlg) => (true, self.source_hlg),
+            None => (false, self.source_hlg),
+        };
+        let local_hdr = self.local_hdr;
+        self.blitter.as_ref().unwrap().draw(
+            &self._context,
+            &ysrv,
+            &uvsrv,
+            &rtv,
+            self.swap_w,
+            self.swap_h,
+            td.Width,
+            td.Height,
+            src_rect,
+            dst_rect,
+            hdr,
+            hlg,
+            local_hdr.sdr_white_nits.clamp(80.0, 1000.0),
+            local_hdr.effective_peak_nits(),
+        );
+
+        let (sync_interval, present_flags) = if self.tearing_enabled && self.allow_tearing {
+            (0u32, DXGI_PRESENT_ALLOW_TEARING)
+        } else {
+            (1u32, DXGI_PRESENT(0))
+        };
+        let present_res = unsafe { self.swap_chain.Present(sync_interval, present_flags) };
+        let present_ms = wait_start.elapsed().as_secs_f64() * 1000.0;
+        match present_res.ok() {
+            Ok(()) => Ok(present_ms),
+            Err(e)
+                if e.code() == DXGI_ERROR_DEVICE_REMOVED || e.code() == DXGI_ERROR_DEVICE_RESET =>
+            {
+                Err(PresentError::DeviceLost)
+            }
+            Err(_) => Err(PresentError::Other),
+        }
+    }
+
     /// 把已解码 NV12 表面回读到 CPU 并转码为 PNG 字节（面板「本地截屏」用，零上传）。
     fn capture_png(&self, surface: &DecodedSurface) -> Result<Vec<u8>, String> {
         use windows::Win32::Graphics::Direct3D11::{
@@ -1470,6 +2190,9 @@ impl D3dPresenter {
         desc.Usage = D3D11_USAGE_STAGING;
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
         desc.MiscFlags = 0;
+        // 解码表面常为 Texture2DArray，仅复制单个解码 slice，避免分配整组纹理数组。
+        desc.ArraySize = 1;
+        desc.MipLevels = 1;
         let mut staging = None;
         unsafe {
             self.device
@@ -1495,21 +2218,90 @@ impl D3dPresenter {
             let pitch = mapped.RowPitch as usize;
             let base = mapped.pData as *const u8;
             let mut rgb = vec![0u8; w * h * 3];
-            // BT.601 limited-range NV12→RGB（与网页版 VideoFrame 显示近似一致即可）。
-            for y in 0..h {
-                let yrow = std::slice::from_raw_parts(base.add(y * pitch), pitch);
-                let uv_row = std::slice::from_raw_parts(
-                    base.add(pitch * desc.Height as usize + (y / 2) * pitch),
-                    pitch,
-                );
-                for x in 0..w {
-                    let yv = (yrow[x] as i32 - 16).max(0) as f64 * 1.164;
-                    let u = uv_row[(x / 2) * 2] as f64 - 128.0;
-                    let v = uv_row[(x / 2) * 2 + 1] as f64 - 128.0;
-                    let o = (y * w + x) * 3;
-                    rgb[o] = (yv + 1.596 * v).round().clamp(0.0, 255.0) as u8;
-                    rgb[o + 1] = (yv - 0.813 * v - 0.391 * u).round().clamp(0.0, 255.0) as u8;
-                    rgb[o + 2] = (yv + 2.018 * u).round().clamp(0.0, 255.0) as u8;
+            if surface.pixel_format == crate::video::PixelFormat::Yuv444 {
+                // D3D11 AYUV 内存布局为 V/U/Y/A；按 BT.709 limited 转 RGB，与编码端一致。
+                for y in 0..h {
+                    let row = std::slice::from_raw_parts(base.add(y * pitch), pitch);
+                    for x in 0..w {
+                        let o = x * 4;
+                        let v = row[o] as f64 - 128.0;
+                        let u = row[o + 1] as f64 - 128.0;
+                        let yy = (row[o + 2] as f64 - 16.0).max(0.0) * 1.164;
+                        let rgb_o = (y * w + x) * 3;
+                        rgb[rgb_o] = (yy + 1.793 * v).round().clamp(0.0, 255.0) as u8;
+                        rgb[rgb_o + 1] =
+                            (yy - 0.213 * u - 0.533 * v).round().clamp(0.0, 255.0) as u8;
+                        rgb[rgb_o + 2] = (yy + 2.112 * u).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            } else if surface.pixel_format == crate::video::PixelFormat::P010 {
+                // P010：每分量 16 位容器高 10 位有效；解码 PQ 后以 SDR 白电平归一化并输出 8 位。
+                let rd16 = |row: &[u8], off: usize| -> f64 {
+                    let v = u16::from_le_bytes([row[off], row[off + 1]]);
+                    ((v >> 6) & 0x3FF) as f64
+                };
+                let pq_eotf = |e: f64| -> f64 {
+                    let e = e.clamp(0.0, 1.0);
+                    let m1 = 0.1593017578125_f64;
+                    let m2 = 78.84375_f64;
+                    let c1 = 0.8359375_f64;
+                    let c2 = 18.8515625_f64;
+                    let c3 = 18.6875_f64;
+                    let p = e.powf(1.0 / m2);
+                    (((p - c1).max(0.0)) / (c2 - c3 * p).max(1e-6)).powf(1.0 / m1)
+                };
+                let uv_base = pitch * desc.Height as usize;
+                for y in 0..h {
+                    let yrow = std::slice::from_raw_parts(base.add(y * pitch), pitch);
+                    let uv_row =
+                        std::slice::from_raw_parts(base.add(uv_base + (y / 2) * pitch), pitch);
+                    for x in 0..w {
+                        let yn = (rd16(yrow, x * 2) - 64.0) / 876.0;
+                        let u = (rd16(uv_row, (x / 2) * 4) - 512.0) / 896.0;
+                        let v = (rd16(uv_row, (x / 2) * 4 + 2) - 512.0) / 896.0;
+                        let r2020 = yn + 1.4746 * v;
+                        let g2020 = yn - 0.16455312684366 * u - 0.57135312684366 * v;
+                        let b2020 = yn + 1.8814 * u;
+                        let lin = [
+                            pq_eotf(r2020) * 10000.0,
+                            pq_eotf(g2020) * 10000.0,
+                            pq_eotf(b2020) * 10000.0,
+                        ];
+                        // BT.2020 -> BT.709 + 按 203 nits 白电平简单肩部映射。
+                        let l709 = [
+                            (1.6605 * lin[0] - 0.5876 * lin[1] - 0.0728 * lin[2]) / 203.0,
+                            (-0.1246 * lin[0] + 1.1329 * lin[1] - 0.0083 * lin[2]) / 203.0,
+                            (-0.0182 * lin[0] - 0.1006 * lin[1] + 1.1187 * lin[2]) / 203.0,
+                        ];
+                        let o = (y * w + x) * 3;
+                        for (c, val) in l709.iter().enumerate() {
+                            let v = val.max(0.0);
+                            let tm = if v <= 0.9 {
+                                v
+                            } else {
+                                0.9 + 0.1 * ((v - 0.9) / 0.1 / (1.0 + (v - 0.9) / 0.1))
+                            };
+                            rgb[o + c] = (tm.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0 + 0.5) as u8;
+                        }
+                    }
+                }
+            } else {
+                // BT.601 limited-range NV12→RGB（与网页版 VideoFrame 显示近似一致即可）。
+                for y in 0..h {
+                    let yrow = std::slice::from_raw_parts(base.add(y * pitch), pitch);
+                    let uv_row = std::slice::from_raw_parts(
+                        base.add(pitch * desc.Height as usize + (y / 2) * pitch),
+                        pitch,
+                    );
+                    for x in 0..w {
+                        let yv = (yrow[x] as i32 - 16).max(0) as f64 * 1.164;
+                        let u = uv_row[(x / 2) * 2] as f64 - 128.0;
+                        let v = uv_row[(x / 2) * 2 + 1] as f64 - 128.0;
+                        let o = (y * w + x) * 3;
+                        rgb[o] = (yv + 1.596 * v).round().clamp(0.0, 255.0) as u8;
+                        rgb[o + 1] = (yv - 0.813 * v - 0.391 * u).round().clamp(0.0, 255.0) as u8;
+                        rgb[o + 2] = (yv + 2.018 * u).round().clamp(0.0, 255.0) as u8;
+                    }
                 }
             }
             self._context.Unmap(&staging, 0);
@@ -1742,6 +2534,8 @@ fn create_hcursor_from_rgba(
 struct WindowState {
     base_title: String,
     codec: crate::video::VideoCodec,
+    /// Wave 4：对端 Host 支持 Opus 音频（麦克风上行直编 Opus，否则兼容 IMA-ADPCM）。
+    host_opus_audio: bool,
     client_w: u32,
     client_h: u32,
     video_w: u32,
@@ -1842,6 +2636,8 @@ struct WindowState {
     file_ver_seen: u64,
     /// 运行态（不落盘）
     mouse_rel: bool,
+    /// Wave 4：Esc 退出相对鼠标时吞掉配对的 WM_KEYUP，避免把 Esc 抬起泄漏到远端。
+    suppress_escape_up: bool,
     recording_combo: bool,
     privacy_mode: u8,
     lock_input: bool,
@@ -1858,6 +2654,9 @@ struct WindowState {
     touchbar_hwnd: Option<HWND>,
     touch_latched: Vec<String>,
     render_shared: Arc<RenderShared>,
+    /// Wave 5：HDR 探测后台线程的合并请求通道（仅 WM_MOVE / WM_DISPLAYCHANGE 触发）。
+    hdr_probe_tx: Option<std::sync::mpsc::SyncSender<()>>,
+    hook_guard: Option<KeyboardHookGuard>,
     cursor_cache: LocalCursorCache,
     /// Phase 3：Direct2D/DirectWrite 现代 UI 引擎与渲染表面（替代旧 GDI 标题栏与 7 页签表单）。
     d2d: Option<D2dUiEngine>,
@@ -1930,6 +2729,19 @@ impl WindowState {
                 }
                 Err(_) => {}
             }
+        }
+    }
+
+    /// 失焦/关闭时明确停麦并把状态同步回 Host 与 UI，避免采集线程被杀但 `mic_en`
+    /// 仍为 true（假开启态）或 Host 仍认为远端在收音。
+    fn stop_mic_and_notify(&mut self) {
+        if let Some(st) = self.mic_stop.take() {
+            st.store(true, Ordering::SeqCst);
+            self.mic_en = false;
+            let _ = self.ctrl_tx.try_send(ControlMsg::MicControl {
+                enabled: false,
+                output_device: None,
+            });
         }
     }
 
@@ -2059,6 +2871,14 @@ impl WindowState {
             .clone()
             .unwrap_or_else(|| "nv12".into())
             .to_ascii_uppercase();
+        let hdr_badge = if self.metrics.hdr_presenting.load(Ordering::Relaxed) {
+            " · HDR10"
+        } else if self.metrics.stream_hdr_active.load(Ordering::Relaxed) && fmt == "P010" {
+            " · HDR→SDR"
+        } else {
+            ""
+        };
+        let fmt = format!("{fmt}{hdr_badge}");
         let proto = self
             .metrics
             .transport
@@ -2166,6 +2986,7 @@ impl WindowState {
             }
             MenuGroup::Quality => {
                 let mut items = vec![MenuItem::Section("分辨率".into())];
+                let fixed_res_mode = self.metrics.resolution_mode.lock().unwrap().is_none();
                 let cur_preset = self.metrics.preset.lock().unwrap().clone();
                 let cur_fps = self.metrics.target_fps.lock().unwrap().unwrap_or(60);
                 let cur_res_key = cur_preset
@@ -2209,7 +3030,7 @@ impl WindowState {
                         cmd_id: (ID_RES0 + i) as u32,
                         label: key.to_ascii_uppercase(),
                         hint,
-                        checked: cur_res_key == key,
+                        checked: fixed_res_mode && cur_res_key == key,
                         danger: false,
                         disabled: false,
                     });
@@ -2259,13 +3080,15 @@ impl WindowState {
                     cmd_id: ID_CHROMA444 as u32,
                     label: "清晰文字 4:4:4".into(),
                     on: self.chroma444,
-                    disabled: false,
+                    disabled: !crate::win::mf_dec::supports_yuv444_decode()
+                        || self.codec != crate::video::VideoCodec::Hevc,
                 });
                 items.push(MenuItem::Toggle {
                     cmd_id: ID_HDR10 as u32,
                     label: "HDR10 透传".into(),
-                    on: self.hdr10,
-                    disabled: false,
+                    on: self.hdr10 && self.metrics.stream_hdr_active.load(Ordering::Acquire),
+                    disabled: !crate::win::dxgi::primary_display_hdr_supported()
+                        || self.codec != crate::video::VideoCodec::Hevc,
                 });
                 items.push(MenuItem::Separator);
                 items.push(MenuItem::Action {
@@ -2444,8 +3267,46 @@ impl WindowState {
                         disabled: !ctrl,
                     },
                     MenuItem::Separator,
-                    MenuItem::Section("键位映射".into()),
+                    MenuItem::Section("受控共享目录".into()),
+                    MenuItem::Action {
+                        cmd_id: ID_SHARED_REFRESH as u32,
+                        label: "刷新受控共享目录".into(),
+                        hint: String::new(),
+                        checked: false,
+                        danger: false,
+                        disabled: false,
+                    },
                 ];
+                // Phase 3：把被控端下发的共享目录文件直接暴露在 D2D 菜单里（最多 12 项），
+                // 点击后走 SharedDirDownloadRequest → SharedDirChunk 真实落盘 + SHA-256 校验。
+                {
+                    let dirs = self.metrics.shared_dirs.lock().unwrap();
+                    let mut total = 0usize;
+                    for d in dirs.iter() {
+                        for e in d.entries.iter().filter(|e| !e.is_dir) {
+                            if total < MAX_SHARED_MENU_FILES {
+                                items.push(MenuItem::Action {
+                                    cmd_id: (ID_SHARED_FILE0 + total) as u32,
+                                    label: format!("{} / {}", d.name, e.rel_path),
+                                    hint: format!("{} B", e.size),
+                                    checked: false,
+                                    danger: false,
+                                    disabled: false,
+                                });
+                            }
+                            total += 1;
+                        }
+                    }
+                    if total == 0 {
+                        items.push(MenuItem::Info("未加载共享目录（点击刷新）".into()));
+                    } else if total > MAX_SHARED_MENU_FILES {
+                        items.push(MenuItem::Info(format!(
+                            "仅显示前 {MAX_SHARED_MENU_FILES} 项，共 {total} 个文件"
+                        )));
+                    }
+                }
+                items.push(MenuItem::Separator);
+                items.push(MenuItem::Section("键位映射".into()));
                 for (i, label) in ["原样直通", "Mac → Windows", "Windows → Mac"]
                     .iter()
                     .enumerate()
@@ -2538,15 +3399,27 @@ impl WindowState {
                 hwndTarget: HWND::default(),
             };
             let _ = RegisterRawInputDevices(&[dev], std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+            let _ = ClipCursor(None);
         } else if !pause && self.raw_mouse_paused {
             self.raw_mouse_paused = false;
             let dev = RAWINPUTDEVICE {
                 usUsagePage: 0x01,
                 usUsage: 0x02,
-                dwFlags: RIDEV_CAPTUREMOUSE,
+                // P1-12：RIDEV_CAPTUREMOUSE 必须与 RIDEV_NOLEGACY 搭配否则 RegisterRawInputDevices
+                // 直接失败（ERROR_INVALID_PARAMETER）；这里只用标准 RawInput，光标裁剪交给 ClipCursor。
+                dwFlags: RAWINPUTDEVICE_FLAGS(0),
                 hwndTarget: self.hwnd,
             };
-            let _ = RegisterRawInputDevices(&[dev], std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+            if RegisterRawInputDevices(&[dev], std::mem::size_of::<RAWINPUTDEVICE>() as u32)
+                .is_err()
+            {
+                self.mouse_rel = false;
+                let _ = ClipCursor(None);
+            } else {
+                // Wave 4：恢复 RawInput 后重新把光标限制在客户区（原实现调用 ClipCursor(None)
+                // 彻底解除裁剪，光标可被甩出窗口/跨屏）。
+                clip_cursor_to_client(self.hwnd);
+            }
         }
     }
 
@@ -2649,7 +3522,9 @@ impl WindowState {
             }
             ID_SLIDER_VOL => {
                 self.settings.audio_vol = val.clamp(0, 100) as u32;
-                crate::win::audio::set_player_volume(self.settings.audio_vol);
+                self.metrics
+                    .audio_control
+                    .set_volume(self.settings.audio_vol);
                 save_viewer_settings(&self.settings);
             }
             ID_SLIDER_OPACITY => {
@@ -3469,6 +4344,7 @@ fn run_viewer_thread(
         decoded_total: AtomicU64::new(0),
         keyframes_total: AtomicU64::new(0),
         ui_hwnd_raw: AtomicU64::new(hwnd.0 as usize as u64),
+        local_hdr: Mutex::new(crate::video::HdrDisplayInfo::sdr()),
     });
 
     // 独立解码+呈现线程：D3D11/MF COM 对象在渲染线程就地创建与销毁，彻底解除对 Win32 UI 泵的阻塞。
@@ -3484,34 +4360,94 @@ fn run_viewer_thread(
     let render_codec = launch.codec;
     let render_init_w = launch.width;
     let render_init_h = launch.height;
+    let render_init_fmt = crate::video::PixelFormat::parse(&launch.pixel_format)
+        .unwrap_or(crate::video::PixelFormat::Nv12);
+    let render_init_color = launch.color_space.clone();
+    let render_init_hdr = launch.hdr_active;
     let render_thread = std::thread::Builder::new()
         .name("mrd-native-render".into())
         .spawn(move || {
             let _timer_guard = crate::win::HighResTimerGuard::acquire(1);
             let vhwnd = HWND(render_video_hwnd_raw as *mut std::ffi::c_void);
-            let mut presenter = match D3dPresenter::create(vhwnd, area_w0, area_h0) {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = render_init_tx.send(Err(format!("d3d11_presenter_init: {e}")));
-                    return;
-                }
+            let mut local_hdr = crate::win::dxgi::hdr_info_for_window(vhwnd);
+            *render_shared_t.local_hdr.lock().unwrap() = local_hdr;
+            let mut presenter_hdr_mode: Option<HdrOutputMode> = None;
+            let open_pair = |hdr_mode: Option<HdrOutputMode>,
+                             fmt: crate::video::PixelFormat,
+                             w: u32,
+                             h: u32|
+             -> Result<(D3dPresenter, MfH264Decoder), String> {
+                let presenter = match hdr_mode {
+                    Some(m) => D3dPresenter::create_hdr(vhwnd, w, h, m)?,
+                    None => D3dPresenter::create(vhwnd, w, h)?,
+                };
+                let decoder = MfH264Decoder::open_with_codec_and_format(
+                    presenter.device(),
+                    render_codec,
+                    fmt,
+                    render_init_w,
+                    render_init_h,
+                )?;
+                Ok((presenter, decoder))
             };
-            let mut decoder = match MfH264Decoder::open_with_codec(
-                presenter.device(),
-                render_codec,
-                render_init_w,
-                render_init_h,
-            ) {
-                Ok(d) => d,
-                Err(e) => {
-                    drop(presenter);
-                    let _ = render_init_tx.send(Err(format!(
-                        "mf_{}_decoder_init: {e}",
-                        render_codec.as_str()
-                    )));
-                    return;
-                }
+            let initial_want_hdr = if local_hdr.is_hdr
+                && render_init_hdr
+                && render_init_fmt == crate::video::PixelFormat::P010
+            {
+                Some(if render_init_color.contains("hlg") {
+                    HdrOutputMode::Hlg
+                } else {
+                    HdrOutputMode::Pq
+                })
+            } else {
+                None
             };
+            let (mut presenter_opt, mut decoder_opt) = match initial_want_hdr {
+                Some(mode) => match open_pair(Some(mode), render_init_fmt, area_w0, area_h0) {
+                    Ok((p, d)) => {
+                        presenter_hdr_mode = Some(mode);
+                        (Some(p), Some(d))
+                    }
+                    Err(e) => {
+                        crate::log_diag(&format!(
+                            "[rd-viewer] HDR presenter init failed ({e}), falling back to SDR mapping"
+                        ));
+                        match open_pair(None, render_init_fmt, area_w0, area_h0) {
+                            Ok((p, d)) => (Some(p), Some(d)),
+                            Err(e2) => {
+                                let _ = render_init_tx
+                                    .send(Err(format!("d3d11_presenter_init: {e2}")));
+                                return;
+                            }
+                        }
+                    }
+                },
+                None => match open_pair(None, render_init_fmt, area_w0, area_h0) {
+                    Ok((p, d)) => (Some(p), Some(d)),
+                    Err(e) => {
+                        let _ = render_init_tx
+                            .send(Err(format!("mf_{}_decoder_init: {e}", render_codec.as_str())));
+                        return;
+                    }
+                },
+            };
+            render_metrics
+                .hdr_presenting
+                .store(presenter_hdr_mode.is_some(), Ordering::Relaxed);
+            let mut decoder_fmt = render_init_fmt;
+            if std::env::var_os("MRD_DEBUG_PROBE").is_some() {
+                crate::log_diag(&format!(
+                    "[rd-viewer] initial fmt={} hdr_active={} color={} presenter_hdr={}",
+                    render_init_fmt.as_str(),
+                    render_init_hdr,
+                    render_init_color,
+                    presenter_hdr_mode.is_some()
+                ));
+            }
+            let mut last_stream_state = (render_init_fmt, render_init_hdr, render_init_color.clone());
+            // 某一流状态组合下 HDR 交换链/解码打开失败后停止反复重试，直到配置再次变化。
+            let mut hdr_failed_state: Option<(crate::video::PixelFormat, bool, String)> = None;
+            let mut sdr_hdr_hint_shown = false;
             let _ = render_init_tx.send(Ok(()));
 
             let mut decode_win = LatencyWindow::new(256);
@@ -3520,17 +4456,143 @@ fn run_viewer_thread(
             let mut fps_window_start = Instant::now();
             let mut device_recoveries = 0u32;
             let mut consecutive_present_errs = 0u32;
+            let mut last_presented_fmt: Option<crate::video::PixelFormat> = None;
             let mut seen_reset_seq = render_queue.reset_seq();
 
             loop {
                 if render_stop.load(Ordering::Relaxed) || render_host_dead.load(Ordering::Relaxed) {
                     break;
                 }
+                let shared_hdr = *render_shared_t.local_hdr.lock().unwrap();
+                if shared_hdr != local_hdr {
+                    local_hdr = shared_hdr;
+                }
+                // Phase 1：跟随 Host 真实 StreamConfigApplied 切换解码输出（NV12/P010）与
+                // 呈现交换链（HDR10 R10G10B10A2 或 SDR BGRA8）。本地非 HDR 显示器严禁透传。
+                let cur_fmt = render_metrics
+                    .pixel_format
+                    .lock()
+                    .unwrap()
+                    .as_deref()
+                    .and_then(crate::video::PixelFormat::parse)
+                    .unwrap_or(last_stream_state.0);
+                let cur_hdr_active = render_metrics.stream_hdr_active.load(Ordering::Acquire);
+                let cur_color = render_metrics
+                    .stream_color_space
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_default();
+                let state_changed = (cur_fmt, cur_hdr_active, cur_color.clone())
+                    != last_stream_state;
+                if state_changed {
+                    if std::env::var_os("MRD_DEBUG_PROBE").is_some() {
+                        crate::log_diag(&format!(
+                            "[rd-viewer] stream state changed fmt={} hdr_active={} color={}",
+                            cur_fmt.as_str(),
+                            cur_hdr_active,
+                            cur_color
+                        ));
+                    }
+                    last_stream_state = (cur_fmt, cur_hdr_active, cur_color.clone());
+                    hdr_failed_state = None;
+                }
+                let want_hdr = if local_hdr.is_hdr
+                    && cur_hdr_active
+                    && cur_fmt == crate::video::PixelFormat::P010
+                {
+                    Some(if cur_color.contains("hlg") {
+                        HdrOutputMode::Hlg
+                    } else {
+                        HdrOutputMode::Pq
+                    })
+                } else {
+                    None
+                };
+                let hdr_blocked = hdr_failed_state.as_ref().is_some_and(|(f, h, c)| {
+                    *f == cur_fmt && *h == cur_hdr_active && *c == cur_color
+                });
+                let need_switch = (presenter_hdr_mode != want_hdr || decoder_fmt != cur_fmt)
+                    && !hdr_blocked;
+                if need_switch {
+                    let aw = render_shared_t.area_w.load(Ordering::Relaxed).max(1);
+                    let ah = render_shared_t.area_h.load(Ordering::Relaxed).max(1);
+                    let old_mode = presenter_hdr_mode;
+                    let old_fmt = decoder_fmt;
+                    // DXGI flip-model 同一 HWND 同时只允许一个交换链：必须先释放旧 presenter
+                    // （以及引用其 D3D 设备的解码器）再创建新的，否则 CreateSwapChainForHwnd
+                    // 会返回 E_ACCESSDENIED。
+                    decoder_opt.take();
+                    presenter_opt.take();
+                    let opened = match open_pair(want_hdr, cur_fmt, aw, ah) {
+                        Ok(p) => Ok((p, want_hdr)),
+                        Err(e) if want_hdr.is_some() => {
+                            crate::log_diag(&format!(
+                                "[rd-viewer] HDR presenter switch failed ({e}), using SDR mapping"
+                            ));
+                            open_pair(None, cur_fmt, aw, ah).map(|p| (p, None))
+                        }
+                        Err(e) => Err(e),
+                    };
+                    match opened {
+                        Ok(((new_presenter, new_decoder), mode)) => {
+                            presenter_opt = Some(new_presenter);
+                            decoder_opt = Some(new_decoder);
+                            presenter_hdr_mode = mode;
+                            decoder_fmt = cur_fmt;
+                            if want_hdr.is_some() && mode.is_none() {
+                                hdr_failed_state =
+                                    Some((cur_fmt, cur_hdr_active, cur_color.clone()));
+                            } else if mode == want_hdr {
+                                hdr_failed_state = None;
+                            }
+                            render_metrics
+                                .hdr_presenting
+                                .store(mode.is_some(), Ordering::Relaxed);
+                            let _ = render_ctrl_tx.try_send(ControlMsg::RequestKeyframe);
+                        }
+                        Err(e) => {
+                            crate::log_diag(&format!(
+                                "[rd-viewer] decoder format switch to {} failed: {e}",
+                                cur_fmt.as_str()
+                            ));
+                            // 记录失败状态，避免非 HDR 格式切换失败时以帧率反复重建抖动。
+                            hdr_failed_state = Some((cur_fmt, cur_hdr_active, cur_color.clone()));
+                            // 新组合打不开时恢复旧组合，保持已有画面可继续呈现。
+                            match open_pair(old_mode, old_fmt, aw, ah) {
+                                Ok((restored_presenter, restored_decoder)) => {
+                                    presenter_opt = Some(restored_presenter);
+                                    decoder_opt = Some(restored_decoder);
+                                    presenter_hdr_mode = old_mode;
+                                    decoder_fmt = old_fmt;
+                                    render_metrics
+                                        .hdr_presenting
+                                        .store(old_mode.is_some(), Ordering::Relaxed);
+                                }
+                                Err(restore_err) => {
+                                    crate::log_diag(&format!(
+                                        "[rd-viewer] restore presenter failed: {restore_err}"
+                                    ));
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                if cur_hdr_active
+                    && cur_fmt == crate::video::PixelFormat::P010
+                    && !local_hdr.is_hdr
+                    && !sdr_hdr_hint_shown
+                {
+                    sdr_hdr_hint_shown = true;
+                    *render_metrics.action_hint.lock().unwrap() =
+                        "本机显示器非 HDR：已改用高精度 SDR 色调映射呈现".into();
+                }
                 let (batch, reset_seq, closed) =
                     render_queue.pop_batch_wait(Duration::from_millis(50));
                 if reset_seq != seen_reset_seq {
                     seen_reset_seq = reset_seq;
-                    decoder.reset();
+                    decoder_opt.as_mut().expect("decoder").reset();
                 }
                 if batch.is_empty() {
                     if closed {
@@ -3555,7 +4617,11 @@ fn run_viewer_thread(
                     *render_metrics.decode_queue.lock().unwrap() =
                         Some(total.saturating_sub(idx + 1) as u32);
                     let t0 = Instant::now();
-                    match decoder.decode(&frame.data, frame.pts_us as i64 * 10) {
+                    match decoder_opt
+                        .as_mut()
+                        .expect("decoder")
+                        .decode(&frame.data, frame.pts_us as i64 * 10)
+                    {
                         Ok(surfaces) => {
                             decode_win.record_ms(t0.elapsed().as_secs_f64() * 1000.0);
                             render_shared_t
@@ -3570,8 +4636,14 @@ fn run_viewer_thread(
                                 latest_surface = Some(last);
                             }
                         }
-                        Err(_) => {
-                            decoder.reset();
+                        Err(e) => {
+                            if std::env::var_os("MRD_DEBUG_PROBE").is_some() {
+                                crate::log_diag(&format!(
+                                    "[rd-viewer] decode error (fmt={:?} codec={}): {e}",
+                                    decoder_fmt, render_codec.as_str()
+                                ));
+                            }
+                            decoder_opt.as_mut().expect("decoder").reset();
                             let _ = render_ctrl_tx.try_send(ControlMsg::RequestKeyframe);
                             break;
                         }
@@ -3609,16 +4681,40 @@ fn run_viewer_thread(
                         }
                     }
                     let plan = *render_shared_t.plan.lock().unwrap();
-                    match presenter.present_surface(&surface, aw, ah, plan) {
+                    let presenter_pre = presenter_opt.as_mut().expect("presenter");
+                    presenter_pre.local_hdr = local_hdr;
+                    presenter_pre.source_hlg = render_metrics
+                        .stream_color_space
+                        .lock()
+                        .unwrap()
+                        .as_deref()
+                        .is_some_and(|c| c.eq_ignore_ascii_case("bt2020-hlg"));
+                    match presenter_opt
+                        .as_mut()
+                        .expect("presenter")
+                        .present_surface(&surface, aw, ah, plan)
+                    {
                         Ok(present_ms) => {
                             consecutive_present_errs = 0;
+                            if last_presented_fmt != Some(surface.pixel_format)
+                                && std::env::var_os("MRD_DEBUG_PROBE").is_some()
+                            {
+                                crate::log_diag(&format!(
+                                    "[rd-viewer] presented fmt={} codec={} {}x{}",
+                                    surface.pixel_format.as_str(),
+                                    render_codec.as_str(),
+                                    surface.width,
+                                    surface.height
+                                ));
+                            }
+                            last_presented_fmt = Some(surface.pixel_format);
                             present_win.record_ms(present_ms);
                             fps_frames += 1;
                             if render_shared_t
                                 .screenshot_requested
                                 .swap(false, Ordering::AcqRel)
                             {
-                                match presenter.capture_png(&surface) {
+                                match presenter_opt.as_ref().expect("presenter").capture_png(&surface) {
                                     Ok(bytes) => {
                                         let saved = crate::viewer::download_dir().and_then(|dir| {
                                             std::fs::create_dir_all(&dir).ok()?;
@@ -3644,19 +4740,27 @@ fn run_viewer_thread(
                         }
                         Err(PresentError::DeviceLost) if device_recoveries < 2 => {
                             device_recoveries += 1;
+                            // 先释放引用旧设备的解码器和 Flip-Model 交换链，再重建，避免 E_ACCESSDENIED。
+                            decoder_opt.take();
+                            presenter_opt.take();
                             let vw2 = render_shared_t.area_w.load(Ordering::Relaxed).max(1);
                             let vh2 = render_shared_t.area_h.load(Ordering::Relaxed).max(1);
-                            if let Ok(new_presenter) = D3dPresenter::create(vhwnd, vw2, vh2) {
+                            let rebuilt = match presenter_hdr_mode {
+                                Some(mode) => D3dPresenter::create_hdr(vhwnd, vw2, vh2, mode),
+                                None => D3dPresenter::create(vhwnd, vw2, vh2),
+                            };
+                            if let Ok(new_presenter) = rebuilt {
                                 let cur_vw = render_shared_t.video_w.load(Ordering::Relaxed);
                                 let cur_vh = render_shared_t.video_h.load(Ordering::Relaxed);
-                                if let Ok(new_decoder) = MfH264Decoder::open_with_codec(
+                                if let Ok(new_decoder) = MfH264Decoder::open_with_codec_and_format(
                                     new_presenter.device(),
                                     render_codec,
+                                    decoder_fmt,
                                     cur_vw,
                                     cur_vh,
                                 ) {
-                                    presenter = new_presenter;
-                                    decoder = new_decoder;
+                                    presenter_opt = Some(new_presenter);
+                                    decoder_opt = Some(new_decoder);
                                     let _ = render_ctrl_tx.try_send(ControlMsg::RequestKeyframe);
                                 } else {
                                     render_stop.store(true, Ordering::SeqCst);
@@ -3691,8 +4795,8 @@ fn run_viewer_thread(
                     fps_window_start = Instant::now();
                 }
             }
-            drop(decoder);
-            drop(presenter);
+            drop(decoder_opt);
+            drop(presenter_opt);
             let _ = render_done_tx.send(());
         });
 
@@ -3788,6 +4892,7 @@ fn run_viewer_thread(
     let mut state = Box::new(WindowState {
         base_title: launch.title,
         codec: launch.codec,
+        host_opus_audio: launch.host_opus_audio,
         client_w,
         client_h,
         video_w: launch.width.max(1),
@@ -3872,6 +4977,7 @@ fn run_viewer_thread(
         file_listbox: None,
         file_ver_seen: 0,
         mouse_rel: false,
+        suppress_escape_up: false,
         recording_combo: false,
         privacy_mode: 0,
         lock_input: false,
@@ -3888,6 +4994,8 @@ fn run_viewer_thread(
         touchbar_hwnd: None,
         touch_latched: Vec::new(),
         render_shared: render_shared.clone(),
+        hdr_probe_tx: None,
+        hook_guard: None,
         cursor_cache: LocalCursorCache::new(),
         d2d: d2d_engine,
         tb_surface: D2dSurface::new(),
@@ -3936,15 +5044,47 @@ fn run_viewer_thread(
     // 首帧立即向被控端要一次关键帧，避免连上后等 GOP。
     let _ = launch.ctrl_tx.try_send(ControlMsg::RequestKeyframe);
 
-    // 安装低级键盘钩子，仅在原生查看器处于前台且「快捷键锁定：被控端」时拦截系统组合键。
-    HOOK_VIEWER_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
-    HOOK_CAPTURE_HOTKEYS.store(
-        state.settings.capture_hotkeys && state.metrics.allow_control.load(Ordering::Relaxed),
-        Ordering::SeqCst,
-    );
-    HOOK_WIN_HELD.store(false, Ordering::SeqCst);
-    let kb_hook: Option<HHOOK> =
-        unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0).ok() };
+    // 应用上次保存的音量设置到本会话独立的播放控制。
+    state
+        .metrics
+        .audio_control
+        .set_volume(state.settings.audio_vol);
+    state.metrics.audio_control.set_muted(false);
+    // 进程级单键盘钩子：窗口只登记自己的槽位，RAII 守卫在窗口退出/展开时自动注销。
+    state.hook_guard =
+        KeyboardHookGuard::register(hwnd, state.settings.capture_hotkeys && state.can_control());
+
+    // Wave 5：HDR 仅由后台线程在启动（渲染线程一次）及 WM_MOVE / WM_DISPLAYCHANGE 时查询；
+    // 连续拖动时合并请求并等待 80ms 停顿，避免每帧/每秒枚举 DXGI 与 DisplayConfig。
+    let (hdr_probe_tx, hdr_probe_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let hdr_probe_shared = render_shared.clone();
+    let hdr_probe_video_hwnd_raw = video_hwnd.0 as usize;
+    let mut hdr_probe_join = match std::thread::Builder::new()
+        .name("mrd-hdr-probe".into())
+        .spawn(move || {
+            let video_hwnd = HWND(hdr_probe_video_hwnd_raw as *mut std::ffi::c_void);
+            while hdr_probe_rx.recv().is_ok() {
+                loop {
+                    std::thread::sleep(Duration::from_millis(80));
+                    match hdr_probe_rx.try_recv() {
+                        Ok(()) => continue,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                    }
+                }
+                let info = crate::win::dxgi::hdr_info_for_window(video_hwnd);
+                *hdr_probe_shared.local_hdr.lock().unwrap() = info;
+            }
+        }) {
+        Ok(handle) => {
+            state.hdr_probe_tx = Some(hdr_probe_tx);
+            Some(handle)
+        }
+        Err(e) => {
+            crate::log_diag(&format!("[rd-viewer] hdr probe thread spawn failed: {e}"));
+            None
+        }
+    };
 
     let mut ui_refresh_start = Instant::now();
     let mut msg = MSG::default();
@@ -4087,14 +5227,11 @@ fn run_viewer_thread(
         }
     }
 
-    // 先卸载低级键盘钩子，确保窗口退出后不留全局钩子。
-    HOOK_CAPTURE_HOTKEYS.store(false, Ordering::SeqCst);
-    HOOK_VIEWER_HWND.store(0, Ordering::SeqCst);
-    HOOK_WIN_HELD.store(false, Ordering::SeqCst);
-    if let Some(h) = kb_hook {
-        unsafe {
-            let _ = UnhookWindowsHookEx(h);
-        }
+    // 退出前显式注销本窗口的键盘钩子槽位（守卫 Drop 也会兜底）。
+    state.hook_guard = None;
+    state.hdr_probe_tx.take();
+    if let Some(handle) = hdr_probe_join.take() {
+        let _ = handle.join();
     }
 
     // 先停止并回收独立渲染线程，确保 SwapChain / D3D11 在 DestroyWindow 前安全释放（限时 2s 防驱动楔死）。
@@ -4360,8 +5497,10 @@ unsafe extern "system" fn video_wnd_proc(
             if msg == WM_LBUTTONDOWN {
                 state.close_dropdown();
                 let _ = SetFocus(Some(parent));
-                state.pending_move = None;
-                state.send_move_at(x, y);
+                if !state.mouse_rel {
+                    state.pending_move = None;
+                    state.send_move_at(x, y);
+                }
             }
             state.send_input(InputEvent::MouseButton {
                 button: MouseButton::Left,
@@ -4373,8 +5512,10 @@ unsafe extern "system" fn video_wnd_proc(
             if msg == WM_RBUTTONDOWN {
                 state.close_dropdown();
                 let _ = SetFocus(Some(parent));
-                state.pending_move = None;
-                state.send_move_at(x, y);
+                if !state.mouse_rel {
+                    state.pending_move = None;
+                    state.send_move_at(x, y);
+                }
             }
             state.send_input(InputEvent::MouseButton {
                 button: MouseButton::Right,
@@ -4385,8 +5526,10 @@ unsafe extern "system" fn video_wnd_proc(
         WM_MBUTTONDOWN | WM_MBUTTONUP => {
             if msg == WM_MBUTTONDOWN {
                 let _ = SetFocus(Some(parent));
-                state.pending_move = None;
-                state.send_move_at(x, y);
+                if !state.mouse_rel {
+                    state.pending_move = None;
+                    state.send_move_at(x, y);
+                }
             }
             state.send_input(InputEvent::MouseButton {
                 button: MouseButton::Middle,
@@ -4397,8 +5540,10 @@ unsafe extern "system" fn video_wnd_proc(
         WM_XBUTTONDOWN | WM_XBUTTONUP => {
             if msg == WM_XBUTTONDOWN {
                 let _ = SetFocus(Some(parent));
-                state.pending_move = None;
-                state.send_move_at(x, y);
+                if !state.mouse_rel {
+                    state.pending_move = None;
+                    state.send_move_at(x, y);
+                }
             }
             let xbtn = ((wparam.0 >> 16) & 0xFFFF) as u16;
             let button = if xbtn == 1 {
@@ -4414,12 +5559,27 @@ unsafe extern "system" fn video_wnd_proc(
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            state.send_input(InputEvent::MouseWheel { dx: 0, dy: delta });
+            if delta != 0 && delta.abs() < 120 {
+                // 高精度触控板/精密滚轮的亚格增量保留为平滑滚动，避免被宿主按整格吞掉。
+                state.send_input(InputEvent::WheelSmooth {
+                    dx: 0.0,
+                    dy: -(delta as f64) * 100.0 / 120.0,
+                });
+            } else {
+                state.send_input(InputEvent::MouseWheel { dx: 0, dy: delta });
+            }
             LRESULT(0)
         }
         WM_MOUSEHWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            state.send_input(InputEvent::MouseWheel { dx: delta, dy: 0 });
+            if delta != 0 && delta.abs() < 120 {
+                state.send_input(InputEvent::WheelSmooth {
+                    dx: (delta as f64) * 100.0 / 120.0,
+                    dy: 0.0,
+                });
+            } else {
+                state.send_input(InputEvent::MouseWheel { dx: delta, dy: 0 });
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -4460,17 +5620,61 @@ fn send_privacy(state: &mut WindowState) {
     });
 }
 
+/// Wave 4：把光标限制在查看器窗口客户区，避免相对鼠标移动把光标甩出窗口/跨屏。
+unsafe fn clip_cursor_to_client(hwnd: HWND) {
+    let mut rc = windows::Win32::Foundation::RECT::default();
+    if GetClientRect(hwnd, &mut rc).is_ok() {
+        let mut tl = windows::Win32::Foundation::POINT { x: 0, y: 0 };
+        let mut br = windows::Win32::Foundation::POINT {
+            x: rc.right,
+            y: rc.bottom,
+        };
+        let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut tl);
+        let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut br);
+        let clip = windows::Win32::Foundation::RECT {
+            left: tl.x,
+            top: tl.y,
+            right: br.x,
+            bottom: br.y,
+        };
+        let _ = ClipCursor(Some(&clip));
+    }
+}
+
 /// 相对鼠标开关：开时向查看器窗口注册 RawInput 捕获相对位移（WM_INPUT），关时注销。
 unsafe fn set_relative_mouse(state: &mut WindowState, hwnd: HWND, on: bool) {
-    state.mouse_rel = on;
+    // P1-12：绝不使用 RIDEV_CAPTUREMOUSE（缺 RIDEV_NOLEGACY 时 Win32 直接拒绝注册，
+    // 导致光标隐藏但既无 RawInput 又屏蔽绝对移动，鼠标彻底失灵）。
     let dev = RAWINPUTDEVICE {
         // HID_USAGE_PAGE_GENERIC=0x01、HID_USAGE_GENERIC_MOUSE=0x02（标准常量，字面量避免额外模块依赖）。
         usUsagePage: 0x01,
         usUsage: 0x02,
-        dwFlags: if on { RIDEV_CAPTUREMOUSE } else { RIDEV_REMOVE },
+        dwFlags: if on {
+            RAWINPUTDEVICE_FLAGS(0)
+        } else {
+            RIDEV_REMOVE
+        },
         hwndTarget: if on { hwnd } else { HWND::default() },
     };
-    let _ = RegisterRawInputDevices(&[dev], std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+    let registered =
+        RegisterRawInputDevices(&[dev], std::mem::size_of::<RAWINPUTDEVICE>() as u32).is_ok();
+    if on && !registered {
+        state.mouse_rel = false;
+        let _ = ClipCursor(None);
+        return;
+    }
+    state.mouse_rel = on;
+    state.raw_mouse_paused = false;
+    if on {
+        state.suppress_escape_up = false;
+        // 把光标限制在查看器窗口客户区，避免相对移动把光标甩出窗口/跨屏。
+        clip_cursor_to_client(hwnd);
+        let _ = SetCursor(None);
+    } else {
+        let _ = ClipCursor(None);
+        let arrow = LoadCursorW(None, IDC_ARROW).ok();
+        let _ = SetCursor(arrow);
+    }
 }
 
 /// 文件上传后台线程：读文件 → 等 Host 续传回执 → 分块发送 → SHA-256 收尾。
@@ -4483,6 +5687,8 @@ fn spawn_upload(
     std::thread::spawn(move || {
         use base64::Engine;
         use sha2::Digest;
+        use std::io::Read as _;
+        static UPLOAD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let hint = |m: String| {
             *metrics.action_hint.lock().unwrap() = m;
         };
@@ -4490,58 +5696,95 @@ fn spawn_upload(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "file".into());
-        let Ok(data) = std::fs::read(&path) else {
-            hint(format!("读取文件失败：{name}"));
-            return;
+        // 流式上传：先看元数据大小，绝不把整文件读进内存（512 MiB 上限防 OOM）。
+        let meta = match std::fs::metadata(&path) {
+            Ok(m) if m.is_file() => m,
+            _ => {
+                hint(format!("读取文件失败：{name}"));
+                return;
+            }
         };
-        if data.len() as u64 > crate::file_transfer::MAX_FILE_BYTES {
+        let total = meta.len();
+        if total > crate::file_transfer::MAX_FILE_BYTES {
             hint(format!("文件过大（上限 512 MiB）：{name}"));
             return;
         }
+        let Ok(mut file) = std::fs::File::open(&path) else {
+            hint(format!("读取文件失败：{name}"));
+            return;
+        };
         let tid = format!(
-            "up-{}-{}",
+            "up-{}-{}-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis())
                 .unwrap_or(0),
+            UPLOAD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             name.len()
         );
         hint(format!("正在上传 {name} …"));
-        let _ = ctrl_tx.try_send(ControlMsg::FileUploadBegin {
-            transfer_id: tid.clone(),
-            name: name.clone(),
-            total_bytes: data.len() as u64,
-            resume: true,
-        });
+        if ctrl_tx
+            .blocking_send(ControlMsg::FileUploadBegin {
+                transfer_id: tid.clone(),
+                name: name.clone(),
+                total_bytes: total,
+                resume: true,
+            })
+            .is_err()
+        {
+            hint(format!("上传通道已关闭：{name}"));
+            return;
+        }
         // 等 Host 续传回执（accepted_offset）；5 秒没等到就当 0 偏移从头传。
         let mut offset: u64 = 0;
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while std::time::Instant::now() < deadline {
-            if let Some((id, off)) = metrics.upload_ack.lock().unwrap().clone() {
-                if id == tid {
-                    offset = off;
-                    break;
-                }
+            if let Some(off) = metrics.upload_ack.lock().unwrap().remove(&tid) {
+                offset = off.min(total);
+                break;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        let mut pos = (offset as usize).min(data.len());
-        while pos < data.len() {
-            let end = (pos + 48 * 1024).min(data.len());
-            let msg = ControlMsg::FileUploadChunk {
-                transfer_id: tid.clone(),
-                offset: pos as u64,
-                data_b64: base64::engine::general_purpose::STANDARD.encode(&data[pos..end]),
+        let mut hasher = sha2::Sha256::new();
+        let mut buf = vec![0u8; 48 * 1024];
+        let mut read_pos: u64 = 0;
+        let mut send_pos: u64 = offset;
+        loop {
+            let n = match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) => {
+                    hint(format!("读取文件失败：{name}（{e}）"));
+                    return;
+                }
             };
-            if ctrl_tx.blocking_send(msg).is_err() {
-                hint(format!("上传通道已关闭：{name}"));
-                return;
+            hasher.update(&buf[..n]);
+            let chunk_start = if read_pos + n as u64 <= send_pos {
+                read_pos += n as u64;
+                continue;
+            } else if send_pos > read_pos {
+                (send_pos - read_pos) as usize
+            } else {
+                0
+            };
+            let chunk = &buf[chunk_start..n];
+            if !chunk.is_empty() {
+                let msg = ControlMsg::FileUploadChunk {
+                    transfer_id: tid.clone(),
+                    offset: send_pos,
+                    data_b64: base64::engine::general_purpose::STANDARD.encode(chunk),
+                };
+                if ctrl_tx.blocking_send(msg).is_err() {
+                    hint(format!("上传通道已关闭：{name}"));
+                    return;
+                }
+                send_pos += chunk.len() as u64;
             }
-            pos = end;
+            read_pos += n as u64;
         }
-        let digest = sha2::Sha256::digest(&data);
+        let digest = hasher.finalize();
         let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        let _ = ctrl_tx.try_send(ControlMsg::FileUploadFinish {
+        let _ = ctrl_tx.blocking_send(ControlMsg::FileUploadFinish {
             transfer_id: tid,
             sha256: Some(hex),
         });
@@ -4635,7 +5878,15 @@ unsafe fn dispatch_viewer_command(
         if let Some(st) = state.mic_stop.take() {
             st.store(true, Ordering::SeqCst);
         }
+        if state.mic_en {
+            state.mic_en = false;
+            let _ = state.ctrl_tx.try_send(ControlMsg::MicControl {
+                enabled: false,
+                output_device: None,
+            });
+        }
         state.release_all();
+        state.refresh_panel(false);
         focus_main(hwnd);
         return;
     }
@@ -4846,6 +6097,11 @@ unsafe fn dispatch_viewer_command(
         return;
     }
     if cmd == ID_CHROMA444 {
+        if !crate::win::mf_dec::supports_yuv444_decode()
+            || state.codec != crate::video::VideoCodec::Hevc
+        {
+            return;
+        }
         state.chroma444 = !state.chroma444;
         let (bitrate, abr, fmt) = if state.chroma444 {
             state.abr_enabled = false;
@@ -4930,11 +6186,9 @@ unsafe fn dispatch_viewer_command(
     if cmd == ID_CAPTURE_HOTKEYS {
         state.settings.capture_hotkeys = !state.settings.capture_hotkeys;
         save_viewer_settings(&state.settings);
-        HOOK_CAPTURE_HOTKEYS.store(
-            state.settings.capture_hotkeys && state.metrics.allow_control.load(Ordering::Relaxed),
-            Ordering::SeqCst,
-        );
-        HOOK_WIN_HELD.store(false, Ordering::SeqCst);
+        if let Some(g) = &state.hook_guard {
+            g.set_capture(state.settings.capture_hotkeys && state.can_control());
+        }
         *state.metrics.action_hint.lock().unwrap() = if state.settings.capture_hotkeys {
             "快捷键已锁定在被控端（Win / Alt+Tab 等仅在被控端生效）".into()
         } else {
@@ -4992,7 +6246,7 @@ unsafe fn dispatch_viewer_command(
     }
     if cmd == ID_LOCAL_MUTE {
         state.local_mute = !state.local_mute;
-        crate::win::audio::set_player_muted(state.local_mute);
+        state.metrics.audio_control.set_muted(state.local_mute);
         state.refresh_panel(false);
         focus_main(hwnd);
         return;
@@ -5017,10 +6271,13 @@ unsafe fn dispatch_viewer_command(
         }
         let _ = state.ctrl_tx.try_send(ControlMsg::MicControl {
             enabled: state.mic_en,
+            output_device: None,
         });
         if state.mic_en {
             let stop_m = Arc::new(AtomicBool::new(false));
-            let (tx_m, mut rx_m) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+            // Wave 4：麦克风采集直接产出 PCM16，发送线程按 Host 能力直编 Opus 或兼容 IMA-ADPCM。
+            let (tx_m, mut rx_m) = tokio::sync::mpsc::channel::<crate::audio::AudioPacket>(16);
+            let host_opus = state.host_opus_audio;
             match crate::win::audio::spawn_mic_capture(stop_m.clone(), tx_m) {
                 Ok(_) => {
                     state.mic_stop = Some(stop_m.clone());
@@ -5029,17 +6286,49 @@ unsafe fn dispatch_viewer_command(
                     std::thread::spawn(move || {
                         use base64::Engine as _;
                         let mut seq = 1u32;
+                        let mut opus = if host_opus {
+                            crate::audio::OpusStreamEncoder::new(
+                                crate::audio::AUDIO_SAMPLE_RATE,
+                                2,
+                                None,
+                            )
+                            .ok()
+                        } else {
+                            None
+                        };
                         while !stop_m.load(Ordering::Relaxed)
                             && !session_stop.load(Ordering::Relaxed)
                         {
                             match rx_m.blocking_recv() {
                                 Some(pkt) => {
+                                    let (payload, codec): (Vec<u8>, &'static str) = match pkt {
+                                        crate::audio::AudioPacket::Pcm16(pcm) => {
+                                            match opus.as_mut() {
+                                                Some(enc) => match enc.encode_pcm16(&pcm) {
+                                                    Ok(out) => (out, "opus"),
+                                                    Err(_) => (
+                                                        crate::audio::encode_stereo_ima_adpcm(&pcm),
+                                                        "ima_adpcm",
+                                                    ),
+                                                },
+                                                None => (
+                                                    crate::audio::encode_stereo_ima_adpcm(&pcm),
+                                                    "ima_adpcm",
+                                                ),
+                                            }
+                                        }
+                                        crate::audio::AudioPacket::Opus(data) => (data, "opus"),
+                                        crate::audio::AudioPacket::ImaAdpcm(data) => {
+                                            (data, "ima_adpcm")
+                                        }
+                                    };
                                     let _ = ctrl_tx_m.try_send(ControlMsg::MicFrame {
                                         seq,
                                         sample_rate: crate::audio::AUDIO_SAMPLE_RATE,
                                         channels: 2,
+                                        codec: codec.to_string(),
                                         data_b64: base64::engine::general_purpose::STANDARD
-                                            .encode(&pkt),
+                                            .encode(&payload),
                                     });
                                     seq = seq.wrapping_add(1);
                                 }
@@ -5051,9 +6340,10 @@ unsafe fn dispatch_viewer_command(
                 Err(e) => {
                     state.mic_en = false;
                     *state.metrics.mic_state_text.lock().unwrap() = format!("麦克风不可用：{e}");
-                    let _ = state
-                        .ctrl_tx
-                        .try_send(ControlMsg::MicControl { enabled: false });
+                    let _ = state.ctrl_tx.try_send(ControlMsg::MicControl {
+                        enabled: false,
+                        output_device: None,
+                    });
                 }
             }
         }
@@ -5126,6 +6416,10 @@ unsafe fn dispatch_viewer_command(
     }
     if cmd == ID_CLIP_PULL {
         let _ = state.ctrl_tx.try_send(ControlMsg::ClipboardRequest);
+        state
+            .metrics
+            .clipboard_pull_seq
+            .fetch_add(1, Ordering::Release);
         focus_main(hwnd);
         return;
     }
@@ -5161,6 +6455,75 @@ unsafe fn dispatch_viewer_command(
         focus_main(hwnd);
         return;
     }
+    if cmd == ID_SHARED_REFRESH {
+        match state.ctrl_tx.try_send(ControlMsg::SharedDirListRequest) {
+            Ok(()) => {
+                *state.metrics.action_hint.lock().unwrap() = "正在加载受控共享目录…".into();
+            }
+            Err(e) => {
+                *state.metrics.action_hint.lock().unwrap() = format!("无法请求受控共享目录：{e}");
+            }
+        }
+        focus_main(hwnd);
+        return;
+    }
+    if (ID_SHARED_FILE0..ID_SHARED_FILE0 + MAX_SHARED_MENU_FILES).contains(&cmd) {
+        let idx = cmd - ID_SHARED_FILE0;
+        let target = {
+            let dirs = state.metrics.shared_dirs.lock().unwrap();
+            dirs.iter()
+                .flat_map(|d| {
+                    d.entries
+                        .iter()
+                        .filter(|e| !e.is_dir)
+                        .map(move |e| (d.id.clone(), e.rel_path.clone(), e.size))
+                })
+                .nth(idx)
+        };
+        if let Some((dir_id, rel_path, size)) = target {
+            if size > crate::shared_dirs::MAX_SHARED_FILE_BYTES {
+                *state.metrics.action_hint.lock().unwrap() =
+                    format!("共享目录文件过大，已拒绝：{rel_path}");
+            } else {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let tid = format!("sd-{now_ms}-{idx}");
+                {
+                    let mut pending = state.metrics.shared_dir_download_requests.lock().unwrap();
+                    if pending.len() >= 8 {
+                        pending.remove(0);
+                    }
+                    pending.push((tid.clone(), rel_path.clone()));
+                }
+                match state
+                    .ctrl_tx
+                    .try_send(ControlMsg::SharedDirDownloadRequest {
+                        transfer_id: tid.clone(),
+                        dir_id,
+                        rel_path: rel_path.clone(),
+                    }) {
+                    Ok(()) => {
+                        *state.metrics.action_hint.lock().unwrap() =
+                            format!("开始下载共享目录文件：{rel_path}");
+                    }
+                    Err(e) => {
+                        state
+                            .metrics
+                            .shared_dir_download_requests
+                            .lock()
+                            .unwrap()
+                            .retain(|(t, _)| t != &tid);
+                        *state.metrics.action_hint.lock().unwrap() =
+                            format!("请求下载共享目录文件失败：{e}");
+                    }
+                }
+            }
+        }
+        focus_main(hwnd);
+        return;
+    }
     if cmd == ID_FILE_DOWNLOAD {
         if let Some(lb) = state.file_listbox {
             let sel = SendMessageW(lb, 0x0188, Some(WPARAM(0)), Some(LPARAM(0))).0 as i32;
@@ -5176,9 +6539,14 @@ unsafe fn dispatch_viewer_command(
                         name.len()
                     );
                     let _ = state.ctrl_tx.try_send(ControlMsg::FileDownloadRequest {
-                        transfer_id: tid,
+                        transfer_id: tid.clone(),
                         name: name.clone(),
                     });
+                    let mut pending = state.metrics.download_requests.lock().unwrap();
+                    if pending.len() >= 8 {
+                        pending.remove(0);
+                    }
+                    pending.push((tid, name.clone()));
                 }
             }
         }
@@ -5289,6 +6657,17 @@ unsafe extern "system" fn viewer_wnd_proc(
             // 拖动窗口时同步弹出窗位置（HUD/浮钮/面板跟随查看器，不得溢出窗外——
             // 真机反馈 HUD 滞留在原屏幕位置）。sync_overlays 只在位置变化时
             // SetWindowPos 已显示的窗体，拖动期成本可忽略。
+            // 跨显示器拖动可能切换 HDR 状态，只排队后台探测，不在 UI/渲染热路径枚举 DXGI。
+            if let Some(tx) = &state.hdr_probe_tx {
+                let _ = tx.try_send(());
+            }
+            state.sync_overlays();
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            if let Some(tx) = &state.hdr_probe_tx {
+                let _ = tx.try_send(());
+            }
             state.sync_overlays();
             LRESULT(0)
         }
@@ -5300,6 +6679,14 @@ unsafe extern "system" fn viewer_wnd_proc(
             LRESULT(title_bg_brush().0 as isize)
         }
         WM_DPICHANGED => {
+            // P1-18：跨缩放屏拖动后同步面板缩放、工具栏高度与 D2D DPI，避免菜单命中错位。
+            let new_dpi = ((wparam.0 >> 16) & 0xFFFF) as f32;
+            if new_dpi >= 96.0 {
+                let scale = (new_dpi / 96.0).clamp(1.0, 2.5);
+                state.panel_scale = scale;
+                state.toolbar_h_px =
+                    (TOOLBAR_HEIGHT_DIP * scale).round().max(TOP_BAR_H as f32) as i32;
+            }
             let suggested = lparam.0 as *const RECT;
             if !suggested.is_null() {
                 let r = *suggested;
@@ -5312,7 +6699,18 @@ unsafe extern "system" fn viewer_wnd_proc(
                     r.bottom - r.top,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
+                let mut cr = RECT::default();
+                if GetClientRect(hwnd, &mut cr).is_ok() {
+                    state.client_w = (cr.right - cr.left).max(0) as u32;
+                    state.client_h = (cr.bottom - cr.top).max(0) as u32;
+                    state.update_viewport();
+                }
             }
+            state.sync_video_area();
+            state.sync_title_bar();
+            state.sync_overlays();
+            state.sync_dropdown_window();
+            state.invalidate_chrome();
             LRESULT(0)
         }
         // 视频区鼠标（移动/按键）全部由视频子窗口处理（坐标系=视频区）。
@@ -5333,18 +6731,48 @@ unsafe extern "system" fn viewer_wnd_proc(
         WM_XBUTTONDOWN | WM_XBUTTONUP => LRESULT(1),
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            state.send_input(InputEvent::MouseWheel { dx: 0, dy: delta });
+            if delta != 0 && delta.abs() < 120 {
+                // 高精度触控板/精密滚轮的亚格增量保留为平滑滚动，避免被宿主按整格吞掉。
+                state.send_input(InputEvent::WheelSmooth {
+                    dx: 0.0,
+                    dy: -(delta as f64) * 100.0 / 120.0,
+                });
+            } else {
+                state.send_input(InputEvent::MouseWheel { dx: 0, dy: delta });
+            }
             LRESULT(0)
         }
         WM_MOUSEHWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            state.send_input(InputEvent::MouseWheel { dx: delta, dy: 0 });
+            if delta != 0 && delta.abs() < 120 {
+                state.send_input(InputEvent::WheelSmooth {
+                    dx: (delta as f64) * 100.0 / 120.0,
+                    dy: 0.0,
+                });
+            } else {
+                state.send_input(InputEvent::MouseWheel { dx: delta, dy: 0 });
+            }
             LRESULT(0)
         }
         WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
             let vk = (wparam.0 & 0xFFFF) as u16;
             let scan_code = ((lparam.0 >> 16) & 0xFF) as u16;
             let extended = ((lparam.0 >> 24) & 1) != 0;
+            // P1-12：相对鼠标（游戏）模式按 Esc 立即退出并恢复绝对鼠标与本地光标。
+            if state.mouse_rel && msg == WM_KEYDOWN && vk == 0x1B {
+                set_relative_mouse(state, hwnd, false);
+                // Wave 4：本次 Esc 按下被本地消费，配对 keyup 也必须吞掉，避免泄漏到远端。
+                state.suppress_escape_up = true;
+                state.refresh_panel(false);
+                return LRESULT(0);
+            }
+            if vk == 0x1B && state.suppress_escape_up {
+                // 吞掉配对的 WM_KEYUP 以及按住 Esc 的自动重复 keydown，避免泄漏到远端。
+                if msg == WM_KEYUP {
+                    state.suppress_escape_up = false;
+                }
+                return LRESULT(0);
+            }
             // 自定义组合键录制：吞掉本次按键，合成 修饰键 + 主键 保存（与网页版同语义）。
             if state.recording_combo {
                 const MOD_VKS: [u16; 5] = [0x10, 0x11, 0x12, 0x5B, 0x5C];
@@ -5421,6 +6849,25 @@ unsafe extern "system" fn viewer_wnd_proc(
             if !state.settings.capture_hotkeys && msg == WM_SYSKEYDOWN && vk == 0x73 {
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
+            // Phase 3：本机剪贴板有延迟上传清单时，Ctrl+V 先按需上传内容，完成后再向远端补发粘贴。
+            if msg == WM_KEYDOWN
+                && vk == 0x56
+                && (lparam.0 & (1 << 30)) == 0
+                && unsafe { GetAsyncKeyState(0x11) } < 0
+                && unsafe { GetAsyncKeyState(0x12) } >= 0
+                && state
+                    .metrics
+                    .local_clipboard_offer
+                    .lock()
+                    .unwrap()
+                    .is_some()
+            {
+                state
+                    .metrics
+                    .clipboard_paste_seq
+                    .fetch_add(1, Ordering::Release);
+                return LRESULT(0);
+            }
             if let Some(code) = win_key_to_dom_code(vk, scan_code, extended) {
                 let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
                 // 跨系统键位映射（非 0 时 Meta↔Control 对调，与网页版 mapKeyCode 同义）。
@@ -5450,18 +6897,16 @@ unsafe extern "system" fn viewer_wnd_proc(
             let gains_child = !gaining.is_invalid()
                 && (gaining == hwnd || GetParent(gaining).map(|p| p == hwnd).unwrap_or(false));
             if !gains_child {
-                if let Some(st) = state.mic_stop.take() {
-                    st.store(true, Ordering::SeqCst);
-                }
+                state.stop_mic_and_notify();
                 state.release_all();
+                let _ = ClipCursor(None);
             }
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
-            if let Some(st) = state.mic_stop.take() {
-                st.store(true, Ordering::SeqCst);
-            }
+            state.stop_mic_and_notify();
             state.release_all();
+            let _ = ClipCursor(None);
             LRESULT(0)
         }
         WM_ACTIVATE => {
@@ -5476,10 +6921,9 @@ unsafe extern "system" fn viewer_wnd_proc(
                         || state.menu_hwnd == Some(other)
                         || state.hud_hwnd == Some(other));
                 if !is_own_overlay {
-                    if let Some(st) = state.mic_stop.take() {
-                        st.store(true, Ordering::SeqCst);
-                    }
+                    state.stop_mic_and_notify();
                     state.release_all();
+                    let _ = ClipCursor(None);
                     state.open_menu = None;
                     if let Some(m) = state.menu_hwnd {
                         let _ = ShowWindow(m, SW_HIDE);
@@ -5494,6 +6938,11 @@ unsafe extern "system" fn viewer_wnd_proc(
             } else {
                 // WA_ACTIVE / WA_CLICKACTIVE：切回查看器时立即恢复 HUD/浮层。
                 state.sync_overlays();
+                // Wave 4：重新激活时若仍处相对鼠标且未暂停，要重新把光标裁剪回客户区
+                // （切出窗口时已 ClipCursor(None)）。
+                if state.mouse_rel && !state.raw_mouse_paused {
+                    clip_cursor_to_client(hwnd);
+                }
             }
             LRESULT(0)
         }
@@ -5530,15 +6979,22 @@ unsafe extern "system" fn viewer_wnd_proc(
                 }
             } else if wparam.0 == TIMER_FS_HIDE_ID {
                 let _ = KillTimer(Some(hwnd), TIMER_FS_HIDE_ID);
-            } else if wparam.0 == TIMER_WATCHDOG_ID
-                && state.render_shared.decoded_total.load(Ordering::Relaxed) == 0
-            {
-                let sec = state.opened_at.elapsed().as_secs();
-                if sec != state.last_wait_paint_sec {
-                    state.last_wait_paint_sec = sec;
-                    if let Some(vh) = state.video_hwnd {
-                        let _ =
-                            windows::Win32::Graphics::Gdi::InvalidateRect(Some(vh), None, false);
+            } else if wparam.0 == TIMER_WATCHDOG_ID {
+                // 权限可能由远端 Permissions 消息随时变更：定时同步钩子捕获状态。
+                if let Some(g) = &state.hook_guard {
+                    g.set_capture(state.settings.capture_hotkeys && state.can_control());
+                }
+                if state.render_shared.decoded_total.load(Ordering::Relaxed) == 0 {
+                    let sec = state.opened_at.elapsed().as_secs();
+                    if sec != state.last_wait_paint_sec {
+                        state.last_wait_paint_sec = sec;
+                        if let Some(vh) = state.video_hwnd {
+                            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(
+                                Some(vh),
+                                None,
+                                false,
+                            );
+                        }
                     }
                 }
             }
@@ -5573,7 +7029,10 @@ unsafe extern "system" fn viewer_wnd_proc(
                     }
                     ID_SLIDER_VOL => {
                         state.settings.audio_vol = pos.clamp(0, 100) as u32;
-                        crate::win::audio::set_player_volume(state.settings.audio_vol);
+                        state
+                            .metrics
+                            .audio_control
+                            .set_volume(state.settings.audio_vol);
                         save_viewer_settings(&state.settings);
                         state.refresh_panel(false);
                     }
@@ -5604,13 +7063,18 @@ unsafe extern "system" fn viewer_wnd_proc(
                     )
                 };
                 if got != u32::MAX && raw.header.dwType == RIM_TYPEMOUSE.0 {
-                    let (dx, dy) = unsafe { (raw.data.mouse.lLastX, raw.data.mouse.lLastY) };
-                    if dx != 0 || dy != 0 {
-                        state.send_input(InputEvent::MouseMoveRel { dx, dy });
+                    // Wave 4：过滤绝对坐标鼠标包（远程桌面/数位板注入会带
+                    // MOUSE_MOVE_ABSOLUTE 位），否则 dx/dy 是绝对坐标而非相对位移。
+                    if (raw.data.mouse.usFlags.0 & MOUSE_MOVE_ABSOLUTE_BIT) == 0 {
+                        let (dx, dy) = unsafe { (raw.data.mouse.lLastX, raw.data.mouse.lLastY) };
+                        if dx != 0 || dy != 0 {
+                            state.send_input(InputEvent::MouseMoveRel { dx, dy });
+                        }
                     }
                 }
             }
-            LRESULT(0)
+            // 交给默认处理完成 RawInput 清理，不吞掉 WM_INPUT。
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_COMMAND => {
             let cmd_id = (wparam.0 & 0xFFFF) as u32;
@@ -5625,10 +7089,10 @@ unsafe extern "system" fn viewer_wnd_proc(
         }
         WM_APP_FRAME => LRESULT(0),
         WM_CLOSE => {
-            if let Some(st) = state.mic_stop.take() {
-                st.store(true, Ordering::SeqCst);
-            }
+            state.stop_mic_and_notify();
             state.release_all();
+            let _ = ClipCursor(None);
+            let _ = SetCursor(LoadCursorW(None, IDC_ARROW).ok());
             state.closed_sent = true;
             let _ = state.ctrl_tx.try_send(ControlMsg::Stop {
                 reason: "native_viewer_closed".into(),
@@ -5652,6 +7116,15 @@ unsafe extern "system" fn viewer_wnd_proc(
 mod tests {
     use super::*;
     use crate::input::dom_code_to_vk;
+
+    #[test]
+    fn p010_present_shader_compiles_on_windows() {
+        // Phase 1：HDR/SDR 共用的 P010 呈现着色器必须在 D3DCompiler 上编译通过。
+        let vs = crate::win::gpu::compile_hlsl(P010_PRESENT_SHADER, "vs_main", "vs_5_0");
+        let ps = crate::win::gpu::compile_hlsl(P010_PRESENT_SHADER, "ps_main", "ps_5_0");
+        assert!(vs.is_ok(), "vs compile failed: {:?}", vs.err());
+        assert!(ps.is_ok(), "ps compile failed: {:?}", ps.err());
+    }
 
     #[test]
     fn fullscreen_edge_bar_stays_hidden_in_windowed_and_reveals_at_top_edge_in_fullscreen() {
@@ -5930,6 +7403,9 @@ mod tests {
             preference: EncoderPreference::Hardware,
             pixel_format: PixelFormat::Nv12,
             codec: crate::video::VideoCodec::H264,
+            hdr_transfer: crate::video::HdrTransfer::Sdr,
+            sdr_white_nits: 80.0,
+            max_display_nits: 1000.0,
         };
         let mut encoder = crate::win::mf::open_gpu(&enc_cfg, &src_tex).unwrap();
 

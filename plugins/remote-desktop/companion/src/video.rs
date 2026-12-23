@@ -38,6 +38,8 @@ pub struct DisplayInfo {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HdrDisplayInfo {
     pub is_hdr: bool,
+    /// 是否为 HLG（`DXGI_COLOR_SPACE_*_GHLG_*`）；否则 HDR 为 PQ/HDR10。
+    pub is_hlg: bool,
     /// 每通道位深（8/10）；探测失败时回退到 8。
     pub bits_per_color: u32,
     /// DXGI_COLOR_SPACE_TYPE 原始枚举值（0 = RGB_FULL_G22_NONE_P709）。
@@ -45,6 +47,12 @@ pub struct HdrDisplayInfo {
     pub min_luminance: f32,
     pub max_luminance: f32,
     pub max_full_frame_luminance: f32,
+    /// Windows 高级颜色（HDR 或 ACM）是否由显示配置宣布支持/启用。
+    pub advanced_color_supported: bool,
+    pub advanced_color: bool,
+    pub wide_color_enforced: bool,
+    /// 系统 SDR 白电平（nits，由 DisplayConfig SDRWhiteLevel*80/1000 得到）。
+    pub sdr_white_nits: f32,
 }
 
 impl Default for HdrDisplayInfo {
@@ -57,22 +65,30 @@ impl HdrDisplayInfo {
     pub const fn sdr() -> Self {
         Self {
             is_hdr: false,
+            is_hlg: false,
             bits_per_color: 8,
             color_space: 0,
             min_luminance: 0.0,
             max_luminance: 0.0,
             max_full_frame_luminance: 0.0,
+            advanced_color_supported: false,
+            advanced_color: false,
+            wide_color_enforced: false,
+            sdr_white_nits: 80.0,
         }
     }
 
-    /// 判断一台显示器是否处于 HDR 模式（PQ/HLG 色彩空间或 ≥10 位 + 峰值亮度 > 100 nits）。
-    /// 平台无关纯函数：`DXGI_COLOR_SPACE_*_G2084_*`（12/13/14/15）是 PQ，
-    /// `*_GHLG_*`（18/19）是 HLG，均按 HDR 处理。
+    /// 判断一台显示器是否处于 HDR 模式：严格以 DXGI 色彩空间为准。
+    ///
+    /// `DXGI_COLOR_SPACE_*_G2084_*`（12/13/14/15）是 PQ/HDR10，
+    /// `*_GHLG_*`（18/19）是 HLG；10 位面板/高亮度本身不等于 HDR，
+    /// 不能用 `bits >= 10 && max_luminance > 100` 猜测（SDR 10bit 屏会被误判）。
     pub fn from_dxgi(color_space: i32, bits_per_color: u32, max_luminance: f32) -> Self {
-        let is_hdr = matches!(color_space, 12 | 13 | 14 | 15 | 18 | 19)
-            || (bits_per_color >= 10 && max_luminance > 100.0);
+        let is_pq = matches!(color_space, 12 | 13 | 14 | 16);
+        let is_hlg = matches!(color_space, 18 | 19);
         Self {
-            is_hdr,
+            is_hdr: is_pq || is_hlg,
+            is_hlg,
             bits_per_color: if bits_per_color == 0 {
                 8
             } else {
@@ -82,6 +98,37 @@ impl HdrDisplayInfo {
             min_luminance: 0.0,
             max_luminance,
             max_full_frame_luminance: 0.0,
+            advanced_color_supported: is_pq || is_hlg,
+            advanced_color: is_pq || is_hlg,
+            wide_color_enforced: false,
+            sdr_white_nits: 80.0,
+        }
+    }
+
+    /// 合并 DisplayConfig 查询结果（仅交互式 Windows 可得；失败时保持未设置）。
+    pub fn with_advanced_color(
+        mut self,
+        supported: bool,
+        enabled: bool,
+        wide_color_enforced: bool,
+        sdr_white_nits: Option<f32>,
+    ) -> Self {
+        self.advanced_color_supported = supported;
+        self.advanced_color = enabled;
+        self.wide_color_enforced = wide_color_enforced;
+        if let Some(nits) = sdr_white_nits {
+            if nits.is_finite() && nits > 0.0 {
+                self.sdr_white_nits = nits.clamp(80.0, 1000.0);
+            }
+        }
+        self
+    }
+
+    pub fn effective_peak_nits(&self) -> f32 {
+        if self.max_luminance > 1.0 {
+            self.max_luminance.clamp(80.0, 10_000.0)
+        } else {
+            1000.0
         }
     }
 }
@@ -156,6 +203,30 @@ pub enum FrameStatus {
     Unchanged,
 }
 
+/// 采集源相对上一帧的脏矩形（像素坐标，右/下开区间）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DirtyRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl DirtyRect {
+    pub fn full(width: u32, height: u32) -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+}
+
 /// 被控端光标形状与显隐变更事件（供本地硬件光标协议同步）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CursorShapeUpdate {
@@ -181,6 +252,13 @@ pub trait FrameSource: Send {
     ) -> Option<std::sync::Arc<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>> {
         None
     }
+    /// 当前 GPU 采集纹理是否本身为 HDR 源（scRGB FP16 或 10 位 R10G10B10A2）。
+    ///
+    /// GPU 直通模式下采集端不把像素拷回 CPU，`BgraFrame::scrgb` / `frame10()` 均为空，
+    /// 流水线必须通过该标记识别 HDR 源，才能保留协商好的 P010/HDR 透传路径。
+    fn texture_is_hdr(&self) -> bool {
+        false
+    }
     /// 启用客户端本地硬件光标时，采集端跳过把光标烘烤进视频帧（同步消除 GPU Map 停顿）。
     fn set_hide_video_cursor(&mut self, _hide: bool) {}
     /// 取出最近一次尚未发送的光标形状/显隐更新。
@@ -196,14 +274,56 @@ pub trait FrameSource: Send {
         None
     }
     fn has_frame(&self) -> bool;
+    /// 最近一次成功采集相对上一帧发生变化的像素包围盒。
+    ///
+    /// 默认 `None` 表示来源未提供脏区域，调用方按整帧处理；WGC 等支持 GPU
+    /// 变化检测的来源在 CPU 回读路径下返回该矩形，供流水线增量转换复用缓存。
+    fn dirty_rect(&self) -> Option<DirtyRect> {
+        None
+    }
 }
 
 /// 一帧 BGRA8 画面（紧凑排列，stride = width × 4）。
+///
+/// HDR 桌面同时附带 `scrgb`（FP16 scRGB 线性光）与显示器 HDR 属性；SDR 画面两者默认为空/SDR。
 #[derive(Debug, Clone)]
 pub struct BgraFrame {
     pub width: u32,
     pub height: u32,
     pub data: Vec<u8>,
+    pub scrgb: Option<ScRgbFrame>,
+    pub hdr: HdrDisplayInfo,
+    /// 首帧等待期由 GDI 抓取的 8 位兜底帧；不代表显示器真实 SDR，不得据此永久降级已协商的 HDR/P010。
+    pub gdi_fallback: bool,
+}
+
+/// 一帧 scRGB FP16 线性光（RGBA 半精度，16 位小端，stride = width × 8）。
+/// R/G/B 为线性 Rec.709 原色，1.0 = 80 nits；Alpha 忽略。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScRgbFrame {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u16>,
+}
+
+impl ScRgbFrame {
+    pub fn new(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            data: vec![0; width as usize * height as usize * 4],
+        }
+    }
+    pub fn unpack_rgba16f(&mut self, bytes: &[u8]) -> bool {
+        let expected = self.width as usize * self.height as usize * 8;
+        if bytes.len() < expected {
+            return false;
+        }
+        for (i, px) in bytes[..expected].as_chunks::<2>().0.iter().enumerate() {
+            self.data[i] = u16::from_le_bytes(*px);
+        }
+        true
+    }
 }
 
 impl BgraFrame {
@@ -212,10 +332,70 @@ impl BgraFrame {
             width,
             height,
             data: vec![0; width as usize * height as usize * 4],
+            scrgb: None,
+            hdr: HdrDisplayInfo::sdr(),
+            gdi_fallback: false,
         }
+    }
+    pub fn with_hdr(mut self, hdr: HdrDisplayInfo) -> Self {
+        self.hdr = hdr;
+        self
     }
     pub fn stride(&self) -> usize {
         self.width as usize * 4
+    }
+}
+
+/// 10 位 P010 流的传输函数（HDR 透传时为 PQ/HDR10 或 HLG；SDR 回退时忽略）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HdrTransfer {
+    #[default]
+    Sdr,
+    Pq,
+    Hlg,
+}
+
+impl HdrTransfer {
+    pub fn code(self) -> u32 {
+        match self {
+            Self::Sdr => 0,
+            Self::Pq => 1,
+            Self::Hlg => 2,
+        }
+    }
+    pub fn from_code(code: u32) -> Self {
+        match code {
+            1 => Self::Pq,
+            2 => Self::Hlg,
+            _ => Self::Sdr,
+        }
+    }
+    /// 流配置/握手回报使用的色彩空间标签（矩阵 + 传递函数）。
+    pub fn color_space_label(self) -> &'static str {
+        match self {
+            Self::Sdr => "bt709-sdr",
+            Self::Pq => "bt2020-pq",
+            Self::Hlg => "bt2020-hlg",
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sdr => "sdr",
+            Self::Pq => "smpte2084",
+            Self::Hlg => "arib-std-b67",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "sdr" | "" => Some(Self::Sdr),
+            "pq" | "hdr10" | "smpte2084" | "g2084" => Some(Self::Pq),
+            "hlg" | "arib-std-b67" | "ghlg" => Some(Self::Hlg),
+            _ => None,
+        }
+    }
+    /// 是否允许搭配 P010 透传（Sdr 不应搭配 P010）。
+    pub fn is_hdr(self) -> bool {
+        !matches!(self, Self::Sdr)
     }
 }
 
@@ -272,6 +452,8 @@ pub enum VideoCodec {
     H264,
     /// H.265 / HEVC（Phase 5：仅在双端硬编硬解 + 样帧实测通过后启用）。
     Hevc,
+    /// AV1（Phase 2：低开销 OBU 码流，10 位 Main 仅双端实测通过后启用）。
+    Av1,
 }
 
 impl VideoCodec {
@@ -279,6 +461,7 @@ impl VideoCodec {
         match self {
             Self::H264 => "h264",
             Self::Hevc => "hevc",
+            Self::Av1 => "av1",
         }
     }
 
@@ -286,6 +469,24 @@ impl VideoCodec {
         match self {
             Self::H264 => "H.264",
             Self::Hevc => "HEVC",
+            Self::Av1 => "AV1",
+        }
+    }
+
+    pub fn code(self) -> u32 {
+        match self {
+            Self::H264 => 0,
+            Self::Hevc => 1,
+            Self::Av1 => 2,
+        }
+    }
+
+    /// 由原子编码码值还原编码格式（越界值按兼容底线 H.264 处理）。
+    pub fn from_code(code: u32) -> Self {
+        match code {
+            1 => Self::Hevc,
+            2 => Self::Av1,
+            _ => Self::H264,
         }
     }
 
@@ -293,12 +494,13 @@ impl VideoCodec {
         match s.trim().to_ascii_lowercase().as_str() {
             "h264" | "avc" | "avc1" => Some(Self::H264),
             "hevc" | "h265" | "hvc1" | "hev1" => Some(Self::Hevc),
+            "av1" | "av01" => Some(Self::Av1),
             _ => None,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EncoderConfig {
     pub width: u32,
     pub height: u32,
@@ -311,11 +513,24 @@ pub struct EncoderConfig {
     pub pixel_format: PixelFormat,
     /// Phase 5：目标视频编码格式（默认 H.264）。
     pub codec: VideoCodec,
+    /// P010 透传时的 HDR 传输函数（PQ/HLG）；NV12 时必须为 Sdr。
+    pub hdr_transfer: HdrTransfer,
+    /// 源显示器 SDR 白电平（nits），用于色调映射保持 SDR 桌面白点。
+    pub sdr_white_nits: f32,
+    /// 目标/源峰值亮度（nits），用于色调映射高光压缩。
+    pub max_display_nits: f32,
 }
 
 impl EncoderConfig {
     /// 校验并规整：H.264 要求偶数宽高。
     pub fn validate(&self) -> Result<(), EncodeError> {
+        if self.pixel_format == PixelFormat::P010
+            && !matches!(self.codec, VideoCodec::Hevc | VideoCodec::Av1)
+        {
+            return Err(EncodeError::InvalidConfig(
+                "p010/hdr requires hevc or av1".into(),
+            ));
+        }
         if self.width < 64 || self.height < 64 || self.width > 7680 || self.height > 4320 {
             return Err(EncodeError::InvalidConfig(format!(
                 "resolution {}x{} out of range (64..7680 x 64..4320)",
@@ -423,7 +638,7 @@ impl fmt::Display for EncodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             EncodeError::InvalidConfig(m) => write!(f, "invalid encoder config: {m}"),
-            EncodeError::NoEncoder(m) => write!(f, "no H.264 encoder available: {m}"),
+            EncodeError::NoEncoder(m) => write!(f, "no video encoder available: {m}"),
             EncodeError::Os(m) => write!(f, "encoder os error: {m}"),
             EncodeError::BadStream(m) => write!(f, "encoder produced a bad stream: {m}"),
         }
@@ -592,6 +807,18 @@ pub trait Encoder: Send {
     }
     /// 排空编码器内部缓冲。
     fn flush(&mut self) -> Result<Vec<EncodedFrame>, EncodeError>;
+    /// Phase 2：配置动态 HDR 元数据注入（按客户端峰值亮度目标裁剪）。
+    fn configure_dynamic_hdr(&mut self, _enabled: bool, _target_peak_nits: u32) {}
+    /// Phase 2：把一条 HEVC 前缀 SEI NAL 插入下一帧码流（用于每帧动态 HDR 元数据）。
+    fn push_sei(&mut self, _sei_nal: Vec<u8>) {}
+    /// Phase 2：分析当前 D3D11 纹理的亮度直方图（GPU 渲染路径，不额外读回整帧）。
+    #[cfg(windows)]
+    fn analyze_texture(
+        &mut self,
+        _texture: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    ) -> Option<crate::hdr_meta::HistogramStats> {
+        None
+    }
 }
 
 /// 在 `max_w × max_h` 内保持宽高比缩放，结果宽高取偶数且不放大。
@@ -797,7 +1024,7 @@ fn y_row_bilinear(
             *o = (top * (256 - wy) + bot * wy + 128) >> 8;
         }
         let (b, g, r) = (acc[0], acc[1], acc[2]);
-        *y_out = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(16, 235) as u8;
+        *y_out = rgb_to_y709(r, g, b);
     }
 }
 
@@ -873,7 +1100,7 @@ fn y_row_scaled(row: &[u8], x_map: &[usize], out: &mut [u8]) {
     for (dx, y_out) in out.iter_mut().enumerate() {
         let p = x_map[dx];
         let (b, g, r) = (row[p] as i32, row[p + 1] as i32, row[p + 2] as i32);
-        *y_out = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(16, 235) as u8;
+        *y_out = rgb_to_y709(r, g, b);
     }
 }
 
@@ -882,7 +1109,7 @@ fn y_row_direct(row: &[u8], out: &mut [u8]) {
     let (px, _) = row.as_chunks::<4>();
     for (y_out, px) in out.iter_mut().zip(px.iter()) {
         let (b, g, r) = (px[0] as i32, px[1] as i32, px[2] as i32);
-        *y_out = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(16, 235) as u8;
+        *y_out = rgb_to_y709(r, g, b);
     }
 }
 
@@ -907,8 +1134,8 @@ fn uv_row_scaled(row0: &[u8], row1: &[u8], x_map: &[usize], out: &mut [u8]) {
             r += row[p + 2] as i32;
         }
         let (b, g, r) = (b / 4, g / 4, r / 4);
-        out[cx * 2] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
-        out[cx * 2 + 1] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
+        out[cx * 2] = rgb_to_u709(r, g, b);
+        out[cx * 2 + 1] = rgb_to_v709(r, g, b);
     }
 }
 
@@ -921,8 +1148,8 @@ fn uv_row_direct(row0: &[u8], row1: &[u8], out: &mut [u8]) {
         let b = (a[0] as i32 + a[4] as i32 + b_row[0] as i32 + b_row[4] as i32) / 4;
         let g = (a[1] as i32 + a[5] as i32 + b_row[1] as i32 + b_row[5] as i32) / 4;
         let r = (a[2] as i32 + a[6] as i32 + b_row[2] as i32 + b_row[6] as i32) / 4;
-        o[0] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
-        o[1] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
+        o[0] = rgb_to_u709(r, g, b);
+        o[1] = rgb_to_v709(r, g, b);
     }
 }
 
@@ -972,14 +1199,127 @@ pub fn bgra_to_yuv444(src: &BgraFrame, dst_w: u32, dst_h: u32, out: &mut Vec<u8>
             } else {
                 bilinear_bgr_at(&src.data, stride, sw, sh, dw, dh, dx, dy)
             };
-            y_plane[base + dx] =
-                (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(16, 235) as u8;
-            u_plane[base + dx] =
-                (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
-            v_plane[base + dx] =
-                (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
+            y_plane[base + dx] = rgb_to_y709(r, g, b);
+            u_plane[base + dx] = rgb_to_u709(r, g, b);
+            v_plane[base + dx] = rgb_to_v709(r, g, b);
         }
     }
+}
+
+/// 把 BGRA 源的一小块脏矩形增量写入已转换的 NV12 / YUV444 输出缓冲。
+///
+/// 仅支持源与目标同尺寸（`src.width == dst_w && src.height == dst_h`），且调用方
+/// 需保证 `out` 已经包含上一帧完整转换结果；返回 `false` 表示参数不支持，调用方
+/// 应回退到整帧转换。NV12 会按偶数像素边界向外对齐，匹配 2×2 色度块。
+pub fn bgra_to_region(
+    src: &BgraFrame,
+    dst_w: u32,
+    dst_h: u32,
+    format: PixelFormat,
+    rect: DirtyRect,
+    out: &mut [u8],
+) -> bool {
+    let (dw, dh) = (dst_w as usize, dst_h as usize);
+    let (sw, sh) = (src.width as usize, src.height as usize);
+    if sw != dw || sh != dh || dw == 0 || dh == 0 {
+        return false;
+    }
+    if !dst_w.is_multiple_of(2) || !dst_h.is_multiple_of(2) {
+        return false;
+    }
+    let expected = match format {
+        PixelFormat::Nv12 => dw * dh * 3 / 2,
+        PixelFormat::Yuv444 => dw * dh * 3,
+        _ => return false,
+    };
+    if out.len() != expected || src.data.len() < sw * sh * 4 {
+        return false;
+    }
+    if rect.is_empty() {
+        return true;
+    }
+    let mut x0 = (rect.x as usize).min(dw);
+    let mut y0 = (rect.y as usize).min(dh);
+    let mut x1 = (rect.x as usize + rect.width as usize).min(dw);
+    let mut y1 = (rect.y as usize + rect.height as usize).min(dh);
+    if format == PixelFormat::Nv12 {
+        x0 &= !1;
+        y0 &= !1;
+        x1 = (x1 + 1) & !1;
+        y1 = (y1 + 1) & !1;
+        if x1 > dw || y1 > dh {
+            return false;
+        }
+    }
+    if x0 >= x1 || y0 >= y1 {
+        return true;
+    }
+    let stride = sw * 4;
+    match format {
+        PixelFormat::Yuv444 => {
+            let (y_plane, chroma) = out.split_at_mut(dw * dh);
+            let (u_plane, v_plane) = chroma.split_at_mut(dw * dh);
+            for y in y0..y1 {
+                let src_row = y * stride;
+                let dst_row = y * dw;
+                for x in x0..x1 {
+                    let p = src_row + x * 4;
+                    let (b, g, r) = (
+                        src.data[p] as i32,
+                        src.data[p + 1] as i32,
+                        src.data[p + 2] as i32,
+                    );
+                    y_plane[dst_row + x] = rgb_to_y709(r, g, b);
+                    u_plane[dst_row + x] = rgb_to_u709(r, g, b);
+                    v_plane[dst_row + x] = rgb_to_v709(r, g, b);
+                }
+            }
+        }
+        PixelFormat::Nv12 => {
+            let (y_plane, uv_plane) = out.split_at_mut(dw * dh);
+            for y in y0..y1 {
+                let src_row = y * stride;
+                let dst_row = y * dw;
+                for x in x0..x1 {
+                    let p = src_row + x * 4;
+                    let (b, g, r) = (
+                        src.data[p] as i32,
+                        src.data[p + 1] as i32,
+                        src.data[p + 2] as i32,
+                    );
+                    y_plane[dst_row + x] = rgb_to_y709(r, g, b);
+                }
+            }
+            for cy in (y0 / 2)..(y1 / 2) {
+                let r0 = (cy * 2) * stride;
+                let r1 = (cy * 2 + 1) * stride;
+                let uv_row = cy * dw;
+                for cx in (x0 / 2)..(x1 / 2) {
+                    let p0 = r0 + cx * 8;
+                    let p1 = r1 + cx * 8;
+                    let b = (src.data[p0] as i32
+                        + src.data[p0 + 4] as i32
+                        + src.data[p1] as i32
+                        + src.data[p1 + 4] as i32)
+                        / 4;
+                    let g = (src.data[p0 + 1] as i32
+                        + src.data[p0 + 5] as i32
+                        + src.data[p1 + 1] as i32
+                        + src.data[p1 + 5] as i32)
+                        / 4;
+                    let r = (src.data[p0 + 2] as i32
+                        + src.data[p0 + 6] as i32
+                        + src.data[p1 + 2] as i32
+                        + src.data[p1 + 6] as i32)
+                        / 4;
+                    uv_plane[uv_row + cx * 2] = rgb_to_u709(r, g, b);
+                    uv_plane[uv_row + cx * 2 + 1] = rgb_to_v709(r, g, b);
+                }
+            }
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// Phase 4：12 位 PQ（`G2084`）单个 10 位分量 → 8 位 SDR 的色调映射查表值
@@ -1059,8 +1399,7 @@ pub fn rgba10_to_nv12_hdr(
     for dy in 0..dh {
         for dx in 0..dw {
             let (r, g, b) = sample8(dx, dy);
-            y_plane[dy * dw + dx] =
-                (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(16, 235) as u8;
+            y_plane[dy * dw + dx] = rgb_to_y709(r, g, b);
         }
     }
     for cy in 0..dh / 2 {
@@ -1075,10 +1414,8 @@ pub fn rgba10_to_nv12_hdr(
                 b += pb;
             }
             let (r, g, b) = (r / 4, g / 4, b / 4);
-            uv_plane[cy * dw + cx * 2] =
-                (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
-            uv_plane[cy * dw + cx * 2 + 1] =
-                (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
+            uv_plane[cy * dw + cx * 2] = rgb_to_u709(r, g, b);
+            uv_plane[cy * dw + cx * 2 + 1] = rgb_to_v709(r, g, b);
         }
     }
 }
@@ -1114,16 +1451,16 @@ pub fn rgba10_to_p010_bt2020(src: &Rgba10Frame, dst_w: u32, dst_h: u32, out: &mu
             (src.data10[p + 2] & 0x3FF) as i32, // B
         )
     };
-    // BT.2020 limited（10 位，黑 64 / 白 940，色度摆幅 ±448）：
-    // Y = 64 + (0.2627R + 0.6780G + 0.0593B) * 876 / 1023
-    // U = 512 − 0.14713R − 0.28886G + 0.43599B（以 1023 满量程归一，×876/1023 后取整）
-    // V = 512 + 0.61500R − 0.51499G − 0.10001B
+    // BT.2020 NCL limited（10 位，黑 64 / 白 940，色度摆幅 ±448）：
+    // Y = 0.2627R + 0.6780G + 0.0593B
+    // Cb = (B - Y) / 1.8814，Cr = (R - Y) / 1.4746。
     let (y_plane, uv_plane) = out.split_at_mut(dw * dh * 2);
     for dy in 0..dh {
         for dx in 0..dw {
             let (r, g, b) = sample10(dx, dy);
-            let y10 = (64 + (2627 * r + 6780 * g + 593 * b) as i64 * 876 / 10_230_000)
-                .clamp(64, 940) as u16;
+            let (rn, gn, bn) = (r as f64 / 1023.0, g as f64 / 1023.0, b as f64 / 1023.0);
+            let yn = 0.2627 * rn + 0.6780 * gn + 0.0593 * bn;
+            let y10 = (64.0 + 876.0 * yn).round().clamp(64.0, 940.0) as u16;
             let bytes = to10(y10).to_le_bytes();
             y_plane[(dy * dw + dx) * 2] = bytes[0];
             y_plane[(dy * dw + dx) * 2 + 1] = bytes[1];
@@ -1140,14 +1477,310 @@ pub fn rgba10_to_p010_bt2020(src: &Rgba10Frame, dst_w: u32, dst_h: u32, out: &mu
                 g += pg;
                 b += pb;
             }
-            let (r, g, b) = (r / 4, g / 4, b / 4);
-            // 见 Y 平面注释：U/V 以 512 为中点、摆幅 ±448（1023 满量程归一）。
-            let u10 = (512 + (-1471 * r - 2889 * g + 4360 * b) as i64 * 876 / 10_230_000 / 2)
-                .clamp(64, 960) as u16;
-            let v10 = (512 + (6150 * r - 5149 * g - 1001 * b) as i64 * 876 / 10_230_000 / 2)
-                .clamp(64, 960) as u16;
+            let (rn, gn, bn) = (
+                (r as f64 / 4.0) / 1023.0,
+                (g as f64 / 4.0) / 1023.0,
+                (b as f64 / 4.0) / 1023.0,
+            );
+            let yn = 0.2627 * rn + 0.6780 * gn + 0.0593 * bn;
+            let cb = (bn - yn) / 1.8814;
+            let cr = (rn - yn) / 1.4746;
+            let u10 = (512.0 + 896.0 * cb).round().clamp(64.0, 960.0) as u16;
+            let v10 = (512.0 + 896.0 * cr).round().clamp(64.0, 960.0) as u16;
             let ub = to10(u10).to_le_bytes();
             let vb = to10(v10).to_le_bytes();
+            let base = (cy * dw + cx * 2) * 2;
+            uv_plane[base] = ub[0];
+            uv_plane[base + 1] = ub[1];
+            uv_plane[base + 2] = vb[0];
+            uv_plane[base + 3] = vb[1];
+        }
+    }
+}
+
+/// BT.709 limited-range 8-bit RGB→YUV（R/G/B 为 gamma 编码 0..255）。
+#[inline]
+pub fn rgb_to_y709(r: i32, g: i32, b: i32) -> u8 {
+    (((47 * r + 157 * g + 16 * b + 128) >> 8) + 16).clamp(16, 235) as u8
+}
+#[inline]
+pub fn rgb_to_u709(r: i32, g: i32, b: i32) -> u8 {
+    (((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128).clamp(16, 240) as u8
+}
+#[inline]
+pub fn rgb_to_v709(r: i32, g: i32, b: i32) -> u8 {
+    (((112 * r - 102 * g - 10 * b + 128) >> 8) + 128).clamp(16, 240) as u8
+}
+
+#[inline]
+pub fn half_to_f32(bits: u16) -> f32 {
+    let sign = ((bits >> 15) & 1) as u32;
+    let exp = ((bits >> 10) & 0x1F) as u32;
+    let frac = (bits & 0x03FF) as u32;
+    let out = if exp == 0 {
+        if frac == 0 {
+            0.0
+        } else {
+            // subnormal: frac * 2^-24
+            (frac as f32) * (2.0f32).powi(-24)
+        }
+    } else if exp == 31 {
+        if frac == 0 {
+            f32::INFINITY
+        } else {
+            f32::NAN
+        }
+    } else {
+        (1.0 + frac as f32 / 1024.0) * (2.0f32).powi(exp as i32 - 15)
+    };
+    if sign == 1 {
+        -out
+    } else {
+        out
+    }
+}
+
+#[inline]
+fn linear_to_srgb(v: f32) -> f32 {
+    let v = v.max(0.0);
+    if v <= 0.003_130_8 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// ST2084 PQ OETF：输入线性光归一化到 0..1（1.0 = 10000 nits）。
+#[inline]
+pub fn pq_oetf(lin_nits: f32) -> f32 {
+    let l = (lin_nits.clamp(0.0, 1.0)).powf(0.159_301_76);
+    let num = 0.835_937_5 + 18.851_563 * l;
+    let den = 1.0 + 18.6875 * l;
+    (num / den).powf(78.84375)
+}
+
+/// ST2084 PQ EOTF：输出线性光归一化到 0..1（1.0 = 10000 nits）。
+#[inline]
+pub fn pq_eotf(signal: f32) -> f32 {
+    let e = (signal.clamp(0.0, 1.0)).powf(1.0 / 78.84375);
+    let num = (e - 0.835_937_5).max(0.0);
+    let den = 18.851_563 - 18.6875 * e;
+    if den <= 0.0 {
+        1.0
+    } else {
+        (num / den).powf(1.0 / 0.159_301_76)
+    }
+}
+
+/// HLG OETF（ARIB STD-B67）：输入线性光归一化到 0..1（1.0 = 1000 nits）。
+#[inline]
+pub fn hlg_oetf(e: f32) -> f32 {
+    let e = e.clamp(0.0, 1.0);
+    const A: f32 = 0.178_832_77;
+    const B: f32 = 0.284_668_92;
+    const C: f32 = 0.559_910_7;
+    if e <= 1.0 / 12.0 {
+        (3.0 * e).sqrt()
+    } else {
+        A * (12.0 * e - B).ln() + C
+    }
+}
+
+#[inline]
+fn rec709_to_rec2020(rgb: [f32; 3]) -> [f32; 3] {
+    [
+        0.627_403_9 * rgb[0] + 0.329_283 * rgb[1] + 0.043_313_1 * rgb[2],
+        0.069_097_3 * rgb[0] + 0.919_540_4 * rgb[1] + 0.011_362_3 * rgb[2],
+        0.016_391_4 * rgb[0] + 0.088_013_3 * rgb[1] + 0.895_595_3 * rgb[2],
+    ]
+}
+
+/// 连续、逐通道严格单调的 SDR 肩部压缩：0.9 以下线性通过，高光/Knee 以上平滑逼近 1.0。
+#[inline]
+fn soft_shoulder_ch(x: f32) -> f32 {
+    const KNEE: f32 = 0.9;
+    let x = x.max(0.0);
+    if x <= KNEE {
+        return x;
+    }
+    let t = (x - KNEE) / (1.0 - KNEE);
+    KNEE + (1.0 - KNEE) * (t / (1.0 + t))
+}
+
+#[inline]
+fn soft_shoulder_rgb(lin: [f32; 3]) -> [f32; 3] {
+    [
+        soft_shoulder_ch(lin[0]),
+        soft_shoulder_ch(lin[1]),
+        soft_shoulder_ch(lin[2]),
+    ]
+}
+
+#[inline]
+fn encode_bt709_luma(lin: [f32; 3]) -> (u8, u8, u8) {
+    let r = (linear_to_srgb(lin[0]).clamp(0.0, 1.0) * 255.0 + 0.5) as i32;
+    let g = (linear_to_srgb(lin[1]).clamp(0.0, 1.0) * 255.0 + 0.5) as i32;
+    let b = (linear_to_srgb(lin[2]).clamp(0.0, 1.0) * 255.0 + 0.5) as i32;
+    (
+        rgb_to_y709(r, g, b),
+        rgb_to_u709(r, g, b),
+        rgb_to_v709(r, g, b),
+    )
+}
+
+#[inline]
+fn encode_pq_p010(lin709_nits: [f32; 3]) -> (u16, u16, u16) {
+    let r2020 = rec709_to_rec2020(lin709_nits);
+    let pq = [
+        pq_oetf(r2020[0].max(0.0) / 10_000.0),
+        pq_oetf(r2020[1].max(0.0) / 10_000.0),
+        pq_oetf(r2020[2].max(0.0) / 10_000.0),
+    ];
+    let y = 0.2627 * pq[0] + 0.6780 * pq[1] + 0.0593 * pq[2];
+    let y10 = (64.0 + 876.0 * y).clamp(64.0, 940.0) as u16;
+    let u10 = (512.0 + 896.0 * (pq[2] - y) / 1.8814).clamp(64.0, 960.0) as u16;
+    let v10 = (512.0 + 896.0 * (pq[0] - y) / 1.4746).clamp(64.0, 960.0) as u16;
+    (y10, u10, v10)
+}
+
+#[inline]
+fn encode_hlg_p010(lin709_nits: [f32; 3]) -> (u16, u16, u16) {
+    let r2020 = rec709_to_rec2020(lin709_nits);
+    let h = [
+        hlg_oetf((r2020[0].max(0.0) / 1000.0).clamp(0.0, 1.0).powf(1.0 / 1.2)),
+        hlg_oetf((r2020[1].max(0.0) / 1000.0).clamp(0.0, 1.0).powf(1.0 / 1.2)),
+        hlg_oetf((r2020[2].max(0.0) / 1000.0).clamp(0.0, 1.0).powf(1.0 / 1.2)),
+    ];
+    let y = 0.2627 * h[0] + 0.6780 * h[1] + 0.0593 * h[2];
+    let y10 = (64.0 + 876.0 * y).clamp(64.0, 940.0) as u16;
+    let u10 = (512.0 + 896.0 * (h[2] - y) / 1.8814).clamp(64.0, 960.0) as u16;
+    let v10 = (512.0 + 896.0 * (h[0] - y) / 1.4746).clamp(64.0, 960.0) as u16;
+    (y10, u10, v10)
+}
+
+/// CPU 回退：scRGB FP16 → BT.709 limited NV12（BT.2446 风格保色色调映射）。
+pub fn scrgb_to_nv12(
+    src: &ScRgbFrame,
+    dst_w: u32,
+    dst_h: u32,
+    hdr: &HdrDisplayInfo,
+    out: &mut Vec<u8>,
+) {
+    let (dw, dh) = (dst_w as usize, dst_h as usize);
+    assert!(dw > 0 && dh > 0 && dw.is_multiple_of(2) && dh.is_multiple_of(2));
+    out.resize(dw * dh * 3 / 2, 0);
+    let (sw, sh) = (src.width as usize, src.height as usize);
+    if sw == 0 || sh == 0 || src.data.len() < sw * sh * 4 {
+        out.fill(0);
+        return;
+    }
+    let white = hdr.sdr_white_nits.clamp(80.0, 1000.0);
+    let sample = |x: usize, y: usize| -> [f32; 3] {
+        let (sx, sy) = if sw == dw && sh == dh {
+            (x, y)
+        } else {
+            ((x * sw / dw).min(sw - 1), (y * sh / dh).min(sh - 1))
+        };
+        let p = (sy * sw + sx) * 4;
+        [
+            half_to_f32(src.data[p]).max(0.0),
+            half_to_f32(src.data[p + 1]).max(0.0),
+            half_to_f32(src.data[p + 2]).max(0.0),
+        ]
+    };
+    let (y_plane, uv_plane) = out.split_at_mut(dw * dh);
+    for dy in 0..dh {
+        for dx in 0..dw {
+            let v = sample(dx, dy);
+            let scaled = [
+                v[0] * 80.0 / white,
+                v[1] * 80.0 / white,
+                v[2] * 80.0 / white,
+            ];
+            let tm = soft_shoulder_rgb(scaled);
+            let (y, _, _) = encode_bt709_luma(tm);
+            y_plane[dy * dw + dx] = y;
+        }
+    }
+    for cy in 0..dh / 2 {
+        for cx in 0..dw / 2 {
+            let mut u = 0i32;
+            let mut v = 0i32;
+            for (ox, oy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let px = sample(cx * 2 + ox, cy * 2 + oy);
+                let scaled = [
+                    px[0] * 80.0 / white,
+                    px[1] * 80.0 / white,
+                    px[2] * 80.0 / white,
+                ];
+                let tm = soft_shoulder_rgb(scaled);
+                let (_, uu, vv) = encode_bt709_luma(tm);
+                u += uu as i32;
+                v += vv as i32;
+            }
+            uv_plane[cy * dw + cx * 2] = (u / 4) as u8;
+            uv_plane[cy * dw + cx * 2 + 1] = (v / 4) as u8;
+        }
+    }
+}
+
+/// CPU 回退：scRGB FP16 → P010 BT.2020 limited，按 `transfer` 编码 PQ/HDR10 或 HLG。
+pub fn scrgb_to_p010(
+    src: &ScRgbFrame,
+    dst_w: u32,
+    dst_h: u32,
+    transfer: HdrTransfer,
+    out: &mut Vec<u8>,
+) {
+    let (dw, dh) = (dst_w as usize, dst_h as usize);
+    assert!(dw > 0 && dh > 0 && dw.is_multiple_of(2) && dh.is_multiple_of(2));
+    out.resize(dw * dh * 3, 0);
+    let (sw, sh) = (src.width as usize, src.height as usize);
+    if sw == 0 || sh == 0 || src.data.len() < sw * sh * 4 {
+        out.fill(0);
+        return;
+    }
+    let sample = |x: usize, y: usize| -> [f32; 3] {
+        let (sx, sy) = if sw == dw && sh == dh {
+            (x, y)
+        } else {
+            ((x * sw / dw).min(sw - 1), (y * sh / dh).min(sh - 1))
+        };
+        let p = (sy * sw + sx) * 4;
+        [
+            half_to_f32(src.data[p]).max(0.0) * 80.0,
+            half_to_f32(src.data[p + 1]).max(0.0) * 80.0,
+            half_to_f32(src.data[p + 2]).max(0.0) * 80.0,
+        ]
+    };
+    let enc = |lin: [f32; 3]| -> (u16, u16, u16) {
+        if transfer == HdrTransfer::Hlg {
+            encode_hlg_p010(lin)
+        } else {
+            encode_pq_p010(lin)
+        }
+    };
+    let to_storage = |code10: u16| -> u16 { (code10.clamp(64, 960) << 6).min(0xFFC0) };
+    let (y_plane, uv_plane) = out.split_at_mut(dw * dh * 2);
+    for dy in 0..dh {
+        for dx in 0..dw {
+            let (y10, _, _) = enc(sample(dx, dy));
+            let bytes = to_storage(y10).to_le_bytes();
+            let idx = (dy * dw + dx) * 2;
+            y_plane[idx] = bytes[0];
+            y_plane[idx + 1] = bytes[1];
+        }
+    }
+    for cy in 0..dh / 2 {
+        for cx in 0..dw / 2 {
+            let (mut u, mut v) = (0u32, 0u32);
+            for (ox, oy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let (_, uu, vv) = enc(sample(cx * 2 + ox, cy * 2 + oy));
+                u += uu as u32;
+                v += vv as u32;
+            }
+            let ub = to_storage((u / 4) as u16).to_le_bytes();
+            let vb = to_storage((v / 4) as u16).to_le_bytes();
             let base = (cy * dw + cx * 2) * 2;
             uv_plane[base] = ub[0];
             uv_plane[base + 1] = ub[1];
@@ -1194,10 +1827,10 @@ mod tests {
         assert_eq!(out[0], 235);
         assert!((out[64 * 64] as i32 - 128).abs() <= 1);
 
-        // 纯红：Y≈82, U≈90, V≈240。
+        // 纯红 BT.709 limited：Y≈63, U≈102, V≈240。
         bgra_to_nv12(&solid(64, 64, 0, 0, 255), 64, 64, &mut out);
-        assert!((out[0] as i32 - 82).abs() <= 2, "y={}", out[0]);
-        assert!((out[64 * 64] as i32 - 90).abs() <= 2);
+        assert!((out[0] as i32 - 63).abs() <= 2, "y={}", out[0]);
+        assert!((out[64 * 64] as i32 - 102).abs() <= 2);
         assert!((out[64 * 64 + 1] as i32 - 240).abs() <= 2);
     }
 
@@ -1221,9 +1854,9 @@ mod tests {
         assert_eq!(yuv.len(), 16 * 16 * 3);
         let px = 16 * 16;
         let idx = 8;
-        // 红线像素：Y≈82、U≈90、V≈240（与 4:2:0 相同的取整）。
-        assert!((yuv[idx] as i32 - 82).abs() <= 2, "y={}", yuv[idx]);
-        assert!((yuv[px + idx] as i32 - 90).abs() <= 2);
+        // 红线像素 BT.709 limited：Y≈63、U≈102、V≈240（与 4:2:0 相同的取整）。
+        assert!((yuv[idx] as i32 - 63).abs() <= 2, "y={}", yuv[idx]);
+        assert!((yuv[px + idx] as i32 - 102).abs() <= 2);
         assert!((yuv[2 * px + idx] as i32 - 240).abs() <= 2);
         // 相邻的白像素不会被红线污染（切换回白色：U/V≈128）。
         assert!((yuv[px + idx + 1] as i32 - 128).abs() <= 2);
@@ -1257,8 +1890,9 @@ mod tests {
         // HLG 色彩空间（18/19）同样按 HDR。
         assert!(HdrDisplayInfo::from_dxgi(18, 10, 400.0).is_hdr);
         assert!(HdrDisplayInfo::from_dxgi(19, 10, 400.0).is_hdr);
-        // 色彩空间没报但 10 位 + >100 nits 峰值也要算 HDR。
-        assert!(HdrDisplayInfo::from_dxgi(0, 10, 600.0).is_hdr);
+        // Phase 1：HDR 判定严格以 DXGI 色彩空间为准，不能靠 10 位 + 高亮度猜测
+        // （Windows 桌面合成器在 SDR 模式下也可能报 10 位或高 nit，误判会导致 SDR 屏硬开 HDR10）。
+        assert!(!HdrDisplayInfo::from_dxgi(0, 10, 600.0).is_hdr);
         // SDR：8 位 + 低亮度；10 位但亮度不够也不能误判。
         assert!(!HdrDisplayInfo::from_dxgi(0, 8, 0.0).is_hdr);
         assert!(!HdrDisplayInfo::from_dxgi(0, 10, 80.0).is_hdr);
@@ -1353,6 +1987,36 @@ mod tests {
     }
 
     #[test]
+    fn soft_shoulder_is_monotonic_and_bounded() {
+        let mut prev = soft_shoulder_ch(0.0);
+        for i in 1..=2000 {
+            let x = i as f32 * 0.005;
+            let y = soft_shoulder_ch(x);
+            assert!(y.is_finite() && (0.0..=1.0).contains(&y), "x={x} y={y}");
+            assert!(y >= prev - 1e-4, "x={x} prev={prev} y={y}");
+            if i > 1 {
+                assert!(
+                    y > prev,
+                    "saturation point should stay strictly increasing at {x}"
+                );
+            }
+            prev = y;
+        }
+    }
+
+    #[test]
+    fn hlg_oetf_clamps_and_stays_monotonic() {
+        assert_eq!(hlg_oetf(-1.0), 0.0);
+        assert!((hlg_oetf(1.0) - 1.0).abs() < 1e-4);
+        let mut prev = 0.0;
+        for i in 0..=1000 {
+            let y = hlg_oetf(i as f32 / 1000.0);
+            assert!(y >= prev);
+            prev = y;
+        }
+    }
+
+    #[test]
     fn nv12_downscale_samples_proportionally() {
         // 左半黑右半白，缩放到一半宽高后边界仍在中间。
         let mut f = BgraFrame::new(128, 128);
@@ -1440,6 +2104,9 @@ mod tests {
             preference: EncoderPreference::Auto,
             pixel_format: PixelFormat::Nv12,
             codec: VideoCodec::H264,
+            hdr_transfer: crate::video::HdrTransfer::Sdr,
+            sdr_white_nits: 80.0,
+            max_display_nits: 1000.0,
         };
         assert!(ok.validate().is_ok());
         assert!(EncoderConfig {
@@ -1502,5 +2169,53 @@ mod tests {
             "startup probe must not claim session_verified"
         );
         assert_eq!(detected.missing_hint, None);
+    }
+
+    #[test]
+    fn bgra_region_incremental_matches_full_conversion() {
+        let w = 64u32;
+        let h = 48u32;
+        let mut frame = BgraFrame::new(w, h);
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let p = (y * w as usize + x) * 4;
+                frame.data[p] = ((x * 7 + y * 3) % 256) as u8;
+                frame.data[p + 1] = ((x * 5 + y * 11) % 256) as u8;
+                frame.data[p + 2] = ((x * 13 + y * 17) % 256) as u8;
+                frame.data[p + 3] = 255;
+            }
+        }
+        // 故意用非偶数边界，验证 NV12 的 2×2 色度块对齐。
+        let rect = DirtyRect {
+            x: 13,
+            y: 7,
+            width: 21,
+            height: 19,
+        };
+        for format in [PixelFormat::Nv12, PixelFormat::Yuv444] {
+            let mut cached = Vec::new();
+            match format {
+                PixelFormat::Nv12 => bgra_to_nv12(&frame, w, h, &mut cached),
+                PixelFormat::Yuv444 => bgra_to_yuv444(&frame, w, h, &mut cached),
+                _ => unreachable!(),
+            }
+            for y in rect.y..rect.y + rect.height {
+                for x in rect.x..rect.x + rect.width {
+                    let p = ((y * w + x) * 4) as usize;
+                    frame.data[p] = ((x * 29 + y * 31) % 256) as u8;
+                    frame.data[p + 1] = ((x * 37 + y * 41) % 256) as u8;
+                    frame.data[p + 2] = ((x * 43 + y * 47) % 256) as u8;
+                    frame.data[p + 3] = 255;
+                }
+            }
+            let mut expected = Vec::new();
+            match format {
+                PixelFormat::Nv12 => bgra_to_nv12(&frame, w, h, &mut expected),
+                PixelFormat::Yuv444 => bgra_to_yuv444(&frame, w, h, &mut expected),
+                _ => unreachable!(),
+            }
+            assert!(bgra_to_region(&frame, w, h, format, rect, &mut cached));
+            assert_eq!(cached, expected, "format={format:?}");
+        }
     }
 }

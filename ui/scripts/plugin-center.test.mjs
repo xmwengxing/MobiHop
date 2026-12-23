@@ -203,11 +203,16 @@ test('插件配置：WebUI 四类控件与 GUI 仅 enum，均走同一 Bearer �
   assert.ok(/export function fetchPluginConfig/.test(client) && /export function updatePluginConfig/.test(client), '配置读取/写入必须有统一封装');
   assert.ok(/apiPut<PluginConfigSnapshot>/.test(client), '写入必须走带 Bearer 的 apiPut');
   assert.ok(types.includes('hasConfig: boolean') && types.includes('PluginConfigSnapshot'), '列表必须暴露 hasConfig，类型必须覆盖配置快照');
-  assert.ok(view.includes('plugin.hasConfig && plugin.state !== \'revoked\''), '只有声明配置且未撤销的插件才显示配置按钮');
+  assert.match(
+    view,
+    /plugin\.hasConfig\s*&&\s*plugin\.state !== 'revoked'\s*&&\s*plugin\.id !== 'com\.mobihop\.remote-desktop'/,
+    '只有声明配置且未撤销的插件才显示配置按钮；远程桌面插件只保留插件设置页单一入口'
+  );
   for (const kind of ["'enum'", "'boolean'", "'string'", "'number'"]) {
     assert.ok(dialog.includes(`item.type === ${kind}`), `WebUI 配置编辑器缺少 ${kind} 控件`);
   }
-  assert.ok(dialog.includes('draftToValues(snapshot.items, draft)'), '保存时必须提交完整有效值包');
+  assert.ok(dialog.includes('buildPluginConfigValues(snapshot, draft)'), '保存时必须提交完整有效值包（含隐藏项当前值）');
+  assert.ok(dialog.includes('if (!item.hidden) continue'), '隐藏配置项保存时必须沿用当前值，不能被默认值覆盖');
   assert.ok(read('src/api/capabilities.ts').includes("'plugin.config': feature("), '能力目录必须声明 plugin.config');
   assert.ok(dialog.includes('snapshot.warnings.length > 0'), '配置 schema 漂移必须显式提示');
   assert.ok(dialog.includes('保存失败：'), '写入失败必须保留后端原文');

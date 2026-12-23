@@ -6,18 +6,25 @@
 //! - 每次请求默认 5 秒墙钟超时，所以 `tools/call` 必须快速返回；
 //! - 绝不把邀请串 / token 回显到错误消息或日志里。
 
+#![recursion_limit = "512"]
 pub mod abr;
 pub mod annexb;
 pub mod audio;
 pub mod audit;
 pub mod clipboard;
+pub mod clipboard_offer;
 pub mod consent;
 pub mod device_account;
+pub mod display_follow;
+pub mod dsu;
+pub mod fec;
 pub mod file_transfer;
 pub mod frag;
 pub mod gamepad;
+pub mod hdr_meta;
 pub mod host;
 pub mod input;
+pub mod interop;
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "macos")]
@@ -26,7 +33,9 @@ pub mod peripherals;
 pub mod pipeline;
 pub mod power;
 pub mod privacy;
+pub mod privacy_image;
 pub mod session;
+pub mod shared_dirs;
 pub mod transport;
 pub mod video;
 pub mod viewer;
@@ -49,7 +58,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// 单行 JSON 上限（与宿主 `native.rs` 的 1 MiB 上限一致）。
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 /// 当前交付阶段。
-pub const PHASE: &str = "RD18";
+pub const PHASE: &str = "RD21";
 /// 同时允许的 Viewer 会话上限。Stage A 解耦 Host/Viewer 互斥后，本机可被控同时控多台；
 /// Stage C 的桌面墙直接复用这个上限。
 pub const MAX_VIEWER_SESSIONS: usize = 16;
@@ -176,6 +185,8 @@ pub struct Companion {
     /// 新 UI 读 viewers 数组。用 Vec 而不是 HashMap 是为了保留这个稳定顺序。
     viewers: Vec<ViewerHandle>,
     started_at: Instant,
+    /// 用户是否在本进程内手动停止过被控（宿主后台巡检据此不再自动拉起，显式启动后复位）。
+    host_manual_stop: bool,
 }
 
 impl Default for Companion {
@@ -190,6 +201,7 @@ impl Default for Companion {
             host: None,
             viewers: Vec::new(),
             started_at: Instant::now(),
+            host_manual_stop: false,
         }
     }
 }
@@ -215,9 +227,13 @@ fn persist_host_autostart_to(path: &std::path::Path, args: &serde_json::Map<Stri
     // RD21.21：mesh_trusted 且未显式声明 allowControl 时补 true——组网互信的语义本就是
     // 免密直控，落盘缺省 false 会让自启后的会话永远只有观看权、开关动不了（真机症状）。
     let mesh_mode = sanitized
-        .get("authMode")
-        .and_then(Value::as_str)
-        .is_some_and(|m| m == "mesh_trusted");
+        .get("allowMeshTrust")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || sanitized
+            .get("authMode")
+            .and_then(Value::as_str)
+            .is_some_and(|m| m == "mesh_trusted");
     if mesh_mode && !sanitized.contains_key("allowControl") {
         sanitized.insert("allowControl".into(), Value::Bool(true));
     }
@@ -527,6 +543,14 @@ impl Companion {
         self.prune_dead_host();
         let value = match name {
             "desktop_status" | "desktop_session_info" => self.status(),
+            // P1-19：危险的令牌修改 / 子进程诊断探针仅允许在调试构建中调用；
+            // 发布版直接拒绝，避免生产 RPC 永久篡改进程令牌或拉起 PowerShell。
+            "desktop_input_selftest" | "desktop_token_probe" if !cfg!(debug_assertions) => {
+                tool_error(
+                    "diagnostic_disabled",
+                    "diagnostic probes that mutate process state are disabled in release builds",
+                )
+            }
             "desktop_input_selftest" => self.input_selftest_tool(),
             "desktop_token_probe" => {
                 // 诊断工具绝不能杀 companion：裸指针探针出意外只返回错误文本。
@@ -577,6 +601,17 @@ impl Companion {
                     )
                 }
             },
+        };
+        let window_title = match args.get("windowTitle") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() || trimmed.len() > 256 {
+                    return tool_error("invalid_arguments", "windowTitle must be 1-256 characters");
+                }
+                Some(trimmed.to_string())
+            }
+            Some(_) => return tool_error("invalid_arguments", "windowTitle must be a string"),
         };
         // 协助码有效期：缺省 10 分钟，可配 5/10/30/60 分钟或「不过期」。
         let invite_ttl_ms = match parse_invite_ttl_args(args) {
@@ -716,6 +751,91 @@ impl Companion {
                 None => return tool_error("invalid_arguments", "accessPassword must be a string"),
             },
         };
+        // Phase 3：受控只读共享目录（`name=path@device[,device]` 列表）。
+        let shared_dirs = match args.get("shareDirs") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(v) => {
+                let Some(arr) = v.as_array() else {
+                    return tool_error(
+                        "invalid_arguments",
+                        "shareDirs must be an array of strings",
+                    );
+                };
+                let mut out = Vec::with_capacity(arr.len());
+                for (idx, item) in arr.iter().enumerate() {
+                    let Some(s) = item.as_str() else {
+                        return tool_error(
+                            "invalid_arguments",
+                            "shareDirs entries must be strings",
+                        );
+                    };
+                    match crate::shared_dirs::parse_share_dir_spec(idx, s) {
+                        Ok(g) => out.push(g),
+                        Err(e) => return tool_error("invalid_arguments", &e),
+                    }
+                }
+                out
+            }
+        };
+        let parse_bool_arg = |name: &str, default: bool| -> Result<bool, String> {
+            match args.get(name) {
+                None | Some(Value::Null) => Ok(default),
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| format!("{name} must be a boolean")),
+            }
+        };
+        let allow_multi_view = match parse_bool_arg("allowMultiView", false) {
+            Ok(b) => b,
+            Err(e) => return tool_error("invalid_arguments", &e),
+        };
+        let away_mode = match parse_bool_arg("awayMode", false) {
+            Ok(b) => b,
+            Err(e) => return tool_error("invalid_arguments", &e),
+        };
+        let privacy_image = args
+            .get("privacyImage")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from);
+        let follow_viewer_resolution = match parse_bool_arg("followViewerResolution", false) {
+            Ok(b) => b,
+            Err(e) => return tool_error("invalid_arguments", &e),
+        };
+        let dsu_enabled = match parse_bool_arg("dsuEnabled", false) {
+            Ok(b) => b,
+            Err(e) => return tool_error("invalid_arguments", &e),
+        };
+        let dsu_port = match args.get("dsuPort") {
+            None | Some(Value::Null) => crate::dsu::DSU_DEFAULT_PORT,
+            Some(v) => match v.as_u64() {
+                Some(p) if (1024..=65535).contains(&p) => p as u16,
+                _ => {
+                    return tool_error(
+                        "invalid_arguments",
+                        "dsuPort must be an integer between 1024 and 65535",
+                    )
+                }
+            },
+        };
+        let zako_display_mode = match args.get("zakoDisplayMode") {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(s) => {
+                    if let Err(e) = crate::interop::parse_zako_display_mode(s) {
+                        return tool_error("invalid_arguments", &e);
+                    }
+                    Some(s.to_string())
+                }
+                None => {
+                    return tool_error(
+                        "invalid_arguments",
+                        "zakoDisplayMode must be a WIDTHxHEIGHT@HZ string",
+                    )
+                }
+            },
+        };
         let persistent = match args.get("persistent") {
             // RD21.21：缺省常驻——监听器在查看器断开后继续存在（一次性语义由邀请 TTL 到期停机负责），
             // 旧缺省「无口令即非持久」让 mesh_trusted 被控在首个会话结束就整体停机、后续永远连不上。
@@ -775,7 +895,7 @@ impl Companion {
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         {
             #[cfg(windows)]
-            let backends_res = host::windows_backends(display);
+            let backends_res = host::windows_backends_with_window(display, window_title.clone());
             #[cfg(target_os = "linux")]
             let backends_res = host::linux_backends(display);
             #[cfg(target_os = "macos")]
@@ -788,6 +908,7 @@ impl Companion {
                 bind_addr,
                 advertise_ip,
                 display,
+                window_title,
                 width,
                 height,
                 fps,
@@ -805,6 +926,14 @@ impl Companion {
                 transport,
                 ttl_ms: invite_ttl_ms,
                 access_password: access_password.clone(),
+                shared_dirs,
+                allow_multi_view,
+                away_mode,
+                privacy_image,
+                follow_viewer_resolution,
+                dsu_enabled,
+                dsu_port,
+                zako_display_mode,
                 persistent,
                 ..Default::default()
             };
@@ -816,6 +945,9 @@ impl Companion {
                         "sessionId": handle.session_id,
                         "listenAddr": handle.listen_addr.to_string(),
                         "port": handle.listen_addr.port(),
+                        "dsuEnabled": handle.dsu_addr().is_some(),
+                        "dsuPort": handle.dsu_addr().map(|a| a.port()),
+                        "dsuAddr": handle.dsu_addr().map(|a| a.to_string()),
                         "panelUrl": handle.panel_url,
                         "transport": handle.transport.as_str(),
                         "display": handle.display,
@@ -840,6 +972,7 @@ impl Companion {
                         resp["accessPassword"] = Value::String(pw);
                     }
                     self.host = Some(handle);
+                    self.host_manual_stop = false;
                     // RD21.21：记住这次启动参数（剔除口令后落盘），插件重启后自启被控。
                     persist_host_autostart(args);
                     resp
@@ -1265,6 +1398,18 @@ impl Companion {
             Ok(v) => v,
             Err(e) => return e,
         };
+        let allow_mesh_trust = match parse_bool("allowMeshTrust") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let allow_device_account_auth = match parse_bool("allowDeviceAccountAuth") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let auth_password = match parse_bool("authPassword") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
         // 初始画质预设（被控默认流参数）：保存后立即热更新，同时写入自启参数文件。
         let preset = match args.get("preset") {
             None | Some(Value::Null) => None,
@@ -1316,19 +1461,69 @@ impl Companion {
         let Some(host) = &self.host else {
             return tool_error("no_active_host", "no active host session");
         };
-        let guarded = allow_assist.is_some() || allow_power.is_some() || trusted.is_some();
+        let guarded = allow_assist.is_some()
+            || allow_power.is_some()
+            || trusted.is_some()
+            || allow_mesh_trust.is_some()
+            || allow_device_account_auth.is_some()
+            || auth_password.is_some();
         if guarded && host.has_active_inbound() {
             return tool_error(
                 "active_session_conflict",
                 "an inbound remote session is active; end it before changing authentication or power settings",
             );
         }
+        // 热开启访问密码且当前未设置时生成一个可读密码，随响应回显给本页面板。
+        let generated_password = if auth_password == Some(true) && !host.has_access_password() {
+            Some(crate::session::generate_readable_password())
+        } else {
+            None
+        };
+        let password_change: Option<Option<String>> = match auth_password {
+            Some(false) => Some(None),
+            Some(true) => generated_password.clone().map(Some),
+            None => None,
+        };
+        if let Err(msg) =
+            host.update_auth_settings(allow_mesh_trust, allow_device_account_auth, password_change)
+        {
+            return tool_error("internal_error", &msg);
+        }
+        let trusted_for_persist = trusted.clone();
         let (assist_now, power_now, trusted_count, prevent_sleep_now) =
             host.update_settings(allow_assist, allow_power, trusted, prevent_sleep);
-        // 热更新「防止休眠」后同步自启参数，插件重启自启不回到旧值。
-        if let Some(enabled) = prevent_sleep {
+        // 热更新后同步自启参数，插件重启自启不回到旧值。
+        if allow_assist.is_some()
+            || allow_power.is_some()
+            || allow_mesh_trust.is_some()
+            || allow_device_account_auth.is_some()
+            || auth_password.is_some()
+            || trusted_for_persist.is_some()
+            || prevent_sleep.is_some()
+        {
             update_host_autostart_args(|args| {
-                args.insert("preventSleep".into(), Value::Bool(enabled));
+                if let Some(v) = allow_assist {
+                    args.insert("allowAssist".into(), Value::Bool(v));
+                }
+                if let Some(v) = allow_power {
+                    args.insert("allowPowerActions".into(), Value::Bool(v));
+                }
+                if let Some(v) = allow_mesh_trust {
+                    args.insert("allowMeshTrust".into(), Value::Bool(v));
+                }
+                if let Some(v) = allow_device_account_auth {
+                    args.insert("allowDeviceAccountAuth".into(), Value::Bool(v));
+                }
+                if let Some(v) = auth_password {
+                    args.insert("autoGeneratePassword".into(), Value::Bool(v));
+                    args.remove("accessPassword");
+                }
+                if let Some(vips) = &trusted_for_persist {
+                    args.insert("trustedPeerVips".into(), json!(vips));
+                }
+                if let Some(enabled) = prevent_sleep {
+                    args.insert("preventSleep".into(), Value::Bool(enabled));
+                }
             });
         }
         // 初始画质预设热更新 + 同步自启参数（清掉旧的分项覆盖，避免重启后回到旧档位）。
@@ -1341,16 +1536,23 @@ impl Companion {
                 }
             });
         }
-        json!({
+        let snap = host.snapshot();
+        let mut resp = json!({
             "ok": true,
             "allowAssist": assist_now,
             "allowPowerActions": power_now,
             "trustedPeerCount": trusted_count,
             "preventSleep": prevent_sleep_now,
-            "allowMeshTrust": host.snapshot().allow_mesh_trust,
+            "allowMeshTrust": snap.allow_mesh_trust,
+            "allowDeviceAccountAuth": snap.allow_device_account_auth,
+            "requireAccessPassword": snap.direct_mode,
             "preset": preset.map(|p| p.name),
-            "stream": host.snapshot().stream,
-        })
+            "stream": snap.stream,
+        });
+        if let Some(pw) = generated_password {
+            resp["accessPassword"] = Value::String(pw);
+        }
+        resp
     }
 
     /// RD21：请求对端执行重启/关机。内部建一条短命直连会话发 SystemAction 后立刻断开；
@@ -1535,6 +1737,7 @@ impl Companion {
             if let Some(mut host) = self.host.take() {
                 host.stop();
                 stopped_host = true;
+                self.host_manual_stop = true;
                 // RD21.21：手动停止即取消自启（被控端界面点「停止」同样走本工具）。
                 clear_host_autostart();
             }
@@ -1591,110 +1794,89 @@ impl Companion {
     #[cfg(windows)]
     fn token_probe() -> (String, bool) {
         unsafe {
-            use windows::Win32::Security::{
-                AdjustTokenGroups, GetTokenInformation, TokenGroups, TOKEN_ADJUST_GROUPS,
-                TOKEN_QUERY,
-            };
+            use windows::Win32::Security::{GetTokenInformation, TokenGroups, TOKEN_QUERY};
             use windows::Win32::System::Threading::GetCurrentProcess;
             use windows::Win32::System::Threading::OpenProcessToken;
             let mut probe = String::new();
             let mut head = windows::Win32::Foundation::HANDLE::default();
-            let opened = OpenProcessToken(
-                GetCurrentProcess(),
-                TOKEN_QUERY | TOKEN_ADJUST_GROUPS,
-                &mut head,
-            )
-            .is_ok();
-            let mut retry_ok = false;
+            let opened = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut head).is_ok();
+            let retry_ok = false;
             if opened {
                 let mut needed = 0u32;
                 let _ = GetTokenInformation(head, TokenGroups, None, 0, &mut needed);
-                let mut buf = vec![0u8; needed.max(64) as usize];
+                // 用 8 字节对齐缓冲承载 TOKEN_GROUPS，避免 Vec<u8> 1 字节对齐强转 UB。
+                let mut words = vec![0u64; (needed.max(64) as usize).div_ceil(8)];
+                let cap = (words.len() * 8) as u32;
                 if GetTokenInformation(
                     head,
                     TokenGroups,
-                    Some(buf.as_mut_ptr() as *mut _),
-                    needed,
+                    Some(words.as_mut_ptr() as *mut _),
+                    cap,
                     &mut needed,
                 )
                 .is_ok()
                 {
-                    // TOKEN_GROUPS.Groups 在 crate 里是定长 1 的柔性数组，禁止用结构体索引
-                    // （越界 panic 会杀死 companion 主线程）；一律走 from_raw_parts 切片。
-                    let count = u32::from_ne_bytes(buf[0..4].try_into().unwrap()) as usize;
-                    let groups = std::slice::from_raw_parts(
-                        buf.as_ptr().add(8) as *const windows::Win32::Security::SID_AND_ATTRIBUTES,
-                        count,
-                    );
-                    let (mut en, mut deny, mut dis) = (0u32, 0u32, 0u32);
-                    let mut deny_sids: Vec<String> = Vec::new();
-                    for g in groups {
-                        let attr = g.Attributes;
-                        if attr & 0x10 != 0 {
-                            deny += 1;
-                            let mut sid_str = windows::core::PWSTR::null();
-                            if windows::Win32::Security::Authorization::ConvertSidToStringSidW(
-                                g.Sid,
-                                &mut sid_str,
-                            )
-                            .is_ok()
-                                && !sid_str.is_null()
-                            {
-                                if let Ok(s) = sid_str.to_string() {
-                                    deny_sids.push(s);
+                    let count = u32::from_ne_bytes([
+                        words[0] as u8,
+                        (words[0] >> 8) as u8,
+                        (words[0] >> 16) as u8,
+                        (words[0] >> 24) as u8,
+                    ]) as usize;
+                    let groups_off =
+                        std::mem::offset_of!(windows::Win32::Security::TOKEN_GROUPS, Groups);
+                    let entry_size =
+                        std::mem::size_of::<windows::Win32::Security::SID_AND_ATTRIBUTES>();
+                    let bytes_len = words.len() * 8;
+                    if groups_off + count.saturating_mul(entry_size) <= bytes_len {
+                        let groups = std::slice::from_raw_parts(
+                            (words.as_ptr() as *const u8).add(groups_off)
+                                as *const windows::Win32::Security::SID_AND_ATTRIBUTES,
+                            count,
+                        );
+                        let (mut en, mut deny, mut dis) = (0u32, 0u32, 0u32);
+                        let mut deny_sids: Vec<String> = Vec::new();
+                        for g in groups {
+                            let attr = g.Attributes;
+                            if attr & 0x10 != 0 {
+                                deny += 1;
+                                let mut sid_str = windows::core::PWSTR::null();
+                                if windows::Win32::Security::Authorization::ConvertSidToStringSidW(
+                                    g.Sid,
+                                    &mut sid_str,
+                                )
+                                .is_ok()
+                                    && !sid_str.is_null()
+                                {
+                                    if let Ok(s) = sid_str.to_string() {
+                                        deny_sids.push(s);
+                                    }
+                                    // ConvertSidToStringSidW 返回 LocalAlloc 内存，必须 LocalFree。
+                                    let _ = windows::Win32::Foundation::LocalFree(Some(
+                                        windows::Win32::Foundation::HLOCAL(
+                                            sid_str.0 as *mut core::ffi::c_void,
+                                        ),
+                                    ));
                                 }
                             }
+                            // SE_GROUP_USE_FOR_DENY_ONLY
+                            else if attr & 0x4 != 0 {
+                                en += 1;
+                            }
+                            // SE_GROUP_ENABLED
+                            else {
+                                dis += 1;
+                            }
                         }
-                        // SE_GROUP_USE_FOR_DENY_ONLY
-                        else if attr & 0x4 != 0 {
-                            en += 1;
-                        }
-                        // SE_GROUP_ENABLED
-                        else {
-                            dis += 1;
-                        }
-                    }
-                    probe = format!(
-                        "total={count} enabled={en} denyOnly={deny} disabled={dis} denySids=[{}]",
-                        deny_sids.join(",")
-                    );
-                }
-                // 真正启用全部组：复制 TOKEN_GROUPS，把每组 Attributes 置 SE_GROUP_ENABLED(0x4)
-                // 并清掉 USE_FOR_DENY_ONLY(0x10)，AdjustTokenGroups 后重试 SetCursorPos。
-                let mut needed2 = 0u32;
-                let mut buf2 = vec![0u8; needed.max(64) as usize];
-                if GetTokenInformation(
-                    head,
-                    TokenGroups,
-                    Some(buf2.as_mut_ptr() as *mut _),
-                    needed,
-                    &mut needed2,
-                )
-                .is_ok()
-                {
-                    let count = u32::from_ne_bytes(buf2[0..4].try_into().unwrap()) as usize;
-                    // TOKEN_GROUPS: GroupCount(u32) + padding(4) + Groups[](SID_AND_ATTRIBUTES{Ptr,Attrs(u32),pad})
-                    for i in 0..count {
-                        let off = 8 + i * 16 + 8;
-                        if off + 4 <= buf2.len() {
-                            let cur = u32::from_ne_bytes(buf2[off..off + 4].try_into().unwrap());
-                            let next = (cur | 0x4) & !0x10;
-                            buf2[off..off + 4].copy_from_slice(&next.to_ne_bytes());
-                        }
-                    }
-                    let adj = AdjustTokenGroups(
-                        head,
-                        false,
-                        Some(&*(buf2.as_ptr() as *const windows::Win32::Security::TOKEN_GROUPS)),
-                        needed,
-                        None,
-                        None,
-                    );
-                    if adj.is_ok() {
-                        retry_ok =
-                            windows::Win32::UI::WindowsAndMessaging::SetCursorPos(555, 555).is_ok();
+                        probe = format!(
+                            "total={count} enabled={en} denyOnly={deny} disabled={dis} denySids=[{}]",
+                            deny_sids.join(",")
+                        );
+                    } else {
+                        probe =
+                            format!("invalid token groups buffer: count={count} cap={bytes_len}");
                     }
                 }
+                // 只读探测：不再调用 AdjustTokenGroups 永久篡改进程令牌，也不移动鼠标。
                 let _ = windows::Win32::Foundation::CloseHandle(head);
             }
             (probe, retry_ok)
@@ -1707,6 +1889,24 @@ impl Companion {
     }
 
     fn input_selftest_tool(&mut self) -> Value {
+        // 发布构建禁止巡检自测移动本机鼠标、写 ProgramData 或拉起 PowerShell 子进程，
+        // 仅保留只读环境信息，避免生产 RPC 产生副作用。
+        #[cfg(all(windows, not(debug_assertions)))]
+        {
+            let (tok_groups, _) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(Self::token_probe))
+                    .unwrap_or_else(|_| ("panicked(recovered)".to_string(), false));
+            return json!({
+                "ok": true,
+                "readOnly": true,
+                "note": "release build: side-effect free diagnostics only",
+                "session": crate::win::dxgi::current_session_id(),
+                "station": crate::win::dxgi::process_station_name(),
+                "threadDesktop": crate::win::dxgi::thread_desktop_name(),
+                "inputDesktop": crate::win::dxgi::input_desktop_name(),
+                "tokenGroups": tok_groups,
+            });
+        }
         #[cfg(windows)]
         {
             use crate::input::{InputBackend, InputEvent};
@@ -1989,6 +2189,8 @@ impl Companion {
                 "max_viewer_sessions": MAX_VIEWER_SESSIONS,
             },
             "host": self.host.as_ref().map(|h| h.snapshot()),
+            // 用户在当前 companion 进程内手动停止过被控：宿主 15s 巡检据此尊重手动停止。
+            "hostStoppedManually": self.host_manual_stop && self.host.is_none(),
             // 被控端启动前置条件（`null` = 当前允许开启被控）。
             "hostStartBlocker": host_start_blocker
                 .map(|(code, message)| json!({"code": code, "message": message}))
@@ -2282,6 +2484,7 @@ fn tool_definitions() -> Value {
                     "type": "object",
                     "properties": {
                         "display": {"type": "integer", "minimum": 0},
+                        "windowTitle": {"type": "string", "minLength": 1, "maxLength": 256, "description": "Windows only: capture and share a single application window matching this title (WGC) instead of the whole display."},
                         "preset": {"type": "string", "enum": []},
                         "maxWidth": {"type": "integer", "minimum": 320, "maximum": 3840},
                         "maxHeight": {"type": "integer", "minimum": 240, "maximum": 2160},
@@ -2302,6 +2505,14 @@ fn tool_definitions() -> Value {
                         "transport": {"type": "string", "enum": ["quic", "tcp"]},
                         "accessPassword": {"type": "string", "minLength": 4, "maxLength": 64},
                         "autoGeneratePassword": {"type": "boolean"},
+                        "dsuEnabled": {"type": "boolean"},
+                        "dsuPort": {"type": "integer", "minimum": 1, "maximum": 65535},
+                        "shareDirs": {"type": "array", "items": {"type": "string"}},
+                        "allowMultiView": {"type": "boolean"},
+                        "awayMode": {"type": "boolean"},
+                        "privacyImage": {"type": "string"},
+                        "followViewerResolution": {"type": "boolean"},
+                        "zakoDisplayMode": {"type": "string"},
                         "persistent": {"type": "boolean"}
                     },
                     "additionalProperties": false
@@ -2343,7 +2554,7 @@ fn tool_definitions() -> Value {
                         "windowMode": {"type": "string", "enum": ["native", "app", "browser", "none"]},
                         "preset": {"type": "string", "description": "Initial quality preset requested by the viewer (e.g. 1080p60); sent to the host right after Welcome."}
                     },
-                    "required": ["host", "password"],
+                    "required": ["host"],
                     "additionalProperties": false
                 }
             },
@@ -2374,7 +2585,7 @@ fn tool_definitions() -> Value {
             },
             {
                 "name": "desktop_host_settings_update",
-                "description": "RD21: hot-update running host settings: allowAssist, allowPowerActions, preventSleep, trustedPeerVips (omit a field to keep it). allowAssist/allowPowerActions/trustedPeerVips are refused with active_session_conflict while an inbound session is active; preventSleep can be toggled at any time.",
+                "description": "RD21: hot-update running host settings: allowAssist, allowPowerActions, preventSleep, trustedPeerVips, allowMeshTrust, allowDeviceAccountAuth, authPassword, preset (omit a field to keep it). Auth/power/trustedPeerVips changes are refused with active_session_conflict while an inbound session is active; preventSleep and preset can be changed at any time. Enabling authPassword when no password is set generates one and returns it as accessPassword.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -2382,6 +2593,9 @@ fn tool_definitions() -> Value {
                         "allowPowerActions": {"type": "boolean"},
                         "preventSleep": {"type": "boolean", "description": "Prevent system sleep / display-off / idle lock while hosting."},
                         "trustedPeerVips": {"type": "array", "items": {"type": "string"}},
+                        "allowMeshTrust": {"type": "boolean", "description": "Allow mesh_trusted direct control from trustedPeerVips."},
+                        "allowDeviceAccountAuth": {"type": "boolean", "description": "Allow OS account/password authentication for direct connections."},
+                        "authPassword": {"type": "boolean", "description": "Require an access password for direct connections; true generates one when missing (returned as accessPassword)."},
                         "preset": {"type": "string", "description": "Default initial quality preset for new viewer connections (hot-applied and persisted to autostart args)."}
                     },
                     "additionalProperties": false
@@ -2564,7 +2778,7 @@ mod tests {
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}),
         );
         assert_eq!(out["result"]["protocolVersion"], 1);
-        assert_eq!(out["result"]["phase"], "RD18");
+        assert_eq!(out["result"]["phase"], "RD21");
         assert_eq!(
             out["result"]["capabilities"]["capture"],
             cfg!(any(windows, target_os = "linux", target_os = "macos"))

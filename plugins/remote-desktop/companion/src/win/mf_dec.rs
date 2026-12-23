@@ -6,7 +6,7 @@
 
 use std::sync::OnceLock;
 
-use windows::core::{Interface, GUID};
+use windows::core::{Interface, GUID, PWSTR};
 use windows::Win32::Foundation::{HMODULE, VARIANT_BOOL, VARIANT_TRUE};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
@@ -14,17 +14,20 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
 };
 use windows::Win32::Media::MediaFoundation::{
+    eAVEncAV1VProfile_Main_420_10, eAVEncH265VProfile_Main_420_10, eAVEncH265VProfile_Main_444_8,
     CODECAPI_AVDecVideoAcceleration_H264, CODECAPI_AVLowLatencyMode, IMFActivate, IMFDXGIBuffer,
     IMFDXGIDeviceManager, IMFMediaType, IMFSample, IMFTransform, MFCreateDXGIDeviceManager,
     MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFTEnumEx,
-    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+    MFT_FRIENDLY_NAME_Attribute, MFVideoFormat_AV1, MFVideoFormat_AYUV, MFVideoFormat_H264,
+    MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoInterlace_Progressive,
     MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
     MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH,
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
     MFT_REGISTER_TYPE_INFO, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
     MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-    MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE,
+    MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE,
+    MF_SA_D3D11_AWARE,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL};
@@ -43,6 +46,8 @@ pub struct DecodedSurface {
     pub width: u32,
     pub height: u32,
     pub hw_d3d11: bool,
+    /// Phase 1：解码输出纹理的实际像素格式（NV12 或 P010）。
+    pub pixel_format: crate::video::PixelFormat,
     _sample: IMFSample,
 }
 
@@ -58,6 +63,7 @@ struct MfVideoArea {
 pub struct MfH264Decoder {
     _runtime: MfRuntime,
     codec: VideoCodec,
+    pixel_format: crate::video::PixelFormat,
     transform: IMFTransform,
     _manager: IMFDXGIDeviceManager,
     width: u32,
@@ -81,6 +87,32 @@ impl MfH264Decoder {
         width: u32,
         height: u32,
     ) -> Result<Self, String> {
+        Self::open_with_codec_and_format(
+            device,
+            codec,
+            crate::video::PixelFormat::Nv12,
+            width,
+            height,
+        )
+    }
+
+    /// Phase 1：按请求的输出像素格式（NV12 / P010）打开 D3D11 硬件解码器。
+    /// P010 只允许与 HEVC 组合；协商不到时直接报错，由调用方显式回退 NV12。
+    pub fn open_with_codec_and_format(
+        device: &ID3D11Device,
+        codec: VideoCodec,
+        pixel_format: crate::video::PixelFormat,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
+        if pixel_format == crate::video::PixelFormat::P010
+            && !matches!(codec, VideoCodec::Hevc | VideoCodec::Av1)
+        {
+            return Err("p010 decoder output requires hevc or av1".into());
+        }
+        if pixel_format == crate::video::PixelFormat::Yuv444 && codec != VideoCodec::Hevc {
+            return Err("yuv444 decoder output is only supported through hevc".into());
+        }
         let runtime = MfRuntime::init().map_err(|e| format!("mf_init: {e}"))?;
 
         let mut token = 0u32;
@@ -92,18 +124,33 @@ impl MfH264Decoder {
         unsafe { manager.ResetDevice(device, token) }
             .map_err(|e| format!("IMFDXGIDeviceManager::ResetDevice: {e}"))?;
 
-        let activates = enumerate_decoders(codec)?;
+        let mut activates = enumerate_decoders(codec, pixel_format)?;
+        if pixel_format == crate::video::PixelFormat::P010 {
+            // 部分硬件解码器按 NV12 枚举可见但支持 P010 输出，追加候选兜底尝试。
+            if let Ok(extra) = enumerate_decoders(codec, crate::video::PixelFormat::Nv12) {
+                activates.extend(extra);
+            }
+        }
         if activates.is_empty() {
             return Err(format!(
-                "no_{}_decoder: no Media Foundation {} decoder found",
+                "no_{}_decoder: no Media Foundation {} decoder found for {}",
                 codec.as_str(),
-                codec.display_label()
+                codec.display_label(),
+                pixel_format.as_str()
             ));
         }
 
         let mut errors = Vec::new();
         for activate in activates {
-            match Self::try_open_activate(&runtime, codec, activate, &manager, width, height) {
+            match Self::try_open_activate(
+                &runtime,
+                codec,
+                pixel_format,
+                activate,
+                &manager,
+                width,
+                height,
+            ) {
                 Ok(dec) => return Ok(dec),
                 Err(e) => errors.push(e),
             }
@@ -118,6 +165,7 @@ impl MfH264Decoder {
     fn try_open_activate(
         _runtime: &MfRuntime,
         codec: VideoCodec,
+        pixel_format: crate::video::PixelFormat,
         activate: IMFActivate,
         manager: &IMFDXGIDeviceManager,
         width: u32,
@@ -125,6 +173,29 @@ impl MfH264Decoder {
     ) -> Result<Self, String> {
         let transform: IMFTransform =
             unsafe { activate.ActivateObject() }.map_err(|e| format!("ActivateObject: {e}"))?;
+        if std::env::var_os("MRD_DEBUG_PROBE").is_some() {
+            let mut buf = PWSTR::null();
+            let mut len = 0u32;
+            let name = unsafe {
+                activate
+                    .GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut buf, &mut len)
+                    .ok()
+                    .map(|_| {
+                        let s = String::from_utf16_lossy(std::slice::from_raw_parts(
+                            buf.0,
+                            len as usize,
+                        ));
+                        CoTaskMemFree(Some(buf.0 as *const _));
+                        s
+                    })
+                    .unwrap_or_default()
+            };
+            eprintln!(
+                "[rd-dec] candidate={name} codec={} requested={}",
+                codec.as_str(),
+                pixel_format.as_str()
+            );
+        }
 
         // 配置低延迟 + DXVA 加速，并确认支持 D3D11 设备管理器。
         if let Ok(attrs) = unsafe { transform.GetAttributes() } {
@@ -170,12 +241,41 @@ impl MfH264Decoder {
         let in_subtype = match codec {
             VideoCodec::H264 => &MFVideoFormat_H264,
             VideoCodec::Hevc => &MFVideoFormat_HEVC,
+            VideoCodec::Av1 => &MFVideoFormat_AV1,
         };
         let in_type = make_video_type(in_subtype, init_w, init_h)?;
-        unsafe { transform.SetInputType(0, &in_type, 0) }
-            .map_err(|e| format!("SetInputType({}): {e}", codec.display_label()))?;
+        if codec == VideoCodec::Hevc && pixel_format == PixelFormat::P010 {
+            // 10 位 Main10 必须显式声明，否则 Windows HEVC 扩展默认按 Main 只给出 NV12。
+            let profile = eAVEncH265VProfile_Main_420_10.0 as u32;
+            unsafe { in_type.SetUINT32(&MF_MT_MPEG2_PROFILE, profile) }
+                .map_err(|e| format!("SetUINT32(hevc profile): {e}"))?;
+        } else if codec == VideoCodec::Hevc && pixel_format == PixelFormat::Yuv444 {
+            // Windows HEVC 解码器对有损/无损 4:4:4 只通过 RExt 输入类型协商 AYUV 输出。
+            let profile = eAVEncH265VProfile_Main_444_8.0 as u32;
+            unsafe { in_type.SetUINT32(&MF_MT_MPEG2_PROFILE, profile) }
+                .map_err(|e| format!("SetUINT32(hevc 444 profile): {e}"))?;
+        } else if codec == VideoCodec::Av1 && pixel_format == PixelFormat::P010 {
+            // AV1 Main10 可能需要显式 profile，部分解码器则只从码流 Sequence Header 推断。
+            let profile = eAVEncAV1VProfile_Main_420_10.0 as u32;
+            if unsafe { in_type.SetUINT32(&MF_MT_MPEG2_PROFILE, profile) }.is_err() {
+                crate::log_diag("[rd-mf] AV1 Main10 profile attribute unsupported, falling back");
+            }
+        }
+        if let Err(first) = unsafe { transform.SetInputType(0, &in_type, 0) } {
+            if codec == VideoCodec::Av1 && pixel_format == PixelFormat::P010 {
+                // 某些驱动不接受带 Main10 profile 的输入类型：去掉 profile 再试，
+                // 让解码器从码流 Sequence Header OBU 推断 10 位配置。
+                let fallback = make_video_type(in_subtype, init_w, init_h)?;
+                unsafe { transform.SetInputType(0, &fallback, 0) }.map_err(|e| {
+                    format!("SetInputType(AV1 Main10 fallback): {e} (initial: {first})")
+                })?;
+            } else {
+                return Err(format!("SetInputType({}): {first}", codec.display_label()));
+            }
+        }
 
-        let (out_w, out_h, vis_w, vis_h) = negotiate_nv12_output(&transform, init_w, init_h)?;
+        let (out_w, out_h, vis_w, vis_h) =
+            negotiate_output(&transform, pixel_format, init_w, init_h)?;
 
         let out_info = unsafe { transform.GetOutputStreamInfo(0) }
             .map_err(|e| format!("GetOutputStreamInfo: {e}"))?;
@@ -191,6 +291,7 @@ impl MfH264Decoder {
         Ok(Self {
             _runtime: runtime,
             codec,
+            pixel_format,
             transform,
             _manager: manager.clone(),
             width: out_w,
@@ -294,8 +395,12 @@ impl MfH264Decoder {
                 }
                 Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                    let (w, h, vw, vh) =
-                        negotiate_nv12_output(&self.transform, self.width, self.height)?;
+                    let (w, h, vw, vh) = negotiate_output(
+                        &self.transform,
+                        self.pixel_format,
+                        self.width,
+                        self.height,
+                    )?;
                     self.width = w;
                     self.height = h;
                     self.visible_width = vw;
@@ -330,18 +435,177 @@ impl MfH264Decoder {
             width: self.visible_width,
             height: self.visible_height,
             hw_d3d11: true,
+            pixel_format: self.pixel_format,
             _sample: sample,
         })
     }
 }
 
+/// Windows 桌面 Viewer 当前是否具备 4:4:4 解码与呈现能力。
+///
+/// Windows 的 Media Foundation HEVC 解码器通过 `AYUV` 输出 HEVC RExt 4:4:4；
+/// H.264 解码器不提供 I444/AYUV 输出，因此 4:4:4 只允许与 HEVC 会话搭配。
+/// 这里同时验证解码器能协商 AYUV 输出、D3D11 VideoProcessor 能接受 AYUV 输入，
+/// 缺一即返回 `false`，由 Host/Viewer 能力门禁降级为 4:2:0，避免黑屏回归。
+pub fn supports_yuv444_decode() -> bool {
+    if std::env::var("MRD_DISABLE_HEVC").as_deref() == Ok("1") {
+        return false;
+    }
+    static VERIFIED: OnceLock<bool> = OnceLock::new();
+    *VERIFIED.get_or_init(|| {
+        use windows::Win32::Graphics::Direct3D11::{
+            ID3D11VideoDevice, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_AYUV, DXGI_RATIONAL};
+
+        let mut device = None;
+        let ok = unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+            .is_ok()
+        };
+        if !ok {
+            return false;
+        }
+        let Some(device) = device else {
+            return false;
+        };
+        if MfH264Decoder::open_with_codec_and_format(
+            &device,
+            VideoCodec::Hevc,
+            PixelFormat::Yuv444,
+            640,
+            360,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let Ok(video_device) = device.cast::<ID3D11VideoDevice>() else {
+            return false;
+        };
+        let rate = DXGI_RATIONAL {
+            Numerator: 60,
+            Denominator: 1,
+        };
+        let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat:
+                windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: rate,
+            InputWidth: 640,
+            InputHeight: 360,
+            OutputFrameRate: rate,
+            OutputWidth: 640,
+            OutputHeight: 360,
+            Usage: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+        };
+        let Ok(enumerator) = (unsafe { video_device.CreateVideoProcessorEnumerator(&content) })
+        else {
+            return false;
+        };
+        // D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT = 1
+        unsafe { enumerator.CheckVideoProcessorFormat(DXGI_FORMAT_AYUV) }
+            .map(|flags| flags & 1 != 0)
+            .unwrap_or(false)
+    })
+}
+
+/// Phase 1：实测本机 HEVC 解码器是否能以 P010 输出打开（HDR10/HLG 10 位呈现前置条件）。
+///
+/// 仅确认 NV12 输出可用还不够：部分 Windows 11 机器的 HEVC 解码器（如应用商店扩展）
+/// 只暴露 NV12。此时 Viewer 不得声明 HDR 输出，Host 会改为输出色调映射后的 SDR NV12。
+pub fn probe_hevc_p010_decode_verified() -> bool {
+    if std::env::var("MRD_DISABLE_HEVC").as_deref() == Ok("1") {
+        return false;
+    }
+    static VERIFIED: OnceLock<bool> = OnceLock::new();
+    *VERIFIED.get_or_init(|| {
+        let mut device = None;
+        let ok = unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+            .is_ok()
+        };
+        if !ok {
+            return false;
+        }
+        let Some(device) = device else {
+            return false;
+        };
+        MfH264Decoder::open_with_codec_and_format(
+            &device,
+            VideoCodec::Hevc,
+            PixelFormat::P010,
+            640,
+            360,
+        )
+        .is_ok()
+    })
+}
+
 /// Phase 5：实测本机 D3D11 + Media Foundation HEVC DXVA 硬解是否可用（含样帧实测，结果进程内缓存）。
 ///
 /// 默认需显式设置 `MRD_ENABLE_HEVC=1` 启用，避免在缺 HEVC 扩展或驱动异常的机器上阻塞/崩溃握手。
+/// Phase 2：探测本机 Media Foundation AV1 解码器（NV12/P010）是否能以 D3D11 硬件路径打开。
+pub fn probe_av1_decode_verified(p010: bool) -> bool {
+    if std::env::var("MRD_DISABLE_AV1").as_deref() == Ok("1") {
+        return false;
+    }
+    static NV12: OnceLock<bool> = OnceLock::new();
+    static P010: OnceLock<bool> = OnceLock::new();
+    let cell = if p010 { &P010 } else { &NV12 };
+    *cell.get_or_init(|| {
+        let mut device = None;
+        let ok = unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+            .is_ok()
+        };
+        if !ok {
+            return false;
+        }
+        let Some(device) = device else {
+            return false;
+        };
+        let format = if p010 {
+            PixelFormat::P010
+        } else {
+            PixelFormat::Nv12
+        };
+        MfH264Decoder::open_with_codec_and_format(&device, VideoCodec::Av1, format, 640, 360)
+            .is_ok()
+    })
+}
+
 pub fn probe_hevc_hardware_decode_verified() -> bool {
-    if std::env::var("MRD_ENABLE_HEVC").as_deref() != Ok("1")
-        || std::env::var("MRD_DISABLE_HEVC").as_deref() == Ok("1")
-    {
+    if std::env::var("MRD_DISABLE_HEVC").as_deref() == Ok("1") {
         return false;
     }
     static VERIFIED: OnceLock<bool> = OnceLock::new();
@@ -388,6 +652,9 @@ pub fn probe_hevc_hardware_decode_verified() -> bool {
             preference: EncoderPreference::Hardware,
             pixel_format: PixelFormat::Nv12,
             codec: VideoCodec::Hevc,
+            hdr_transfer: crate::video::HdrTransfer::Sdr,
+            sdr_white_nits: 80.0,
+            max_display_nits: 1000.0,
         };
         if let Ok(mut enc) = crate::win::mf::open_encoder(&cfg) {
             let blank = vec![16u8; PixelFormat::Nv12.frame_len(640, 360)];
@@ -422,17 +689,25 @@ pub fn probe_hevc_hardware_decode_verified() -> bool {
     })
 }
 
-fn enumerate_decoders(codec: VideoCodec) -> Result<Vec<IMFActivate>, String> {
+fn enumerate_decoders(
+    codec: VideoCodec,
+    pixel_format: crate::video::PixelFormat,
+) -> Result<Vec<IMFActivate>, String> {
     let input = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
         guidSubtype: match codec {
             VideoCodec::H264 => MFVideoFormat_H264,
             VideoCodec::Hevc => MFVideoFormat_HEVC,
+            VideoCodec::Av1 => MFVideoFormat_AV1,
         },
     };
     let output = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
-        guidSubtype: MFVideoFormat_NV12,
+        guidSubtype: match pixel_format {
+            crate::video::PixelFormat::P010 => MFVideoFormat_P010,
+            crate::video::PixelFormat::Yuv444 => MFVideoFormat_AYUV,
+            _ => MFVideoFormat_NV12,
+        },
     };
 
     let mut out = Vec::new();
@@ -494,26 +769,45 @@ fn make_video_type(subtype: &GUID, width: u32, height: u32) -> Result<IMFMediaTy
     Ok(ty)
 }
 
-fn negotiate_nv12_output(
+fn negotiate_output(
     transform: &IMFTransform,
+    pixel_format: crate::video::PixelFormat,
     fallback_w: u32,
     fallback_h: u32,
 ) -> Result<(u32, u32, u32, u32), String> {
+    let wanted = match pixel_format {
+        crate::video::PixelFormat::P010 => MFVideoFormat_P010,
+        crate::video::PixelFormat::Yuv444 => MFVideoFormat_AYUV,
+        _ => MFVideoFormat_NV12,
+    };
+    let label = pixel_format.as_str().to_ascii_uppercase();
     let mut idx = 0u32;
     loop {
         let ty = match unsafe { transform.GetOutputAvailableType(0, idx) } {
             Ok(t) => t,
             Err(_) => {
-                return Err("decoder does not expose NV12 output type".into());
+                return Err(format!("decoder does not expose {label} output type"));
             }
         };
         idx += 1;
         let sub = unsafe { ty.GetGUID(&MF_MT_SUBTYPE) }.ok();
-        if sub != Some(MFVideoFormat_NV12) {
+        if std::env::var_os("MRD_DEBUG_PROBE").is_some() {
+            let kind = if sub == Some(MFVideoFormat_P010) {
+                "P010"
+            } else if sub == Some(MFVideoFormat_AYUV) {
+                "AYUV"
+            } else if sub == Some(MFVideoFormat_NV12) {
+                "NV12"
+            } else {
+                "other"
+            };
+            eprintln!("[rd-dec] output[{idx}] subtype={kind} raw={sub:?}");
+        }
+        if sub != Some(wanted) {
             continue;
         }
         unsafe { transform.SetOutputType(0, &ty, 0) }
-            .map_err(|e| format!("SetOutputType(NV12): {e}"))?;
+            .map_err(|e| format!("SetOutputType({label}): {e}"))?;
 
         let (mut w, mut h) = unsafe { ty.GetUINT64(&MF_MT_FRAME_SIZE) }
             .map(|packed| ((packed >> 32) as u32, (packed & 0xffff_ffff) as u32))
@@ -636,6 +930,9 @@ mod tests {
             preference: EncoderPreference::Hardware,
             pixel_format: PixelFormat::Nv12,
             codec: VideoCodec::H264,
+            hdr_transfer: crate::video::HdrTransfer::Sdr,
+            sdr_white_nits: 80.0,
+            max_display_nits: 1000.0,
         };
         let mut encoder = crate::win::mf::open_gpu(&enc_cfg, &texture).unwrap();
         let mut decoder = MfH264Decoder::open(&device, 1920, 1080).unwrap();
@@ -736,6 +1033,9 @@ mod tests {
             preference: EncoderPreference::Hardware,
             pixel_format: PixelFormat::Nv12,
             codec: VideoCodec::Hevc,
+            hdr_transfer: crate::video::HdrTransfer::Sdr,
+            sdr_white_nits: 80.0,
+            max_display_nits: 1000.0,
         };
         let mut encoder = crate::win::mf::open_gpu(&enc_cfg, &texture).unwrap();
         let mut decoder =
@@ -771,5 +1071,251 @@ mod tests {
             before_flush_decoded >= 55,
             "HEVC MF_LOW_LATENCY=1 下编解码管线滞留应 ≤5 帧，实测 flush 前仅解出 {before_flush_decoded}/60 帧"
         );
+    }
+    #[test]
+    #[ignore = "requires NVIDIA NVENC + Windows HEVC 4:4:4 AYUV decoder + D3D11 VideoProcessor"]
+    fn hevc_yuv444_decodes_ayuv_and_blits_to_bgra() {
+        use windows::Win32::Graphics::Direct3D11::{
+            ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice, D3D11_CPU_ACCESS_READ,
+            D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEX2D_VPIV, D3D11_TEXTURE2D_DESC,
+            D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+            D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_STREAM,
+            D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
+            D3D11_VPOV_DIMENSION_TEXTURE2D,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+            DXGI_FORMAT_AYUV, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+        };
+
+        let w = 256u32;
+        let h = 144u32;
+        let mut device = None;
+        let mut context = None;
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .unwrap();
+        }
+        let device = device.unwrap();
+        let context = context.unwrap();
+        unsafe {
+            let _ = context
+                .cast::<ID3D11Multithread>()
+                .unwrap()
+                .SetMultithreadProtected(true);
+        }
+
+        let cfg = EncoderConfig {
+            width: w,
+            height: h,
+            fps: 30,
+            bitrate_bps: 4_000_000,
+            gop: 30,
+            preference: EncoderPreference::Hardware,
+            pixel_format: PixelFormat::Yuv444,
+            codec: VideoCodec::Hevc,
+            hdr_transfer: crate::video::HdrTransfer::Sdr,
+            sdr_white_nits: 80.0,
+            max_display_nits: 1000.0,
+        };
+        let mut enc = crate::win::native_enc::open_native(&cfg).unwrap();
+        assert_eq!(enc.pixel_format(), PixelFormat::Yuv444);
+
+        let mut plane = vec![0u8; (w * h * 3) as usize];
+        let px = (w * h) as usize;
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let i = y * w as usize + x;
+                let on = ((x / 8) + (y / 8)) % 2 == 0;
+                plane[i] = if on { 235 } else { 16 };
+                plane[px + i] = if on { 240 } else { 16 };
+                plane[px * 2 + i] = if on { 16 } else { 240 };
+            }
+        }
+        let mut decoder = MfH264Decoder::open_with_codec_and_format(
+            &device,
+            VideoCodec::Hevc,
+            PixelFormat::Yuv444,
+            w,
+            h,
+        )
+        .unwrap();
+        let mut decoded = Vec::new();
+        for i in 0..4i64 {
+            for f in enc.encode(&plane, i * 333_333).unwrap() {
+                decoded.extend(decoder.decode(&f.data, f.pts_100ns).unwrap());
+            }
+        }
+        if decoded.is_empty() {
+            decoded.extend(decoder.drain().unwrap());
+        }
+        assert!(!decoded.is_empty(), "HEVC 4:4:4 decoder produced no frame");
+        let surf = &decoded[0];
+        assert_eq!(surf.pixel_format, PixelFormat::Yuv444);
+        assert!(surf.hw_d3d11);
+        let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { surf.texture.GetDesc(&mut tex_desc) };
+        assert_eq!(tex_desc.Format, DXGI_FORMAT_AYUV);
+        let video_device: ID3D11VideoDevice = device.cast().unwrap();
+        let video_context: ID3D11VideoContext = context.cast().unwrap();
+        let rate = DXGI_RATIONAL {
+            Numerator: 30,
+            Denominator: 1,
+        };
+        let enumerator = unsafe {
+            video_device
+                .CreateVideoProcessorEnumerator(&D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                    InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                    InputFrameRate: rate,
+                    InputWidth: w,
+                    InputHeight: h,
+                    OutputFrameRate: rate,
+                    OutputWidth: w,
+                    OutputHeight: h,
+                    Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+                })
+                .unwrap()
+        };
+        let flags = unsafe { enumerator.CheckVideoProcessorFormat(DXGI_FORMAT_AYUV) }.unwrap();
+        assert_ne!(flags & 1, 0, "VideoProcessor does not accept AYUV input");
+        let processor = unsafe { video_device.CreateVideoProcessor(&enumerator, 0) }.unwrap();
+
+        let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous:
+                windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPIV {
+                        MipSlice: 0,
+                        ArraySlice: surf.subresource,
+                    },
+                },
+        };
+        let mut input_view = None;
+        unsafe {
+            video_device
+                .CreateVideoProcessorInputView(
+                    &surf.texture,
+                    &enumerator,
+                    &in_desc,
+                    Some(&mut input_view),
+                )
+                .unwrap();
+        }
+
+        let mut out_tex = None;
+        let out_desc_tex = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            MipLevels: 1,
+            ArraySize: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: windows::Win32::Graphics::Direct3D11::D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            ..Default::default()
+        };
+        unsafe {
+            device
+                .CreateTexture2D(&out_desc_tex, None, Some(&mut out_tex))
+                .unwrap()
+        };
+        let out_tex = out_tex.unwrap();
+        let mut output_view = None;
+        unsafe {
+            video_device
+                .CreateVideoProcessorOutputView(
+                    &out_tex,
+                    &enumerator,
+                    &D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                        ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                        ..Default::default()
+                    },
+                    Some(&mut output_view),
+                )
+                .unwrap();
+        }
+        let vc1: ID3D11VideoContext1 = video_context.cast().unwrap();
+        unsafe {
+            vc1.VideoProcessorSetStreamColorSpace1(
+                &processor,
+                0,
+                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+            );
+            vc1.VideoProcessorSetOutputColorSpace1(
+                &processor,
+                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+            );
+        }
+        let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: true.into(),
+            pInputSurface: std::mem::ManuallyDrop::new(input_view),
+            ..Default::default()
+        };
+        unsafe {
+            video_context
+                .VideoProcessorBlt(
+                    &processor,
+                    output_view.as_ref().unwrap(),
+                    0,
+                    std::slice::from_ref(&stream),
+                )
+                .unwrap();
+            std::mem::ManuallyDrop::drop(&mut stream.pInputSurface);
+        }
+
+        let mut staging = None;
+        let mut staging_desc = out_desc_tex;
+        staging_desc.BindFlags = 0;
+        staging_desc.Usage = D3D11_USAGE_STAGING;
+        staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        unsafe {
+            device
+                .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+                .unwrap()
+        };
+        let staging = staging.unwrap();
+        unsafe {
+            context.CopyResource(&staging, &out_tex);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .unwrap();
+            let base = mapped.pData as *const u8;
+            let pitch = mapped.RowPitch as usize;
+            let p = |x: usize, y: usize| {
+                let row = std::slice::from_raw_parts(base.add(y * pitch), pitch);
+                let o = x * 4;
+                (row[o], row[o + 1], row[o + 2])
+            };
+            // on=(Y=235,U=240,V=16) 对应蓝色；off=(Y=16,U=16,V=240) 对应红色。
+            let blue = p(4, 4);
+            let red = p(12, 4);
+            // BT.709 limited 下 on=(235,240,16) 为高亮青蓝，off=(16,16,240) 为红。
+            assert!(
+                blue.0 > 200 && blue.1 > 200 && blue.2 < 120,
+                "on tile not cyan-blue: {blue:?} red={red:?}"
+            );
+            assert!(
+                red.0 < 50 && red.1 < 50 && red.2 > 150,
+                "off tile not red: {red:?} blue={blue:?}"
+            );
+            context.Unmap(&staging, 0);
+        }
+        assert!(supports_yuv444_decode());
     }
 }

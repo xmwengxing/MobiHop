@@ -7,7 +7,7 @@ You want remote desktop sessions or remote input between devices in the mesh wit
 ## Prerequisites
 
 - Target and initiating devices are in the same MobiHop network and can ping each other.
-- A full desktop build with the official bundled **Remote Desktop** plugin (example version `0.11.69`) enabled. The minimal Docker image does not bundle plugins.
+- A full desktop build with the official bundled **Remote Desktop** plugin (example version `0.11.70`) enabled. The minimal Docker image does not bundle plugins.
 - You have reviewed and accepted the permission prompt (typically `native_rpc`, `network_read`, `device_read`) and confirmed the target is attended or authorized.
 
 ## Steps
@@ -25,6 +25,11 @@ You want remote desktop sessions or remote input between devices in the mesh wit
 - The plugin is enabled, its UI opens, and online peers are listed.
 - After the peer accepts, video and input work; disconnecting closes the session.
 - Disabling the plugin closes the UI and immediately invalidates related host API calls.
+
+## Settings page vs. in-session controls
+
+- The plugin **Settings** page owns host startup options: initial quality preset, listening port, direct-control/auth mode, assist/power switches, prevent-sleep, multi-viewer read-only observers, allowing a controller to temporarily change this machine's resolution, Away Mode, privacy screensaver image, authorized read-only shared folders (one `name=absolute-path@deviceIP[,deviceIP]` per line), ZakoDisplay mode, and the DSU/Cemuhook port. Port, DSU/Cemuhook and the multi-view/resolution-follow/Away Mode/privacy-image/shared-folder/ZakoDisplay changes require restarting the host.
+- Per-session controls live in the native viewer menu or browser viewer panel: HDR10/YUV 4:4:4 and codec negotiation, audio and remote microphone, clipboard sync/paste, shared-folder browsing and downloads, privacy protection modes, resolution-change requests and power actions.
 
 ## Troubleshooting and security notes
 

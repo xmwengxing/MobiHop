@@ -361,6 +361,23 @@ impl PluginStore {
         config
             .validate_values(values)
             .map_err(PluginError::ConfigInvalid)?;
+        // 通用配置弹窗不会提交 hidden 内部项；未提交时保留磁盘上的旧值（或默认值），
+        // 避免保存无关设置时把插件内部状态（如桌面墙收藏）重置。
+        let mut stored_values = values.clone();
+        let old_map = self
+            .load_config_file(id)
+            .map(|stored| config.effective_values(&stored.values).0)
+            .unwrap_or_default();
+        for item in config.items.iter().filter(|item| item.hidden) {
+            if !stored_values.contains_key(&item.key) {
+                let carried = old_map
+                    .get(&item.key)
+                    .cloned()
+                    .unwrap_or_else(|| item.default.clone());
+                stored_values.insert(item.key.clone(), carried);
+            }
+        }
+        let values = &stored_values;
 
         std::fs::create_dir_all(self.config_dir())
             .map_err(|e| PluginError::io(self.config_dir(), e))?;

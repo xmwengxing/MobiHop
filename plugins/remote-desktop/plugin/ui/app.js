@@ -1,4 +1,4 @@
-/* 远程桌面插件 UI — RD21 (v0.11.0)，独立窗左导航四页重写。
+/* 远程桌面插件 UI — RD21 (v0.11.70)，独立窗左导航四页重写。
  *
  * 1. 回应宿主 plugin.hello / plugin.ping 握手；host.ready 后读配置并自动按设置启被控（D6）；
  * 2. 左导航四页：桌面墙（收藏巡检，单击观看 / 双击控制）、设备（组网列表直控 + 入站会话卡片）、
@@ -44,6 +44,51 @@
     }
     return { ok: true, code: "", message: "", reset: false, result: result };
   }
+
+  // 受控只读共享目录：每行 `名称=绝对路径@设备IP[,设备IP]`（纯展示/校验，不触碰文件系统）。
+  function parseShareDirLines(text) {
+    return String(text == null ? "" : text)
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+  }
+
+  function validateShareDirLine(line) {
+    const spec = String(line || "").trim();
+    const at = spec.lastIndexOf("@");
+    if (at <= 0) return "共享目录格式应为 名称=绝对路径@设备IP[,设备IP]";
+    const left = spec.slice(0, at);
+    const devices = spec.slice(at + 1).split(",").map((s) => s.trim()).filter(Boolean);
+    const eq = left.indexOf("=");
+    if (eq <= 0 || !left.slice(eq + 1).trim()) {
+      return "共享目录格式应为 名称=绝对路径@设备IP[,设备IP]";
+    }
+    if (devices.length === 0) return "共享目录至少需要授权一个设备 IP 或 *";
+    return "";
+  }
+
+  function shareDirNamesFromLines(text) {
+    return parseShareDirLines(text).map((line) => {
+      const at = line.lastIndexOf("@");
+      const left = at > 0 ? line.slice(0, at) : line;
+      const eq = left.indexOf("=");
+      return eq > 0 ? left.slice(0, eq).trim() : "";
+    }).filter(Boolean);
+  }
+
+  function parseZakoDisplayMode(text) {
+    const raw = String(text == null ? "" : text).trim();
+    if (!raw) return { ok: true, value: "", error: "" };
+    const m = /^(\d{2,5})x(\d{2,5})@(\d{2,3})$/i.exec(raw);
+    if (!m) return { ok: false, value: raw, error: "ZakoDisplay 模式格式应为 WIDTHxHEIGHT@HZ（例如 1080x1920@60）" };
+    const width = Number(m[1]);
+    const height = Number(m[2]);
+    const hz = Number(m[3]);
+    if (width < 320 || width > 7680 || height < 320 || height > 7680 || hz < 24 || hz > 240) {
+      return { ok: false, value: raw, error: "ZakoDisplay 宽高须为 320–7680、刷新率须为 24–240Hz" };
+    }
+    return { ok: true, value: `${width}x${height}@${hz}`, error: "" };
+  }
   // ==== MHOP_RD_HOST_START_PURE_END ====
 
   const parent = window.parent;
@@ -59,6 +104,14 @@
     allowAssist: true,
     allowPower: false,
     preventSleep: true,
+    allowMultiView: false,
+    followViewerResolution: false,
+    awayMode: false,
+    privacyImage: "",
+    shareDirs: "",
+    zakoDisplayMode: "",
+    dsuEnabled: false,
+    dsuPort: 26760,
   };
   // 插件配置键名规范只允许小写字母/数字/_/-/.，与前端驼峰字段名之间做一层映射。
   const CONFIG_KEY_MAP = {
@@ -70,6 +123,14 @@
     allowAssist: "allow_assist",
     allowPower: "allow_power",
     preventSleep: "prevent_sleep",
+    allowMultiView: "allow_multi_view",
+    followViewerResolution: "follow_viewer_resolution",
+    awayMode: "away_mode",
+    privacyImage: "privacy_image",
+    shareDirs: "share_dirs",
+    zakoDisplayMode: "zako_display_mode",
+    dsuEnabled: "dsu_enabled",
+    dsuPort: "dsu_port",
   };
 
   const state = {
@@ -96,6 +157,7 @@
     wallActive: new Map(), // host -> {el, key}：已有远程会话/正在打开时的占位卡片
     wallOpening: new Set(), // 正在从桌面墙打开远程窗口的 host（避免预览会话与正式会话冲突）
     credFor: null, // 展开凭据框的设备 IP
+    lastAuth: {}, // 最近一次成功连接使用的凭据（仅内存保存，用于电源动作回退）
     credDraft: { mode: "access_password", username: "", password: "" },
     powerConfirm: null, // {ip, action}
     inboundConfirm: null, // inbound session id
@@ -105,6 +167,7 @@
     autoStartTried: false,
     hostManualStop: false,
     settingsDirty: false,
+    startupDirty: false,
     lastTrustedSig: "",
   };
   let nextId = 1;
@@ -113,8 +176,25 @@
 
   const $ = (id) => document.getElementById(id);
 
+  // P1-4：首次收到宿主消息后锁定父窗来源（回环 HTTP 或 Tauri 壳），此后只向该来源投递。
+  let parentOrigin = "*";
+  function isTrustedParentOrigin(origin) {
+    if (!origin || origin === "null") return false;
+    try {
+      const u = new URL(origin);
+      if (u.protocol === "tauri:") return true;
+      if (u.protocol === "http:" || u.protocol === "https:") {
+        const loopback = u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "tauri.localhost" || u.hostname === "[::1]";
+        return loopback || u.hostname === window.location.hostname;
+      }
+    } catch (_) {
+      return false;
+    }
+    return false;
+  }
+
   function post(message) {
-    parent.postMessage(message, "*");
+    parent.postMessage(message, parentOrigin);
   }
 
   function requestToHost(method, params, timeoutMs) {
@@ -284,10 +364,36 @@
   function peerPort() {
     return state.config.listenPort || 47900;
   }
-  function trustedVips() {
-    return (state.peers || [])
-      .filter((p) => p && p.online && (p.virtualIpv4 || p.virtualIpv6))
-      .map((p) => p.virtualIpv4 || p.virtualIpv6);
+  // 与 plugin_ui.rs / Host 的 IpAddr 规范化保持同口径（IPv6 压缩、IPv4 标准形式）。
+  function canonicalIp(raw) {
+    const s = String(raw || "").trim().toLowerCase();
+    if (!s) return "";
+    try {
+      if (s.includes(":")) {
+        const host = new URL("http://[" + s + "]/").hostname;
+        return host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+      }
+      return new URL("http://" + s + "/").hostname;
+    } catch (_) {
+      return s;
+    }
+  }
+  // 与 plugin_ui.rs 完全统一的组网信任集口径：所有非本机/非中继节点，不按 online 过滤，
+  // IPv4/IPv6 双栈都收集，规范化后排序去重。
+  function peerTrustedIps() {
+    const set = new Set();
+    for (const p of state.peers || []) {
+      if (!p || p.isSelf || p.isRelay) continue;
+      for (const raw of [p.virtualIpv4, p.virtualIpv6]) {
+        const ip = canonicalIp(raw);
+        if (ip) set.add(ip);
+      }
+    }
+    return Array.from(set).sort();
+  }
+  function expectedTrustedVips(restrict) {
+    const isRestricted = restrict === undefined ? Boolean(state.config.restrictDirect) : Boolean(restrict);
+    return isRestricted ? [] : peerTrustedIps();
   }
   function peerName(peer) {
     if (!peer) return "未知设备";
@@ -296,8 +402,19 @@
   function peerByIp(ip) {
     return (state.peers || []).find((p) => p && (p.virtualIpv4 === ip || p.virtualIpv6 === ip)) || null;
   }
+  function addrIpPort(addr) {
+    const s = String(addr || "").trim();
+    let m = /^\[([^\]]+)\]:(\d+)$/.exec(s);
+    if (m) return { ip: m[1], port: Number(m[2]) };
+    const first = s.indexOf(":");
+    const last = s.lastIndexOf(":");
+    if (first > 0 && first === last) {
+      return { ip: s.slice(0, last), port: Number(s.slice(last + 1)) };
+    }
+    return { ip: s, port: 0 };
+  }
   function outboundForIp(ip) {
-    return outboundViewers().find((v) => v && String(v.remote_addr || "").startsWith(ip + ":")) || null;
+    return outboundViewers().find((v) => v && addrIpPort(v.remote_addr).ip === ip) || null;
   }
 
   // ---------- 配置（插件 config，沙箱可写自己声明的非敏感项） ----------
@@ -325,6 +442,18 @@
       }
       if (typeof state.config.listenPort !== "number" || !(state.config.listenPort >= 1)) {
         state.config.listenPort = DEFAULT_CONFIG.listenPort;
+      }
+      if (
+        typeof state.config.dsuPort !== "number" ||
+        !(state.config.dsuPort >= 1024 && state.config.dsuPort <= 65535)
+      ) {
+        state.config.dsuPort = DEFAULT_CONFIG.dsuPort;
+      }
+      for (const key of ["privacyImage", "shareDirs", "zakoDisplayMode"]) {
+        if (typeof state.config[key] !== "string") state.config[key] = DEFAULT_CONFIG[key];
+      }
+      for (const key of ["allowMultiView", "followViewerResolution", "awayMode"]) {
+        if (typeof state.config[key] !== "boolean") state.config[key] = DEFAULT_CONFIG[key];
       }
       state.favorites = parseFavorites(values.wall_favorites);
       state.configLoaded = true;
@@ -361,15 +490,24 @@
       port: peerPort(),
       allowControl: restrict ? Boolean(c.authPassword || c.authAccount) : true,
       allowPowerActions: Boolean(c.allowPower),
-      allowDeviceAccountAuth: Boolean(c.authAccount),
+      allowDeviceAccountAuth: Boolean(restrict && c.authAccount),
       allowMeshTrust: !restrict,
-      trustedPeerVips: restrict ? [] : trustedVips(),
+      trustedPeerVips: expectedTrustedVips(restrict),
       allowAssist: Boolean(c.allowAssist),
       preventSleep: c.preventSleep !== false,
+      allowMultiView: Boolean(c.allowMultiView),
+      followViewerResolution: Boolean(c.followViewerResolution),
+      awayMode: Boolean(c.awayMode),
+      shareDirs: parseShareDirLines(c.shareDirs),
+      dsuEnabled: Boolean(c.dsuEnabled),
+      dsuPort: Number.isFinite(c.dsuPort) && c.dsuPort >= 1024 && c.dsuPort <= 65535 ? Math.round(c.dsuPort) : 26760,
       persistent: true,
       autoGeneratePassword: Boolean(restrict && c.authPassword),
       inviteTtlSeconds: 600,
     };
+    if (String(c.privacyImage || "").trim()) args.privacyImage = String(c.privacyImage).trim();
+    const zako = parseZakoDisplayMode(c.zakoDisplayMode);
+    if (zako.value) args.zakoDisplayMode = zako.value;
     if (state.virtualIp) args.advertiseIp = state.virtualIp;
     // 组网互信必须显式绑虚拟 IP（companion 也会自动绑，这里显式传避免任一侧旧版本不帮绑）。
     if (!restrict && state.virtualIp) {
@@ -402,6 +540,7 @@
       state.ephemeralHostPassword = String(res.accessPassword);
       state.hostPasswordVisible = true;
     }
+    state.startupDirty = false;
     return true;
   }
 
@@ -514,9 +653,10 @@
     state._busyKeySince = Date.now();
     // 代际守卫：用户点「取消连接」后递增代次，迟到的结果一律作废（会话若建成则立刻停掉）。
     const gen = ++state.connectGen;
+    const cred = options && options.cred ? options.cred : null;
     showActionMsg("正在连接 " + name + "（" + ip + "）…", "");
+    renderDevices();
     try {
-      const cred = options && options.cred ? options.cred : null;
       const { res, opened, reason, nativeWindow } = await connectToPeer(ip, name, { ...options, cred });
       if (gen !== state.connectGen) {
         if (res && res.sessionId) {
@@ -525,6 +665,7 @@
         return;
       }
       state.credDraft.password = "";
+      if (cred) state.lastAuth[ip] = { authMode: cred.mode || "access_password", username: cred.username || "", password: cred.password || "" };
       if (opened) {
         if (nativeWindow) {
           showActionMsg("已连接并打开原生远程桌面窗口：" + name + "。", "");
@@ -558,6 +699,7 @@
       }
     } finally {
       if (state.busyKey === busyKey) state.busyKey = "";
+      renderDevices();
       if (gen === state.connectGen) await refresh();
     }
   }
@@ -570,7 +712,7 @@
       ? "宿主已连接 · 协议 v" + (state.protocol || "?") + (state.nodeRunning ? " · 节点运行中" : " · 节点未运行")
       : "等待宿主握手…";
     $("plugin-version").textContent =
-      "v" + ((state.plugin && state.plugin.version) || "0.11.0") +
+      "v" + ((state.plugin && state.plugin.version) || "0.11.70") +
       (state.plugin ? " · " + (state.plugin.state === "enabled" ? "已启用" : String(state.plugin.state || "")) : "");
     $("local-vip").textContent = state.virtualIp || "—";
     $("inbound-count").textContent = String(inboundSessions().length);
@@ -602,19 +744,30 @@
   async function toggleFavorite(peer) {
     const ip = peer.virtualIpv4 || peer.virtualIpv6 || "";
     if (!ip) return;
+    const prev = state.favorites.slice();
     if (isFavorite(ip)) {
       state.favorites = state.favorites.filter((f) => f.host !== ip);
       await stopWallTile(ip);
-      await saveConfig({});
-      showActionMsg("已从桌面墙移除 " + peerName(peer) + "。", "");
+      try {
+        await saveConfig({});
+        showActionMsg("已从桌面墙移除 " + peerName(peer) + "。", "");
+      } catch (e) {
+        state.favorites = prev;
+        showActionMsg("", "保存桌面墙失败：" + errorText(e));
+      }
     } else {
       if (state.favorites.length >= WALL_MAX) {
         showActionMsg("", "桌面墙已满（9/9），先移除一台再收藏。设备仍可从列表直接打开。");
         return;
       }
       state.favorites.push({ host: ip, name: peerName(peer) });
-      await saveConfig({});
-      showActionMsg("已加入桌面墙：" + peerName(peer) + "。", "");
+      try {
+        await saveConfig({});
+        showActionMsg("已加入桌面墙：" + peerName(peer) + "。", "");
+      } catch (e) {
+        state.favorites = prev;
+        showActionMsg("", "保存桌面墙失败：" + errorText(e));
+      }
     }
     renderWall();
     renderDevices();
@@ -1073,21 +1226,25 @@
         const menu = el("div", "power-menu");
         menu.appendChild(el("span", null, "确认" + (action === "restart" ? "重启" : "关机") + " " + name + "？对方关机后本页无法再连。"));
         menu.appendChild(smallBtn("确认执行", "danger", busy, async () => {
+          const auth = state.lastAuth[ip] || null;
           state.busyKey = "power:" + ip;
           try {
-            const res = await nativeCall("desktop_power_action", {
-              host: ip,
-              port: peerPort(),
-              action,
-              authMode: "mesh_trusted",
-            }, LONG_CALL_TIMEOUT_MS);
+            const mode = auth ? (auth.authMode === "device_account" ? "device_account" : "access_password") : "mesh_trusted";
+            const args = { host: ip, port: peerPort(), action, authMode: mode };
+            if (mode !== "mesh_trusted" && auth && auth.password) args.password = auth.password;
+            if (mode === "device_account" && auth && auth.username) args.username = auth.username;
+            const res = await nativeCall("desktop_power_action", args, LONG_CALL_TIMEOUT_MS);
             if (res && res.ok) {
               showActionMsg("已请求对方" + (action === "restart" ? "重启" : "关机") + "：" + name + "。", "");
             } else {
-              showActionMsg("", explainAuthFailure((res && res.message) || "") || ((res && res.message) || "对方拒绝了电源动作"));
+              const raw = (res && res.message) || "对方拒绝了电源动作";
+              if (!auth && explainAuthFailure(raw)) state.credFor = ip;
+              showActionMsg("", explainAuthFailure(raw) || raw);
             }
           } catch (e) {
-            showActionMsg("", explainAuthFailure(errorText(e)) || errorText(e));
+            const raw = errorText(e);
+            if (!auth && explainAuthFailure(raw)) state.credFor = ip;
+            showActionMsg("", explainAuthFailure(raw) || raw);
           } finally {
             state.powerConfirm = null;
             state.busyKey = "";
@@ -1170,7 +1327,7 @@
     const inbound = inboundSessions();
     $("inbound-empty").classList.toggle("hidden", inbound.length > 0);
     for (const session of inbound) {
-      const ip = String(session.peer_addr || "").split(":")[0];
+      const ip = addrIpPort(session.peer_addr).ip;
       const peer = peerByIp(ip);
       const name = peer ? peerName(peer) : ip;
       const controlling = Array.isArray(session.permissions) && session.permissions.includes("control");
@@ -1247,6 +1404,14 @@
     $("cfg-assist").checked = Boolean(c.allowAssist);
     $("cfg-power").checked = Boolean(c.allowPower);
     $("cfg-prevent-sleep").checked = c.preventSleep !== false;
+    $("cfg-multi-view").checked = Boolean(c.allowMultiView);
+    $("cfg-follow-res").checked = Boolean(c.followViewerResolution);
+    $("cfg-away-mode").checked = Boolean(c.awayMode);
+    $("cfg-privacy-image").value = c.privacyImage || "";
+    $("cfg-share-dirs").value = c.shareDirs || "";
+    $("cfg-zako-mode").value = c.zakoDisplayMode || "";
+    $("cfg-dsu-enabled").checked = Boolean(c.dsuEnabled);
+    $("cfg-dsu-port").value = String(c.dsuPort || 26760);
     syncAuthBox();
     state.settingsDirty = false;
     $("cfg-saved-note").textContent = "";
@@ -1259,6 +1424,7 @@
 
   function readSettingsForm() {
     const port = Number($("cfg-port").value);
+    const dsuPort = Number($("cfg-dsu-port").value);
     return {
       defaultPreset: $("cfg-preset").value,
       listenPort: Number.isFinite(port) ? Math.round(port) : DEFAULT_CONFIG.listenPort,
@@ -1268,6 +1434,14 @@
       allowAssist: $("cfg-assist").checked,
       allowPower: $("cfg-power").checked,
       preventSleep: $("cfg-prevent-sleep").checked,
+      allowMultiView: $("cfg-multi-view").checked,
+      followViewerResolution: $("cfg-follow-res").checked,
+      awayMode: $("cfg-away-mode").checked,
+      privacyImage: $("cfg-privacy-image").value.trim(),
+      shareDirs: parseShareDirLines($("cfg-share-dirs").value).join("\n"),
+      zakoDisplayMode: parseZakoDisplayMode($("cfg-zako-mode").value).value,
+      dsuEnabled: $("cfg-dsu-enabled").checked,
+      dsuPort: Number.isFinite(dsuPort) ? Math.round(dsuPort) : DEFAULT_CONFIG.dsuPort,
     };
   }
 
@@ -1276,15 +1450,16 @@
     const blocker = state.companion && state.companion.hostStartBlocker;
     const active = hasActiveSession();
     $("guard-banner").classList.toggle("hidden", !active);
-    // 会话守卫：活跃会话期间锁定鉴权类与端口（companion 侧同步拒绝，见执行方案 §2 需求 7 状态机）。
-    for (const id of ["cfg-restrict", "cfg-authpw", "cfg-authacct", "cfg-assist", "cfg-power", "cfg-prevent-sleep", "cfg-port"]) {
+    // 会话守卫：活跃会话期间锁定鉴权类、协助/电源开关与端口（companion 侧同步拒绝，
+    // 见执行方案 §2 需求 7 状态机）；画质预设与防止休眠可改并立即生效。
+    for (const id of ["cfg-restrict", "cfg-authpw", "cfg-authacct", "cfg-assist", "cfg-power", "cfg-port", "cfg-multi-view", "cfg-follow-res", "cfg-away-mode", "cfg-privacy-image", "cfg-share-dirs", "cfg-zako-mode", "cfg-dsu-enabled", "cfg-dsu-port"]) {
       $(id).disabled = active;
     }
-    $("btn-save-settings").disabled = active;
+    $("btn-save-settings").disabled = false;
 
     if (host) {
       $("host-state-text").textContent = "运行中（" + (host.state || "") + "）";
-      const portNum = String(host.listen_addr || "").split(":").pop();
+      const portNum = addrIpPort(host.listen_addr).port || String(host.listen_addr || "").split(":").pop();
       $("host-addr-out").textContent = (state.virtualIp || "本机虚拟IP") + ":" + (portNum || peerPort());
       $("host-blocker").textContent = "";
       const pwVisible = Boolean(state.ephemeralHostPassword);
@@ -1297,7 +1472,30 @@
         ? ""
         : "本页签未亲手启动被控时不掌握本次密码；重启被控后在本页回显。";
       const portChanged = Number($("cfg-port").value || peerPort()) !== Number(portNum || peerPort()) && !active;
-      $("port-restart-row").classList.toggle("hidden", !portChanged);
+      const liveHost = (state.companion && state.companion.host) || {};
+      const dsuChanged =
+        ($("cfg-dsu-enabled").checked !== Boolean(liveHost.dsu_enabled ?? state.config.dsuEnabled) ||
+          Number($("cfg-dsu-port").value || 26760) !== Number(liveHost.dsu_port ?? state.config.dsuPort ?? 26760)) &&
+        !active;
+      const zakoNow = parseZakoDisplayMode($("cfg-zako-mode").value).value;
+      const liveZako = parseZakoDisplayMode(liveHost.zako_display_mode || "").value;
+      const shareNames = shareDirNamesFromLines($("cfg-share-dirs").value);
+      const liveShareNames = Array.isArray(liveHost.shared_dir_names) ? liveHost.shared_dir_names : [];
+      const startupChanged =
+        (($("cfg-multi-view").checked !== Boolean(liveHost.allow_multi_view ?? state.config.allowMultiView)) ||
+          ($("cfg-follow-res").checked !== Boolean(liveHost.follow_viewer_resolution ?? state.config.followViewerResolution)) ||
+          ($("cfg-away-mode").checked !== Boolean(liveHost.away_mode ?? state.config.awayMode)) ||
+          (Boolean($("cfg-privacy-image").value.trim()) !== Boolean(liveHost.privacy_image_configured)) ||
+          (shareNames.join("\u0001") !== liveShareNames.join("\u0001")) ||
+          (zakoNow !== liveZako) ||
+          Boolean(state.startupDirty)) &&
+        !active;
+      $("port-restart-row").classList.toggle("hidden", !(portChanged || dsuChanged || startupChanged));
+      $("port-restart-text").textContent = dsuChanged
+        ? "DSU/Cemuhook 或监听端口已变更，当前被控仍使用旧配置。"
+        : startupChanged
+          ? "多端观摩 / 跟随分辨率 / Away Mode / 隐私背景 / 共享目录 / ZakoDisplay 等启动项已变更，需重启被控后生效。"
+          : "监听端口已变更，当前被控仍在监听旧端口。";
     } else {
       $("host-state-text").textContent = blocker && blocker.code
         ? "无法开启（" + blocker.code + "）"
@@ -1320,7 +1518,7 @@
       const inbound = inboundSessions();
       $("host-stop-confirm-text").textContent = inbound.length
         ? inbound.map((s) => {
-            const ip = String(s.peer_addr || "").split(":")[0];
+            const ip = addrIpPort(s.peer_addr).ip;
             const peer = peerByIp(ip);
             return (peer ? peerName(peer) : ip) + " 正在" + (s.permissions && s.permissions.includes("control") ? "控制" : "查看") + "本机，停止将断开对方。确认停止？";
           }).join(" ")
@@ -1448,14 +1646,23 @@
         }
       }
 
-      // 信任集跟随组网变化热推送（无活跃会话时；冲突错误忽略，下周期重试）。
-      if (hostRunning() && state.nativeAvailable && !state.config.restrictDirect && !hasActiveSession()) {
-        const sig = trustedVips().slice().sort().join(",");
-        if (sig && sig !== state.lastTrustedSig) {
+      // 信任集跟随组网变化热推送（只在无入站会话时；与 plugin_ui.rs 15s 巡检及 Host 守卫同口径，
+      // 避免 8s/15s 两套不同口径互相覆盖；出站观看/控制会话不阻止本机被控设置热更新）。
+      if (hostRunning() && state.nativeAvailable && inboundSessions().length === 0) {
+        const wantTrusted = expectedTrustedVips();
+        const sig = wantTrusted.join(",");
+        const host = hostSnapshot();
+        let curTrusted = null;
+        if (host && Array.isArray(host.trusted_peer_vips)) {
+          curTrusted = host.trusted_peer_vips.map(canonicalIp).filter(Boolean).sort().join(",");
+        } else if (host && typeof host.trusted_peer_count === "number") {
+          curTrusted = host.trusted_peer_count === wantTrusted.length ? sig : null;
+        }
+        if (curTrusted !== sig && sig !== state.lastTrustedSig) {
           state.lastTrustedSig = sig;
           try {
-            await nativeCall("desktop_host_settings_update", { trustedPeerVips: trustedVips() });
-          } catch (_) { /* active_session_conflict 等：下一周期再试 */ }
+            await nativeCall("desktop_host_settings_update", { trustedPeerVips: wantTrusted });
+          } catch (_) { state.lastTrustedSig = ""; /* active_session_conflict 等：下一周期再试 */ }
         }
       }
 
@@ -1518,39 +1725,81 @@
     selection.addRange(range);
   });
 
-  for (const id of ["cfg-preset", "cfg-port", "cfg-restrict", "cfg-authpw", "cfg-authacct", "cfg-assist", "cfg-power", "cfg-prevent-sleep"]) {
+  for (const id of ["cfg-preset", "cfg-port", "cfg-restrict", "cfg-authpw", "cfg-authacct", "cfg-assist", "cfg-power", "cfg-prevent-sleep", "cfg-multi-view", "cfg-follow-res", "cfg-away-mode", "cfg-privacy-image", "cfg-share-dirs", "cfg-zako-mode", "cfg-dsu-enabled", "cfg-dsu-port"]) {
     $(id).addEventListener("input", () => { state.settingsDirty = true; $("cfg-saved-note").textContent = ""; });
     $(id).addEventListener("change", () => { state.settingsDirty = true; });
   }
   $("cfg-restrict").addEventListener("change", syncAuthBox);
 
+  function validateSettingsInput() {
+    for (const line of parseShareDirLines($("cfg-share-dirs").value)) {
+      const err = validateShareDirLine(line);
+      if (err) return err;
+    }
+    const zako = parseZakoDisplayMode($("cfg-zako-mode").value);
+    if (!zako.ok) return zako.error;
+    return "";
+  }
+
   $("btn-save-settings").addEventListener("click", async () => {
+    const inputErr = validateSettingsInput();
+    if (inputErr) {
+      showActionMsg("", inputErr);
+      return;
+    }
     const values = readSettingsForm();
     if (!(values.listenPort >= 1024 && values.listenPort <= 65535)) {
       showActionMsg("", "监听端口必须在 1024–65535 之间。");
       return;
     }
+    if (!(values.dsuPort >= 1024 && values.dsuPort <= 65535)) {
+      showActionMsg("", "DSU/Cemuhook 端口必须在 1024–65535 之间。");
+      return;
+    }
+    const dsuChanged =
+      values.dsuEnabled !== Boolean(state.config.dsuEnabled) ||
+      values.dsuPort !== Number(state.config.dsuPort || 26760);
+    const startupChanged =
+      values.allowMultiView !== Boolean(state.config.allowMultiView) ||
+      values.followViewerResolution !== Boolean(state.config.followViewerResolution) ||
+      values.awayMode !== Boolean(state.config.awayMode) ||
+      values.privacyImage !== String(state.config.privacyImage || "") ||
+      values.shareDirs !== String(state.config.shareDirs || "") ||
+      values.zakoDisplayMode !== String(state.config.zakoDisplayMode || "");
     state.busyKey = "save-settings";
     try {
       await saveConfig(values);
       state.settingsDirty = false;
+      if (hostRunning() && startupChanged) state.startupDirty = true;
       $("cfg-saved-note").textContent = "已保存";
       if (hostRunning()) {
         try {
-          await nativeCall("desktop_host_settings_update", {
-            allowAssist: values.allowAssist,
-            allowPowerActions: values.allowPower,
+          const active = inboundSessions().length > 0;
+          const upd = {
             preventSleep: values.preventSleep,
-            trustedPeerVips: values.restrictDirect ? [] : trustedVips(),
             preset: values.defaultPreset,
-          });
+          };
+          if (!active) {
+            upd.allowAssist = values.allowAssist;
+            upd.allowPowerActions = values.allowPower;
+            upd.trustedPeerVips = expectedTrustedVips(values.restrictDirect);
+            upd.allowMeshTrust = !values.restrictDirect;
+            upd.allowDeviceAccountAuth = Boolean(values.restrictDirect && values.authAccount);
+            upd.authPassword = Boolean(values.restrictDirect && values.authPassword);
+            state.lastTrustedSig = "";
+          }
+          const updRes = await nativeCall("desktop_host_settings_update", upd);
+          if (updRes && updRes.accessPassword) {
+            state.ephemeralHostPassword = String(updRes.accessPassword);
+            state.hostPasswordVisible = true;
+          }
         } catch (e) {
           showActionMsg("", "设置已保存，但热更新被拒绝：" + errorText(e));
           await refresh();
           return;
         }
       }
-      showActionMsg("设置已保存" + (values.restrictDirect && !values.authPassword && !values.authAccount ? "。注意：限制直控已开且未勾选任何认证方式，直接连接将被完全禁止。" : "。"), "");
+      showActionMsg("设置已保存" + (values.restrictDirect && !values.authPassword && !values.authAccount ? "。注意：限制直控已开且未勾选任何认证方式，直接连接将被完全禁止。" : "。") + (dsuChanged ? "DSU/Cemuhook 变更需重启被控后生效。" : "") + (startupChanged && hostRunning() ? "多端观摩等启动项变更需重启被控后生效。" : ""), "");
     } catch (e) {
       showActionMsg("", errorText(e));
     } finally {
@@ -1560,6 +1809,11 @@
   });
 
   $("btn-host-start").addEventListener("click", async () => {
+    const inputErr = validateSettingsInput();
+    if (inputErr) {
+      showActionMsg("", inputErr);
+      return;
+    }
     const values = readSettingsForm();
     state.busyKey = "host-start";
     try {
@@ -1604,12 +1858,17 @@
     }
     state.busyKey = "host-restart";
     try {
+      const inputErr = validateSettingsInput();
+      if (inputErr) {
+        showActionMsg("", inputErr);
+        return;
+      }
       await saveConfig(readSettingsForm());
       await stopHost();
       state.autoStartTried = false;
       state.hostManualStop = false;
       const ok = await ensureHostStarted(true);
-      if (ok) showActionMsg("被控已按新端口重启。", "");
+      if (ok) showActionMsg("被控已按新配置重启。", "");
     } catch (e) {
       showActionMsg("", errorText(e));
     } finally {
@@ -1718,6 +1977,12 @@
 
   window.addEventListener("message", (event) => {
     if (event.source !== parent) return;
+    if (!isTrustedParentOrigin(event.origin)) return;
+    if (parentOrigin === "*") {
+      parentOrigin = event.origin;
+    } else if (event.origin !== parentOrigin) {
+      return;
+    }
     const data = event.data;
     if (!data || typeof data !== "object" || Array.isArray(data)) return;
 

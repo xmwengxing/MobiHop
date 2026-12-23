@@ -278,7 +278,24 @@ fn direct_companion_command(plugin: &LoadedPlugin, executable: &std::path::Path)
         cmd.env("MHOP_DATA_DIR", plugin.data_dir());
     }
     #[cfg(windows)]
-    for key in ["SystemRoot", "WINDIR", "TEMP", "TMP", "LOCALAPPDATA"] {
+    // P1-17：除系统根与临时目录外，补齐用户 profile、公共目录与 Program Files/PATH，
+    // 否则下载/收件箱等默认目录退化为 TEMP，且 Edge/Chrome `--app` 无法定位。
+    for key in [
+        "SystemRoot",
+        "WINDIR",
+        "SystemDrive",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "PUBLIC",
+        "ProgramData",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "CommonProgramFiles",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "PATH",
+    ] {
         if let Ok(val) = std::env::var(key) {
             cmd.env(key, val);
         }

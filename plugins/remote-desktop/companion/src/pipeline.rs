@@ -19,13 +19,19 @@ use serde::Serialize;
 
 use crate::video::{
     bgra_to_nv12, bgra_to_yuv444, fit_even, CaptureError, EncodeError, EncodedFrame, Encoder,
-    EncoderConfig, EncoderKind, EncoderPreference, FrameSource, FrameStatus, PixelFormat,
-    VideoCodec,
+    EncoderConfig, EncoderKind, EncoderPreference, FrameSource, FrameStatus, HdrTransfer,
+    PixelFormat, VideoCodec,
 };
 
 /// 静止画面重复帧输出间隔上限：与目标帧间隔取大，保证高帧率预设下静止输出不超过 60fps，
 /// 又不会像旧 500ms 保活那样把帧率读数压到 2fps（真机反馈：看起来像卡住）。
 const IDLE_REPEAT_MIN_INTERVAL: Duration = Duration::from_micros(16_700);
+/// Phase 2：静止画面 VRR 最低刷新间隔（5 fps 保活）。
+const VRR_IDLE_INTERVAL: Duration = Duration::from_millis(200);
+/// Phase 2：静止时仍以 50ms 拍点轮询输入/变化，保证输入加速响应 < 100ms。
+const VRR_IDLE_POLL: Duration = Duration::from_millis(50);
+/// Phase 2：键鼠输入触发满帧突发的窗口（150ms）。
+const VRR_INPUT_BOOST_MS: u64 = 150;
 /// 活跃画面停止变化后额外输出的尾帧数，帮助编码器收敛最后残差块质量。
 const TAIL_REPEAT_FRAMES: u32 = 3;
 /// 节拍尾段的自旋窗口：先 `sleep` 到距拍点这么远，再用 `spin_loop` 补齐，
@@ -153,6 +159,8 @@ struct Nv12Frame {
     #[cfg(windows)]
     texture: Option<Arc<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>>,
     generation: u64,
+    /// 采集该帧时 `encoder_reconfigure_seq` 的值，防止重配前的旧格式帧触发错误确认。
+    reconfig_seq: u32,
     /// RD18：用 `Arc` 共享，静止画面复用缓存缓冲时**不再整帧深拷贝**
     /// （原来每帧一次 4K 12.4 MB / 2K 5.5 MB 的 memcpy）。
     data: Arc<Vec<u8>>,
@@ -162,6 +170,10 @@ struct Nv12Frame {
     queued_at: Instant,
     repeated: bool,
     format: PixelFormat,
+    /// 本帧对应的编码色彩传递函数（P010 时为 PQ/HLG，NV12/YUV444 恒为 SDR）。
+    hdr_transfer: HdrTransfer,
+    sdr_white_nits: f32,
+    max_display_nits: f32,
 }
 
 #[derive(Debug, Default, Clone, Serialize)]
@@ -280,6 +292,9 @@ pub struct DynamicStreamControls {
     /// RD17：目标像素格式（清晰文字模式切 4:4:4）。采集线程据此选择 BGRA→NV12 / BGRA→YUV444，
     /// 编码线程在它变化时重建编码器；编码器不接受 4:4:4 时回落为 NV12 并写回这里。
     pub pixel_format: Arc<AtomicU32>,
+    /// Phase 3：目标视频编码格式（H264/HEVC/AV1）。Viewer 回退浏览器时 Host 可将其降级为 H.264，
+    /// 编码线程检测到变化后重建编码器；采集线程据此禁止向非 HEVC/AV1 会话提供 P010。
+    pub codec: AtomicU32,
     /// RD18：运行期 live 指标，供 Host 的自适应控制器读取（读取方 `swap(0)` 清零）。
     /// 以前 `Stats` 只在流水线**结束时**返回，运行期 CPU 过载对 Host 完全不可见。
     /// RD21.14：窗口内编码耗时总和（微秒）与帧数——ABR 用均值判过载（最大值对偶发尖峰太敏感）。
@@ -292,10 +307,33 @@ pub struct DynamicStreamControls {
     pub hide_video_cursor: AtomicBool,
     /// Phase 2：采集端检测到光标形状/显隐变更时推送给 Host 控制流发送。
     pub cursor_tx: Mutex<Option<tokio::sync::mpsc::Sender<crate::video::CursorShapeUpdate>>>,
+    /// Phase 1：本会话是否已协商允许 P010/HDR 透传；未协商时拒绝切到 P010。
+    pub allow_hdr_passthrough: AtomicBool,
+    /// Phase 1：编码器实际生效结果与版本号（每次重建编码器后递增，Host 据此同步回报）。
+    pub applied_seq: AtomicU64,
+    pub applied_codec: AtomicU32,
+    pub applied_pixel_format: AtomicU32,
+    pub applied_transfer: AtomicU32,
+    pub applied_fallback_reason: Mutex<Option<String>>,
+    /// Phase 2 VRR：最近一次键鼠/手柄输入活动时间（epoch ms）。
+    pub last_input_ms: AtomicU64,
+    /// Phase 2：客户端显示峰值亮度目标（尼特，0=未知）。
+    pub hdr_target_peak_nits: AtomicU32,
+    /// Phase 2：是否注入动态 HDR 元数据（HDR10+ / HDR Vivid）。
+    pub dynamic_hdr_metadata: AtomicBool,
 }
 
 impl DynamicStreamControls {
     pub fn from_config(cfg: &PipelineConfig) -> Self {
+        // 初始回报与协商请求保持一致：P010+HEVC 视作 HDR10，真实编码器打开后
+        // encode_loop 会再次回报实际生效值（含失败回落原因）。
+        let initial_transfer = if cfg.pixel_format == PixelFormat::P010
+            && matches!(cfg.codec, VideoCodec::Hevc | VideoCodec::Av1)
+        {
+            HdrTransfer::Pq
+        } else {
+            HdrTransfer::Sdr
+        };
         Self {
             target_bitrate: Arc::new(AtomicU32::new(cfg.bitrate_bps)),
             target_fps: Arc::new(AtomicU32::new(cfg.fps.max(1))),
@@ -305,13 +343,68 @@ impl DynamicStreamControls {
             display_switch_seq: AtomicU32::new(0),
             encoder_reconfigure_seq: AtomicU32::new(0),
             pixel_format: Arc::new(AtomicU32::new(cfg.pixel_format.code())),
+            codec: AtomicU32::new(cfg.codec.code()),
             live_encode_us_sum: AtomicU64::new(0),
             live_fresh_count: AtomicU64::new(0),
             live_encode_count: AtomicU32::new(0),
             live_queue_dropped: AtomicU64::new(0),
             hide_video_cursor: AtomicBool::new(false),
             cursor_tx: Mutex::new(None),
+            allow_hdr_passthrough: AtomicBool::new(false),
+            applied_seq: AtomicU64::new(0),
+            applied_codec: AtomicU32::new(cfg.codec.code()),
+            applied_pixel_format: AtomicU32::new(cfg.pixel_format.code()),
+            applied_transfer: AtomicU32::new(initial_transfer.code()),
+            applied_fallback_reason: Mutex::new(None),
+            last_input_ms: AtomicU64::new(0),
+            hdr_target_peak_nits: AtomicU32::new(0),
+            dynamic_hdr_metadata: AtomicBool::new(true),
         }
+    }
+
+    /// Phase 2：记录输入活动，开启 150ms 满帧突发窗口。
+    pub fn note_input(&self) {
+        self.last_input_ms
+            .store(crate::transport::now_epoch_ms(), Ordering::Relaxed);
+    }
+
+    /// Phase 2：输入突发窗口内返回 true。
+    pub fn input_boost_active(&self) -> bool {
+        let last = self.last_input_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            return false;
+        }
+        crate::transport::now_epoch_ms().saturating_sub(last) <= VRR_INPUT_BOOST_MS
+    }
+
+    pub fn set_applied(
+        &self,
+        codec: VideoCodec,
+        pixel_format: PixelFormat,
+        transfer: HdrTransfer,
+        fallback_reason: Option<String>,
+    ) {
+        self.applied_codec.store(codec.code(), Ordering::Release);
+        self.applied_pixel_format
+            .store(pixel_format.code(), Ordering::Release);
+        self.applied_transfer
+            .store(transfer.code(), Ordering::Release);
+        *self.applied_fallback_reason.lock().unwrap() = fallback_reason;
+        self.applied_seq.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// 当前实际生效的 `(codec, pixel_format, hdr_transfer, fallback_reason, seq)`。
+    pub fn applied_snapshot(&self) -> (VideoCodec, PixelFormat, HdrTransfer, Option<String>, u64) {
+        let seq = self.applied_seq.load(Ordering::Acquire);
+        let codec = match self.applied_codec.load(Ordering::Acquire) {
+            1 => VideoCodec::Hevc,
+            2 => VideoCodec::Av1,
+            _ => VideoCodec::H264,
+        };
+        let fmt = PixelFormat::from_code(self.applied_pixel_format.load(Ordering::Acquire));
+        let transfer = HdrTransfer::from_code(self.applied_transfer.load(Ordering::Acquire));
+        let reason = self.applied_fallback_reason.lock().unwrap().clone();
+        (codec, fmt, transfer, reason, seq)
     }
 }
 
@@ -336,12 +429,30 @@ pub fn run_adaptive(
         display_switch_seq: AtomicU32::new(0),
         encoder_reconfigure_seq: AtomicU32::new(0),
         pixel_format: Arc::new(AtomicU32::new(cfg.pixel_format.code())),
+        codec: AtomicU32::new(cfg.codec.code()),
         live_encode_us_sum: AtomicU64::new(0),
         live_fresh_count: AtomicU64::new(0),
         live_encode_count: AtomicU32::new(0),
         live_queue_dropped: AtomicU64::new(0),
         hide_video_cursor: AtomicBool::new(false),
         cursor_tx: Mutex::new(None),
+        allow_hdr_passthrough: AtomicBool::new(false),
+        applied_seq: AtomicU64::new(0),
+        applied_codec: AtomicU32::new(cfg.codec.code()),
+        applied_pixel_format: AtomicU32::new(cfg.pixel_format.code()),
+        applied_transfer: AtomicU32::new(
+            if cfg.pixel_format == PixelFormat::P010
+                && matches!(cfg.codec, VideoCodec::Hevc | VideoCodec::Av1)
+            {
+                HdrTransfer::Pq.code()
+            } else {
+                HdrTransfer::Sdr.code()
+            },
+        ),
+        applied_fallback_reason: Mutex::new(None),
+        last_input_ms: AtomicU64::new(0),
+        hdr_target_peak_nits: AtomicU32::new(0),
+        dynamic_hdr_metadata: AtomicBool::new(true),
     });
     run_dynamic(
         cfg,
@@ -616,6 +727,8 @@ fn capture_loop(
     let mut last_emitted_at: Option<Instant> = None;
     let mut last_dims: (u32, u32) = (0, 0);
     let mut consecutive_unchanged: u32 = 0;
+    // Wave 4：空闲跳帧后的等待属于「低频探测」，直接整段睡眠，不做尾段自旋占用 CPU。
+    let mut idle_poll = false;
 
     while !stop.load(Ordering::Relaxed) {
         let cur_seq = controls.display_switch_seq.load(Ordering::Acquire);
@@ -640,16 +753,23 @@ fn capture_loop(
         //    现在先睡到拍点（尾段自旋补齐），再用 `next_frame(0)` 非阻塞取最新画面：
         //    既严格限制帧率上限，也不做多余的全画面拷贝。
         let now = Instant::now();
-        if next_tick > now + interval * 2 {
-            // 异常漂移保护：拍点不可能比现在晚两帧以上。
+        if !idle_poll && next_tick > now + interval * 2 {
+            // 异常漂移保护：拍点不可能比现在晚两帧以上（空闲探测拍点允许更远，见 idle_poll）。
             next_tick = now;
         }
         let wait = next_tick.saturating_duration_since(now);
-        if wait > TICK_SPIN_TAIL {
-            std::thread::sleep(wait - TICK_SPIN_TAIL);
-        }
-        while Instant::now() < next_tick {
-            std::hint::spin_loop();
+        if idle_poll {
+            if !wait.is_zero() {
+                std::thread::sleep(wait);
+            }
+            idle_poll = false;
+        } else {
+            if wait > TICK_SPIN_TAIL {
+                std::thread::sleep(wait - TICK_SPIN_TAIL);
+            }
+            while Instant::now() < next_tick {
+                std::hint::spin_loop();
+            }
         }
         let capture_start = Instant::now();
         source.set_hide_video_cursor(controls.hide_video_cursor.load(Ordering::Relaxed));
@@ -661,15 +781,14 @@ fn capture_loop(
             0
         };
         #[cfg(windows)]
-        let status = source
-            .gpu_mode(
-                allow_gpu
-                    && !shared.disable_gpu.load(Ordering::Acquire)
-                    && PixelFormat::from_code(controls.pixel_format.load(Ordering::Relaxed))
-                        == PixelFormat::Nv12
-                    && *controls.encoder_preference.lock().unwrap() != EncoderPreference::Software,
-            )
-            .and_then(|_| source.next_frame(vblank_wait_ms));
+        let status = {
+            let gpu_ok = allow_gpu
+                && !shared.disable_gpu.load(Ordering::Acquire)
+                && *controls.encoder_preference.lock().unwrap() != EncoderPreference::Software;
+            source
+                .gpu_mode(gpu_ok)
+                .and_then(|_| source.next_frame(vblank_wait_ms))
+        };
         #[cfg(not(windows))]
         let status = source.next_frame(vblank_wait_ms);
         shared.capture_ms.record(capture_start.elapsed());
@@ -704,6 +823,12 @@ fn capture_loop(
                 let cur_reconfig = controls.encoder_reconfigure_seq.load(Ordering::Acquire);
                 let repeated = status == FrameStatus::Unchanged;
                 if repeated {
+                    let input_boosted = controls.input_boost_active();
+                    let idle_interval = if input_boosted {
+                        interval.max(IDLE_REPEAT_MIN_INTERVAL)
+                    } else {
+                        interval.max(VRR_IDLE_INTERVAL)
+                    };
                     let urgent = last_emitted_at.is_none()
                         || consecutive_unchanged < TAIL_REPEAT_FRAMES
                         || keyframe_req.load(Ordering::Acquire)
@@ -711,15 +836,15 @@ fn capture_loop(
                         || (w, h) != last_dims
                         || last_emitted_at.is_some_and(|t| {
                             // 80% 阈值吸收节拍抖动，避免每隔一拍就跳帧导致帧率读数锯齿。
-                            now.duration_since(t) >= interval.max(IDLE_REPEAT_MIN_INTERVAL) * 4 / 5
+                            now.duration_since(t) >= idle_interval * 4 / 5
                         });
                     consecutive_unchanged = consecutive_unchanged.saturating_add(1);
                     if !urgent {
                         shared.stats.lock().unwrap().skipped_idle += 1;
-                        next_tick += interval;
-                        if next_tick + interval * 4 < Instant::now() {
-                            next_tick = Instant::now() + interval;
-                        }
+                        // Wave 4：空闲探测间隔取 VRR_IDLE_POLL 与正常拍点间隔的较大值，避免高帧率下
+                        // 以拍点频率空转唤醒；并标记整段睡眠不做尾段自旋。
+                        next_tick = now + VRR_IDLE_POLL.max(interval);
+                        idle_poll = true;
                         continue;
                     }
                 } else {
@@ -729,27 +854,85 @@ fn capture_loop(
                 // RD17：目标像素格式变化（清晰文字模式）时丢弃缓存缓冲，按新格式重转。
                 // RD21.5：缓存复用只允许用于「画面未变」的重复帧；Fresh 帧必须重新转换，
                 // 否则尺寸/格式不变时旧像素会被无限复用、画面冻在首帧（真机症状：2fps 幻灯片 + 输入看似无效）。
-                let format = PixelFormat::from_code(controls.pixel_format.load(Ordering::Relaxed));
-                // Phase 4：HDR 源（frame10 非空）时，P010 目标走透传、其余走色调映射 NV12；
-                // SDR 源保持原有 BgraFrame 路径不变。
+                let mut format =
+                    PixelFormat::from_code(controls.pixel_format.load(Ordering::Relaxed));
+                // Phase 1：HDR 源（scRGB FP16 或 10 位帧）才允许 P010 透传；源为 SDR 或编码
+                // 不是 HEVC 时自动复位为 NV12（HEVC 10 位能力只挂在 HEVC 上）。
                 let hdr10 = source.frame10();
+                // GPU 直通采集时像素留在 D3D11 纹理里，BgraFrame::scrgb/frame10 均为空；
+                // 需要检查采集纹理本身是否为 HDR 格式（FP16 scRGB / R10G10B10A2）。
+                #[cfg(windows)]
+                let gpu_texture_hdr = source.texture().is_some() && source.texture_is_hdr();
+                #[cfg(not(windows))]
+                let gpu_texture_hdr = false;
+                let source_is_hdr = frame.scrgb.is_some() || hdr10.is_some() || gpu_texture_hdr;
+                if format == PixelFormat::P010
+                    && (!controls.allow_hdr_passthrough.load(Ordering::Acquire)
+                        || (!source_is_hdr && !frame.gdi_fallback)
+                        || !matches!(
+                            VideoCodec::from_code(controls.codec.load(Ordering::Acquire)),
+                            VideoCodec::Hevc | VideoCodec::Av1
+                        ))
+                {
+                    format = PixelFormat::Nv12;
+                    controls
+                        .pixel_format
+                        .store(format.code(), Ordering::Release);
+                }
+                let hdr_info = frame.hdr;
+                let hdr_transfer = if format == PixelFormat::P010 {
+                    if hdr_info.is_hlg {
+                        HdrTransfer::Hlg
+                    } else {
+                        HdrTransfer::Pq
+                    }
+                } else {
+                    HdrTransfer::Sdr
+                };
+                let sdr_white_nits = hdr_info.sdr_white_nits.max(80.0);
+                let max_display_nits = hdr_info.effective_peak_nits();
                 let cached = if repeated {
                     cached_nv12
                         .as_ref()
                         .filter(|(cw, ch, _, cf)| *cw == w && *ch == h && *cf == format)
+                        .map(|(cw, ch, buf, cf)| (*cw, *ch, Arc::clone(buf), *cf))
+                } else {
+                    None
+                };
+                // 非重复帧若源提供了脏矩形且未缩放，可在上一帧转换缓存上做区域增量
+                // 更新，避免 4:4:4 / CPU NV12 路径整帧重算。
+                let partial_base = if !repeated
+                    && frame.scrgb.is_none()
+                    && hdr10.is_none()
+                    && w == frame.width
+                    && h == frame.height
+                {
+                    source.dirty_rect().and_then(|rect| {
+                        if rect.is_empty() {
+                            return None;
+                        }
+                        let cache_matches = cached_nv12
+                            .as_ref()
+                            .is_some_and(|(cw, ch, _, cf)| *cw == w && *ch == h && *cf == format);
+                        if !cache_matches {
+                            return None;
+                        }
+                        // Wave 5：把缓存所有权直接交给增量转换，避免持有额外 Arc 引用导致
+                        // `Arc::make_mut` 在每次脏区更新时复制整帧 NV12。
+                        cached_nv12.take().map(|(_, _, buf, _)| (rect, buf))
+                    })
                 } else {
                     None
                 };
                 #[cfg(windows)]
+                // GPU 转换器支持 BGRA/scRGB → NV12/P010/AYUV 4:4:4。
                 let texture = source.texture();
                 #[cfg(windows)]
-                // Phase 4：HDR 源不走 GPU 纹理直编（gpu.rs 只做 NV12），强制走 CPU 转换；
-                // 其余格式维持原有「非 NV12 跳过纹理帧」语义。
-                if texture.is_some() && format != PixelFormat::Nv12 && hdr10.is_none() {
-                    continue;
-                }
-                #[cfg(windows)]
-                let gpu = texture.is_some() && format == PixelFormat::Nv12 && hdr10.is_none();
+                let gpu = texture.is_some()
+                    && matches!(
+                        format,
+                        PixelFormat::Nv12 | PixelFormat::P010 | PixelFormat::Yuv444
+                    );
                 #[cfg(not(windows))]
                 let gpu = false;
                 let data: Arc<Vec<u8>> = if gpu {
@@ -758,19 +941,53 @@ fn capture_loop(
                 } else {
                     match cached {
                         // 静止画面且复用有效：只加引用计数，不拷贝像素。
-                        Some((_, _, buf, _)) => Arc::clone(buf),
+                        Some((_, _, buf, _)) => buf,
                         None => {
                             let conversion_start = Instant::now();
-                            // Phase 4：有 10 位源时按目标分发（P010 透传 / 色调映射 NV12），
-                            // 峰值亮度默认 1000 nits（无显示器实时亮度时取 HDR10 常见标称）。
-                            let fresh = Arc::new(if let Some(f10) = hdr10 {
-                                convert_hdr_frame(f10, w, h, format, 1000.0)
+                            if let Some((rect, base)) = partial_base {
+                                let mut next = base;
+                                let buf: &mut Vec<u8> = Arc::make_mut(&mut next);
+                                if crate::video::bgra_to_region(
+                                    frame,
+                                    w,
+                                    h,
+                                    format,
+                                    rect,
+                                    buf.as_mut_slice(),
+                                ) {
+                                    shared.conversion_ms.record(conversion_start.elapsed());
+                                    cached_nv12 = Some((w, h, Arc::clone(&next), format));
+                                    next
+                                } else {
+                                    let fresh = Arc::new(convert_bgra(frame, w, h, format));
+                                    shared.conversion_ms.record(conversion_start.elapsed());
+                                    cached_nv12 = Some((w, h, Arc::clone(&fresh), format));
+                                    fresh
+                                }
                             } else {
-                                convert_bgra(frame, w, h, format)
-                            });
-                            shared.conversion_ms.record(conversion_start.elapsed());
-                            cached_nv12 = Some((w, h, Arc::clone(&fresh), format));
-                            fresh
+                                let fresh = Arc::new(if let Some(sc) = frame.scrgb.as_ref() {
+                                    let mut out = Vec::new();
+                                    if format == PixelFormat::P010 {
+                                        crate::video::scrgb_to_p010(
+                                            sc,
+                                            w,
+                                            h,
+                                            hdr_transfer,
+                                            &mut out,
+                                        );
+                                    } else {
+                                        crate::video::scrgb_to_nv12(sc, w, h, &hdr_info, &mut out);
+                                    }
+                                    out
+                                } else if let Some(f10) = hdr10 {
+                                    convert_hdr_frame(f10, w, h, format, max_display_nits)
+                                } else {
+                                    convert_bgra(frame, w, h, format)
+                                });
+                                shared.conversion_ms.record(conversion_start.elapsed());
+                                cached_nv12 = Some((w, h, Arc::clone(&fresh), format));
+                                fresh
+                            }
                         }
                     }
                 };
@@ -782,6 +999,7 @@ fn capture_loop(
                     #[cfg(windows)]
                     texture,
                     generation: generation | u64::from(gpu),
+                    reconfig_seq: cur_reconfig,
                     data,
                     width: w,
                     height: h,
@@ -789,6 +1007,9 @@ fn capture_loop(
                     queued_at: Instant::now(),
                     repeated,
                     format,
+                    hdr_transfer,
+                    sdr_white_nits,
+                    max_display_nits,
                 });
                 if dropped > 0 {
                     // RD18：采集侧丢帧 = 编码跟不上，Host 的自适应必须看得见。
@@ -854,9 +1075,14 @@ fn capture_loop(
     }
 }
 
+/// Phase 2：判断编码器输入像素格式是否为 HDR（P010）。
+fn accepted_pixel_is_hdr(p: PixelFormat) -> bool {
+    p == PixelFormat::P010
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_loop(
-    cfg: PipelineConfig,
+    _cfg: PipelineConfig,
     mut make_encoder: EncoderFactory,
     mut sink: Sink,
     shared: Arc<Shared>,
@@ -869,6 +1095,8 @@ fn encode_loop(
     let mut encoder: Option<Box<dyn Encoder>> = None;
     let mut current: (u32, u32) = (0, 0);
     let mut active_fps: u32 = 0;
+    let mut active_transfer = HdrTransfer::Sdr;
+    let mut active_codec: Option<VideoCodec> = None;
     let mut applied_bitrate = 0;
     let mut active_generation = None;
     #[cfg(windows)]
@@ -900,6 +1128,7 @@ fn encode_loop(
             continue;
         }
         let cur_reconfig = controls.encoder_reconfigure_seq.load(Ordering::Acquire);
+        let live_codec = VideoCodec::from_code(controls.codec.load(Ordering::Acquire));
         let cur_fps = controls.target_fps.load(Ordering::Relaxed).clamp(1, 144);
         let want_br = controls
             .target_bitrate
@@ -913,10 +1142,12 @@ fn encode_loop(
         let need_rebuild = encoder
             .as_ref()
             .is_none_or(|e| e.pixel_format() != frame.format)
+            || active_codec != Some(live_codec)
+            || active_transfer != frame.hdr_transfer
             || current != (frame.width, frame.height)
             || active_fps != cur_fps
             || active_generation != Some(frame.generation)
-            || cur_reconfig != seen_reconfig_seq
+            || (cur_reconfig != seen_reconfig_seq && frame.reconfig_seq == cur_reconfig)
             || rejected_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(3));
         if need_rebuild {
             seen_reconfig_seq = cur_reconfig;
@@ -945,14 +1176,43 @@ fn encode_loop(
                 gop: cur_fps.saturating_mul(30).max(1),
                 preference: effective_pref,
                 pixel_format: frame.format,
-                codec: cfg.codec,
+                codec: live_codec,
+                hdr_transfer: frame.hdr_transfer,
+                sdr_white_nits: frame.sdr_white_nits,
+                max_display_nits: frame.max_display_nits,
             };
+            let mut fallback_reason: Option<String> = None;
             #[cfg(windows)]
             let mut opened = if let Some(texture) = &frame.texture {
                 pending_gpu = 0;
                 match crate::win::mf::open_gpu(&ec, texture) {
                     Ok(enc) => Ok(enc),
+                    Err(err) if ec.pixel_format == PixelFormat::Yuv444 => {
+                        // 非 NVIDIA 卡不支持 HEVC 4:4:4 原生编码时仅回落 NV12，不能永久禁用 GPU 管线。
+                        if std::env::var_os("MRD_DEBUG_PROBE").is_some() {
+                            eprintln!("[rd-pipe] open_gpu(Yuv444) failed: {err}, retry NV12");
+                        }
+                        shared.stats.lock().unwrap().gpu_fallback = Some(err.to_string());
+                        fallback_reason = Some("yuv444_encoder_unavailable".into());
+                        ec.pixel_format = PixelFormat::Nv12;
+                        ec.hdr_transfer = HdrTransfer::Sdr;
+                        controls
+                            .pixel_format
+                            .store(PixelFormat::Nv12.code(), Ordering::Release);
+                        match crate::win::mf::open_gpu(&ec, texture) {
+                            Ok(enc) => Ok(enc),
+                            Err(err2) => {
+                                shared.stats.lock().unwrap().gpu_fallback = Some(err2.to_string());
+                                shared.disable_gpu.store(true, Ordering::Release);
+                                keyframe_req.store(true, Ordering::Release);
+                                continue;
+                            }
+                        }
+                    }
                     Err(err) => {
+                        if std::env::var_os("MRD_DEBUG_PROBE").is_some() {
+                            eprintln!("[rd-pipe] open_gpu({:?}) failed: {err}", ec.pixel_format);
+                        }
                         shared.stats.lock().unwrap().gpu_fallback = Some(err.to_string());
                         shared.disable_gpu.store(true, Ordering::Release);
                         keyframe_req.store(true, Ordering::Release);
@@ -965,9 +1225,21 @@ fn encode_loop(
             #[cfg(not(windows))]
             let mut opened = make_encoder(&ec);
             if opened.is_err() && ec.pixel_format != PixelFormat::Nv12 {
-                // Phase 4：Yuv444/P010 都可能因 MFT 不支持而打不开；统一回落 NV12 并写回共享状态，
-                // 让采集线程下一帧就按 NV12 转换（HDR 源走色调映射由转换层决定）。
+                if std::env::var_os("MRD_DEBUG_PROBE").is_some() {
+                    eprintln!(
+                        "[rd-pipe] encoder {:?} open failed: {}",
+                        ec.pixel_format,
+                        opened
+                            .as_ref()
+                            .err()
+                            .map(|e| e.to_string())
+                            .unwrap_or_default()
+                    );
+                }
+                // Phase 1：P010/YUV444 编码器打不开时统一回落 NV12，并记录真实回退原因。
+                fallback_reason = Some(format!("{}_encoder_unavailable", ec.pixel_format.as_str()));
                 ec.pixel_format = PixelFormat::Nv12;
+                ec.hdr_transfer = HdrTransfer::Sdr;
                 controls
                     .pixel_format
                     .store(PixelFormat::Nv12.code(), Ordering::Release);
@@ -975,18 +1247,50 @@ fn encode_loop(
             }
 
             match opened {
-                Ok(new_encoder) => {
+                Ok(mut new_encoder) => {
+                    new_encoder.configure_dynamic_hdr(
+                        controls.allow_hdr_passthrough.load(Ordering::Relaxed)
+                            && matches!(ec.codec, VideoCodec::Hevc | VideoCodec::Av1)
+                            && accepted_pixel_is_hdr(new_encoder.pixel_format()),
+                        controls.hdr_target_peak_nits.load(Ordering::Relaxed),
+                    );
                     let accepted = new_encoder.pixel_format();
                     if accepted != ec.pixel_format {
+                        if std::env::var_os("MRD_DEBUG_PROBE").is_some() {
+                            eprintln!(
+                                "[rd-pipe] encoder accepted {:?} instead of {:?}",
+                                accepted, ec.pixel_format
+                            );
+                        }
                         // 编码器内部协商后回落：让采集线程下一帧直接产它要的格式。
+                        fallback_reason.get_or_insert_with(|| {
+                            format!("encoder_fallback_{}", accepted.as_str())
+                        });
                         controls
                             .pixel_format
                             .store(accepted.code(), Ordering::Release);
+                    }
+                    let accepted_transfer = if accepted == PixelFormat::P010 {
+                        frame.hdr_transfer
+                    } else {
+                        HdrTransfer::Sdr
+                    };
+                    active_transfer = accepted_transfer;
+                    if std::env::var_os("MRD_DEBUG_PROBE").is_some() {
+                        eprintln!(
+                            "[rd-pipe] applied codec={live_codec:?} accepted={accepted:?} transfer={accepted_transfer:?} fallback={fallback_reason:?}"
+                        );
+                    }
+                    controls.set_applied(
+                        live_codec,
+                        accepted,
+                        accepted_transfer,
+                        fallback_reason.clone(),
+                    );
+                    if frame.format != accepted {
                         // 已建好的编码器只认 accepted；本帧是旧格式，跳过它等下一帧，
                         // 否则长度校验会一直失败、永远追不上。
-                        if frame.format != accepted {
-                            continue;
-                        }
+                        continue;
                     }
                     let mut stats = shared.stats.lock().unwrap();
                     stats.encoder_name = new_encoder.name().to_string();
@@ -1003,6 +1307,7 @@ fn encode_loop(
                     encoder = Some(new_encoder);
                     encoder_emitted_any = false;
                     active_generation = Some(frame.generation);
+                    active_codec = Some(live_codec);
                     current = (frame.width, frame.height);
                     applied_bitrate = cur_br;
                 }
@@ -1037,6 +1342,27 @@ fn encode_loop(
         let pts_100ns = raw_pts.max(last_pts_100ns + 1);
         last_pts_100ns = pts_100ns;
         let started = Instant::now();
+        #[cfg(windows)]
+        if let Some(texture) = &frame.texture {
+            let custom_dynamic = std::env::var_os("MRD_ENABLE_CUSTOM_DYNAMIC_SEI").is_some();
+            let dynamic_hdr = custom_dynamic
+                && controls.allow_hdr_passthrough.load(Ordering::Relaxed)
+                && controls.dynamic_hdr_metadata.load(Ordering::Acquire)
+                && enc.pixel_format() == PixelFormat::P010
+                && active_transfer == HdrTransfer::Pq;
+            let target_peak = controls.hdr_target_peak_nits.load(Ordering::Relaxed);
+            enc.configure_dynamic_hdr(dynamic_hdr, target_peak);
+            if dynamic_hdr {
+                if let Some(stats) = enc.analyze_texture(texture) {
+                    if let Some(meta) =
+                        crate::hdr_meta::DynamicHdrMeta::from_stats(stats, target_peak)
+                    {
+                        enc.push_sei(crate::hdr_meta::build_hdr10plus_sei_nal(&meta));
+                        enc.push_sei(crate::hdr_meta::build_hdr_vivid_sei_nal(&meta));
+                    }
+                }
+            }
+        }
         #[cfg(windows)]
         let encoded = if let Some(texture) = &frame.texture {
             match enc.encode_texture(texture, pts_100ns) {
@@ -1270,6 +1596,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn initial_applied_snapshot_matches_p010_hdr_negotiation() {
+        let mut c = cfg();
+        c.pixel_format = PixelFormat::P010;
+        c.codec = VideoCodec::Hevc;
+        let controls = DynamicStreamControls::from_config(&c);
+        let (codec, fmt, transfer, reason, _) = controls.applied_snapshot();
+        assert_eq!(codec, VideoCodec::Hevc);
+        assert_eq!(fmt, PixelFormat::P010);
+        assert_eq!(transfer, HdrTransfer::Pq);
+        assert!(reason.is_none());
+    }
+
     fn source(
         w: u32,
         h: u32,
@@ -1453,6 +1792,26 @@ mod tests {
     }
 
     #[test]
+    fn input_boost_reactivates_full_fps_window() {
+        let controls = DynamicStreamControls::from_config(&cfg());
+        assert!(!controls.input_boost_active());
+        controls.note_input();
+        assert!(
+            controls.input_boost_active(),
+            "input must boost within window"
+        );
+        // 人为把最后输入时间往后推，超过 150ms 窗口后应自动失效。
+        let old = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            - VRR_INPUT_BOOST_MS
+            - 10;
+        controls.last_input_ms.store(old, Ordering::Relaxed);
+        assert!(!controls.input_boost_active());
+    }
+
+    #[test]
     fn static_screen_emits_steady_repeats_at_tick_rate() {
         let opens = Arc::new(AtomicUsize::new(0));
         let written = Arc::new(Mutex::new(Vec::<bool>::new()));
@@ -1469,19 +1828,18 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
         )
         .unwrap();
-        // RD21.13：静止画面按节拍稳定出重复帧（50fps×1.2s≈60 帧），不再压到 2fps 保活；
-        // 帧率读数须稳定在预设值，画面变化也总在下一拍跟随。允许启动期少量节拍丢失。
+        // Phase 2 VRR：静止桌面降到 5fps 保活（50fps×1.2s 仅约 6 帧），节省带宽与 GPU。
         assert!(
-            stats.encoded_frames >= 40,
-            "static screen should emit steady repeats, got {}",
+            (3..=15).contains(&stats.encoded_frames),
+            "static screen should emit 5fps keepalive, got {}",
             stats.encoded_frames
         );
         assert!(
-            stats.skipped_idle <= 15,
-            "static screen should rarely skip ticks now, skipped={}",
+            stats.skipped_idle >= 20,
+            "static screen should skip most ticks, skipped={}",
             stats.skipped_idle
         );
-        assert!(stats.captured_repeated >= 20);
+        assert!(stats.captured_repeated >= 3);
         assert!(stats.keyframes >= 1);
         assert_eq!((stats.output_width, stats.output_height), (640, 360));
         assert_eq!(stats.encoder_name, "fake");
@@ -1522,10 +1880,10 @@ mod tests {
             "first frame + 2 keyframe requests must produce >=3 keyframes, got {}",
             keyframes.load(Ordering::SeqCst)
         );
-        // RD21.13：静止期也按节拍出帧（650ms×50fps≈32），关键帧请求在下一拍内被消费。
+        // Phase 2 VRR：静止保活 + 输入关键帧请求立即唤醒，总帧数受 5fps 保活约束。
         assert!(
-            stats.encoded_frames >= 20,
-            "steady emission expected, got {}",
+            (3..=16).contains(&stats.encoded_frames),
+            "VRR keepalive + keyframe wake expected, got {}",
             stats.encoded_frames
         );
     }
@@ -1534,7 +1892,9 @@ mod tests {
     fn active_motion_stays_at_full_rate_without_idle_skips() {
         let stats = run(
             cfg(),
-            Box::new(move || Ok(source(1280, 720, 1, None))),
+            // 与 cfg() 的 640×360 对齐：debug 构建下 1280×720 软件转换在并行测试时会把
+            // 实际出帧数压到阈值附近，缩小输入只去掉调度抖动，不改变「持续出帧 vs VFR 保活」语义。
+            Box::new(move || Ok(source(640, 360, 1, None))),
             encoder_factory(Arc::new(AtomicUsize::new(0))),
             Box::new(|_| Ok(())),
             // 800ms 窗口吸收 debug 构建下启动开销（500ms 时编码数在临界线附近抖动）。
