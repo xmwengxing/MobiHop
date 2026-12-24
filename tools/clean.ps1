@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     MobiHop 磁盘卫生清理器：按档位清理 `target/` 构建产物，并给出体积报告。
 
@@ -29,8 +29,9 @@
     pwsh -File tools/clean.ps1 -Tier deep          # 彻底重置 debug 缓存
 
 .NOTES
-    清理期间不要跑 cargo；脚本检测到
-    cargo / rustc 进程会拒绝执行（-Force 可跳过检测）。
+    清理期间不要跑 cargo；脚本检测到 cargo / rustc 进程会拒绝执行（-Force 可跳过检测）。
+    释放量只统计已确认删除的内容；只要有项目未删干净（占用/权限等），退出码为 1，
+    report / dry-run 和全部清理成功时退出码为 0。
 #>
 [CmdletBinding()]
 param(
@@ -54,75 +55,195 @@ Set-Location $root
 # 体积阈值：超过则提示清理（实测：一次完整 workspace 测试后 debug 缓存约 60–90 GB）。
 $warnBytes = 80GB
 
-function Get-TreeBytes([string]$path) {
-    if (-not (Test-Path -LiteralPath $path)) { return 0 }
-    if (Test-Path -LiteralPath $path -PathType Leaf) { return (New-Object System.IO.FileInfo $path).Length }
-    $sum = 0L
-    try {
-        foreach ($f in [System.IO.Directory]::EnumerateFiles($path, '*', [System.IO.SearchOption]::AllDirectories)) {
-            try { $sum += (New-Object System.IO.FileInfo $f).Length } catch { }
-        }
-    } catch { }
-    return $sum
-}
-
 function Format-Size([long]$bytes) {
     if ($bytes -ge 1GB) { return ('{0:N2} GB' -f ($bytes / 1GB)) }
     if ($bytes -ge 1MB) { return ('{0:N1} MB' -f ($bytes / 1MB)) }
     return ('{0:N0} KB' -f ($bytes / 1KB))
 }
 
+# 统一转成相对于仓库根的完整反斜杠路径（避免 cmd /c rd 把正斜杠当成命令开关）。
+function Resolve-CleanPath([string]$path) {
+    $candidate = if ([System.IO.Path]::IsPathRooted($path)) { $path } else { Join-Path $root $path }
+    return [System.IO.Path]::GetFullPath($candidate)
+}
+
+# 手工按单目录粒度枚举文件：单个坏文件、超长路径、权限异常子目录只跳过当前项，
+# 不会像 lazy EnumerateFiles(AllDirectories) 那样一次 MoveNext 异常中止整棵树。
+# 目录 junction / symlink 一律不跟随（既不重复计入体积，也不跨链接处理外部内容）。
+function Get-SafeFileInfos([string]$path) {
+    if (-not (Test-Path -LiteralPath $path)) { return }
+    if (Test-Path -LiteralPath $path -PathType Leaf) {
+        try { Write-Output (New-Object System.IO.FileInfo $path) } catch { }
+        return
+    }
+    $stack = New-Object 'System.Collections.Generic.Stack[string]'
+    $stack.Push($path)
+    while ($stack.Count -gt 0) {
+        $dir = $stack.Pop()
+        $files = @()
+        try { $files = @([System.IO.Directory]::EnumerateFiles($dir)) } catch { $files = @() }
+        foreach ($f in $files) {
+            try {
+                $fi = New-Object System.IO.FileInfo $f
+                $null = $fi.Length
+                $null = $fi.LastWriteTimeUtc
+                Write-Output $fi
+            } catch { }
+        }
+        $subdirs = @()
+        try { $subdirs = @([System.IO.Directory]::EnumerateDirectories($dir)) } catch { $subdirs = @() }
+        foreach ($d in $subdirs) {
+            try {
+                $attr = [System.IO.File]::GetAttributes($d)
+                if (($attr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                $stack.Push($d)
+            } catch { }
+        }
+    }
+}
+
+function Get-ChildDirsSafe([string]$path) {
+    $result = New-Object System.Collections.ArrayList
+    $stack = New-Object 'System.Collections.Generic.Stack[string]'
+    $stack.Push($path)
+    while ($stack.Count -gt 0) {
+        $dir = $stack.Pop()
+        $subdirs = @()
+        try { $subdirs = @([System.IO.Directory]::EnumerateDirectories($dir)) } catch { $subdirs = @() }
+        foreach ($d in $subdirs) {
+            try {
+                $attr = [System.IO.File]::GetAttributes($d)
+                if (($attr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                [void]$result.Add($d)
+                $stack.Push($d)
+            } catch { }
+        }
+    }
+    return $result
+}
+
+function Get-TreeBytes([string]$path) {
+    $full = Resolve-CleanPath $path
+    if (-not (Test-Path -LiteralPath $full)) { return [long]0 }
+    try {
+        $attr = [System.IO.File]::GetAttributes($full)
+        if (($attr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return [long]0 }
+    } catch { }
+    $sum = 0L
+    foreach ($fi in Get-SafeFileInfos $full) {
+        try { $sum += $fi.Length } catch { }
+    }
+    return $sum
+}
+
+function Remove-FileVerified([string]$filePath) {
+    try { [System.IO.File]::Delete(("\\?\" + $filePath)) } catch { }
+    if (Test-Path -LiteralPath $filePath) {
+        Remove-Item -LiteralPath $filePath -Force -ErrorAction SilentlyContinue
+    }
+    return (-not (Test-Path -LiteralPath $filePath))
+}
+
+function Remove-ContainerVerified([string]$dirPath) {
+    # 若传入的本身就是目录链接，只删除链接本体，绝不递归删除链接目标。
+    try {
+        $attr = [System.IO.File]::GetAttributes($dirPath)
+        if (($attr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            [System.IO.Directory]::Delete($dirPath, $false)
+            return (-not (Test-Path -LiteralPath $dirPath))
+        }
+    } catch { }
+
+    # 优先 .NET 长路径删除；失败再回落到标准反斜杠全路径的 rd 与 Remove-Item。
+    try { [System.IO.Directory]::Delete(("\\?\" + $dirPath), $true) } catch { }
+    if (Test-Path -LiteralPath $dirPath) {
+        & cmd /c rd /s /q "$dirPath" 2>$null | Out-Null
+    }
+    if (Test-Path -LiteralPath $dirPath) {
+        Remove-Item -LiteralPath $dirPath -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    return (-not (Test-Path -LiteralPath $dirPath))
+}
+
 $script:freed = 0L
+$script:failed = 0
 $script:actions = New-Object System.Collections.ArrayList
 
 function Remove-Tree([string]$path, [string]$label) {
-    $bytes = Get-TreeBytes $path
-    if ($bytes -eq 0 -and -not (Test-Path -LiteralPath $path)) { return }
-    [void]$script:actions.Add([pscustomobject]@{ Action = $label; Path = $path; Size = (Format-Size $bytes) })
-    if ($DryRun) { $script:freed += $bytes; return }
-    try {
-        # Remove-Item 逐文件删除在十万级文件上要几分钟；`rd /s /q` 快一个数量级。
-        if (Test-Path -LiteralPath $path -PathType Container) {
-            & cmd /c rd /s /q "$path" 2>$null | Out-Null
-        } else {
-            Remove-Item -LiteralPath $path -Force -ErrorAction Stop
-        }
+    $full = Resolve-CleanPath $path
+    if (-not (Test-Path -LiteralPath $full)) { return }
+    $isDir = Test-Path -LiteralPath $full -PathType Container
+    $bytes = if ($isDir) { Get-TreeBytes $full } else { (New-Object System.IO.FileInfo $full).Length }
+    if ($DryRun) {
         $script:freed += $bytes
-        Write-Host ("  removed  {0,-14} {1}" -f (Format-Size $bytes), $path) -ForegroundColor DarkGray
-    } catch {
-        Write-Host ("  FAILED   {0}  ({1})" -f $path, $_.Exception.Message) -ForegroundColor Red
+        [void]$script:actions.Add([pscustomobject]@{ Action = $label; Path = $full; Size = (Format-Size $bytes) })
+        Write-Host ("  would remove  {0,-14} {1}" -f (Format-Size $bytes), $full) -ForegroundColor DarkGray
+        return
+    }
+    $ok = if ($isDir) { Remove-ContainerVerified $full } else { Remove-FileVerified $full }
+    if ($ok) {
+        $script:freed += $bytes
+        [void]$script:actions.Add([pscustomobject]@{ Action = $label; Path = $full; Size = (Format-Size $bytes) })
+        Write-Host ("  removed  {0,-14} {1}" -f (Format-Size $bytes), $full) -ForegroundColor DarkGray
+    } else {
+        $remainBytes = 0L
+        if (Test-Path -LiteralPath $full -PathType Container) { $remainBytes = Get-TreeBytes $full }
+        elseif (Test-Path -LiteralPath $full) { try { $remainBytes = (New-Object System.IO.FileInfo $full).Length } catch { } }
+        $actualFreed = [math]::Max(0L, ($bytes - $remainBytes))
+        $script:freed += $actualFreed
+        $script:failed++
+        [void]$script:actions.Add([pscustomobject]@{ Action = "$label（未完成）"; Path = $full; Size = ("剩余 " + (Format-Size $remainBytes)) })
+        Write-Host ("  FAILED   {0}  (残留 {1}；只计入实际删除的 {2})" -f $full, (Format-Size $remainBytes), (Format-Size $actualFreed)) -ForegroundColor Red
     }
 }
 
 # 删除某个目录树下 mtime 早于 cutoff 的文件，再清掉空目录。
 function Remove-Stale([string]$path, [datetime]$cutoff, [string]$label) {
-    if (-not (Test-Path -LiteralPath $path)) { return }
+    $full = Resolve-CleanPath $path
+    if (-not (Test-Path -LiteralPath $full)) { return }
     $bytes = 0L
-    $count = 0
-    foreach ($f in [System.IO.Directory]::EnumerateFiles($path, '*', [System.IO.SearchOption]::AllDirectories)) {
+    $deletedCount = 0
+    $failCount = 0
+    foreach ($fi in Get-SafeFileInfos $full) {
         try {
-            $fi = New-Object System.IO.FileInfo $f
             if ($fi.LastWriteTimeUtc -lt $cutoff) {
-                $bytes += $fi.Length
-                $count++
-                if (-not $DryRun) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+                if ($DryRun) {
+                    $bytes += $fi.Length
+                    $deletedCount++
+                } elseif (Remove-FileVerified $fi.FullName) {
+                    $bytes += $fi.Length
+                    $deletedCount++
+                } else {
+                    $failCount++
+                }
             }
         } catch { }
     }
-    if ($count -eq 0) { return }
     if (-not $DryRun) {
         # 自底向上删空目录（fingerprint 目录被清空后留着会让 cargo 误判）。
-        Get-ChildItem -LiteralPath $path -Recurse -Directory -Force -ErrorAction SilentlyContinue |
-            Sort-Object { $_.FullName.Length } -Descending |
-            ForEach-Object {
-                if (-not (Get-ChildItem -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue)) {
-                    Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+        $dirs = @(Get-ChildDirsSafe $full) | Sort-Object { $_.Length } -Descending
+        foreach ($d in $dirs) {
+            try {
+                $hasAny = @([System.IO.Directory]::EnumerateFileSystemEntries($d))
+                if ($hasAny.Count -eq 0) {
+                    [System.IO.Directory]::Delete(("\\?\" + $d), $false)
                 }
-            }
+            } catch { }
+        }
     }
-    [void]$script:actions.Add([pscustomobject]@{ Action = $label; Path = "$path (< $($cutoff.ToLocalTime().ToString('yyyy-MM-dd HH:mm')))"; Size = (Format-Size $bytes) })
+    if ($bytes -eq 0 -and $failCount -eq 0) { return }
+    $cutoffText = $cutoff.ToLocalTime().ToString('yyyy-MM-dd HH:mm')
+    [void]$script:actions.Add([pscustomobject]@{ Action = $label; Path = "$full (< $cutoffText)"; Size = (Format-Size $bytes) })
     $script:freed += $bytes
-    Write-Host ("  removed  {0,-14} {1}  ({2} files)" -f (Format-Size $bytes), $label, $count) -ForegroundColor DarkGray
+    if ($DryRun) {
+        Write-Host ("  would remove  {0,-14} {1}  ({2} files)" -f (Format-Size $bytes), $label, $deletedCount) -ForegroundColor DarkGray
+    } else {
+        Write-Host ("  removed  {0,-14} {1}  ({2} files)" -f (Format-Size $bytes), $label, $deletedCount) -ForegroundColor DarkGray
+    }
+    if ($failCount -gt 0) {
+        $script:failed += $failCount
+        Write-Host ("  FAILED   {0} 有 {1} 个过期文件未能删除（可能被占用）" -f $label, $failCount) -ForegroundColor Red
+    }
 }
 
 function Show-Report {
@@ -133,7 +254,7 @@ function Show-Report {
         @{ Name = 'target/debug/incremental'; Path = 'target/debug/incremental' },
         @{ Name = 'target/debug/examples';    Path = 'target/debug/examples' },
         @{ Name = 'target/debug/build';       Path = 'target/debug/build' },
-        @{ Name = 'target/debug 其余(含交叉编译)'; Path = 'target/debug' },
+        @{ Name = 'target/debug 其余(含交叉编译)'; Path = '' },
         @{ Name = 'target/release';           Path = 'target/release' },
         @{ Name = 'target/mh-tmp (gate TEMP)'; Path = 'target/mh-tmp' },
         @{ Name = 'target/build-installers';  Path = 'target/build-installers' },
@@ -145,15 +266,20 @@ function Show-Report {
         @{ Name = 'dist (安装包/SBOM)';       Path = 'dist' }
     )
     $targetTotal = Get-TreeBytes 'target'
+    # 每个目录只扫描一次，减去子目录时直接复用已算出的值，避免重复遍历数十 GB 缓存目录。
+    $sizeMap = @{}
     foreach ($r in $rows) {
-        $b = Get-TreeBytes $r.Path
-        if ($b -eq 0) { continue }
-        # target/debug 其余 = 总和减去已单独列出的子目录，避免重复计数。
+        if ($r.Path) { $sizeMap[$r.Path] = Get-TreeBytes $r.Path }
+    }
+    foreach ($r in $rows) {
         if ($r.Name -like 'target/debug 其余*') {
-            $b = $targetTotal - (Get-TreeBytes 'target/debug/deps') - (Get-TreeBytes 'target/debug/incremental') -
-                 (Get-TreeBytes 'target/debug/examples') - (Get-TreeBytes 'target/debug/build') -
-                 (Get-TreeBytes 'target/release') - (Get-TreeBytes 'target/mh-tmp') - (Get-TreeBytes 'target/build-installers')
+            $b = $targetTotal - ($sizeMap['target/debug/deps'] + $sizeMap['target/debug/incremental'] +
+                 $sizeMap['target/debug/examples'] + $sizeMap['target/debug/build'] +
+                 $sizeMap['target/release'] + $sizeMap['target/mh-tmp'] + $sizeMap['target/build-installers'])
             if ($b -le 0) { continue }
+        } else {
+            $b = $sizeMap[$r.Path]
+            if ($b -eq 0) { continue }
         }
         Write-Host ("  {0,-38} {1,10}" -f $r.Name, (Format-Size $b))
     }
@@ -188,21 +314,40 @@ Remove-Tree 'target/debug/incremental' 'incremental'
 
 # deps 下的 .o 是 rustc 的中间件，cargo 的 freshness 判定只看 rlib/rmeta/可执行文件，
 # 这些 .o 永不复用（实测单仓库可堆到 5 GB 以上）。
-$oFiles = @(Get-ChildItem 'target/debug/deps' -Filter '*.o' -File -Force -ErrorAction SilentlyContinue)
+$depsDir = Resolve-CleanPath 'target/debug/deps'
+$oFiles = @(Get-ChildItem -LiteralPath $depsDir -Filter '*.o' -File -Force -ErrorAction SilentlyContinue)
 if ($oFiles.Count -gt 0) {
-    $oBytes = ($oFiles | Measure-Object -Property Length -Sum).Sum
-    [void]$script:actions.Add([pscustomobject]@{ Action = 'deps/*.o'; Path = "$($oFiles.Count) 个编译中间件"; Size = (Format-Size $oBytes) })
-    if (-not $DryRun) { $oFiles | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue } }
-    $script:freed += $oBytes
-    Write-Host ("  removed  {0,-14} target/debug/deps/*.o ({1} files)" -f (Format-Size $oBytes), $oFiles.Count) -ForegroundColor DarkGray
+    $oBytes = 0L
+    $oDeleted = 0
+    $oFailed = 0
+    foreach ($of in $oFiles) {
+        if ($DryRun) {
+            $oBytes += $of.Length
+            $oDeleted++
+        } elseif (Remove-FileVerified $of.FullName) {
+            $oBytes += $of.Length
+            $oDeleted++
+        } else {
+            $oFailed++
+        }
+    }
+    if ($oDeleted -gt 0 -or $oFailed -gt 0) {
+        [void]$script:actions.Add([pscustomobject]@{ Action = 'deps/*.o'; Path = "$oDeleted 个已清理编译中间件"; Size = (Format-Size $oBytes) })
+        $script:freed += $oBytes
+        Write-Host ("  removed  {0,-14} target/debug/deps/*.o ({1} files)" -f (Format-Size $oBytes), $oDeleted) -ForegroundColor DarkGray
+    }
+    if ($oFailed -gt 0) {
+        $script:failed += $oFailed
+        Write-Host ("  FAILED   deps/*.o 有 {0} 个文件未能删除" -f $oFailed) -ForegroundColor Red
+    }
 }
 Remove-Tree 'target/mh-tmp' 'gate TEMP'
 Remove-Tree 'target/tmp' 'tmp'
 Remove-Tree 'target/target' 'nested target'
-Get-ChildItem 'target' -Filter '*.tar.gz' -File -Force -ErrorAction SilentlyContinue | ForEach-Object {
+Get-ChildItem -LiteralPath (Resolve-CleanPath 'target') -Filter '*.tar.gz' -File -Force -ErrorAction SilentlyContinue | ForEach-Object {
     Remove-Tree $_.FullName 'tar 快照'
 }
-Get-ChildItem 'target' -Filter '*.log' -File -Force -ErrorAction SilentlyContinue | ForEach-Object {
+Get-ChildItem -LiteralPath (Resolve-CleanPath 'target') -Filter '*.log' -File -Force -ErrorAction SilentlyContinue | ForEach-Object {
     Remove-Tree $_.FullName '旧构建日志'
 }
 Remove-Tree 'crates/mhop-desktop/target/debug' '桌面端 debug'
@@ -216,7 +361,7 @@ if ($Tier -in @('standard', 'deep')) {
         Remove-Stale $p $cutoff (Split-Path -Leaf $p)
     }
     # 跨平台构建的交叉编译产物目录（如 target/x86_64-unknown-linux-gnu）同样漂移清理。
-    Get-ChildItem 'target' -Directory -Force -ErrorAction SilentlyContinue |
+    Get-ChildItem -LiteralPath (Resolve-CleanPath 'target') -Directory -Force -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -match 'unknown-linux|apple-darwin|pc-windows' } |
         ForEach-Object { Remove-Stale $_.FullName $cutoff $_.Name }
 }
@@ -238,3 +383,8 @@ if ($script:actions.Count -gt 0) {
 }
 Write-Host ("  释放：{0}   项目体积：{1} → {2}{3}" -f (Format-Size $script:freed), (Format-Size $before), (Format-Size $after), $(if ($DryRun) { '（dry-run，未实际删除）' } else { '' })) -ForegroundColor Green
 Show-Report
+
+if (-not $DryRun -and $script:failed -gt 0) {
+    Write-Host ("  清理未全部完成：{0} 个项目未能删除（文件被占用或权限限制），上方释放量仅为实际删除部分。" -f $script:failed) -ForegroundColor Red
+    exit 1
+}
