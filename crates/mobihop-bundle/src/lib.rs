@@ -649,7 +649,9 @@ Section "MobiHop Core" SecCore
   ${{If}} $0 S!= 0
     DetailPrint "Configuration setup failed (result: $0)."
     SetErrorLevel 1
-    MessageBox MB_ICONEXCLAMATION|MB_OK "Setup could not update $R1\MobiHop\node.toml (result: $0). Check the file and its permissions, then rerun Setup.$\r$\n$1" /SD IDOK
+    ; Do NOT append $1 (captured child stdout/stderr) to MessageBox: nsExec decodes pipe
+    ; output with the system ANSI codepage (GBK) while Rust prints UTF-8, producing mojibake.
+    MessageBox MB_ICONEXCLAMATION|MB_OK "Setup could not update $R1\MobiHop\node.toml (result: $0). Check $R1\MobiHop\node.toml permissions and TOML syntax, then rerun Setup." /SD IDOK
     Goto core_install_record
   ${{EndIf}}
   StrCpy $R2 1
@@ -770,7 +772,7 @@ SectionEnd
   ${{If}} $0 S!= 0
     DetailPrint "Service registration failed (result: $0)."
     SetErrorLevel 1
-    MessageBox MB_ICONEXCLAMATION|MB_OK "Setup could not register the MobiHop service (result: $0). Check $R0\MobiHop\node.toml and whether the old service is still present, then rerun Setup.$\r$\n$1" /SD IDOK
+    MessageBox MB_ICONEXCLAMATION|MB_OK "Setup could not register the MobiHop service (result: $0). Check $R0\MobiHop\node.toml and whether the old service is still present, then rerun Setup." /SD IDOK
     Goto svc_done
   ${{EndIf}}
   ; Do NOT start the service during setup: a TUN failure at that moment would
@@ -1145,6 +1147,9 @@ mod tests {
         assert!(before_acl.contains("${If} $0 S!= 0"));
         assert!(before_acl.contains("Goto svc_done"));
         assert!(!before_acl.contains("start= demand"));
+        // 失败弹窗绝不拼接子进程原始输出 $1（UTF-8 被 GBK 解码产生乱码的真实回归）。
+        assert!(!before_acl.contains(r"then rerun Setup.$\r$\n$1"));
+        assert!(!config_result.contains(r"then rerun Setup.$\r$\n$1"));
         // AutoStart + 授予交互用户启停权限；安装过程不启动服务。
         assert!(after_acl.contains("CCLCSWRPWPDTLOCRRC;;;IU"));
         assert!(!service.contains("sc.exe\" start MobiHop"));

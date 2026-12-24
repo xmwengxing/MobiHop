@@ -836,23 +836,32 @@ async fn main() -> Result<()> {
                 mobihop_node::config_migrate::LOCAL_API_LOOPBACK,
             )?;
             match report {
-                None => println!("配置文件不存在，跳过: {}", config.display()),
+                None => println!("Config file missing, skipped: {}", config.display()),
                 Some(r) if !r.changed => {
-                    println!("配置已是最新（未改动）: {}", config.display())
+                    println!(
+                        "Config already up to date (unchanged): {}",
+                        config.display()
+                    )
                 }
                 Some(r) => {
                     if r.added_local_api {
-                        println!("已补充 local_api_listen");
+                        println!("Added missing local_api_listen (loopback)");
                     }
                     if let Some(dir) = &r.fixed_data_dir {
-                        println!("已修正空 data_dir → {dir}");
+                        println!("Fixed empty data_dir -> {dir}");
                     }
                     if r.reset_placeholder {
                         // 旧模板的 CHANGE-ME 不是可用凭据：重置为未入网，由面板引导
                         // 创建/加入网络。PSK 不打印。
-                        println!("已清除模板占位符（network_name / psk），当前为未入网状态");
+                        println!("Cleared placeholder network_name/psk; node is now unconfigured");
                     }
-                    println!("配置已更新: {}", config.display());
+                    if r.migrated_official_edge {
+                        println!("Migrated retired official edge entry in [edge] (archived to custom or removed)");
+                    }
+                    if r.migrated_official_ip_mode {
+                        println!("Migrated retired connect_ip_mode=official_auto to auto_dns/custom in [edge]");
+                    }
+                    println!("Config updated: {}", config.display());
                 }
             }
             Ok(())
@@ -1711,12 +1720,15 @@ fn service_command(
         use mobihop_node::service::{SERVICE_DESCRIPTION, SERVICE_DISPLAY_NAME, SERVICE_NAME};
         match action {
             ServiceAction::Install => {
-                println!("服务名:     {SERVICE_NAME}");
-                println!("显示名:     {SERVICE_DISPLAY_NAME}");
-                println!("描述:       {SERVICE_DESCRIPTION}");
+                // 安装器（NSIS nsExec）在中文 Windows 按 GBK 解码子进程管道输出；
+                // 这里必须只输出纯 ASCII，避免 UTF-8 中文在弹窗/详情页里变乱码。
+                // SCM 里注册的显示名/描述仍走 Unicode Win32 API（见下方 spec）。
+                let _ = (SERVICE_DISPLAY_NAME, SERVICE_DESCRIPTION);
+                println!("Service name:    {SERVICE_NAME}");
+                println!("Service mode:    AutoStart, LocalSystem (Windows SCM)");
                 println!("ImagePath:  {}", command.image_path());
                 if dry_run {
-                    println!("(--dry-run: 未实际写入 SCM)");
+                    println!("(--dry-run: SCM not modified)");
                     return Ok(());
                 }
                 // 真正的 SCM 写入（P5.3）：创建服务 + 描述 + 崩溃自动重启策略。
@@ -1729,8 +1741,10 @@ fn service_command(
                         // 服务以 LocalSystem 运行：已存在的私钥必须补授 SYSTEM 读权限，
                         // 否则启动时报 `read key ... 拒绝访问 (os error 5)`（P5.2 收紧 ACL 的副作用）。
                         mobihop_node::keystore::grant_service_read(&node_config.data_dir)?;
-                        println!("已写入 SCM。启动:  sc start {SERVICE_NAME}");
-                        println!("（服务以 LocalSystem 运行，节点侧 TUN 创建无需再提权）");
+                        println!("Registered in SCM. Start with:  sc start {SERVICE_NAME}");
+                        println!(
+                            "Runs as LocalSystem (TUN creation runs with service privileges)."
+                        );
                         Ok(())
                     }
                     Err(e) => Err(e),

@@ -8,7 +8,12 @@
 //! 本模块只做**最小、幂等、保注释**的行级迁移：
 //! - 缺失 `local_api_listen` → 追加到回环地址（不暴露到局域网）；
 //! - `data_dir` 为空字符串/空引号 → 替换为平台数据目录（空值会让密钥落进 CWD）；
-//! - `network_name` / `psk` 仍是模板占位符 `CHANGE-ME` → 重置为空（未入网态）。
+//! - `network_name` / `psk` 仍是模板占位符 `CHANGE-ME` → 重置为空（未入网态）；
+//! - 已下线的托管官方边缘字段（仅安装期升级路径处理，Core `Config::load` 仍硬切拒绝）：
+//!   - `[edge]` 内 `connect_ip_mode = "official_auto"`（或 `officialAuto`）→ 有 `connect_ip`
+//!     时改为 `custom`（保住用户固定 IP），无固定 IP 时改为 `auto_dns`；
+//!   - `[edge]` 内 `mode = "official"`：有自建 `url` 时归为 `custom`；无 `url`（官方域名原为
+//!     编译期内置、文件中无地址）时移除整个 `[edge]` 段（等效关闭边缘 `off`）。
 //!
 //! 占位符为什么必须清掉：`CHANGE-ME` 会让所有安装后的机器落在同一个“网络 +
 //! 同一把 PSK”上（未配置时的隐式共享密钥），并且邀请链接会导出 `CHANGE-ME`。
@@ -39,6 +44,10 @@ pub struct MigrateReport {
     pub fixed_data_dir: Option<String>,
     /// 是否把模板占位符（`CHANGE-ME`）重置为未入网态
     pub reset_placeholder: bool,
+    /// 是否迁移了 `[edge]` 中已下线的 `mode = "official"`（归档为 custom 或移除 [edge]）
+    pub migrated_official_edge: bool,
+    /// 是否迁移了 `[edge]` 中已下线的 `connect_ip_mode = "official_auto"`
+    pub migrated_official_ip_mode: bool,
     /// 文件是否有实际改动（false = 已是目标状态，幂等）
     pub changed: bool,
 }
@@ -75,6 +84,17 @@ fn active_key_value(line: &str, key: &str) -> Option<String> {
         None => value,
     };
     Some(value.to_string())
+}
+
+fn unquote_value(value: &str) -> String {
+    value
+        .trim()
+        .trim_start_matches('"')
+        .trim_end_matches('"')
+        .trim_start_matches('\'')
+        .trim_end_matches('\'')
+        .trim()
+        .to_ascii_lowercase()
 }
 
 /// 对 `node.toml` 做幂等迁移；返回改动报告。文件不存在时返回 None。
@@ -126,21 +146,131 @@ pub fn ensure_config(
         report.reset_placeholder = true;
     }
 
-    // 2) 缺 local_api_listen → 追加（放文件末尾，附注释说明用途）。
+    // 2) 缺 local_api_listen → 插到根表区（第一个 [table] 之前）。
+    //    若直接追加到文件末尾且末尾恰好是 `[edge]` 表，local_api_listen 会被 TOML
+    //    解析进 `[edge]` 内部并触发 deny_unknown_fields。
     let has_local_api = lines
         .iter()
         .any(|l| active_key_value(l, "local_api_listen").is_some());
     if !has_local_api {
-        if !lines.is_empty() && !lines.last().is_some_and(|l| l.trim().is_empty()) {
-            lines.push(String::new());
+        let comment =
+            "# 本地控制 API（桌面托盘 / Web UI 需要；仅回环，不暴露到局域网）".to_string();
+        let kv = format!("local_api_listen = \"{local_api}\"");
+        if let Some(first_table) = lines.iter().position(|l| l.trim_start().starts_with('[')) {
+            let mut insert_lines = Vec::new();
+            if first_table > 0 && !lines[first_table - 1].trim().is_empty() {
+                insert_lines.push(String::new());
+            }
+            insert_lines.push(comment);
+            insert_lines.push(kv);
+            insert_lines.push(String::new());
+            for (offset, item) in insert_lines.into_iter().enumerate() {
+                lines.insert(first_table + offset, item);
+            }
+        } else {
+            if !lines.is_empty() && !lines.last().is_some_and(|l| l.trim().is_empty()) {
+                lines.push(String::new());
+            }
+            lines.push(comment);
+            lines.push(kv);
         }
-        lines.push("# 本地控制 API（桌面托盘 / Web UI 需要；仅回环，不暴露到局域网）".to_string());
-        lines.push(format!("local_api_listen = \"{local_api}\""));
         report.added_local_api = true;
     }
 
-    report.changed =
-        report.added_local_api || report.fixed_data_dir.is_some() || report.reset_placeholder;
+    // 3) 安装期退役官方边缘字段迁移（Core `Config::load` 本身保持硬切拒绝）。
+    //    升级安装保留旧 `node.toml`，若不先迁移，`service install` 里的 `Config::load`
+    //    会因 `official` / `official_auto` 硬切报错并导致注册服务失败。
+    if let Some(edge_start) = lines.iter().position(|l| {
+        l.trim()
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .is_some_and(|name| name.trim() == "edge")
+    }) {
+        let edge_end = lines[edge_start + 1..]
+            .iter()
+            .position(|l| l.trim_start().starts_with('['))
+            .map(|rel| edge_start + 1 + rel)
+            .unwrap_or(lines.len());
+        let block = &lines[edge_start + 1..edge_end];
+        let mode_line = block
+            .iter()
+            .enumerate()
+            .find(|(_, l)| active_key_value(l, "mode").is_some())
+            .map(|(i, l)| {
+                (
+                    edge_start + 1 + i,
+                    active_key_value(l, "mode").unwrap_or_default(),
+                )
+            });
+        let ip_mode_line = block
+            .iter()
+            .enumerate()
+            .find(|(_, l)| active_key_value(l, "connect_ip_mode").is_some())
+            .map(|(i, l)| {
+                (
+                    edge_start + 1 + i,
+                    active_key_value(l, "connect_ip_mode").unwrap_or_default(),
+                )
+            });
+        let has_url = block.iter().any(|l| {
+            active_key_value(l, "url")
+                .map(|v| !unquote_value(&v).is_empty())
+                .unwrap_or(false)
+        });
+        let has_ip = block.iter().any(|l| {
+            active_key_value(l, "connect_ip")
+                .map(|v| !unquote_value(&v).is_empty())
+                .unwrap_or(false)
+        });
+        let mode_official = mode_line
+            .as_ref()
+            .map(|(_, v)| unquote_value(v) == "official")
+            .unwrap_or(false);
+        let ip_official = ip_mode_line
+            .as_ref()
+            .map(|(_, v)| {
+                let norm = unquote_value(v).replace(['_', '-'], "");
+                norm == "officialauto"
+            })
+            .unwrap_or(false);
+
+        if mode_official && !has_url {
+            // 无自建地址的官方线路无法映射到任何域名：移除整个 [edge] 表（等效 off）。
+            lines.drain(edge_start..edge_end);
+            if edge_start > 0
+                && edge_start < lines.len()
+                && lines[edge_start].trim().is_empty()
+                && lines[edge_start - 1].trim().is_empty()
+            {
+                lines.remove(edge_start);
+            }
+            report.migrated_official_edge = true;
+            report.migrated_official_ip_mode |= ip_official;
+        } else {
+            if mode_official {
+                if let Some((idx, _)) = mode_line {
+                    lines[idx] = "mode = \"custom\"".to_string();
+                }
+                report.migrated_official_edge = true;
+            }
+            if ip_official {
+                if let Some((idx, _)) = ip_mode_line {
+                    lines[idx] = if has_ip {
+                        "connect_ip_mode = \"custom\"".to_string()
+                    } else {
+                        "connect_ip_mode = \"auto_dns\"".to_string()
+                    };
+                }
+                report.migrated_official_ip_mode = true;
+            }
+        }
+    }
+
+    report.changed = report.added_local_api
+        || report.fixed_data_dir.is_some()
+        || report.reset_placeholder
+        || report.migrated_official_edge
+        || report.migrated_official_ip_mode;
     if report.changed {
         let mut text = lines.join("\n");
         text.push('\n');
@@ -293,5 +423,88 @@ mod tests {
         assert!(ensure_config(&p, "/x", LOCAL_API_LOOPBACK)
             .unwrap()
             .is_none());
+    }
+
+    fn assert_loads_and_validates(p: &Path) -> crate::config::Config {
+        let cfg =
+            crate::config::Config::load(p).expect("迁移后的 node.toml 必须能被 Config::load 加载");
+        cfg.validate().expect("迁移后的配置必须通过 validate()");
+        cfg
+    }
+
+    #[test]
+    fn official_only_edge_block_removed_and_config_loads() {
+        // [edge] 放在文件末尾且原本没有 local_api_listen：同时验证 local_api 不会插进 [edge] 内。
+        let body = "network_name = \"my-net\"\npsk = \"secret-psk\"\nlisten = \"0.0.0.0:51820\"\nvirtual_ipv4 = \"10.77.0.1/24\"\n\n[edge]\nmode = \"official\"\nconnect_ip_mode = \"official_auto\"\n";
+        let p = write_cfg("official-only", body);
+        let r = ensure_config(&p, "C:\\ProgramData\\MobiHop\\data", LOCAL_API_LOOPBACK)
+            .unwrap()
+            .unwrap();
+        assert!(r.changed && r.migrated_official_edge);
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(!text.contains("official"), "official 字段必须清理: {text}");
+        assert!(
+            !text.contains("[edge]"),
+            "无 url 的官方 [edge] 段必须移除: {text}"
+        );
+        assert!(text.contains("psk = \"secret-psk\""), "用户 psk 不得被改动");
+        let cfg = assert_loads_and_validates(&p);
+        assert!(cfg.edge.is_none(), "官方边缘退役后应等效关闭 edge");
+
+        let again = ensure_config(&p, "C:\\ProgramData\\MobiHop\\data", LOCAL_API_LOOPBACK)
+            .unwrap()
+            .unwrap();
+        assert!(!again.changed, "迁移必须幂等");
+    }
+
+    #[test]
+    fn custom_edge_with_official_auto_and_ip_keeps_ip_in_custom_mode() {
+        let body = "network_name = \"my-net\"\npsk = \"secret-psk\"\nlisten = \"0.0.0.0:51820\"\nvirtual_ipv4 = \"10.77.0.1/24\"\nlocal_api_listen = \"127.0.0.1:19900\"\n\n[edge]\nmode = \"custom\"\nurl = \"wss://edge.example.com\"\nconnect_ip = \"104.16.1.1\"\nconnect_ip_mode = \"official_auto\"\n";
+        let p = write_cfg("official-auto-ip", body);
+        let r = ensure_config(&p, "C:\\ProgramData\\MobiHop\\data", LOCAL_API_LOOPBACK)
+            .unwrap()
+            .unwrap();
+        assert!(r.migrated_official_ip_mode && !r.migrated_official_edge);
+        let cfg = assert_loads_and_validates(&p);
+        let edge = cfg.edge.expect("custom 边缘地址保留");
+        assert_eq!(edge.url, "wss://edge.example.com");
+        assert_eq!(
+            edge.connect_ip.map(|ip| ip.to_string()).as_deref(),
+            Some("104.16.1.1"),
+            "有固定 IP 时保留 fixed IP"
+        );
+        assert_eq!(edge.connect_ip_mode.as_deref(), Some("custom"));
+    }
+
+    #[test]
+    fn official_auto_without_ip_becomes_auto_dns_and_loads() {
+        let body = "network_name = \"my-net\"\npsk = \"secret-psk\"\nlisten = \"0.0.0.0:51820\"\nvirtual_ipv4 = \"10.77.0.1/24\"\nlocal_api_listen = \"127.0.0.1:19900\"\n\n[edge]\nurl = \"wss://edge.example.com\"\nconnect_ip_mode = \"official_auto\"\n";
+        let p = write_cfg("official-auto-noip", body);
+        let r = ensure_config(&p, "C:\\ProgramData\\MobiHop\\data", LOCAL_API_LOOPBACK)
+            .unwrap()
+            .unwrap();
+        assert!(r.migrated_official_ip_mode);
+        let cfg = assert_loads_and_validates(&p);
+        assert_eq!(
+            cfg.edge.and_then(|e| e.connect_ip_mode).as_deref(),
+            Some("auto_dns")
+        );
+    }
+
+    #[test]
+    fn official_mode_with_custom_url_becomes_custom_and_loads() {
+        let body = "network_name = \"my-net\"\npsk = \"secret-psk\"\nlisten = \"0.0.0.0:51820\"\nvirtual_ipv4 = \"10.77.0.1/24\"\n\n[edge]\nmode = \"official\"\nurl = \"wss://my-own.example.com\"\n";
+        let p = write_cfg("official-with-url", body);
+        let r = ensure_config(&p, "C:\\ProgramData\\MobiHop\\data", LOCAL_API_LOOPBACK)
+            .unwrap()
+            .unwrap();
+        assert!(r.migrated_official_edge && r.added_local_api);
+        let cfg = assert_loads_and_validates(&p);
+        assert_eq!(
+            cfg.local_api_listen.map(|s| s.to_string()).as_deref(),
+            Some("127.0.0.1:19900"),
+            "local_api_listen 必须在根表区而非 [edge] 内"
+        );
+        assert_eq!(cfg.edge.and_then(|e| e.mode).as_deref(), Some("custom"));
     }
 }
