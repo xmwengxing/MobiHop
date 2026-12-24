@@ -324,3 +324,72 @@ async fn signed_builtin_installs_as_signed_only_after_trusting_key() {
     let _ = std::fs::remove_dir_all(&data_trusted);
     let _ = std::fs::remove_dir_all(&bundled);
 }
+
+/// 回归：打包脚本写出的 catalog.json 条目字段是驼峰 `signatureKeyId`（不是 snake_case），
+/// 读取端曾因 `CatalogEntryFile` 漏 `rename_all` 在 `deny_unknown_fields` 下解析失败，
+/// 导致节点日志「内置插件目录不可用」、用户装完看不到内置插件。
+#[tokio::test]
+async fn staging_style_camel_case_key_id_catalog_loads_lists_and_installs() {
+    let seed = [42u8; 32];
+    let data = unique_dir("camel-keyid-data");
+    let bundled = unique_dir("camel-keyid-bundled");
+    write_package(&bundled, std::env::consts::OS);
+    let public = sign_package(&bundled.join("pkg"), &seed);
+    let hash = package_hash(&bundled.join("pkg")).unwrap();
+    let record = mhop_plugin::parse_public_key(&public).unwrap();
+    let key_id = mhop_plugin::key_id_hex(&record.key_id);
+
+    // 与 stage-bundled-plugins.ps1 生成的 JSON 键名逐项一致（camelCase signatureKeyId）。
+    let body = format!(
+        r#"{{
+  "schemaVersion": 1,
+  "name": "MobiHop 官方内置插件",
+  "entries": [{{
+    "id": "{PLUGIN}",
+    "version": "1.0.0",
+    "description": "MobiHop 官方内置插件",
+    "publisher": "MobiHop",
+    "platforms": {{ "{}": {{ "path": "pkg", "sha256": "{hash}" }} }},
+    "signatureKeyId": "{key_id}"
+  }}]
+}}"#,
+        std::env::consts::OS,
+    );
+    std::fs::write(bundled.join("catalog.json"), body).unwrap();
+
+    // 直接调用与节点启动完全相同的目录加载器。
+    let loaded = mhop_rpc::BundledCatalog::load(&bundled)
+        .expect("staging 格式 catalog.json 必须能被 BundledCatalog::load 加载")
+        .expect("catalog.json 存在");
+    assert_eq!(loaded.entries().len(), 1);
+    assert_eq!(
+        loaded.entries()[0].signature_key_id.as_deref(),
+        Some(key_id.as_str())
+    );
+
+    // 信任公钥后走 HTTP 目录列表与安装链路（与安装包内首次信任 + 点安装一致）。
+    mhop_plugin::TrustStore::new(&data)
+        .add_key(&public, "MobiHop Bundled Release")
+        .unwrap();
+    let addr = spawn_server(state_for(&data, Some(&bundled))).await;
+    let catalog = list_catalog(addr).await;
+    assert_eq!(catalog["catalogAvailable"], true, "目录必须可用: {catalog}");
+    assert_eq!(catalog["source"], "bundled");
+    assert_eq!(catalog["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(catalog["entries"][0]["signatureKeyId"], key_id.as_str());
+
+    let (status, body) = http(
+        addr,
+        "POST",
+        &format!("/api/v1/plugins/catalog/{PLUGIN}/install"),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, 200, "信任后安装内置包必须成功: {body}");
+    let json: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["plugin"]["trust"], "signed");
+    assert_eq!(json["plugin"]["origin"], "official");
+
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&bundled);
+}

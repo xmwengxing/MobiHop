@@ -67,7 +67,7 @@ struct CatalogFile {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CatalogEntryFile {
     id: String,
     version: String,
@@ -76,7 +76,10 @@ struct CatalogEntryFile {
     #[serde(default)]
     publisher: Option<String>,
     /// Optional signing key id recorded by the staging scripts (must match the signed Manifest).
-    #[serde(default)]
+    /// 打包脚本（stage-bundled-plugins.ps1 / build-linux.sh）写的是驼峰 `signatureKeyId`；
+    /// 这里必须接受驼峰（同时兼容旧的手写下划线 `signature_key_id`），否则
+    /// `deny_unknown_fields` 会在解析真实安装包的 catalog.json 时直接失败，导致内置目录不可用。
+    #[serde(default, alias = "signature_key_id")]
     signature_key_id: Option<String>,
     platforms: BTreeMap<String, CatalogPackageFile>,
 }
@@ -742,5 +745,40 @@ mod tests {
     fn missing_catalog_is_not_an_error() {
         let root = unique_dir("missing");
         assert!(BundledCatalog::load(&root).unwrap().is_none());
+    }
+
+    #[test]
+    fn catalog_entry_accepts_staging_camel_case_key_id_and_rejects_unknown_fields() {
+        // 与 tools/stage-bundled-plugins.ps1 / build-linux.sh 输出的条目字段完全一致。
+        let camel = r#"{
+          "schemaVersion": 1,
+          "name": "MobiHop",
+          "entries": [{
+            "id": "com.test.demo",
+            "version": "0.1.0",
+            "description": "desc",
+            "publisher": "MobiHop",
+            "signatureKeyId": "8304D000B4C801E9",
+            "platforms": { "windows": { "path": "pkg", "sha256": "abcd" } }
+          }]
+        }"#;
+        let file: CatalogFile =
+            serde_json::from_str(camel).expect("驼峰 signatureKeyId 必须可解析");
+        assert_eq!(
+            file.entries[0].signature_key_id.as_deref(),
+            Some("8304D000B4C801E9")
+        );
+
+        // 兼容手写的下划线别名。
+        let snake = camel.replace("signatureKeyId", "signature_key_id");
+        let file2: CatalogFile = serde_json::from_str(&snake).expect("下划线别名也兼容");
+        assert_eq!(
+            file2.entries[0].signature_key_id.as_deref(),
+            Some("8304D000B4C801E9")
+        );
+
+        // deny_unknown_fields 不能被破坏（真正拼错的字段仍须报错）。
+        let bad = camel.replace("\"publisher\": \"MobiHop\",", "\"unexpectedField\": 1,");
+        assert!(serde_json::from_str::<CatalogFile>(&bad).is_err());
     }
 }
