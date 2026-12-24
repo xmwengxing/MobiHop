@@ -11,7 +11,7 @@
 //! - **取消与心跳**：`stop()` 关闭监听并丢弃在途连接；`lastActivityMs` 供空闲回收
 //!   （[`WebProxyManager::stop_idle`]）。上传下载按流式转发，不整包缓冲。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -539,15 +539,24 @@ async fn proxy_upgrade(
 
     let mut head = format!("{} {} HTTP/1.1\r\n", req.method(), path);
     let mut wrote_host = false;
+    let req_conn_named = connection_named_headers(req.headers());
     for (name, value) in req.headers() {
         let Ok(value) = value.to_str() else { continue };
-        if name == header::HOST {
+        let name_lc = name.as_str().to_ascii_lowercase();
+        if name_lc == "host" {
             head.push_str(&format!("Host: {}\r\n", service.target_authority));
             wrote_host = true;
             continue;
         }
-        if name == header::ORIGIN {
+        if name_lc == "origin" {
             head.push_str(&format!("Origin: http://{}\r\n", service.target_authority));
+            continue;
+        }
+        if name_lc == "upgrade" {
+            head.push_str(&format!("Upgrade: {value}\r\n"));
+            continue;
+        }
+        if hop_header_skipped(&name_lc, &req_conn_named) {
             continue;
         }
         head.push_str(&format!("{name}: {value}\r\n"));
@@ -555,6 +564,7 @@ async fn proxy_upgrade(
     if !wrote_host {
         head.push_str(&format!("Host: {}\r\n", service.target_authority));
     }
+    head.push_str("Connection: Upgrade\r\n");
     head.push_str("\r\n");
     if stream.write_all(head.as_bytes()).await.is_err() {
         return text_response(StatusCode::BAD_GATEWAY, "上游握手写入失败");
@@ -589,13 +599,34 @@ async fn proxy_upgrade(
         .unwrap_or(StatusCode::BAD_GATEWAY);
 
     let mut response = Response::builder().status(status);
-    for line in lines {
-        if line.is_empty() {
+    let header_lines: Vec<(&str, &str)> = lines
+        .filter_map(|line| {
+            if line.is_empty() {
+                None
+            } else {
+                line.split_once(':').map(|(n, v)| (n.trim(), v.trim()))
+            }
+        })
+        .collect();
+    let resp_named = connection_named_tokens(
+        header_lines
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case("connection"))
+            .map(|(_, v)| *v),
+    );
+    for (name, value) in header_lines {
+        let name_lc = name.to_ascii_lowercase();
+        if name_lc == "upgrade" {
+            response = response.header(name, value);
             continue;
         }
-        if let Some((name, value)) = line.split_once(':') {
-            response = response.header(name.trim(), value.trim());
+        if hop_header_skipped(&name_lc, &resp_named) {
+            continue;
         }
+        response = response.header(name, value);
+    }
+    if status == StatusCode::SWITCHING_PROTOCOLS {
+        response = response.header(header::CONNECTION, "Upgrade");
     }
     let leftover = buffer[end..].to_vec();
 
@@ -618,8 +649,11 @@ async fn proxy_upgrade(
 
 fn forward_request_headers(service: &ProxyService, headers: &HeaderMap) -> HeaderMap {
     let mut out = HeaderMap::new();
+    let conn_named = connection_named_headers(headers);
     for (name, value) in headers {
-        if is_hop_by_hop(name.as_str()) || name == header::HOST {
+        if hop_header_skipped(&name.as_str().to_ascii_lowercase(), &conn_named)
+            || name == header::HOST
+        {
             continue;
         }
         let value = if name == header::ORIGIN {
@@ -644,8 +678,11 @@ fn rewrite_response_headers(
     headers: &HeaderMap,
 ) -> Vec<(header::HeaderName, HeaderValue)> {
     let mut out = Vec::new();
+    let conn_named = connection_named_headers(headers);
     for (name, value) in headers {
-        if is_hop_by_hop(name.as_str()) || name == header::CONTENT_LENGTH {
+        if hop_header_skipped(&name.as_str().to_ascii_lowercase(), &conn_named)
+            || name == header::CONTENT_LENGTH
+        {
             continue;
         }
         if name == header::SET_COOKIE {
@@ -748,11 +785,40 @@ fn is_hop_by_hop(name: &str) -> bool {
             | "keep-alive"
             | "proxy-authenticate"
             | "proxy-authorization"
+            | "proxy-connection"
             | "te"
             | "trailer"
             | "transfer-encoding"
             | "upgrade"
     )
+}
+
+/// RFC 9110 §7.6.1：`Connection` 头逗号列表中提名的逐跳字段名集合（trim + ASCII 小写）。
+fn connection_named_tokens<'a, I: Iterator<Item = &'a str>>(values: I) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for v in values {
+        for token in v.split(',') {
+            let name = token.trim().to_ascii_lowercase();
+            if !name.is_empty() {
+                out.insert(name);
+            }
+        }
+    }
+    out
+}
+
+fn connection_named_headers(headers: &HeaderMap) -> HashSet<String> {
+    connection_named_tokens(
+        headers
+            .get_all(header::CONNECTION)
+            .iter()
+            .filter_map(|v| v.to_str().ok()),
+    )
+}
+
+/// HTTP 转发是否跳过该头（固定 hop-by-hop + `Connection` 提名头 + `proxy-connection`）。
+fn hop_header_skipped(name_lc: &str, conn_named: &HashSet<String>) -> bool {
+    is_hop_by_hop(name_lc) || conn_named.contains(name_lc)
 }
 
 fn header_end(buffer: &[u8]) -> Option<usize> {
@@ -799,7 +865,36 @@ pub fn supports_method(method: &Method) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::rewrite_local_location;
+    use super::{
+        connection_named_headers, header, hop_header_skipped, rewrite_local_location, HeaderMap,
+        HeaderValue,
+    };
+
+    #[test]
+    fn connection_nominated_hop_headers_are_all_skipped() {
+        let mut hm = HeaderMap::new();
+        hm.append(
+            header::CONNECTION,
+            HeaderValue::from_static("X-Secret-Hop, keep-alive"),
+        );
+        hm.append(
+            header::CONNECTION,
+            HeaderValue::from_static(" x-upper-case ,  upgrade "),
+        );
+        hm.insert("x-secret-hop", HeaderValue::from_static("secret"));
+        hm.insert("x-upper-case", HeaderValue::from_static("also-secret"));
+        hm.insert("x-normal", HeaderValue::from_static("business-value"));
+        hm.insert("proxy-connection", HeaderValue::from_static("keep-alive"));
+
+        let named = connection_named_headers(&hm);
+        assert!(hop_header_skipped("connection", &named));
+        assert!(hop_header_skipped("keep-alive", &named));
+        assert!(hop_header_skipped("upgrade", &named));
+        assert!(hop_header_skipped("x-secret-hop", &named));
+        assert!(hop_header_skipped("x-upper-case", &named));
+        assert!(hop_header_skipped("proxy-connection", &named));
+        assert!(!hop_header_skipped("x-normal", &named));
+    }
 
     #[test]
     fn root_relative_location_keeps_capability_prefix_for_direct_access() {

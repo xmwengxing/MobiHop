@@ -5803,11 +5803,15 @@ data_dir = "{}"
     #[test]
     fn n1_join_derives_address_when_invite_has_no_suggestion() {
         let dir = tempfile::tempdir().unwrap();
+        let src_data = dir.path().join("src-data");
+        crate::keystore::load_or_generate(&src_data).unwrap();
         // 邀请里没有建议地址（只宣告了 IPv6）：join 必须自己派生。
-        let src: Config = toml::from_str(
+        // 显式使用测试隔离的 data_dir（默认 ~/.mobihop 在非首次运行的机器上不存在 identity.key）。
+        let mut src: Config = toml::from_str(
             "network_name = \"no-v4-net\"\npsk = \"SRC-PSK\"\nlisten = \"0.0.0.0:51820\"\nvirtual_ipv6 = \"fd00::1/64\"\n",
         )
         .unwrap();
+        src.data_dir = src_data;
         let invite = crate::invite::build_node_invite(&src).unwrap();
         assert!(crate::invite::decode_join_uri(&invite.uri)
             .unwrap()

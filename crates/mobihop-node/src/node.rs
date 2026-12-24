@@ -5181,6 +5181,7 @@ async fn create_platform_tun(config: &Config) -> Result<Arc<dyn TunDevice>> {
             }
         }
     };
+    #[cfg(not(target_os = "macos"))]
     let interface = tun.name().to_string();
     #[cfg(not(target_os = "macos"))]
     if interface != base_name {

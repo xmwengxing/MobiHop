@@ -3,10 +3,12 @@
 //! 第一版被控端只支持 Windows，因此非 Windows 上 `probe` 一律返回 `unknown`（不得当作通过）。
 //! 接口枚举只读取本机状态（`/sys/class/net`、`ip`、`ifconfig`），不修改任何系统配置。
 
+#[cfg(any(not(target_os = "macos"), test))]
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::process::Command;
 
+#[cfg(any(not(target_os = "macos"), test))]
 use ipnet::Ipv4Net;
 use mhop_rpc::wol::{WolCheck, WolOverall};
 
@@ -166,6 +168,7 @@ fn sort_interfaces(out: &mut [LocalInterface]) {
 }
 
 /// 解析 `ip -o -4 addr show` 输出：接口名 → (IPv4, 前缀长度)。
+#[cfg(any(not(target_os = "macos"), test))]
 pub fn parse_linux_ip_addr(text: &str) -> HashMap<String, (Ipv4Addr, u8)> {
     let mut out = HashMap::new();
     for line in text.lines() {
@@ -197,6 +200,7 @@ pub fn parse_linux_ip_addr(text: &str) -> HashMap<String, (Ipv4Addr, u8)> {
 }
 
 /// 解析 `ip route show default` 输出：默认路由所在接口名集合。
+#[cfg(any(not(target_os = "macos"), test))]
 pub fn parse_linux_default_routes(text: &str) -> HashSet<String> {
     let mut out = HashSet::new();
     for line in text.lines() {

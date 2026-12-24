@@ -104,7 +104,7 @@ impl TappersTun {
     pub fn create(interface_name: &str) -> Result<Self, DataPlaneError> {
         let iface = Interface::new(interface_name)
             .map_err(|e| DataPlaneError::Tun(format!("invalid interface name: {e}")))?;
-        let tun = Tun::new_named(iface).map_err(|e| DataPlaneError::Tun(e.to_string()))?;
+        let tun = Tun::new_named(iface).map_err(|e| tun_io_error_to_data_plane(&e))?;
         // 不在此调用 set_up：接口启用、IP/MTU 与路由统一由 platform::configure 经
         // netsh 下发（唯一写入口）。Wintun 适配器刚创建时索引绑定可能尚未完成，
         // 在这里额外 SetIfEntry 既多余又会和 netsh 抢时序。
@@ -747,5 +747,28 @@ mod tests {
 
         swappable.close();
         assert!(swappable.recv_batch(4).await.is_err());
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn tun_io_error_to_data_plane(e: &std::io::Error) -> DataPlaneError {
+    if e.raw_os_error() == Some(1314) {
+        DataPlaneError::Tun(format!(
+            "{e}；Windows 返回 ERROR_PRIVILEGE_NOT_HELD(1314)：请确认进程以管理员运行。若已是管理员，请检查可执行文件所在目录是否带有 Medium/Low 强制完整性标签（用 icacls <exe路径> 查看 Mandatory Label）——带 ML 标签的二进制会被 Windows 降权到对应完整性级别运行，请将 mobihop.exe 放到无 ML 标签的目录后重试"
+        ))
+    } else {
+        DataPlaneError::Tun(e.to_string())
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tun_io_error_tests {
+    use super::tun_io_error_to_data_plane;
+
+    #[test]
+    fn privilege_not_held_hint_is_actionable_on_windows() {
+        let e = std::io::Error::from_raw_os_error(1314);
+        let msg = tun_io_error_to_data_plane(&e).to_string();
+        assert!(msg.contains("1314") && msg.contains("Mandatory Label") && msg.contains("icacls"));
     }
 }
