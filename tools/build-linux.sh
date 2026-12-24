@@ -17,7 +17,6 @@
 #   MHOP_DESKTOP_TARGET_DIR   桌面端构建目录（默认随 CARGO_TARGET_DIR，未设时 crates/mhop-desktop/target）
 #   LINUX_WORK_DIR            打包中间目录（默认 <repo>/target/linux-full）
 #   ESBUILD_BINARY            透传给 relay-deploy 的 esbuild 路径
-#   MHOP_OFFICIAL_EDGE_URL / MHOP_OFFICIAL_EDGE_PUBKEY  可覆盖 tools/official-edge.json
 #   MHOP_PLUGIN_SIGN_KEY / MHOP_PLUGIN_SIGN_KEY_B64  官方插件签名私钥（路径或文本 / base64 文本）；
 #                             未设置时读取 .local/official-plugin-sign.key；缺失则失败
 #   MHOP_ALLOW_UNSIGNED_BUNDLED_PLUGINS=1  仅本地开发：允许缺少私钥时跳过签名
@@ -73,23 +72,6 @@ case "$WORK" in /*) ;; *) WORK="$ROOT/$WORK" ;; esac
 ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
 echo "== MobiHop Linux full build: version=$VER arch=$ARCH"
 echo "   target=$TARGET_ROOT desktop=$DESKTOP_TARGET work=$WORK out=$OUT"
-
-# ---------------------------------------------------------------------------
-# 0) 官方默认盲中继端点（唯一真源：tools/official-edge.json）
-# ---------------------------------------------------------------------------
-if [ -f tools/official-edge.json ]; then
-  if command -v python3 >/dev/null 2>&1; then
-    OFFICIAL_URL=$(python3 -c "import json;print(json.load(open('tools/official-edge.json'))['url'])")
-    OFFICIAL_PUBKEY=$(python3 -c "import json;print(json.load(open('tools/official-edge.json'))['pubkey'])")
-    # URL 与公钥各自独立回退：只预设其中一个环境变量时，另一个仍从真源读取。
-    if [ -n "${MHOP_OFFICIAL_EDGE_HOST:-}" ]; then OFFICIAL_URL="wss://${MHOP_OFFICIAL_EDGE_HOST}"; fi
-    export MHOP_OFFICIAL_EDGE_URL="${MHOP_OFFICIAL_EDGE_URL:-$OFFICIAL_URL}"
-    export MHOP_OFFICIAL_EDGE_PUBKEY="${MHOP_OFFICIAL_EDGE_PUBKEY:-$OFFICIAL_PUBKEY}"
-    echo "== official edge: $MHOP_OFFICIAL_EDGE_URL (pubkey ${MHOP_OFFICIAL_EDGE_PUBKEY:0:8}...)"
-  else
-    echo "warning: python3 not found; skip tools/official-edge.json injection" >&2
-  fi
-fi
 
 # ---------------------------------------------------------------------------
 # 1) 前端产物：ui/dist 由 Windows 侧构建后同步，不在 Linux 重跑 npm

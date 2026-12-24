@@ -107,8 +107,8 @@ function makeRoom(state, env = {}) {
   });
 }
 
-function makeOfficialRoom(state) {
-  return new MeshRoom(state, { OFFICIAL_RELAY_ONLY: "1" });
+function makeSignalingOnlyRoom(state) {
+  return new MeshRoom(state, { SIGNALING_ONLY: "1" });
 }
 
 function asArrayBuffer(bytes) {
@@ -818,82 +818,36 @@ test("保留策略：旧表缺失时不抛错，逐条降级", async () => {
   assert.deepEqual(deleted, { sessions: 0, samples: 0, devices: 0, authAttempts: 0 });
 });
 
-// ---------- 官方盲中继安全硬化 ----------
+// ---------- 纯信令模式与官方遗留开关退役 ----------
 
-test("官方盲中继：仅开放 /health 与 /mesh/*，监测路由全 404 且不依赖 D1", async () => {
-  const calls = [];
+test("遗留 OFFICIAL_RELAY_ONLY / OFFICIAL_MANIFEST 不再生效：面板开放、清单端点 404", async () => {
   const env = {
     OFFICIAL_RELAY_ONLY: "1",
-    MESH_ROOM: {
-      idFromName: (name) => {
-        calls.push(name);
-        return `id:${name}`;
-      },
-      get: () => ({ fetch: async () => new Response("upgraded", { status: 200 }) }),
-    },
+    OFFICIAL_MANIFEST: { get: async () => JSON.stringify({ schemaVersion: 1 }) },
   };
-  const hash = "0123456789abcdef0123456789abcdef";
+  const root = await worker.fetch(fakeRequest("https://e/", { method: "GET" }), env);
+  assert.equal(root.status, 200, "传入旧 OFFICIAL_RELAY_ONLY 也不应关闭面板");
+
+  const manifest = await worker.fetch(
+    fakeRequest("https://e/official-edge-ips.json", { method: "GET" }),
+    env,
+  );
+  // 已下线后落入通用兜底（非 WS upgrade 返回 426），绝不返回 200 清单内容。
+  assert.equal(manifest.status, 426);
+  assert.ok(!(await manifest.text()).includes("schemaVersion"));
 
   const health = await worker.fetch(fakeRequest("https://e/health", { method: "GET" }), env);
   assert.equal(health.status, 200);
   const body = await jsonBody(health);
   assert.equal(body.ok, true);
-  assert.equal(body.service, "mobihop-edge-relay");
-  assert.equal(body.mode, "official");
-  assert.equal(body.features.dashboard, false);
-  assert.equal(body.features.signalingOnly, true);
-  assert.equal(body.limits.maxPeers, 64);
-  assert.equal(body.limits.maxBytes, 524288);
-  assert.equal(body.limits.maxPackets, 1000);
-  assert.equal(body.limits.roomMaxBytes, 1048576);
-  assert.equal(body.limits.roomMaxPackets, 2000);
-  assert.equal(body.limits.broadcastMaxPackets, 20);
-
-  for (const [path, method] of [
-    ["/", "GET"],
-    ["/auth/status", "GET"],
-    ["/auth/login", "POST"],
-    ["/heartbeat", "POST"],
-    ["/devices", "GET"],
-    ["/api/v1/overview", "GET"],
-    ["/api/v1/devices", "GET"],
-    ["/api/v1/devices/0123456789abcdef", "GET"],
-  ]) {
-    const resp = await worker.fetch(fakeRequest(`https://e${path}`, { method }), env);
-    assert.equal(resp.status, 404, `${method} ${path} 在官方模式必须 404`);
-  }
-  // 非 upgrade 的 /mesh 请求在官方模式也返回 404。
-  const plainMesh = await worker.fetch(
-    fakeRequest(`https://e/mesh/${hash}?peer_id=0011223344556677`, { method: "GET" }),
-    env,
-  );
-  assert.equal(plainMesh.status, 404);
-
-  // 合法 WS 升级仍按 network_hash 路由到 DO，且无需 D1。
-  const upgrade = await worker.fetch(
-    {
-      method: "GET",
-      url: `https://e/mesh/${hash}?peer_id=0011223344556677`,
-      headers: { get: (name) => (name.toLowerCase() === "upgrade" ? "websocket" : null) },
-    },
-    env,
-  );
-  assert.equal(upgrade.status, 200);
-  assert.deepEqual(calls, [hash]);
-
-  // scheduled 在官方模式直接返回，不碰 DB。
-  const waited = [];
-  await worker.scheduled(
-    { cron: "17 3 * * *", scheduledTime: Date.now(), noRetry: () => {} },
-    env,
-    { waitUntil: (p) => waited.push(p) },
-  );
-  assert.equal(waited.length, 0, "官方模式不得执行保留策略或访问 D1");
+  assert.equal(body.mode, undefined);
+  assert.equal(body.features.dashboard, true);
+  assert.equal(body.features.signalingOnly, false);
+  assert.equal(body.limits.maxPeers, 512);
 });
-
-test("官方盲中继 DO：纯信令白名单，丢弃 Data/AgentRpcStream/RelayMgmt 但保留信令", () => {
+test("纯信令 DO：纯信令白名单，丢弃 Data/AgentRpcStream/RelayMgmt 但保留信令", () => {
   const state = new FakeState();
-  const room = makeOfficialRoom(state);
+  const room = makeSignalingOnlyRoom(state);
   assert.equal(room.signalingOnly, true);
   assert.equal(room.maxPeers, 64);
   assert.equal(room.limits.maxBytes, 524288);
@@ -909,7 +863,7 @@ test("官方盲中继 DO：纯信令白名单，丢弃 Data/AgentRpcStream/Relay
       asArrayBuffer(dataFrame({ src: "aaaaaaaaaaaaaaaa", dst: "bbbbbbbbbbbbbbbb", msgType })),
     );
   }
-  assert.equal(b.sent.length, 0, "官方模式不得转发业务数据/管理帧");
+  assert.equal(b.sent.length, 0, "纯信令模式不得转发业务数据/管理帧");
   assert.equal(room.dropped, 3);
 
   // 信令白名单：Handshake/Gossip/Ping/HolePunch/DeviceCredential/Revocation 正常转发。
@@ -923,7 +877,7 @@ test("官方盲中继 DO：纯信令白名单，丢弃 Data/AgentRpcStream/Relay
   assert.equal(room.dropped, 3);
 });
 
-test("用户自建模板（无 OFFICIAL_RELAY_ONLY）仍然允许 Data 转发", () => {
+test("标准模板（无 SIGNALING_ONLY）仍然允许 Data 转发", () => {
   const state = new FakeState();
   const room = makeRoom(state);
   const a = addPeer(state, "aaaaaaaaaaaaaaaa");
@@ -936,7 +890,7 @@ test("用户自建模板（无 OFFICIAL_RELAY_ONLY）仍然允许 Data 转发", 
 });
 
 test("纯信令 WSS + 云监测台（SIGNALING_ONLY=1）：DO 只转信令、监测路由仍开放", async () => {
-  // /health 必须同时报告官方纯信令与常规监测台能力：模式是「纯信令 + 监测台」。
+  // /health 必须同时报告纯信令与常规监测台能力：模式是「纯信令 + 监测台」。
   const env = {
     SIGNALING_ONLY: "1",
     MESH_ROOM: { idFromName: (name) => `id:${name}`, get: () => ({ fetch: async () => new Response("ok") }) },
@@ -945,7 +899,7 @@ test("纯信令 WSS + 云监测台（SIGNALING_ONLY=1）：DO 只转信令、监
   assert.equal(health.status, 200);
   const body = await jsonBody(health);
   assert.equal(body.ok, true);
-  assert.equal(body.mode, undefined, "纯信令 + 监测台不是官方无监测模式");
+  assert.equal(body.mode, undefined, "纯信令 + 监测台不设置遗留 mode 字段");
   assert.equal(body.features.dashboard, true, "监测台仍开放");
   assert.equal(body.features.signalingOnly, true, "纯信令标志必须为真");
   assert.equal(body.features.deviceSamples, true);
@@ -977,35 +931,6 @@ test("纯信令 WSS + 云监测台（SIGNALING_ONLY=1）：DO 只转信令、监
     );
   }
   assert.equal(b.sent.length, 6, "信令白名单必须全部放行");
-});
-
-test("官方优选清单端点：KV 有内容时返回签名清单，未绑定 / 未发布返回 404", async () => {
-  const manifest = JSON.stringify({ schemaVersion: 1, seq: 1, entries: [] });
-  const kv = {
-    get: async (key) => (key === "official-edge-ips.json" ? manifest : null),
-  };
-  const env = { OFFICIAL_MANIFEST: kv };
-  const resp = await worker.fetch(
-    fakeRequest("https://e/official-edge-ips.json", { method: "GET" }),
-    env,
-  );
-  assert.equal(resp.status, 200);
-  assert.equal(await resp.text(), manifest);
-  assert.equal(resp.headers.get("Cache-Control"), "public, max-age=300");
-
-  // 未绑定 KV：404（客户端回退其他镜像 / 缓存）。
-  const missing = await worker.fetch(
-    fakeRequest("https://e/official-edge-ips.json", { method: "GET" }),
-    {},
-  );
-  assert.equal(missing.status, 404);
-
-  // 已绑定但未发布：404。
-  const empty = await worker.fetch(
-    fakeRequest("https://e/official-edge-ips.json", { method: "GET" }),
-    { OFFICIAL_MANIFEST: { get: async () => null } },
-  );
-  assert.equal(empty.status, 404);
 });
 
 test("DO 房间级聚合限速：跨发送方共享字节 / 包数窗口", () => {
@@ -1087,9 +1012,9 @@ test("DO 广播独立限速：超过 BROADCAST_MAX_PACKETS_PER_WINDOW 丢弃广�
   assert.equal(b.sent.length, 2, "单播仍应放行");
 });
 
-test("官方盲中继 DO：关闭高频常规日志（仅允许汇总异常 warn）", () => {
+test("纯信令 DO：关闭高频常规日志（仅允许汇总异常 warn）", () => {
   const state = new FakeState();
-  const room = makeOfficialRoom(state);
+  const room = makeSignalingOnlyRoom(state);
   const a = addPeer(state, "aaaaaaaaaaaaaaaa");
   const b = addPeer(state, "bbbbbbbbbbbbbbbb");
   const logs = [];
@@ -1114,7 +1039,7 @@ test("官方盲中继 DO：关闭高频常规日志（仅允许汇总异常 warn
     console.log = origLog;
     console.warn = origWarn;
   }
-  assert.equal(logs.length, 0, `官方模式不得输出常规 console.log: ${logs.join(" | ")}`);
+  assert.equal(logs.length, 0, `纯信令模式不得输出常规 console.log: ${logs.join(" | ")}`);
   assert.equal(b.sent.length, 1, "信令仍正常转发，业务 Data 被丢弃");
   assert.ok(warns.length <= 1, "汇总异常日志必须节流");
 });

@@ -36,7 +36,6 @@ fn main() {
         "src/proto.ts",
         "dashboard.html",
         "wrangler.toml",
-        "wrangler.official.toml",
         "migrations/0001_init.sql",
         "migrations/0002_auth.sql",
         "migrations/0003_monitor_v2.sql",
@@ -70,11 +69,7 @@ fn main() {
     // 上游调过限速后再用它一键部署会把线上值覆盖回旧值（实际踩到）。
     let wrangler = std::fs::read_to_string(edge.join("wrangler.toml")).unwrap_or_default();
     let vars = parse_wrangler_vars(&wrangler);
-    // 纯信令 / 官方模式（SIGNALING_ONLY=1）使用更小的官方限速 / 容量；同样以
-    // `wrangler.official.toml` 的 `[vars]` 为唯一真源，避免部署时把线上值覆盖回常规值。
-    let official_wrangler =
-        std::fs::read_to_string(edge.join("wrangler.official.toml")).unwrap_or_default();
-    let official_vars = parse_wrangler_vars(&official_wrangler);
+    // 纯信令模式（SIGNALING_ONLY=1）使用内置收紧的限速 / 容量，与常规 `wrangler.toml` 解耦。
     let var = |key: &str, fallback: &str| -> String {
         vars.get(key)
             .cloned()
@@ -84,15 +79,9 @@ fn main() {
     let max_bytes = var("MAX_BYTES_PER_WINDOW", "1048576");
     let max_packets = var("MAX_PACKETS_PER_WINDOW", "2000");
     let max_peers = var("MAX_PEERS_PER_ROOM", "512");
-    let official_var = |key: &str, fallback: &str| -> String {
-        official_vars
-            .get(key)
-            .cloned()
-            .unwrap_or_else(|| fallback.to_string())
-    };
-    let signaling_max_bytes = official_var("MAX_BYTES_PER_WINDOW", "524288");
-    let signaling_max_packets = official_var("MAX_PACKETS_PER_WINDOW", "1000");
-    let signaling_max_peers = official_var("MAX_PEERS_PER_ROOM", "64");
+    let signaling_max_bytes = "524288".to_string();
+    let signaling_max_packets = "1000".to_string();
+    let signaling_max_peers = "64".to_string();
 
     let mut src = String::new();
     src.push_str(

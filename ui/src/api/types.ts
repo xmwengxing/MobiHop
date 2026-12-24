@@ -280,17 +280,17 @@ export interface AgentPathStatus {
 /** N2：到达点解析 / 自动发现状态（只含公开信息）。 */
 export interface EdgeRoomSnapshot {
   configured: boolean;
-  /** 边缘模式：`off` / `official` / `custom`。 */
-  mode?: 'off' | 'official' | 'custom';
+  /** 边缘模式：`off` / `custom`。 */
+  mode?: 'off' | 'custom';
   /** 归一化后的 wss 端点（不含房间号）。 */
   endpoint?: string | null;
-  /** 固定连接 IP 模式：`autoDns` / `officialAuto` / `custom`。 */
-  connectIpMode?: 'autoDns' | 'officialAuto' | 'custom';
-  /** 当前连接机房代码（如 `HKG`）；非敏感。 */
+  /** 固定连接 IP 模式：`autoDns` / `custom`。 */
+  connectIpMode?: 'autoDns' | 'custom';
+  /** 兼容保留字段（当前恒为 null）。 */
   colo?: string | null;
-  /** 最近一次官方优选实测延迟（ms）。 */
+  /** 兼容保留字段（当前恒为 null）。 */
   latencyMs?: number | null;
-  /** 最近一次官方优选清单同步时间戳（epoch ms）。 */
+  /** 兼容保留字段（当前恒为 null）。 */
   preferredUpdatedAtMs?: number | null;
   connected: boolean;
   peers: number;
@@ -298,16 +298,6 @@ export interface EdgeRoomSnapshot {
   lastConnectedMs?: number | null;
   reconnects: number;
 }
-
-/** `POST /api/v1/edge/official/refresh` 响应（不含 IP 明文）。 */
-export interface OfficialEdgeRefreshResult {
-  ok: boolean;
-  colo?: string | null;
-  latencyMs?: number | null;
-  candidateCount: number;
-  updatedAtMs: number;
-}
-
 export interface BootstrapSnapshot {
   /** TOFU 钉扎文件路径。 */
   pinsFile: string;
@@ -433,11 +423,11 @@ export interface NodeConfigSnapshot {
   edgeUrl?: string | null;
   /** N6：边缘域名解析异常时的固定连接 IP。 */
   edgeConnectIp?: string | null;
-  /** 边缘模式：`off` / `official` / `custom`。 */
-  edgeMode?: 'off' | 'official' | 'custom';
-  /** 固定连接 IP 模式：`autoDns` / `officialAuto` / `custom`。 */
-  edgeConnectIpMode?: 'autoDns' | 'officialAuto' | 'custom';
-  /** 当前构建是否内置官方盲中继（未内置时禁用官方默认并提示自建部署）。 */
+  /** 边缘模式：`off` / `custom`。 */
+  edgeMode?: 'off' | 'custom';
+  /** 固定连接 IP 模式：`autoDns` / `custom`。 */
+  edgeConnectIpMode?: 'autoDns' | 'custom';
+  /** 已废弃兼容字段：官方默认线路已下线，服务端恒返回 false。 */
   edgeOfficialAvailable?: boolean;
   /** 云监测台自动上报开关。 */
   monitoringEnabled?: boolean;
@@ -496,10 +486,10 @@ export interface NetworkProfile {
   seeds?: NodeConfigSeed[];
   /** 档案自带的 WSS 边缘房间地址（可选）。 */
   edgeUrl?: string | null;
-  /** 档案自带的边缘模式：`official` / `custom`。 */
-  edgeMode?: 'official' | 'custom' | null;
-  /** 档案自带的固定连接 IP 模式：`autoDns` / `officialAuto` / `custom`。 */
-  edgeConnectIpMode?: 'autoDns' | 'officialAuto' | 'custom' | null;
+  /** 档案自带的边缘模式：`custom`（历史 `official` 已下线）。 */
+  edgeMode?: 'custom' | null;
+  /** 档案自带的固定连接 IP 模式：`autoDns` / `custom`。 */
+  edgeConnectIpMode?: 'autoDns' | 'custom' | null;
   /** 档案自带的固定连接 IP（手动边缘模式可选）。 */
   edgeConnectIp?: string | null;
   /** 是否与当前生效配置一致（网络名 + 凭据都相同）。 */
@@ -680,10 +670,10 @@ export interface NetworkProfileCreateRequest {
   relays?: NodeConfigRelay[] | null;
   /** 初始 WSS 边缘房间地址（随档案保存）。 */
   edgeUrl?: string | null;
-  /** 初始边缘模式（`official` / `custom`）。 */
-  edgeMode?: 'official' | 'custom' | null;
-  /** 初始固定连接 IP 模式（`autoDns` / `officialAuto` / `custom`）。 */
-  edgeConnectIpMode?: 'autoDns' | 'officialAuto' | 'custom' | null;
+  /** 初始边缘模式（`custom`）。 */
+  edgeMode?: 'custom' | null;
+  /** 初始固定连接 IP 模式（`autoDns` / `custom`）。 */
+  edgeConnectIpMode?: 'autoDns' | 'custom' | null;
   /** 初始固定连接 IP（手动边缘模式可选）。 */
   edgeConnectIp?: string | null;
   confirm: boolean;
@@ -707,8 +697,8 @@ export interface NetworkProfileUpdateRequest {
   virtualIpv4?: string;
   virtualIpv4Auto?: boolean;
   edgeUrl?: string;
-  edgeMode?: 'official' | 'custom';
-  edgeConnectIpMode?: 'autoDns' | 'officialAuto' | 'custom';
+  edgeMode?: 'custom';
+  edgeConnectIpMode?: 'autoDns' | 'custom';
   edgeConnectIp?: string;
   relays?: NodeConfigRelay[];
   seeds?: NodeConfigSeed[];
@@ -816,8 +806,8 @@ export interface NodeInvite {
   edgeRoomCount?: number;
   /** 邀请链接携带的 WSS 边缘房间地址（非敏感）。 */
   edgeUrl?: string | null;
-  /** 官方默认盲中继模式标记（`official`）。 */
-  edgeMode?: 'official' | null;
+  /** 兼容保留字段：官方模式标记已下线，当前恒为 null。 */
+  edgeMode?: string | null;
   /** 过期时间（epoch 毫秒）；`null` 表示永久有效。 */
   expiresAtMs: number | null;
   /** 带会话账本的节点会返回 ID；旧链接没有此字段。 */
@@ -862,10 +852,10 @@ export interface NodeConfigUpdate {
   edgeUrl?: string | null;
   /** N6：边缘固定连接 IP；空字符串清除，缺省保持。 */
   edgeConnectIp?: string | null;
-  /** 边缘模式：`off` / `official` / `custom`；缺省按旧字段兼容推断。 */
-  edgeMode?: 'off' | 'official' | 'custom' | null;
-  /** 固定连接 IP 模式：`autoDns` / `officialAuto` / `custom`；缺省兼容推断。 */
-  edgeConnectIpMode?: 'autoDns' | 'officialAuto' | 'custom' | null;
+  /** 边缘模式：`off` / `custom`（`official` 已下线）；缺省按旧字段兼容推断。 */
+  edgeMode?: 'off' | 'custom' | null;
+  /** 固定连接 IP 模式：`autoDns` / `custom`（`officialAuto` 已下线）；缺省兼容推断。 */
+  edgeConnectIpMode?: 'autoDns' | 'custom' | null;
   /** P0-6：远端出口节点 ID；空字符串清除，缺省保持。 */
   exitNode?: string | null;
   /** P0-6：本机出口能力（off / direct / proxy）；空字符串等同 off，缺省保持。 */

@@ -92,10 +92,10 @@ pub struct JoinPayload {
     /// ADR-0022：网络签发者公钥（load-bearing 入网信任锚，十六进制 64 字符）。
     #[serde(default, rename = "issuer", skip_serializing_if = "Option::is_none")]
     pub issuer_pubkey: Option<String>,
-    /// D5：官方默认盲中继模式标记（`"official"`）；未知模式提示升级。
+    /// 兼容历史载荷保留的边缘模式字段（仅 `"custom"`；`"official"` 已下线并拒绝）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_mode: Option<String>,
-    /// 可选 WSS 边缘房间地址（自定义模式；官方模式不写）。
+    /// 可选 WSS 边缘房间地址（自定义模式）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_url: Option<String>,
 }
@@ -380,15 +380,19 @@ fn validate_structure(p: &JoinPayload) -> Result<()> {
         parse_hex_array::<32>(pk).map_err(|e| anyhow::anyhow!("issuer 公钥非法：{e}"))?;
     }
     if let Some(mode) = p.edge_mode.as_deref() {
-        if mode != "official" && mode != "custom" {
+        if mode == "official" {
+            bail!(
+                "该邀请依赖的官方默认边缘线路（edge_mode = \"official\"）已下线移除，不再支持；请用自建中继、Seed 或自建 WSS 边缘重新生成邀请"
+            );
+        }
+        if mode != "custom" {
             bail!("join URI 使用了当前版本不支持的边缘模式「{mode}」，请升级 MobiHop 后再入网");
         }
     }
     let has_edge_guide = p
         .edge_url
         .as_deref()
-        .is_some_and(|url| !url.trim().is_empty())
-        || p.edge_mode.as_deref() == Some("official");
+        .is_some_and(|url| !url.trim().is_empty());
     if p.edge_mode.as_deref() == Some("custom")
         && !p
             .edge_url
@@ -398,7 +402,7 @@ fn validate_structure(p: &JoinPayload) -> Result<()> {
         bail!("join URI 声明了自定义边缘模式，但缺少边缘房间地址");
     }
     if relay_len == 0 && seed_len == 0 && !has_edge_guide {
-        bail!("join URI 缺少引导信息：至少需要 1 个 blind relay、1 个 seed 或官方/自定义边缘房间");
+        bail!("join URI 缺少引导信息：至少需要 1 个 blind relay、1 个 seed 或自定义边缘房间");
     }
     for r in &p.relays {
         check_len("relay.addr", &r.addr, MAX_ADDR)?;
@@ -550,25 +554,21 @@ pub fn build_invite_payload(opts: &InviteOpts) -> Result<JoinPayload> {
         }
     }
 
-    let edge_mode = src
-        .edge
-        .as_ref()
-        .and_then(|edge| edge.mode.as_deref())
-        .filter(|mode| *mode == "official" || *mode == "custom")
-        .map(str::to_string);
+    if let Some(edge) = src.edge.as_ref() {
+        if edge.mode.as_deref() == Some("official") {
+            bail!(
+                "配置中的 edge.mode = \"official\"（官方默认边缘线路）已下线移除，请改用 mode = \"custom\" 或删除 [edge]"
+            );
+        }
+    }
     let edge_url = src
         .edge
         .as_ref()
-        .filter(|edge| edge.mode.as_deref() != Some("official"))
         .and_then(|edge| edge.url.as_deref())
         .map(str::trim)
         .filter(|url| !url.is_empty())
         .map(str::to_string);
-    if relays.is_empty()
-        && seeds.is_empty()
-        && edge_mode.as_deref() != Some("official")
-        && edge_url.is_none()
-    {
+    if relays.is_empty() && seeds.is_empty() && edge_url.is_none() {
         bail!("邀请链接缺少引导信息：配置中无盲中继 / seed，且未给 --blind-relay / --seed");
     }
 
@@ -619,7 +619,7 @@ pub fn build_invite_payload(opts: &InviteOpts) -> Result<JoinPayload> {
         exp,
         alias: opts.alias.clone(),
         issuer_pubkey,
-        edge_mode,
+        edge_mode: None,
         edge_url,
     };
     // 自校验：保证生成的 URI 一定能被 decode 接受（结构部分；exp 恒大于 0，now=0 永不过期）。
@@ -759,9 +759,7 @@ pub fn build_config_toml(
     if let Some(issuer) = p.issuer_pubkey.as_deref() {
         s.push_str(&format!("trusted_issuer_pubkey = {}\n", toml_quote(issuer)));
     }
-    if p.edge_mode.as_deref() == Some("official") {
-        s.push_str("\n[edge]\nmode = \"official\"\nconnect_ip_mode = \"official_auto\"\n");
-    } else if let Some(url) = p.edge_url.as_deref() {
+    if let Some(url) = p.edge_url.as_deref() {
         s.push_str(&format!(
             "\n[edge]\nmode = \"custom\"\nurl = {}\n",
             toml_quote(url)

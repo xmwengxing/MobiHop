@@ -31,7 +31,6 @@ use crate::config::{Config, EdgeConnectIpMode, EdgeMode};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EdgeTarget {
     Off,
-    Official,
     Custom,
 }
 
@@ -39,18 +38,16 @@ impl EdgeTarget {
     fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "off" => Some(Self::Off),
-            "official" => Some(Self::Official),
             "custom" => Some(Self::Custom),
             _ => None,
         }
     }
 }
 
-/// 请求中的固定连接 IP 模式（DTO camelCase）。
+/// 请求中的固定连接 IP 模式（DTO camelCase）；已下线的 `officialAuto` 返回 `None`。
 fn parse_api_connect_ip_mode(raw: &str) -> Option<EdgeConnectIpMode> {
     match raw.trim() {
         "autoDns" | "auto_dns" => Some(EdgeConnectIpMode::AutoDns),
-        "officialAuto" | "official_auto" => Some(EdgeConnectIpMode::OfficialAuto),
         "custom" => Some(EdgeConnectIpMode::Custom),
         _ => None,
     }
@@ -61,14 +58,12 @@ fn current_edge_target(table: &toml::map::Map<String, Value>) -> EdgeTarget {
     let Some(edge) = table.get("edge").and_then(Value::as_table) else {
         return EdgeTarget::Off;
     };
-    match edge
-        .get("mode")
-        .and_then(Value::as_str)
-        .and_then(EdgeMode::parse)
-    {
-        Some(EdgeMode::Official) => EdgeTarget::Official,
-        Some(EdgeMode::Custom) => EdgeTarget::Custom,
-        None => {
+    match edge.get("mode").and_then(Value::as_str) {
+        Some(raw) if !raw.trim().is_empty() => match EdgeMode::parse(raw) {
+            Some(EdgeMode::Custom) => EdgeTarget::Custom,
+            None => EdgeTarget::Off,
+        },
+        _ => {
             let has_url = edge
                 .get("url")
                 .and_then(Value::as_str)
@@ -102,7 +97,7 @@ fn current_connect_ip_mode(edge: &toml::map::Map<String, Value>) -> EdgeConnectI
     }
 }
 
-/// 按请求更新 `[edge]` 表（官方默认 / 手动填写 / 关闭 + 固定连接 IP 三态）。
+/// 按请求更新 `[edge]` 表（手动自建 / 关闭 + 固定连接 IP；官方默认已下线并拒绝）。
 fn apply_edge_update(
     table: &mut toml::map::Map<String, Value>,
     update: &NodeConfigUpdate,
@@ -114,7 +109,9 @@ fn apply_edge_update(
         .filter(|v| !v.is_empty())
     {
         Some(raw) => Some(EdgeTarget::parse(raw).ok_or_else(|| {
-            ConfigStoreError::Invalid("edgeMode 必须是 off / official / custom".into())
+            ConfigStoreError::Invalid(
+                "edgeMode 必须是 off / custom（官方默认线路 official 已下线，不再支持）".into(),
+            )
         })?),
         None => None,
     };
@@ -137,7 +134,6 @@ fn apply_edge_update(
         Some(Value::Table(existing)) => existing.clone(),
         _ => toml::map::Map::new(),
     };
-    let previous_target = current_edge_target(table);
     let previous_connect_mode = current_connect_ip_mode(&edge_table);
 
     // 固定连接 IP 模式：显式 > 旧客户端传 edgeConnectIp（非空 → custom / 空 → autoDns）> 保持原值。
@@ -149,50 +145,18 @@ fn apply_edge_update(
     {
         Some(raw) => parse_api_connect_ip_mode(raw).ok_or_else(|| {
             ConfigStoreError::Invalid(
-                "edgeConnectIpMode 必须是 autoDns / officialAuto / custom".into(),
+                "edgeConnectIpMode 必须是 autoDns / custom（officialAuto 已下线，不再支持）".into(),
             )
         })?,
         None => match update.edge_connect_ip.as_deref().map(str::trim) {
             Some("") => EdgeConnectIpMode::AutoDns,
             Some(_) => EdgeConnectIpMode::Custom,
-            None => {
-                if target == EdgeTarget::Official
-                    && previous_target != EdgeTarget::Official
-                    && explicit_mode.is_some()
-                {
-                    EdgeConnectIpMode::OfficialAuto
-                } else if target == EdgeTarget::Custom
-                    && previous_connect_mode == EdgeConnectIpMode::OfficialAuto
-                {
-                    EdgeConnectIpMode::AutoDns
-                } else {
-                    previous_connect_mode
-                }
-            }
+            None => previous_connect_mode,
         },
     };
 
     match target {
-        EdgeTarget::Official => {
-            if connect_mode == EdgeConnectIpMode::Custom {
-                return Err(ConfigStoreError::Invalid(
-                    "官方边缘模式不支持手动固定连接 IP（请使用官方优选或自动 DNS）".into(),
-                ));
-            }
-            edge_table.insert("mode".into(), Value::String("official".into()));
-            edge_table.remove("url");
-            edge_table.remove("connect_ip");
-            edge_table.insert(
-                "connect_ip_mode".into(),
-                Value::String(connect_mode.as_str().into()),
-            );
-        }
         EdgeTarget::Custom => {
-            if connect_mode == EdgeConnectIpMode::OfficialAuto {
-                return Err(ConfigStoreError::Invalid(
-                    "手动边缘地址不支持官方优选 IP（officialAuto）".into(),
-                ));
-            }
             let base = match url_update {
                 Some(raw) if !raw.is_empty() => crate::edge_room::normalize_base_url(raw)
                     .map_err(|e| ConfigStoreError::Invalid(format!("边缘地址非法：{e}")))?,
@@ -214,6 +178,7 @@ fn apply_edge_update(
                         .map_err(|e| ConfigStoreError::Invalid(format!("边缘地址非法：{e}")))?
                 }
             };
+            edge_table.insert("mode".into(), Value::String("custom".into()));
             edge_table.insert("url".into(), Value::String(base));
             if connect_mode == EdgeConnectIpMode::Custom {
                 let ip = match update.edge_connect_ip.as_deref().map(str::trim) {
@@ -250,7 +215,6 @@ fn apply_edge_update(
     table.insert("edge".into(), Value::Table(edge_table));
     Ok(())
 }
-
 /// Agent 沙箱热改句柄。
 ///
 /// `agent` feature 关闭时退化为 `()`：字段仍在（配置热改流程形状不变），
@@ -1177,7 +1141,7 @@ impl FileConfigStore {
         if let Some(token) = update.relay_token.as_deref() {
             insert_optional(table, "relay_token", normalize_optional(Some(token)));
         }
-        // N6 / Phase 1：边缘房间（官方默认 / 手动 / 关闭）与固定连接 IP 三态。
+        // N6：边缘房间（手动自建 / 关闭）与固定连接 IP 模式。
         apply_edge_update(table, update)?;
         // P0-6：远端出口节点 / 本机出口能力。`None` = 保持原值；空串 = 清除。
         //
@@ -2640,15 +2604,6 @@ impl NodeConfigStore for FileConfigStore {
             edge_table.insert("mode".into(), Value::String("custom".into()));
             edge_table.insert("url".into(), Value::String(edge_url.to_string()));
             table.insert("edge".into(), Value::Table(edge_table));
-        } else if link.edge_mode.as_deref() == Some("official") {
-            // D5：官方模式邀请只带 `edge_mode: "official"`，不写明文域名。
-            let mut edge_table = toml::map::Map::new();
-            edge_table.insert("mode".into(), Value::String("official".into()));
-            edge_table.insert(
-                "connect_ip_mode".into(),
-                Value::String("official_auto".into()),
-            );
-            table.insert("edge".into(), Value::Table(edge_table));
         }
 
         let new_text = toml::to_string_pretty(&value)
@@ -2727,9 +2682,7 @@ impl NodeConfigStore for FileConfigStore {
             network_name: link.network_name,
             seed_count: link.seeds.len(),
             relay_count: link.relays.len(),
-            edge_room_count: usize::from(
-                link.edge_url.is_some() || link.edge_mode.as_deref() == Some("official"),
-            ),
+            edge_room_count: usize::from(link.edge_url.is_some()),
         })
     }
 
@@ -3206,7 +3159,7 @@ fn snapshot_from(
         edge_mode: Some(
             match config.edge.as_ref().map(|e| e.edge_mode()) {
                 None => "off",
-                Some(EdgeMode::Official) => "official",
+
                 Some(EdgeMode::Custom) => "custom",
             }
             .to_string(),
@@ -3219,7 +3172,7 @@ fn snapshot_from(
                 .unwrap_or("autoDns")
                 .to_string(),
         ),
-        edge_official_available: crate::official_edge::official_available(),
+        edge_official_available: false,
         monitoring_enabled: config.monitoring_effective_enabled(),
         monitoring_endpoint: config.monitoring_endpoint.clone(),
         monitoring_token_configured: config
@@ -3637,7 +3590,7 @@ fn collect_update_issues(
     issues
 }
 
-/// 校验更新请求里的边缘模式 / 地址 / 固定连接 IP 三态（与 `apply_edge_update` 同口径）。
+/// 校验更新请求里的边缘模式 / 地址 / 固定连接 IP（与 `apply_edge_update` 同口径）。
 fn collect_edge_issues(update: &NodeConfigUpdate, issues: &mut Vec<NodeConfigIssue>) {
     let explicit_mode = match update
         .edge_mode
@@ -3648,7 +3601,10 @@ fn collect_edge_issues(update: &NodeConfigUpdate, issues: &mut Vec<NodeConfigIss
         Some(raw) => match EdgeTarget::parse(raw) {
             Some(mode) => Some(mode),
             None => {
-                issues.push(issue("edgeMode", "边缘模式必须是 off / official / custom"));
+                issues.push(issue(
+                    "edgeMode",
+                    "边缘模式必须是 off / custom（官方默认线路 official 已下线，不再支持）",
+                ));
                 None
             }
         },
@@ -3694,7 +3650,7 @@ fn collect_edge_issues(update: &NodeConfigUpdate, issues: &mut Vec<NodeConfigIss
         if parse_api_connect_ip_mode(raw).is_none() {
             issues.push(issue(
                 "edgeConnectIpMode",
-                "固定连接 IP 模式必须是 autoDns / officialAuto / custom",
+                "固定连接 IP 模式必须是 autoDns / custom（officialAuto 已下线，不再支持）",
             ));
         }
     }
@@ -3719,44 +3675,7 @@ fn collect_edge_issues(update: &NodeConfigUpdate, issues: &mut Vec<NodeConfigIss
             ));
         }
     }
-    if target == Some(EdgeTarget::Official) {
-        if url_update.is_some_and(|v| !v.is_empty()) {
-            issues.push(issue("edgeUrl", "官方边缘模式不应填写明文边缘地址"));
-        }
-        if update
-            .edge_connect_ip_mode
-            .as_deref()
-            .map(str::trim)
-            .and_then(parse_api_connect_ip_mode)
-            == Some(EdgeConnectIpMode::Custom)
-        {
-            issues.push(issue(
-                "edgeConnectIpMode",
-                "官方边缘模式不支持手动固定连接 IP（请使用官方优选或自动 DNS）",
-            ));
-        }
-        if !crate::official_edge::official_available() {
-            issues.push(issue(
-                "edgeMode",
-                "当前构建未启用官方盲中继，请改用自建边缘房间",
-            ));
-        }
-    }
-    if target == Some(EdgeTarget::Custom)
-        && update
-            .edge_connect_ip_mode
-            .as_deref()
-            .map(str::trim)
-            .and_then(parse_api_connect_ip_mode)
-            == Some(EdgeConnectIpMode::OfficialAuto)
-    {
-        issues.push(issue(
-            "edgeConnectIpMode",
-            "手动边缘地址不支持官方优选 IP（officialAuto）",
-        ));
-    }
 }
-
 fn validate_control_endpoint(raw: &str) -> Result<(), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -4825,48 +4744,68 @@ ws_fingerprint = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     }
 
     #[test]
-    fn official_edge_mode_persists_without_url_and_snapshot_hides_secrets() {
-        let key = mobihop_crypto::identity::IdentityKey::generate().public();
-        crate::official_edge::test_override::with_official(
-            "wss://official-edge.example.test",
-            key,
-            || {
-                let (dir, store) = store();
-                let snapshot = store.read().unwrap();
-                let mut update = update_from(&snapshot);
-                update.edge_mode = Some("official".into());
-                update.edge_url = None;
-                update.edge_connect_ip = None;
-                let next = store.apply(update, &snapshot.revision).unwrap();
-                assert_eq!(next.edge_mode.as_deref(), Some("official"));
-                assert!(next.edge_url.is_none(), "官方模式快照不得回显域名");
-                assert!(next.edge_connect_ip.is_none(), "官方模式快照不得回显 IP");
-                assert_eq!(
-                    next.edge_connect_ip_mode.as_deref(),
-                    Some("officialAuto"),
-                    "切到官方模式默认官方优选"
-                );
-                let text = fs::read_to_string(store.path()).unwrap();
-                assert!(text.contains("mode = \"official\""), "{text}");
-                assert!(
-                    text.contains("connect_ip_mode = \"official_auto\""),
-                    "{text}"
-                );
-                assert!(!text.contains("[edge]\nurl"), "{text}");
-                assert!(!text.contains("connect_ip = "), "{text}");
-
-                // 显式切到 autoDns：不再默认 officialAuto。
-                let mut again = update_from(&next);
-                again.edge_mode = Some("official".into());
-                again.edge_connect_ip_mode = Some("autoDns".into());
-                let kept = store.apply(again, &next.revision).unwrap();
-                assert_eq!(kept.edge_mode.as_deref(), Some("official"));
-                assert_eq!(kept.edge_connect_ip_mode.as_deref(), Some("autoDns"));
-                let _ = dir;
-            },
+    fn official_edge_mode_and_official_auto_updates_are_rejected() {
+        let (_dir, store) = store();
+        let snapshot = store.read().unwrap();
+        assert!(
+            !snapshot.edge_official_available,
+            "官方可用标志必须恒为 false"
         );
-    }
+        let before_text = fs::read_to_string(store.path()).unwrap();
 
+        let mut update = update_from(&snapshot);
+        update.edge_mode = Some("official".into());
+        update.edge_url = None;
+        update.edge_connect_ip = None;
+        let err = store
+            .apply(update, &snapshot.revision)
+            .expect_err("official 更新必须被拒绝");
+        assert!(err.to_string().contains("已下线"), "{err}");
+        assert_eq!(fs::read_to_string(store.path()).unwrap(), before_text);
+
+        let mut ip_mode_update = update_from(&snapshot);
+        ip_mode_update.edge_mode = Some("custom".into());
+        ip_mode_update.edge_url = Some("wss://custom.example.com".into());
+        ip_mode_update.edge_connect_ip_mode = Some("officialAuto".into());
+        let err2 = store
+            .apply(ip_mode_update, &snapshot.revision)
+            .expect_err("officialAuto 更新必须被拒绝");
+        assert!(
+            err2.to_string().contains("officialAuto") || err2.to_string().contains("已下线"),
+            "{err2}"
+        );
+        assert_eq!(fs::read_to_string(store.path()).unwrap(), before_text);
+
+        // 硬切：node.toml 中残留的 official 在 TOML 反序列化阶段即明确报错。
+        let legacy = format!("{before_text}\n[edge]\nmode = \"official\"\n");
+        let parse_err = toml::from_str::<Config>(&legacy).expect_err("旧 official TOML 必须拒绝");
+        assert!(parse_err.to_string().contains("已下线"), "{parse_err}");
+        let legacy_ip = format!(
+            "{before_text}\n[edge]\nurl = \"wss://e.example.com\"\nconnect_ip_mode = \"official_auto\"\n"
+        );
+        let parse_err2 =
+            toml::from_str::<Config>(&legacy_ip).expect_err("旧 official_auto TOML 必须拒绝");
+        assert!(parse_err2.to_string().contains("已下线"), "{parse_err2}");
+
+        // Profile update 入口同样拒绝存量 official / official_auto。
+        let _ = store.profiles().unwrap();
+        let cat = store.profiles().unwrap();
+        let pid = cat.profiles[0].id.clone();
+        let bad_upd = NetworkProfileUpdateRequest {
+            confirm: true,
+            edge_mode: Some("official".into()),
+            ..Default::default()
+        };
+        let perr = store.update_profile(&pid, &bad_upd).unwrap_err();
+        assert!(perr.to_string().contains("已下线"), "{perr}");
+        let bad_ip_upd = NetworkProfileUpdateRequest {
+            confirm: true,
+            edge_connect_ip_mode: Some("officialAuto".into()),
+            ..Default::default()
+        };
+        let perr2 = store.update_profile(&pid, &bad_ip_upd).unwrap_err();
+        assert!(perr2.to_string().contains("已下线"), "{perr2}");
+    }
     #[test]
     fn legacy_client_edge_url_maps_to_custom_and_empty_url_off() {
         let (_dir, store) = store();
@@ -4881,7 +4820,7 @@ ws_fingerprint = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
         assert_eq!(next.edge_url.as_deref(), Some("wss://edge.example.com:443"));
         assert_eq!(next.edge_connect_ip.as_deref(), Some("1.2.3.4"));
 
-        // edgeUrl="" 且未指定 official ⇒ 关闭。
+        // edgeUrl="" 且未显式指定模式 ⇒ 关闭。
         let mut cleared = update_from(&next);
         cleared.edge_url = Some(String::new());
         cleared.edge_connect_ip = Some(String::new());
@@ -4893,36 +4832,33 @@ ws_fingerprint = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     }
 
     #[test]
-    fn official_edge_validation_rejects_manual_ip_and_missing_url_for_custom() {
-        let key = mobihop_crypto::identity::IdentityKey::generate().public();
-        crate::official_edge::test_override::with_official(
-            "wss://official-edge.example.test",
-            key,
-            || {
-                let (_dir, store) = store();
-                let snapshot = store.read().unwrap();
-                let mut update = update_from(&snapshot);
-                update.edge_mode = Some("official".into());
-                update.edge_url = None;
-                update.edge_connect_ip = None;
-                update.edge_connect_ip_mode = Some("custom".into());
-                update.edge_connect_ip = Some("1.2.3.4".into());
-                let validation = store.validate(&update).unwrap();
-                assert!(!validation.valid);
-                assert!(validation
-                    .errors
-                    .iter()
-                    .any(|e| e.field == "edgeConnectIpMode"));
+    fn retired_official_validation_rejected_and_custom_rules_kept() {
+        let (_dir, store) = store();
+        let snapshot = store.read().unwrap();
 
-                let mut update = update_from(&snapshot);
-                update.edge_mode = Some("custom".into());
-                update.edge_url = None;
-                let validation = store.validate(&update).unwrap();
-                assert!(!validation.valid);
-            },
-        );
+        let mut u1 = update_from(&snapshot);
+        u1.edge_mode = Some("official".into());
+        u1.edge_url = None;
+        u1.edge_connect_ip = None;
+        let v1 = store.validate(&u1).unwrap();
+        assert!(!v1.valid);
+        assert!(v1.errors.iter().any(|e| e.field == "edgeMode"));
+
+        let mut u2 = update_from(&snapshot);
+        u2.edge_mode = Some("custom".into());
+        u2.edge_url = Some("wss://custom.example.com".into());
+        u2.edge_connect_ip_mode = Some("officialAuto".into());
+        let v2 = store.validate(&u2).unwrap();
+        assert!(!v2.valid);
+        assert!(v2.errors.iter().any(|e| e.field == "edgeConnectIpMode"));
+
+        let mut u3 = update_from(&snapshot);
+        u3.edge_mode = Some("custom".into());
+        u3.edge_url = None;
+        u3.edge_connect_ip = None;
+        let v3 = store.validate(&u3).unwrap();
+        assert!(!v3.valid);
     }
-
     #[test]
     fn stale_revision_is_rejected_without_touching_file() {
         let (_dir, store) = store();
@@ -5606,51 +5542,46 @@ data_dir = "{}"
     }
 
     #[test]
-    fn join_official_edge_invite_writes_mode_without_url() {
-        let key = mobihop_crypto::identity::IdentityKey::generate().public();
-        crate::official_edge::test_override::with_official(
-            "wss://official-edge.example.test",
-            key,
-            || {
-                let dir = scratch("join-official-edge");
-                let path = dir.join("mobihop.toml");
-                fs::write(&path, sample()).unwrap();
-                let mut src_config: Config = toml::from_str(&sample()).unwrap();
-                src_config.edge = Some(crate::config::EdgeRoomConfig {
-                    mode: Some("official".into()),
-                    url: String::new(),
-                    connect_ip_mode: Some("official_auto".into()),
-                    connect_ip: None,
-                    insecure_skip_verify: false,
-                });
-                let invite = crate::invite::build_node_invite(&src_config).unwrap();
-                assert!(invite.edge_url.is_none());
-                assert_eq!(invite.edge_room_count, 1);
-                let store = FileConfigStore::new(&path)
-                    .with_profiles_path(dir.join("network-profiles.json"))
-                    .with_host_subnets(Vec::new());
-                let joined = store
-                    .join(&NodeJoinRequest {
-                        link: invite.uri.clone(),
-                        confirm: true,
-                        virtual_ipv4: None,
-                    })
-                    .unwrap();
-                assert_eq!(joined.edge_room_count, 1);
-                assert_eq!(joined.snapshot.edge_mode.as_deref(), Some("official"));
-                assert!(joined.snapshot.edge_url.is_none());
-                let text = fs::read_to_string(&path).unwrap();
-                assert!(text.contains("mode = \"official\""), "{text}");
-                assert!(
-                    text.contains("connect_ip_mode = \"official_auto\""),
-                    "{text}"
-                );
-                assert!(!text.contains("official-edge.example.test"), "{text}");
-                let _ = fs::remove_dir_all(&dir);
-            },
-        );
-    }
+    fn join_official_edge_invite_is_rejected_without_touching_config() {
+        use base64::Engine as _;
+        let dir = scratch("join-official-edge-rejected");
+        let path = dir.join("mobihop.toml");
+        fs::write(&path, sample()).unwrap();
+        let before = fs::read_to_string(&path).unwrap();
 
+        let payload = serde_json::json!({
+            "v": 1,
+            "network_name": "legacy-official-net",
+            "psk": PSK_MARKER,
+            "relays": [],
+            "seeds": [],
+            "edge_mode": "official",
+        });
+        let raw = serde_json::to_vec(&payload).unwrap();
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
+        let uri = format!("mobihop://join/v1/{b64}");
+
+        let link_err = crate::invite::decode_join_uri(&uri).unwrap_err();
+        assert!(link_err.contains("已下线"), "{link_err}");
+
+        let store = FileConfigStore::new(&path)
+            .with_profiles_path(dir.join("network-profiles.json"))
+            .with_host_subnets(Vec::new());
+        let err = store
+            .join(&NodeJoinRequest {
+                link: uri,
+                confirm: true,
+                virtual_ipv4: None,
+            })
+            .expect_err("官方模式邀请必须拒绝入网");
+        assert!(err.to_string().contains("已下线"), "{err}");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            before,
+            "拒绝入网不得改写配置"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
     /// RD21.15 回归：GUI 自动创建（auto 派生）→ 生成邀请 → 对端加入后必须同 /24。
     /// 真机症状：邀请端生成链接、受邀端粘贴启动后两端不在同一网段，无法互通。
     #[test]

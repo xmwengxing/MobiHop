@@ -64,7 +64,7 @@ export const MSG_TYPE_DEVICE_CREDENTIAL = 0x09;
 export const MSG_TYPE_REVOCATION = 0x0a;
 
 /**
- * 官方盲中继（`OFFICIAL_RELAY_ONLY=1`）纯信令白名单：
+ * 纯信令模式（`SIGNALING_ONLY=1`）消息白名单：
  * 仅允许发现/保活/握手/入网凭据/吊销控制帧经过；业务数据与 Agent RPC 等一律丢弃。
  */
 export const SIGNALING_MESSAGE_TYPES = [

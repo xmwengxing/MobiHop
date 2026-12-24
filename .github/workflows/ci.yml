@@ -126,8 +126,6 @@ jobs:
           npm run test:theme
           npm run test:i18n
           npm run test:live-sync
-      - name: Official edge IP generator tests
-        run: node --test scripts/build-official-edge-ips.test.mjs
       - name: Resolve Chrome binary
         shell: bash
         run: |

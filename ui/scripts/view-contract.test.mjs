@@ -850,32 +850,26 @@ test('Phase 3 可选 TCP 监听与自建中继 TCP 开关：仅完整 WebUI 挂�
   assert.doesNotMatch(gui, /tcpListen|使用 TCP 传输|TCP 监听地址/);
 });
 
-test('Phase 1 官方盲中继：模式切换、三态固定连接 IP、刷新优选与零明文展示', () => {
+test('官方默认线路已摘除：仅保留自建 custom 边缘与 autoDns/custom 固定 IP，旧官方入口彻底移除', () => {
   const nodeView = read('src/views/webui/NodeSettingsView.tsx');
   const profiles = read('src/components/NetworkProfiles.tsx');
   const profilesZh = readWithZh('src/components/NetworkProfiles.tsx');
-  assert.match(profilesZh, /官方默认（纯信令）/);
-  assert.doesNotMatch(profilesZh, /官方默认（推荐）/);
+  assert.doesNotMatch(profilesZh, /官方默认（纯信令）|官方优选（每日自动更新|官方盲中继/);
+  assert.doesNotMatch(profiles, /value="official"|edgeModeOfficial|officialAuto|refreshOfficialEdge/);
   assert.match(profilesZh, /手动填写（自建 \/ 同网共享）/);
-  assert.match(profilesZh, /官方优选（每日自动更新/);
-  assert.match(profilesZh, /自动 DNS/);
-  assert.match(profilesZh, /编辑档案固定连接 IP/);
-  assert.doesNotMatch(nodeView, /官方默认（推荐）/);
-  assert.doesNotMatch(nodeView, /refreshOfficialEdge/);
-  const client = read('src/api/client.ts');
-  assert.match(client, /export function refreshOfficialEdge[\s\S]*?\/api\/v1\/edge\/official\/refresh/);
-  const types = read('src/api/types.ts');
-  assert.match(types, /edgeOfficialAvailable\?: boolean/);
-  assert.match(types, /interface OfficialEdgeRefreshResult/);
   assert.match(profilesZh, /创建档案边缘模式/);
-  assert.match(profilesZh, /编辑档案边缘模式/);
+  assert.match(profilesZh, /编辑档案固定连接 IP/);
+  assert.doesNotMatch(nodeView, /官方默认（推荐）|refreshOfficialEdge|officialAuto/);
+  const client = read('src/api/client.ts');
+  assert.doesNotMatch(client, /refreshOfficialEdge|\/api\/v1\/edge\/official\/refresh/);
+  const types = read('src/api/types.ts');
+  assert.doesNotMatch(types, /OfficialEdgeRefreshResult|'officialAuto'/);
   const mock = read('src/mock/handler.ts');
-  assert.match(mock, /\/api\/v1\/edge\/official\/refresh/);
-  // GUI 快速面板不得出现官方/自建边缘专业配置入口。
+  assert.doesNotMatch(mock, /\/api\/v1\/edge\/official\/refresh|'officialAuto'|"officialAuto"/);
+  // GUI 快速面板不得出现边缘专业配置入口。
   const gui = read('src/GuiApp.tsx') + read('src/views/gui/GuiPages.tsx');
   assert.doesNotMatch(gui, /edgeMode|edgeOfficialAvailable|refreshOfficialEdge/);
 });
-
 test('全局冻结二级页签、折叠凹凸样式、网络管理顶部统一横幅与低频卡片默认折叠', () => {
   const css = read('src/index.css');
   assert.match(css, /\.console-subnav \{[^}]*position: sticky; top: 0;/);

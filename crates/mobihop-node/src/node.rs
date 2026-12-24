@@ -6786,8 +6786,7 @@ fn collect_announced_relays(
     let mut seen = std::collections::HashSet::new();
     let has_monitor = config.monitoring_effective_enabled();
     if let Some(edge) = &config.edge {
-        // Phase 1：官方默认模式下不向同网广播官方域名（对端原生知道官方模式，
-        // 广播明文域名会破坏「不显示官方域名」的承诺）。
+        // 边缘房间：仅向同网广播自建 WSS 边缘域名（custom 模式）。
         if edge.edge_mode() == crate::config::EdgeMode::Custom {
             let trimmed = edge
                 .url
@@ -10488,7 +10487,7 @@ port_mapping = "off"
 }
 
 #[cfg(test)]
-mod official_announce_tests {
+mod edge_announce_tests {
     use super::collect_announced_relays;
     use crate::config::Config;
 
@@ -10497,29 +10496,6 @@ mod official_announce_tests {
             "network_name = \"announce-net\"\npsk = \"announce-psk\"\nlisten = \"127.0.0.1:51820\"\n[edge]\n{edge}\n"
         ))
         .unwrap()
-    }
-
-    #[test]
-    fn official_edge_mode_is_not_announced_to_peers() {
-        let key = mobihop_crypto::identity::IdentityKey::generate().public();
-        crate::official_edge::test_override::with_official(
-            "wss://official-edge.example.test",
-            key,
-            || {
-                let config = config_with_edge("mode = \"official\"");
-                let announced = collect_announced_relays(&config, None);
-                assert!(
-                    announced
-                        .iter()
-                        .all(|r| !r.addr.contains("official-edge.example.test")),
-                    "官方模式不得广播官方域名: {announced:?}"
-                );
-                assert!(
-                    announced.is_empty(),
-                    "官方模式不应产生 cloudflareEdgeRoom 宣告"
-                );
-            },
-        );
     }
 
     #[test]

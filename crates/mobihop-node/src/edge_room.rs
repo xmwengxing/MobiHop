@@ -10,8 +10,6 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::net::IpAddr;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -25,7 +23,6 @@ use mobihop_transport::{ws::ClientWsLink, ws::WsUrl, PeerLink, TransportError};
 use tokio::sync::{mpsc, watch};
 
 use crate::config::{Config, EdgeConnectIpMode, EdgeMode, EdgeRoomConfig};
-use crate::official_edge::{self, FAILOVER_THRESHOLD};
 
 /// 边缘房间域名派生标签（与 Worker 侧房间命名约定一致）。
 const EDGE_ROOM_LABEL: &[u8] = b"mobihop/edge-room/v1";
@@ -89,7 +86,6 @@ fn hex_lower(bytes: &[u8]) -> String {
 #[derive(Clone)]
 struct EdgeSpec {
     base: String,
-    official: bool,
     mode: EdgeMode,
     connect_ip_mode: EdgeConnectIpMode,
     room: String,
@@ -109,27 +105,17 @@ impl EdgeSpec {
     fn from_edge(edge: &EdgeRoomConfig, config: &Config, self_id: NodeId) -> Result<Self, String> {
         let mode = edge.edge_mode();
         let connect_ip_mode = edge.resolved_connect_ip_mode();
-        if mode == EdgeMode::Official && !official_edge::official_available() {
-            return Err("当前构建未启用官方盲中继（缺少内置官方地址或验证公钥）".into());
-        }
-        if mode == EdgeMode::Custom && connect_ip_mode == EdgeConnectIpMode::OfficialAuto {
-            return Err("手动边缘地址不支持官方优选 IP（official_auto）".into());
-        }
         let base = match mode {
-            EdgeMode::Official => official_edge::official_url()
-                .ok_or_else(|| "当前构建未启用官方盲中继".to_string())?,
             EdgeMode::Custom => normalize_base_url(&edge.url)?,
         };
         let room = derive_room_tag(config);
-        let connect_ip = if connect_ip_mode == EdgeConnectIpMode::OfficialAuto {
-            // 官方优选 IP 由运行时注入，绝不写 node.toml。
-            None
-        } else {
+        let connect_ip = if connect_ip_mode == EdgeConnectIpMode::Custom {
             edge.connect_ip
+        } else {
+            None
         };
         Ok(Self {
             base,
-            official: mode == EdgeMode::Official,
             mode,
             connect_ip_mode,
             room,
@@ -147,15 +133,8 @@ impl EdgeSpec {
         let mut scrubbed = message
             .replace(&self.room, "<room>")
             .replace(&self.peer_id, "<peer>");
-        if self.official {
-            scrubbed = official_edge::scrub_official(
-                &scrubbed,
-                &self.connect_ip.into_iter().collect::<Vec<_>>(),
-            );
-            scrubbed = scrubbed.replace(&self.base, "<official-edge>").replace(
-                self.base.strip_prefix("wss://").unwrap_or(&self.base),
-                "<official-edge>",
-            );
+        if let Some(ip) = self.connect_ip {
+            scrubbed = scrubbed.replace(&ip.to_string(), "<connect-ip>");
         }
         if scrubbed.chars().count() > 300 {
             let mut short: String = scrubbed.chars().take(300).collect();
@@ -170,14 +149,7 @@ impl EdgeSpec {
 impl fmt::Debug for EdgeSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EdgeSpec")
-            .field(
-                "base",
-                &if self.official {
-                    "<official-edge>"
-                } else {
-                    self.base.as_str()
-                },
-            )
+            .field("base", &self.base.as_str())
             .field("mode", &self.mode.as_str())
             .field("connect_ip_mode", &self.connect_ip_mode.as_str())
             .field("room", &"<redacted>")
@@ -185,23 +157,11 @@ impl fmt::Debug for EdgeSpec {
             .finish()
     }
 }
-
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
-}
-
-/// 官方优选 IP 的运行时状态（不写盘、不回显）。
-#[derive(Default)]
-struct OfficialRuntime {
-    /// 当前候选顺序：Top1 在前，其后为顺延的 Top2 / Top3。
-    candidates: Vec<IpAddr>,
-    /// 当前使用的候选下标；`>= candidates.len()` 表示已全部失败、回退标准 DNS。
-    index: usize,
-    /// 当前 IP 连续失败次数。
-    fail_streak: u32,
 }
 
 struct EdgeStatus {
@@ -214,10 +174,6 @@ struct EdgeStatus {
     reconnects: AtomicU64,
     mode: Mutex<&'static str>,
     connect_ip_mode: Mutex<&'static str>,
-    colo: Mutex<Option<String>>,
-    latency_ms: AtomicU64,
-    preferred_updated_at_ms: AtomicU64,
-    official_ips: Mutex<OfficialRuntime>,
 }
 
 impl EdgeStatus {
@@ -232,10 +188,6 @@ impl EdgeStatus {
             reconnects: AtomicU64::new(0),
             mode: Mutex::new("off"),
             connect_ip_mode: Mutex::new("autoDns"),
-            colo: Mutex::new(None),
-            latency_ms: AtomicU64::new(0),
-            preferred_updated_at_ms: AtomicU64::new(0),
-            official_ips: Mutex::new(OfficialRuntime::default()),
         }
     }
 
@@ -246,86 +198,6 @@ impl EdgeStatus {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = connect_ip_mode;
     }
-
-    /// 当前应使用的固定连接 IP（仅官方优选模式从运行时状态取）。
-    fn effective_connect_ip(&self, spec: &EdgeSpec) -> Option<IpAddr> {
-        if spec.mode == EdgeMode::Official
-            && spec.connect_ip_mode == EdgeConnectIpMode::OfficialAuto
-        {
-            let guard = self.official_ips.lock().unwrap_or_else(|e| e.into_inner());
-            guard.candidates.get(guard.index).copied()
-        } else {
-            spec.connect_ip
-        }
-    }
-
-    /// 记录一次连接结果；官方优选模式下连续失败达到阈值后顺延下一候选。
-    fn note_connect_result(&self, spec: &EdgeSpec, success: bool) {
-        if !(spec.mode == EdgeMode::Official
-            && spec.connect_ip_mode == EdgeConnectIpMode::OfficialAuto)
-        {
-            return;
-        }
-        let mut guard = self.official_ips.lock().unwrap_or_else(|e| e.into_inner());
-        if success {
-            guard.fail_streak = 0;
-            return;
-        }
-        guard.fail_streak = guard.fail_streak.saturating_add(1);
-        if guard.fail_streak >= FAILOVER_THRESHOLD && !guard.candidates.is_empty() {
-            guard.fail_streak = 0;
-            guard.index = guard.index.saturating_add(1);
-        }
-    }
-
-    /// 注入新的优选候选（重置故障顺延状态）。
-    fn set_preferred(
-        &self,
-        preferred: Option<IpAddr>,
-        fallbacks: Vec<IpAddr>,
-        colo: Option<String>,
-        latency_ms: Option<u64>,
-        updated_at_ms: u64,
-    ) {
-        let mut candidates = Vec::new();
-        if let Some(ip) = preferred {
-            candidates.push(ip);
-        }
-        candidates.extend(fallbacks);
-        let mut guard = self.official_ips.lock().unwrap_or_else(|e| e.into_inner());
-        guard.candidates = candidates;
-        guard.index = 0;
-        guard.fail_streak = 0;
-        drop(guard);
-        *self.colo.lock().unwrap_or_else(|e| e.into_inner()) = colo;
-        self.latency_ms
-            .store(latency_ms.unwrap_or(0), Ordering::Relaxed);
-        self.preferred_updated_at_ms
-            .store(updated_at_ms, Ordering::Relaxed);
-    }
-
-    /// 擦除文本中的官方域名 / 当前与候选 IP。
-    fn scrub_runtime(&self, spec: &EdgeSpec, message: &str) -> String {
-        let mut ips: Vec<IpAddr> = Vec::new();
-        if let Some(ip) = self.effective_connect_ip(spec) {
-            ips.push(ip);
-        }
-        {
-            let guard = self.official_ips.lock().unwrap_or_else(|e| e.into_inner());
-            for ip in &guard.candidates {
-                if !ips.contains(ip) {
-                    ips.push(*ip);
-                }
-            }
-        }
-        let scrubbed = spec.scrub(message);
-        if spec.official {
-            official_edge::scrub_official(&scrubbed, &ips)
-        } else {
-            scrubbed
-        }
-    }
-
     fn set_error(&self, error: Option<String>) {
         *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = error;
     }
@@ -348,8 +220,6 @@ impl EdgeStatus {
 
     fn snapshot(&self) -> mhop_rpc::model::EdgeRoomSnapshot {
         let last_connected_ms = self.last_connected_ms.load(Ordering::Relaxed);
-        let latency_ms = self.latency_ms.load(Ordering::Relaxed);
-        let preferred_updated_at_ms = self.preferred_updated_at_ms.load(Ordering::Relaxed);
         mhop_rpc::model::EdgeRoomSnapshot {
             configured: self.configured.load(Ordering::Relaxed),
             endpoint: self
@@ -376,22 +246,18 @@ impl EdgeStatus {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .to_string(),
-            colo: self.colo.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-            latency_ms: (latency_ms > 0).then_some(latency_ms),
-            preferred_updated_at_ms: (preferred_updated_at_ms > 0)
-                .then_some(preferred_updated_at_ms),
+            colo: None,
+            latency_ms: None,
+            preferred_updated_at_ms: None,
         }
     }
 }
-
 /// 运行中的边缘房间句柄：热更新配置 + 只读状态。
 #[derive(Clone)]
 pub struct EdgeRoomHandle {
     inner: Arc<EdgeStatus>,
     spec_tx: watch::Sender<Option<EdgeSpec>>,
     self_id: NodeId,
-    data_dir: PathBuf,
-    refresh_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl EdgeRoomHandle {
@@ -402,13 +268,7 @@ impl EdgeRoomHandle {
             Ok(spec) => (spec, None),
             Err(e) => (None, Some(e)),
         };
-        let endpoint = initial_spec.as_ref().map(|s| {
-            if s.official {
-                "official".to_string()
-            } else {
-                s.base.clone()
-            }
-        });
+        let endpoint = initial_spec.as_ref().map(|s| s.base.clone());
         let inner = Arc::new(EdgeStatus::new(initial_spec.is_some(), endpoint));
         if let Some(spec) = initial_spec.as_ref() {
             inner.set_mode(spec.mode.as_str(), spec.connect_ip_mode.api_name());
@@ -418,187 +278,33 @@ impl EdgeRoomHandle {
         }
         let (spec_tx, spec_rx) = watch::channel(initial_spec);
         let handle = Self {
-            inner: inner.clone(),
+            inner,
             spec_tx,
             self_id,
-            data_dir: config.data_dir.clone(),
-            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
-        handle.bootstrap_official_ip();
-        tokio::spawn(supervise(router, self_id, inner, spec_rx));
+        tokio::spawn(supervise(router, self_id, handle.inner.clone(), spec_rx));
         handle
     }
 
     /// 应用新配置（`node.toml` 热更新）；房间随 PSK 变化自动切换。
     pub fn apply_config(&self, config: &Config) -> Result<(), String> {
         let spec = EdgeSpec::from_config(config, self.self_id)?;
-        let previous = self.spec_tx.borrow().clone();
+        let endpoint = spec.as_ref().map(|s| s.base.clone());
         self.inner
             .configured
             .store(spec.is_some(), Ordering::Relaxed);
-        self.inner.set_endpoint(spec.as_ref().map(|s| {
-            if s.official {
-                "official".to_string()
-            } else {
-                s.base.clone()
-            }
-        }));
+        self.inner.set_endpoint(endpoint);
         if let Some(spec) = spec.as_ref() {
             self.inner
                 .set_mode(spec.mode.as_str(), spec.connect_ip_mode.api_name());
         } else {
             self.inner.set_mode("off", "autoDns");
-        }
-        // 官方优选的运行时 IP 不写盘：同属 official_auto 时保留现有候选；
-        // 离开官方优选后清空，避免残留 IP 被后续误用。
-        let keep_preferred = matches!(
-            (&spec, &previous),
-            (
-                Some(EdgeSpec {
-                    mode: EdgeMode::Official,
-                    connect_ip_mode: EdgeConnectIpMode::OfficialAuto,
-                    ..
-                }),
-                Some(EdgeSpec {
-                    mode: EdgeMode::Official,
-                    connect_ip_mode: EdgeConnectIpMode::OfficialAuto,
-                    ..
-                })
-            )
-        );
-        if !keep_preferred {
-            self.inner.set_preferred(None, Vec::new(), None, None, 0);
-        }
-        if spec.is_none() {
             self.inner.set_error(None);
         }
-        let official_auto = spec.as_ref().is_some_and(|s| {
-            s.mode == EdgeMode::Official && s.connect_ip_mode == EdgeConnectIpMode::OfficialAuto
-        });
         self.spec_tx
             .send(spec)
             .map_err(|_| "边缘监督任务已退出".to_string())?;
-        if official_auto && !keep_preferred {
-            self.bootstrap_official_ip();
-        }
         Ok(())
-    }
-
-    /// 启动时 / 配置切换后从本地缓存恢复官方优选 IP（无缓存时后台尝试刷新）。
-    fn bootstrap_official_ip(&self) {
-        let spec = self.spec_tx.borrow().clone();
-        let Some(spec) = spec else {
-            return;
-        };
-        if !(spec.mode == EdgeMode::Official
-            && spec.connect_ip_mode == EdgeConnectIpMode::OfficialAuto)
-        {
-            return;
-        }
-        let inner = self.inner.clone();
-        let spec_tx = self.spec_tx.clone();
-        let data_dir = self.data_dir.clone();
-        let refresh_lock = self.refresh_lock.clone();
-        tokio::spawn(async move {
-            let now = now_ms();
-            let still_official_auto =
-                |inner: &EdgeStatus, spec_tx: &watch::Sender<Option<EdgeSpec>>| {
-                    let _ = inner;
-                    spec_tx.borrow().as_ref().is_some_and(|s| {
-                        s.mode == EdgeMode::Official
-                            && s.connect_ip_mode == EdgeConnectIpMode::OfficialAuto
-                    })
-                };
-            if let Some(verified) = official_edge::load_cached_manifest(&data_dir, now) {
-                if let Some(host) = official_edge::official_host() {
-                    if let Some(selected) = official_edge::select_preferred(
-                        &host,
-                        verified.manifest.port,
-                        &verified.entries,
-                    )
-                    .await
-                    {
-                        if !still_official_auto(&inner, &spec_tx) {
-                            return;
-                        }
-                        inner.set_preferred(
-                            Some(selected.preferred),
-                            selected.fallbacks,
-                            selected.colo,
-                            Some(selected.latency_ms),
-                            now,
-                        );
-                        let current = spec_tx.borrow().clone();
-                        let _ = spec_tx.send(current);
-                        return;
-                    }
-                }
-            }
-            // 本地没有有效缓存：后台尝试多源拉取（失败时保持 DNS 回退，不打断组网）。
-            let _guard = refresh_lock.lock().await;
-            if let Ok(outcome) = official_edge::refresh_official(&data_dir, now).await {
-                if !still_official_auto(&inner, &spec_tx) {
-                    return;
-                }
-                inner.set_preferred(
-                    outcome.preferred,
-                    outcome.fallbacks,
-                    outcome.colo,
-                    outcome.latency_ms,
-                    outcome.updated_at_ms,
-                );
-                let current = spec_tx.borrow().clone();
-                let _ = spec_tx.send(current);
-            }
-        });
-    }
-
-    /// 运行时注入官方优选 IP（不写 `node.toml`，热切换并触发重连）。
-    pub fn inject_preferred_ip(
-        &self,
-        preferred: Option<IpAddr>,
-        fallbacks: Vec<IpAddr>,
-        colo: Option<String>,
-        latency_ms: Option<u64>,
-        updated_at_ms: u64,
-    ) {
-        self.inner
-            .set_preferred(preferred, fallbacks, colo, latency_ms, updated_at_ms);
-        let current = self.spec_tx.borrow().clone();
-        if let Some(spec) = &current {
-            if spec.mode == EdgeMode::Official
-                && spec.connect_ip_mode == EdgeConnectIpMode::OfficialAuto
-            {
-                // 重发同一 spec 会唤醒 watch，断开旧连接并按新 IP 重连。
-                let _ = self.spec_tx.send(current);
-            }
-        }
-    }
-
-    /// 手动 / 定时刷新官方优选：多源拉取 → 验签 → 写缓存 → 本机终选 → 热注入。
-    pub async fn refresh_official(&self) -> Result<official_edge::OfficialRefreshOutcome, String> {
-        if !official_edge::official_available() {
-            return Err("当前构建未启用官方盲中继".to_string());
-        }
-        let _guard = self.refresh_lock.lock().await;
-        let now = now_ms();
-        let outcome = official_edge::refresh_official(&self.data_dir, now).await?;
-        self.inner.set_preferred(
-            outcome.preferred,
-            outcome.fallbacks.clone(),
-            outcome.colo.clone(),
-            outcome.latency_ms,
-            outcome.updated_at_ms,
-        );
-        let current = self.spec_tx.borrow().clone();
-        if let Some(spec) = &current {
-            if spec.mode == EdgeMode::Official
-                && spec.connect_ip_mode == EdgeConnectIpMode::OfficialAuto
-            {
-                let _ = self.spec_tx.send(current);
-            }
-        }
-        Ok(outcome)
     }
 
     /// 当前状态快照（不含房间号）。
@@ -606,7 +312,6 @@ impl EdgeRoomHandle {
         self.inner.snapshot()
     }
 }
-
 async fn supervise(
     router: Router,
     self_id: NodeId,
@@ -625,7 +330,7 @@ async fn supervise(
             continue;
         };
 
-        let connect_ip = status.effective_connect_ip(&spec);
+        let connect_ip = spec.connect_ip;
         let connect = if spec.insecure_skip_verify {
             ClientWsLink::connect_with_ip(&spec.url(), connect_ip, None, true).await
         } else {
@@ -633,7 +338,6 @@ async fn supervise(
         };
         match connect {
             Ok(ws) => {
-                status.note_connect_result(&spec, true);
                 status.connected.store(true, Ordering::Relaxed);
                 status.set_error(None);
                 status.last_connected_ms.store(now_ms(), Ordering::Relaxed);
@@ -648,19 +352,13 @@ async fn supervise(
                 status.connected.store(false, Ordering::Relaxed);
                 status.peers.store(0, Ordering::Relaxed);
                 if let Some(reason) = reason {
-                    status.set_error(Some(status.scrub_runtime(&spec, &reason)));
+                    status.set_error(Some(spec.scrub(&reason)));
                 }
             }
             Err(e) => {
-                status.note_connect_result(&spec, false);
-                tracing::warn!(
-                    "边缘房间连接失败: {}",
-                    status.scrub_runtime(&spec, &e.to_string())
-                );
+                tracing::warn!("边缘房间连接失败: {}", spec.scrub(&e.to_string()));
                 status.connected.store(false, Ordering::Relaxed);
-                status.set_error(Some(
-                    status.scrub_runtime(&spec, &format!("连接边缘失败: {e}")),
-                ));
+                status.set_error(Some(spec.scrub(&format!("连接边缘失败: {e}"))));
             }
         }
         status.reconnects.fetch_add(1, Ordering::Relaxed);
@@ -1197,136 +895,60 @@ mod tests {
     }
 
     #[test]
-    fn official_spec_hides_domain_and_injects_runtime_ip() {
-        let key = mobihop_crypto::identity::IdentityKey::generate().public();
-        crate::official_edge::test_override::with_official(
-            "wss://official-edge.example.test",
-            key,
-            || {
-                let config: Config = toml::from_str(
-                    "network_name = \"official-net\"\npsk = \"official-psk\"\nlisten = \"127.0.0.1:51820\"\n[edge]\nmode = \"official\"\nconnect_ip_mode = \"official_auto\"\n",
-                )
-                .unwrap();
-                let spec = EdgeSpec::from_config(&config, NodeId([2; 8]))
-                    .unwrap()
-                    .unwrap();
-                assert!(spec.official);
-                assert_eq!(spec.mode, EdgeMode::Official);
-                assert_eq!(spec.connect_ip_mode, EdgeConnectIpMode::OfficialAuto);
-                assert!(spec.connect_ip.is_none(), "官方优选 IP 不写进配置");
+    fn custom_spec_connect_ip_and_debug_redaction() {
+        let config: Config = toml::from_str(
+            "network_name = \"custom-net\"\npsk = \"custom-psk\"\nlisten = \"127.0.0.1:51820\"\n[edge]\nmode = \"custom\"\nurl = \"wss://custom.example.com\"\nconnect_ip_mode = \"custom\"\nconnect_ip = \"104.16.1.1\"\n",
+        )
+        .unwrap();
+        let spec = EdgeSpec::from_config(&config, NodeId([2; 8]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(spec.mode, EdgeMode::Custom);
+        assert_eq!(spec.connect_ip_mode, EdgeConnectIpMode::Custom);
+        assert_eq!(spec.connect_ip, Some("104.16.1.1".parse().unwrap()));
 
-                let debug = format!("{spec:?}");
-                assert!(
-                    !debug.contains("official-edge.example.test"),
-                    "Debug 不得泄露官方域名: {debug}"
-                );
-                assert!(debug.contains("<official-edge>"), "{debug}");
-                assert!(!debug.contains(&spec.room), "Debug 不得泄露房间号");
-
-                let scrubbed = spec.scrub(
-                    "failed wss://official-edge.example.test:443/mesh/x official-edge.example.test",
-                );
-                assert!(
-                    !scrubbed.contains("official-edge.example.test"),
-                    "{scrubbed}"
-                );
-                assert!(scrubbed.contains("<official-edge>"), "{scrubbed}");
-
-                // 运行时注入优选 IP 后，有效连接 IP 取注入值且可擦除。
-                let status = EdgeStatus::new(true, Some("official".into()));
-                status.set_mode("official", "officialAuto");
-                status.set_preferred(
-                    Some("104.16.1.1".parse().unwrap()),
-                    vec!["104.16.2.2".parse().unwrap()],
-                    Some("HKG".into()),
-                    Some(28),
-                    1_700_000_000_000,
-                );
-                assert_eq!(
-                    status.effective_connect_ip(&spec),
-                    Some("104.16.1.1".parse().unwrap())
-                );
-                let snapshot = status.snapshot();
-                assert_eq!(snapshot.endpoint.as_deref(), Some("official"));
-                assert_eq!(snapshot.colo.as_deref(), Some("HKG"));
-                assert_eq!(snapshot.latency_ms, Some(28));
-                assert_eq!(snapshot.preferred_updated_at_ms, Some(1_700_000_000_000));
-                assert_eq!(snapshot.connect_ip_mode, "officialAuto");
-
-                let scrubbed =
-                    status.scrub_runtime(&spec, "connect 104.16.1.1 via 104.16.2.2 failed");
-                assert!(!scrubbed.contains("104.16.1.1"), "{scrubbed}");
-                assert!(!scrubbed.contains("104.16.2.2"), "{scrubbed}");
-                assert!(scrubbed.contains("<official-ip>"), "{scrubbed}");
-            },
+        let debug = format!("{spec:?}");
+        assert!(
+            !debug.contains("104.16.1.1"),
+            "Debug 不应直接输出固定 IP: {debug}"
         );
+        assert!(!debug.contains(&spec.room), "Debug 不得泄露房间号: {debug}");
+
+        let scrubbed = spec.scrub(&format!("connect to 104.16.1.1 failed room {}", spec.room));
+        assert!(!scrubbed.contains("104.16.1.1"), "{scrubbed}");
+        assert!(scrubbed.contains("<connect-ip>"), "{scrubbed}");
+        assert!(!scrubbed.contains(&spec.room), "{scrubbed}");
+
+        let status = EdgeStatus::new(true, Some(spec.base.clone()));
+        status.set_mode("custom", "custom");
+        let snap = status.snapshot();
+        assert_eq!(snap.mode, "custom");
+        assert_eq!(snap.connect_ip_mode, "custom");
+        assert!(snap.colo.is_none() && snap.latency_ms.is_none());
     }
 
     #[test]
-    fn official_failover_advances_after_three_consecutive_failures() {
-        let key = mobihop_crypto::identity::IdentityKey::generate().public();
-        crate::official_edge::test_override::with_official(
-            "wss://official-edge.example.test",
-            key,
-            || {
-                let config: Config = toml::from_str(
-                    "network_name = \"official-net\"\npsk = \"official-psk\"\nlisten = \"127.0.0.1:51820\"\n[edge]\nmode = \"official\"\nconnect_ip_mode = \"official_auto\"\n",
-                )
-                .unwrap();
-                let spec = EdgeSpec::from_config(&config, NodeId([3; 8]))
-                    .unwrap()
-                    .unwrap();
-                let status = EdgeStatus::new(true, Some("official".into()));
-                status.set_preferred(
-                    Some("104.16.1.1".parse().unwrap()),
-                    vec!["104.16.2.2".parse().unwrap(), "104.16.3.3".parse().unwrap()],
-                    None,
-                    None,
-                    1,
-                );
-                assert_eq!(
-                    status.effective_connect_ip(&spec),
-                    Some("104.16.1.1".parse().unwrap())
-                );
-                // 两次失败仍保持 Top1，第三次失败顺延到 Top2。
-                status.note_connect_result(&spec, false);
-                status.note_connect_result(&spec, false);
-                assert_eq!(
-                    status.effective_connect_ip(&spec),
-                    Some("104.16.1.1".parse().unwrap())
-                );
-                status.note_connect_result(&spec, false);
-                assert_eq!(
-                    status.effective_connect_ip(&spec),
-                    Some("104.16.2.2".parse().unwrap())
-                );
-                // 成功会清零失败计数。
-                status.note_connect_result(&spec, true);
-                status.note_connect_result(&spec, false);
-                status.note_connect_result(&spec, false);
-                assert_eq!(
-                    status.effective_connect_ip(&spec),
-                    Some("104.16.2.2".parse().unwrap()),
-                    "成功应重置连续失败计数"
-                );
-                status.note_connect_result(&spec, false);
-                assert_eq!(
-                    status.effective_connect_ip(&spec),
-                    Some("104.16.3.3".parse().unwrap())
-                );
-                // 全部候选失败后回退标准 DNS（None）。
-                for _ in 0..3 {
-                    status.note_connect_result(&spec, false);
-                }
-                assert_eq!(
-                    status.effective_connect_ip(&spec),
-                    None,
-                    "全部失败后应回退标准 DNS"
-                );
-            },
-        );
-    }
+    fn retired_official_toml_and_programmatic_config_rejected() {
+        let e1 = toml::from_str::<Config>(
+            "network_name = \"n\"\npsk = \"p\"\nlisten = \"127.0.0.1:51820\"\n[edge]\nmode = \"official\"\n",
+        )
+        .unwrap_err();
+        assert!(e1.to_string().contains("已下线"), "{e1}");
+        let e2 = toml::from_str::<Config>(
+            "network_name = \"n\"\npsk = \"p\"\nlisten = \"127.0.0.1:51820\"\n[edge]\nurl = \"wss://e.example.com\"\nconnect_ip_mode = \"official_auto\"\n",
+        )
+        .unwrap_err();
+        assert!(e2.to_string().contains("已下线"), "{e2}");
 
+        // 程序化构造绕过 serde 时，validate_static 同样明确拒绝。
+        let mut cfg: Config = toml::from_str(
+            "network_name = \"n\"\npsk = \"p\"\nlisten = \"127.0.0.1:51820\"\nvirtual_ipv4 = \"10.77.0.1/24\"\n[edge]\nmode = \"custom\"\nurl = \"wss://e.example.com\"\n",
+        )
+        .unwrap();
+        cfg.edge.as_mut().unwrap().mode = Some("official".into());
+        let ve = cfg.validate_static().unwrap_err();
+        assert!(ve.to_string().contains("已下线"), "{ve}");
+    }
     #[test]
     fn pack_gossip_payloads_splits_oversized_batches() {
         use mobihop_crypto::identity::{IdentityKey, TunnelKey};

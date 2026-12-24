@@ -518,9 +518,7 @@
       if ($("ov-edge-text")) {
         $("ov-edge-text").textContent = cfg && cfg.isCustom
           ? (cfg.edgeUrl || cfg.targetDomain) + (cfg.edgeConnectIp ? "（固定 IP " + cfg.edgeConnectIp + "）" : "")
-          : cfg && cfg.mode === "official"
-            ? tr("edgeModeOfficial")
-            : tr("edgeModeOff");
+          : tr("edgeModeOff");
       }
       if ($("edge-target-mode-hint")) {
         if (cfg && cfg.isCustom && cfg.targetDomain) {
@@ -530,16 +528,14 @@
           }
           $("edge-target-mode-hint").textContent = "当前自建边缘：" + (cfg.edgeUrl || cfg.targetDomain) + "（优选结果按目标域名与端口隔离）";
         } else {
-          $("edge-target-mode-hint").textContent = "当前边缘模式：" + ((cfg && cfg.mode) || "off") + "（官方模式不回显域名/IP；请填写你自建的验证域名）";
+          $("edge-target-mode-hint").textContent = "当前未启用自建边缘房间：请填写你自建的验证域名";
         }
       }
       if ($("gui-edge-text") && state.surface === "gui") {
-        // GUI 只显示模式文字；自建模式可显示自建 edgeUrl，官方模式零域名/IP。
+        // GUI 只显示模式文字；自建模式可显示自建 edgeUrl，非自建模式零域名/IP。
         $("gui-edge-text").textContent = cfg && cfg.isCustom
           ? tr("edgeModeCustom") + "（" + (cfg.edgeUrl || cfg.targetDomain || "") + "）"
-          : cfg && cfg.mode === "official"
-            ? tr("edgeModeOfficial")
-            : tr("edgeModeOff");
+          : tr("edgeModeOff");
       }
     } catch (e) {
       if ($("ov-edge-text")) $("ov-edge-text").textContent = "读取失败：" + errorText(e);

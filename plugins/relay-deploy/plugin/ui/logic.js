@@ -35,7 +35,6 @@
       btnRefreshAll: "刷新状态",
       currentEdgeLabel: "当前到达点",
       edgeModeCustom: "自建边缘房间",
-      edgeModeOfficial: "官方线路",
       edgeModeOff: "未开启边缘",
       myRelaysTitle: "已保存的中继",
       colRelayName: "名称",
@@ -209,7 +208,6 @@
       btnRefreshAll: "Refresh",
       currentEdgeLabel: "Current endpoint",
       edgeModeCustom: "Custom edge room",
-      edgeModeOfficial: "Official line",
       edgeModeOff: "Edge disabled",
       myRelaysTitle: "Saved relays",
       colRelayName: "Name",
@@ -538,9 +536,6 @@
     let edgeText = t(loc, "edgeModeOff");
     if (cfg.mode === "custom") {
       edgeText = t(loc, "edgeModeCustom") + (cfg.edgeUrl ? "（" + cfg.edgeUrl + "）" : "");
-    } else if (cfg.mode === "official") {
-      // 官方模式只写模式名，绝不拼接官方域名或 IP。
-      edgeText = t(loc, "edgeModeOfficial");
     }
     const relayOptions = [];
     const seen = new Set();

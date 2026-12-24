@@ -144,13 +144,13 @@ pub struct NodeConfigSnapshot {
     /// N6：边缘 TCP 优选 IP（可选）。
     #[serde(default)]
     pub edge_connect_ip: Option<String>,
-    /// 边缘模式：`off` / `official` / `custom`。
+    /// 边缘模式：`off` / `custom`（历史 `official` 已下线）。
     #[serde(default)]
     pub edge_mode: Option<String>,
-    /// 固定连接 IP 模式：`autoDns` / `officialAuto` / `custom`。
+    /// 固定连接 IP 模式：`autoDns` / `custom`（历史 `officialAuto` 已下线）。
     #[serde(default)]
     pub edge_connect_ip_mode: Option<String>,
-    /// 当前构建是否内置官方盲中继（未内置时 UI 禁用官方默认并提示自建部署）。
+    /// 已废弃兼容字段：官方默认线路已下线，服务端恒返回 `false`。
     #[serde(default)]
     pub edge_official_available: bool,
     /// 云监测台自动上报开关（默认 false；旧配置同时配了 endpoint+token 且未设开关时视为 true）。
@@ -208,7 +208,7 @@ pub struct NodeInvite {
     /// 邀请链接携带的 WSS 边缘房间地址（非敏感，便于生成后向用户展示）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_url: Option<String>,
-    /// D5：官方默认盲中继模式标记（`"official"`）；官方模式下 `edge_url` 为空。
+    /// 兼容保留字段：仅可能为 `"custom"` 或 `None`（历史 `"official"` 邀请已拒绝解码）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_mode: Option<String>,
     /// 过期时间（epoch 毫秒）；带会话账本时默认 2 小时，CLI 离线邀请仍是 24 小时。
@@ -317,10 +317,10 @@ pub struct NodeConfigUpdate {
     /// N6：边缘 TCP 优选 IP。`None` = 保持原值；空字符串表示清除。
     #[serde(default)]
     pub edge_connect_ip: Option<String>,
-    /// 边缘模式：`off` / `official` / `custom`。`None` = 按旧字段兼容推断 / 保持原值。
+    /// 边缘模式：`off` / `custom`（`official` 已下线并拒绝）。`None` = 兼容推断 / 保持原值。
     #[serde(default)]
     pub edge_mode: Option<String>,
-    /// 固定连接 IP 模式：`autoDns` / `officialAuto` / `custom`。`None` = 兼容推断 / 保持原值。
+    /// 固定连接 IP 模式：`autoDns` / `custom`（`officialAuto` 已下线并拒绝）。`None` = 兼容推断 / 保持原值。
     #[serde(default)]
     pub edge_connect_ip_mode: Option<String>,
     /// P0-6：使用的远端出口节点 ID（十六进制）。

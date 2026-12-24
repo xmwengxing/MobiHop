@@ -605,23 +605,23 @@ pub struct AgentPathStatus {
 pub struct EdgeRoomSnapshot {
     /// 已配置边缘基址。
     pub configured: bool,
-    /// 边缘模式：`off` / `official` / `custom`。
+    /// 边缘模式：`off` / `custom`。
     #[serde(default)]
     pub mode: String,
     /// 归一化基址（`wss://host[:port]`），不含 `/mesh/` 与查询串。
-    /// 官方模式固定返回 `"official"`，绝不回显官方明文域名。
+
     #[serde(default)]
     pub endpoint: Option<String>,
-    /// 固定连接 IP 模式：`autoDns` / `officialAuto` / `custom`。
+    /// 固定连接 IP 模式：`autoDns` / `custom`。
     #[serde(default)]
     pub connect_ip_mode: String,
-    /// 当前连接机房代码（如 `"HKG"`；非敏感）。
+    /// 兼容保留字段：历史边缘机房代码（当前恒为 None）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub colo: Option<String>,
-    /// 最近一次官方优选实测延迟（ms）。
+    /// 兼容保留字段：历史优选实测延迟（当前恒为 None）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency_ms: Option<u64>,
-    /// 最近一次官方优选清单同步时间戳（epoch ms）。
+    /// 兼容保留字段：历史优选清单同步时间戳（当前恒为 None）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_updated_at_ms: Option<u64>,
     /// 当前共享 WSS 是否已连接。
@@ -637,19 +637,6 @@ pub struct EdgeRoomSnapshot {
     /// 自启动/重配以来的重连次数。
     #[serde(default)]
     pub reconnects: u64,
-}
-
-/// `POST /api/v1/edge/official/refresh` 响应：**不含**任何 IP 明文。
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct OfficialEdgeRefreshResult {
-    pub ok: bool,
-    #[serde(default)]
-    pub colo: Option<String>,
-    #[serde(default)]
-    pub latency_ms: Option<u64>,
-    pub candidate_count: usize,
-    pub updated_at_ms: u64,
 }
 
 /// N2：到达点（`域名:端口` / `IP:端口`）的解析与自动发现状态。

@@ -45,7 +45,6 @@ pub mod multi;
 pub mod multi_setup;
 pub mod network;
 pub mod node;
-pub mod official_edge;
 pub mod path;
 pub mod plugin_events;
 #[cfg(all(feature = "agent", feature = "plugin-wasm"))]

@@ -81,7 +81,7 @@ function snapshot(overrides: Partial<NodeConfigSnapshot> = {}): NodeConfigSnapsh
     virtualIpv4Auto: false, seeds: [], relays: [], pskConfigured: true, relayTokenConfigured: false,
     rollbackAvailable: false, mtu: 1384, portMapping: 'off', unifiedTunnel: false,
     controlEnrollmentConfigured: false, edgeUrl: null, edgeConnectIp: null,
-    edgeMode: 'off', edgeConnectIpMode: 'autoDns', edgeOfficialAvailable: true,
+    edgeMode: 'off', edgeConnectIpMode: 'autoDns', edgeOfficialAvailable: false,
     ...overrides,
   };
 }
@@ -98,18 +98,14 @@ test('自动派生虚拟 IPv4 时配置更新必须传 null，避免切换出口
   assert.equal(fixedUpdate.virtualIpv4, '10.77.1.9/24');
 });
 
-test('官方模式草稿固定回 null：不带明文域名 / IP，切回手动可恢复输入', () => {
-  const base = snapshot({ edgeMode: 'official', edgeConnectIpMode: 'officialAuto', edgeOfficialAvailable: true });
-  const draft = configDraft(base);
-  assert.equal(draft.edgeMode, 'official');
-  assert.equal(draft.edgeConnectIpMode, 'officialAuto');
-  const update = updateFromDraft(draft);
-  assert.equal(update.edgeMode, 'official');
-  assert.equal(update.edgeConnectIpMode, 'officialAuto');
-  assert.equal(update.edgeUrl, null);
-  assert.equal(update.edgeConnectIp, null);
+test('已下线 official 值在导入时回退为 off / autoDns，不进入草稿状态', () => {
+  const imported = importConfig(JSON.stringify({
+    version: 1,
+    config: { networkName: 'n', listen: '0.0.0.0:51820', seeds: [], edgeMode: 'official', edgeConnectIpMode: 'officialAuto' },
+  }));
+  assert.equal(imported.edgeMode, 'off');
+  assert.equal(imported.edgeConnectIpMode, 'autoDns');
 });
-
 test('手动模式保留边缘地址与固定 IP；关闭模式清空两者', () => {
   const custom = configDraft(snapshot({
     edgeMode: 'custom', edgeUrl: 'wss://relay.example.com', edgeConnectIpMode: 'custom', edgeConnectIp: '104.16.1.1',
@@ -134,12 +130,12 @@ test('旧快照缺省 edgeMode / edgeConnectIpMode 时按旧字段推断', () =>
 });
 
 test('导入配置支持新字段，缺失时按旧字段推断', () => {
-  const official = importConfig(JSON.stringify({
+  const custom = importConfig(JSON.stringify({
     version: 1,
-    config: { networkName: 'n', listen: '0.0.0.0:51820', seeds: [], edgeMode: 'official', edgeConnectIpMode: 'officialAuto' },
+    config: { networkName: 'n', listen: '0.0.0.0:51820', seeds: [], edgeMode: 'custom', edgeUrl: 'wss://relay.example.com', edgeConnectIpMode: 'autoDns' },
   }));
-  assert.equal(official.edgeMode, 'official');
-  assert.equal(official.edgeConnectIpMode, 'officialAuto');
+  assert.equal(custom.edgeMode, 'custom');
+  assert.equal(custom.edgeConnectIpMode, 'autoDns');
 
   const legacy = importConfig(JSON.stringify({
     version: 1,

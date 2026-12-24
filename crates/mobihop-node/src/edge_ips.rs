@@ -5,7 +5,7 @@
 //! `plugins/relay-deploy/companion`（`com.mobihop.relay-deploy`）。
 //!
 //! Core 只保留：
-//! 1. [`is_public_ip`]：官方优选清单验签时拒绝非公网 IP（`official_edge.rs` 复用）；
+//! 1. [`is_public_ip`]：优选 IP 候选过滤时拒绝非公网 / 保留地址；
 //! 2. 轻量只读快照读取（在 `relay_deploy.rs` 的 `LocalRelayStore` 中），供
 //!    「网络管理 → 固定连接 IP」下拉与 Gossip 摘要复用。
 

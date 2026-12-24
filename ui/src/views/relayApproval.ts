@@ -326,12 +326,12 @@ export function buildEndpointApplyConfirmCopy(opts: {
       : `Also enables cloud monitor reporting every ${secs}s (token read from local restricted store).`)
     : (isZh ? '不改动当前云监测上报设置。' : 'Leaves current cloud monitoring settings unchanged.');
   if (kind === 'cloudflareedgeroom' || kind === 'cloudflare' || kind === 'edge') {
-    const officialNote = opts.currentEdgeMode === 'official'
-      ? (isZh ? '注意：当前正在使用官方线路，本次写入会离开官方线路并改用该自建边缘域名。' : 'Note: you are currently on an official line; this leaves it for a custom edge domain.')
-      : (isZh ? '若当前已有其它边缘域名，将替换为该地址（原固定连接 IP 会清空）。' : 'Replaces current edge domain if any (old pinned IP cleared).');
+    const replaceNote = isZh
+      ? '若当前已有其它边缘域名，将替换为该地址（原固定连接 IP 会清空）。'
+      : 'Replaces current edge domain if any (old pinned IP cleared).';
     return {
       title: isZh ? '确认替换 WSS 边缘到达点' : 'Confirm replacing WSS endpoint',
-      summary: (isZh ? `将把当前 WSS 边缘到达点替换为 ${opts.addr}。` : `Replaces current WSS endpoint with ${opts.addr}.`) + ' ' + officialNote,
+      summary: (isZh ? `将把当前 WSS 边缘到达点替换为 ${opts.addr}。` : `Replaces current WSS endpoint with ${opts.addr}.`) + ' ' + replaceNote,
       detail: monitorText,
       confirmText: isZh ? '确认替换到达点' : 'Replace endpoint',
     };

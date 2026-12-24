@@ -148,7 +148,7 @@ test("ADR-0022：0x09 DeviceCredential / 0x0A Revocation 可解析，并可经�
   }
 });
 
-test("官方纯信令模式：仅放行信令白名单，Data/AgentRpcStream/RelayMgmt 丢弃", () => {
+test("纯信令模式（signalingOnly）：仅放行信令白名单，Data/AgentRpcStream/RelayMgmt 丢弃", () => {
   const signaling = [0x01, 0x02, 0x03, 0x05, 0x09, 0x0a];
   for (const msgType of signaling) {
     const parsed = parseOk(buildFrame({ msgType, dstHex: dst }));

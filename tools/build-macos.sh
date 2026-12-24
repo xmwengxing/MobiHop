@@ -20,7 +20,6 @@
 #                             时启用 hardened runtime + 时间戳，并对 .pkg 用 productsign 签名
 #   MHOP_MACOS_NOTARY_PROFILE notarytool keychain profile 名；给出时对最终 DMG 提交公证并 staple
 #   CARGO                     cargo 路径（默认 $HOME/.cargo/bin/cargo 或在 PATH 的 cargo）
-#   MHOP_OFFICIAL_EDGE_URL / MHOP_OFFICIAL_EDGE_PUBKEY  可覆盖 tools/official-edge.json
 #   MHOP_BUILD_PROBE=0        不构建 remote-desktop 的 mrd-probe 开发探针（默认 1）
 set -euo pipefail
 
@@ -76,22 +75,6 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
       rustup target add "$t"
     fi
   done
-fi
-
-# 官方默认盲中继端点与优选清单验签公钥（唯一真源：tools/official-edge.json）。
-if [ -f tools/official-edge.json ]; then
-  NODE_BIN="${NODE_BIN:-$(command -v node || true)}"
-  if [ -z "$NODE_BIN" ]; then
-    NODE_BIN=$(ls -1 "$HOME"/.nvm/versions/node/*/bin/node 2>/dev/null | tail -1 || true)
-  fi
-  if [ -n "$NODE_BIN" ]; then
-    OFFICIAL_URL=$("$NODE_BIN" -e "console.log(JSON.parse(require('fs').readFileSync('tools/official-edge.json','utf8')).url)")
-    OFFICIAL_PUBKEY=$("$NODE_BIN" -e "console.log(JSON.parse(require('fs').readFileSync('tools/official-edge.json','utf8')).pubkey)")
-    if [ -n "${MHOP_OFFICIAL_EDGE_HOST:-}" ]; then OFFICIAL_URL="wss://${MHOP_OFFICIAL_EDGE_HOST}"; fi
-    export MHOP_OFFICIAL_EDGE_URL="${MHOP_OFFICIAL_EDGE_URL:-$OFFICIAL_URL}"
-    export MHOP_OFFICIAL_EDGE_PUBKEY="${MHOP_OFFICIAL_EDGE_PUBKEY:-$OFFICIAL_PUBKEY}"
-    echo "== official edge: $MHOP_OFFICIAL_EDGE_URL (pubkey ${MHOP_OFFICIAL_EDGE_PUBKEY:0:8}...)"
-  fi
 fi
 
 # ---------------------------------------------------------------------------

@@ -23,17 +23,6 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
-
-# 官方默认盲中继端点与优选清单验签公钥（唯一真源：tools/official-edge.json）。
-# 非秘密；未配置时开源构建仍可成功，只是官方模式在 UI 中降级为不可用。
-$officialEdgeFile = Join-Path $root 'tools\official-edge.json'
-if (Test-Path -LiteralPath $officialEdgeFile) {
-  $officialEdge = Get-Content -LiteralPath $officialEdgeFile -Raw | ConvertFrom-Json
-  $edgeHost = [string]$env:MHOP_OFFICIAL_EDGE_HOST
-  if ($edgeHost) { $env:MHOP_OFFICIAL_EDGE_URL = "wss://$edgeHost" } else { $env:MHOP_OFFICIAL_EDGE_URL = [string]$officialEdge.url }
-  $env:MHOP_OFFICIAL_EDGE_PUBKEY = [string]$officialEdge.pubkey
-  Write-Host "== official edge: $($env:MHOP_OFFICIAL_EDGE_URL) (pubkey $($env:MHOP_OFFICIAL_EDGE_PUBKEY.Substring(0, 8))…)"
-}
 if (-not $Version) {
   $manifest = Get-Content -LiteralPath (Join-Path $root 'Cargo.toml') -Raw
   $workspacePackage = [regex]::Match($manifest, '(?ms)^\[workspace\.package\]\s*(.*?)(?=^\[|\z)')
@@ -87,13 +76,6 @@ if (-not $SkipLinux) {
   # 统一入口 tools/build-linux.sh：编译主二进制/桌面端/三个插件、组装 plugins-bundled 与 catalog，
   # 调 mobihop-bundle 生成完整 deb 树、按实测回填 libc6 下限与桌面依赖并 dpkg-deb 打包。
   # `set -eo pipefail` 保证编译/打包失败不会被管道吞掉后拿旧 deb 充数。
-  $officialExports = ''
-  if ($env:MHOP_OFFICIAL_EDGE_URL -and $env:MHOP_OFFICIAL_EDGE_PUBKEY) {
-    $officialExports = @"
-export MHOP_OFFICIAL_EDGE_URL='$($env:MHOP_OFFICIAL_EDGE_URL)'
-export MHOP_OFFICIAL_EDGE_PUBKEY='$($env:MHOP_OFFICIAL_EDGE_PUBKEY)'
-"@
-  }
   # 官方插件签名私钥只通过环境注入 WSL，不落仓库；用于 Linux 内置插件就地签名（D7）。
   $pluginSigningExport = ''
   $pluginKeyMaterial = $null
@@ -125,7 +107,6 @@ set -eo pipefail
 export RUSTUP_TOOLCHAIN=$toolchain
 export CARGO_TARGET_DIR=$wslTarget
 export MHOP_DESKTOP_TARGET_DIR=/home/$wslUser/mh-desktop-target
-$officialExports
 $pluginSigningExport
 cd $wslSrc
 bash tools/build-linux.sh --version $Version --out $wslOut

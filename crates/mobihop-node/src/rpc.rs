@@ -720,22 +720,6 @@ impl mhop_rpc::server::NodeView for RpcState {
         self.edge_room.as_ref().map(|edge| edge.snapshot())
     }
 
-    async fn refresh_official_edge(
-        &self,
-    ) -> Result<mhop_rpc::model::OfficialEdgeRefreshResult, String> {
-        let Some(edge) = &self.edge_room else {
-            return Err("当前节点未启用边缘房间".into());
-        };
-        let outcome = edge.refresh_official().await?;
-        Ok(mhop_rpc::model::OfficialEdgeRefreshResult {
-            ok: true,
-            colo: outcome.colo,
-            latency_ms: outcome.latency_ms,
-            candidate_count: outcome.candidate_count,
-            updated_at_ms: outcome.updated_at_ms,
-        })
-    }
-
     fn monitoring_status(&self) -> Option<mhop_rpc::model::MonitoringStatusSnapshot> {
         self.monitor
             .lock()

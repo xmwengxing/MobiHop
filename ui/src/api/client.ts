@@ -114,7 +114,6 @@ import type {
   SystemInfo,
   StunProbeResult,
   EdgePreferredIpStoreSnapshot,
-  OfficialEdgeRefreshResult,
   RelayEndpointApplyRequest,
   RelayEndpointApplyResult,
   RelayRegistrySnapshot,
@@ -1554,13 +1553,6 @@ export function fetchEdgePreferredIps(): Promise<EdgePreferredIpStoreSnapshot> {
   return apiGet<EdgePreferredIpStoreSnapshot>('/api/v1/relay/edge-ips');
 }
 
-/**
- * 手动刷新官方优选 IP 清单（多源拉取 → 验签 → 本机终选 → 热切）。
- * 响应不含任何 IP 明文。
- */
-export function refreshOfficialEdge(): Promise<OfficialEdgeRefreshResult> {
-  return apiPost<OfficialEdgeRefreshResult>('/api/v1/edge/official/refresh');
-}
 
 /* ------------------------------------------------------------------ */
 /* 远程开机（Wake-on-LAN）                                              */

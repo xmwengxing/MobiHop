@@ -55,8 +55,6 @@ const MIGRATIONS_TABLE: &str = "schema_migrations";
 const EDGE_COMPATIBILITY_DATE: &str = "2026-01-01";
 /// Worker 保留策略的 Cron（与上游 `wrangler.toml` 一致）。
 const EDGE_CRONS: &[&str] = &["17 3 * * *"];
-/// 官方优选清单 KV 命名空间标题（账号内存在时自动绑定到 Worker `OFFICIAL_MANIFEST`）。
-const OFFICIAL_MANIFEST_KV_TITLE: &str = "mobihop-official-manifest";
 /// 自定义域刚绑定后，DNS 记录需要传播；监测台密码的设置要等域名可达。
 ///
 /// 实测：绑定完立刻调 `/auth/setup` 会因 DNS 未生效而失败。
@@ -410,33 +408,6 @@ impl RelayDeployer {
         }
         let list: Vec<Account> = self.api_get_paginated(token, "/accounts").await?;
         Ok(list.into_iter().map(|a| (a.id, a.name)).collect())
-    }
-
-    /// 按标题查找账号内的 KV 命名空间（官方优选清单 `mobihop-official-manifest`）。
-    ///
-    /// 找不到 / 无权限都返回 `None`：不阻断部署，只是不绑定清单端点。
-    async fn find_kv_namespace(
-        &self,
-        token: &str,
-        account_id: &str,
-        title: &str,
-    ) -> Option<String> {
-        #[derive(Deserialize)]
-        struct KvNamespace {
-            id: String,
-            #[serde(default)]
-            title: String,
-        }
-        let list: Vec<KvNamespace> = self
-            .api_get_paginated(
-                token,
-                &format!("/accounts/{account_id}/storage/kv/namespaces"),
-            )
-            .await
-            .ok()?;
-        list.into_iter()
-            .find(|kv| kv.title == title)
-            .map(|kv| kv.id)
     }
 
     /// 列出账号下全部 active 托管根域名。
@@ -886,17 +857,11 @@ impl RelayDeployer {
         monitor_token: &str,
         monitor_setup_token: &str,
         signaling_only: bool,
-        official_manifest_kv: Option<&str>,
     ) -> Result<(), RelayDeployError> {
         let api_base = self.api_base.as_str();
         let url = format!("{api_base}/accounts/{account_id}/workers/scripts/{worker_name}");
-        let metadata = worker_upload_metadata(
-            d1_uuid,
-            monitor_token,
-            monitor_setup_token,
-            signaling_only,
-            official_manifest_kv,
-        );
+        let metadata =
+            worker_upload_metadata(d1_uuid, monitor_token, monitor_setup_token, signaling_only);
 
         let form = reqwest::multipart::Form::new()
             .part(
@@ -2623,16 +2588,6 @@ impl RelayDeployer {
             }
         }
 
-        // 1.5) 官方优选清单 KV（可选）。
-        let official_manifest_kv = self
-            .find_kv_namespace(token, &account_id, OFFICIAL_MANIFEST_KV_TITLE)
-            .await;
-        if official_manifest_kv.is_some() {
-            warnings.push(format!(
-                "已绑定官方优选清单 KV（{OFFICIAL_MANIFEST_KV_TITLE}）：GET /official-edge-ips.json 将返回签名清单"
-            ));
-        }
-
         // 2) D1：复用或创建。
         let (d1_uuid, d1_reused) = match self.find_d1(token, &account_id, &d1_name).await? {
             Some((uuid, _)) => (uuid, true),
@@ -2727,7 +2682,6 @@ impl RelayDeployer {
             &monitor_token,
             &monitor_setup_token,
             signaling_only,
-            official_manifest_kv.as_deref(),
         )
         .await?;
 
@@ -3874,15 +3828,13 @@ pub fn mask_secret(value: &str) -> String {
 /// 构造 Worker 上传元数据（`metadata.json`）：main_module + compatibility_date +
 /// bindings + exports（DO）。
 ///
-/// 纯信令模式（`signaling_only = true`）注入 `SIGNALING_ONLY=1` 并沿用
-/// `wrangler.official.toml` 收紧的限速 / 房间容量；同时保留 D1 云监测台绑定与
-/// 面板（与官方无监测模式不同）。抽取成纯函数以便单测锁定「纯信令 + 监测台」语义。
+/// 纯信令模式（`signaling_only = true`）注入 `SIGNALING_ONLY=1` 并使用内置收紧的限速 /
+/// 房间容量；同时保留 D1 云监测台绑定与面板。抽取成纯函数以便单测锁定「纯信令 + 监测台」语义。
 fn worker_upload_metadata(
     d1_uuid: &str,
     monitor_token: &str,
     monitor_setup_token: &str,
     signaling_only: bool,
-    official_manifest_kv: Option<&str>,
 ) -> serde_json::Value {
     let (max_bytes, max_packets, max_peers) = if signaling_only {
         (
@@ -3916,15 +3868,6 @@ fn worker_upload_metadata(
             "name": "SIGNALING_ONLY",
             "type": "plain_text",
             "text": "1",
-        }));
-    }
-    if let Some(kv_id) = official_manifest_kv {
-        // 账号里存在 `mobihop-official-manifest` KV 时绑定官方优选清单端点
-        // （`GET /official-edge-ips.json`）；普通用户账号没有该命名空间则不绑定。
-        bindings.push(serde_json::json!({
-            "name": "OFFICIAL_MANIFEST",
-            "type": "kv_namespace",
-            "namespace_id": kv_id,
         }));
     }
     serde_json::json!({
@@ -4197,10 +4140,10 @@ blind   = true
     }
 
     /// 纯信令 + 云监测台：保留 D1 / 监测绑定与面板，注入 SIGNALING_ONLY=1，
-    /// 限速 / 容量取 `wrangler.official.toml`（更小），不注入常规 4 MiB/s。
+    /// 限速 / 容量取内置纯信令收紧值（更小），不注入常规 4 MiB/s。
     #[test]
     fn signaling_only_metadata_keeps_monitor_and_uses_tight_limits() {
-        let meta = worker_upload_metadata("d1-uuid", "tok", "setup-tok", true, None);
+        let meta = worker_upload_metadata("d1-uuid", "tok", "setup-tok", true);
         let bindings = meta["bindings"].as_array().unwrap();
         let find = |name: &str| {
             bindings
@@ -4214,14 +4157,14 @@ blind   = true
         assert_eq!(find("MAX_BYTES_PER_WINDOW")["text"], "524288");
         assert_eq!(find("MAX_PACKETS_PER_WINDOW")["text"], "1000");
         assert_eq!(find("MAX_PEERS_PER_ROOM")["text"], "64");
-        // 面板路由仍由 Worker 保留（纯信令 + 监测台，而不是官方无监测模式）。
+        // 面板路由仍由 Worker 保留（纯信令 + 监测台）。
         assert!(assets::DASHBOARD_HTML.contains("__CSP_NONCE__"));
     }
 
     /// 标准模式：不注入 SIGNALING_ONLY，限速取常规 `wrangler.toml`。
     #[test]
     fn standard_metadata_omits_signaling_and_uses_regular_limits() {
-        let meta = worker_upload_metadata("d1-uuid", "tok", "setup-tok", false, None);
+        let meta = worker_upload_metadata("d1-uuid", "tok", "setup-tok", false);
         let bindings = meta["bindings"].as_array().unwrap();
         assert!(
             bindings.iter().all(|b| b["name"] != "SIGNALING_ONLY"),
@@ -4234,24 +4177,17 @@ blind   = true
         assert_eq!(max_bytes["text"], "4194304");
     }
 
-    /// 账号存在官方清单 KV 时绑定 `OFFICIAL_MANIFEST`；不存在时不绑定。
+    /// 旧版遗留 KV 绑定已退役：任何模式下元数据都不得注入清单 KV 绑定。
     #[test]
-    fn official_manifest_kv_binding_is_optional() {
-        let with_kv = worker_upload_metadata("d1-uuid", "tok", "setup-tok", false, Some("kv-123"));
-        let bindings = with_kv["bindings"].as_array().unwrap();
-        let kv = bindings
-            .iter()
-            .find(|b| b["name"] == "OFFICIAL_MANIFEST")
-            .expect("应绑定 OFFICIAL_MANIFEST");
-        assert_eq!(kv["type"], "kv_namespace");
-        assert_eq!(kv["namespace_id"], "kv-123");
-
-        let without = worker_upload_metadata("d1-uuid", "tok", "setup-tok", false, None);
-        assert!(without["bindings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|b| b["name"] != "OFFICIAL_MANIFEST"));
+    fn legacy_manifest_kv_binding_is_never_emitted() {
+        for signaling_only in [false, true] {
+            let meta = worker_upload_metadata("d1-uuid", "tok", "setup-tok", signaling_only);
+            assert!(meta["bindings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|b| b["name"] != "OFFICIAL_MANIFEST"));
+        }
     }
 
     #[tokio::test]

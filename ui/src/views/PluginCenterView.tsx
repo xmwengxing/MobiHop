@@ -1304,15 +1304,10 @@ export function PluginFrame({
 
     const cfg = await fetchNodeConfig();
     const draft = configDraft(cfg);
-    draft.edgeMode = snap.edgeMode === 'custom' || snap.edgeMode === 'official' ? snap.edgeMode : 'off';
+    draft.edgeMode = snap.edgeMode === 'custom' ? 'custom' : 'off';
     draft.edgeUrl = snap.edgeUrl ?? '';
     draft.edgeConnectIp = snap.edgeConnectIp ?? '';
-    draft.edgeConnectIpMode =
-      snap.edgeConnectIpMode === 'officialAuto'
-        ? 'officialAuto'
-        : snap.edgeConnectIpMode === 'custom'
-          ? 'custom'
-          : 'autoDns';
+    draft.edgeConnectIpMode = snap.edgeConnectIpMode === 'custom' ? 'custom' : 'autoDns';
     draft.relays = snap.relays.map((r) => ({
       addr: r.addr,
       nodeId: r.nodeId,

@@ -763,8 +763,8 @@ fn expected_authenticated_status(method: &str, path: &str) -> u16 {
         ("PUT", "/api/v1/transport") => 400,
         ("POST", "/api/v1/stun/probe") => 503, // 此鉴权夹具未启动探测服务。
         ("GET", "/api/v1/agent/mcp-config") => 409, // 夹具无 config_path 且非 mobihop CLI 宿主：桥命令失败关闭（非 401）。
-        ("POST", "/api/v1/edge/official/refresh") => 503, // 此夹具未启用官方中继。
-        ("GET", "/api/v1/relay/edge-ips") => 503,   // 此夹具未接入只读中继视图。
+        ("POST", "/api/v1/edge/official/refresh") => 410, // 官方优选刷新已下线（鉴权后返回 410 JSON 墓碑）。
+        ("GET", "/api/v1/relay/edge-ips") => 503,         // 此夹具未接入只读中继视图。
         // Phase 4：重型中继部署端点已迁移到官方内置插件（410 Gone，鉴权先于业务）。
         ("GET", "/api/v1/relay/accounts")
         | ("GET", "/api/v1/relay/edge-ips/sources")

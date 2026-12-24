@@ -44,17 +44,6 @@ $root = Split-Path -Parent $PSScriptRoot
 $androidDir = Join-Path $root 'android'
 $repoName = 'mhop_android'
 
-# 官方默认盲中继端点与优选清单验签公钥（唯一真源：tools/official-edge.json）。
-# 非秘密；未配置时开源构建仍可成功，只是官方模式在 UI 中降级为不可用。
-$officialEdgeFile = Join-Path $root 'tools\official-edge.json'
-if (Test-Path -LiteralPath $officialEdgeFile) {
-    $officialEdge = Get-Content -LiteralPath $officialEdgeFile -Raw | ConvertFrom-Json
-    $edgeHost = [string]$env:MHOP_OFFICIAL_EDGE_HOST
-    if ($edgeHost) { $env:MHOP_OFFICIAL_EDGE_URL = "wss://$edgeHost" } else { $env:MHOP_OFFICIAL_EDGE_URL = [string]$officialEdge.url }
-    $env:MHOP_OFFICIAL_EDGE_PUBKEY = [string]$officialEdge.pubkey
-    Write-Host "== official edge: $($env:MHOP_OFFICIAL_EDGE_URL)"
-}
-
 function Fail([string]$message) {
     Write-Host "FAILED: $message" -ForegroundColor Red
     exit 1

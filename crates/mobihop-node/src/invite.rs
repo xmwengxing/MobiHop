@@ -51,8 +51,8 @@ struct InvitePayload {
     /// R8-P1：可选 Cloudflare 边缘房间基址（仅公开域名，绝不含监测令牌）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     edge_url: Option<String>,
-    /// D5：官方默认盲中继模式标记（`"official"`）。旧节点不识别该字段，提示升级；
-    /// 官方模式下**不写** `edge_url`，邀请链接零明文域名泄露。
+    /// 兼容历史载荷保留的可选字段：当前只接受缺省或 `"custom"`；
+    /// 已下线的 `"official"` 在解码时明确报错拒绝。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     edge_mode: Option<String>,
 }
@@ -89,7 +89,7 @@ pub struct JoinLink {
     pub issuer_pubkey: Option<String>,
     /// R8-P1：可选 Cloudflare 边缘房间基址（不含监测令牌）。
     pub edge_url: Option<String>,
-    /// D5：官方默认盲中继模式标记（`"official"`）；未知值在解码时提示升级。
+    /// 边缘模式（当前仅 `Some("custom")` 或 `None`；历史 `"official"` 解码即报错）。
     pub edge_mode: Option<String>,
 }
 
@@ -171,11 +171,16 @@ pub fn decode_join_uri_at(uri: &str, now_secs: u64) -> Result<JoinLink, String> 
     if payload.relays.len() > MAX_GUIDES || payload.seeds.len() > MAX_GUIDES {
         return Err("邀请里的 Seed / 中继数量超过上限".into());
     }
-    // D5：只认识 `official`；未知模式提示升级（不能静默忽略，否则对端会以为已启用官方中继）。
+    // 官方默认线路已下线：edge_mode = "official" 一律明确报错拒绝，绝不静默忽略。
     let edge_mode = match payload.edge_mode.as_deref().map(str::trim) {
         None | Some("") => None,
-        Some("official") => Some("official".to_string()),
         Some("custom") => Some("custom".to_string()),
+        Some("official") => {
+            return Err(
+                "该邀请依赖的官方默认边缘线路（edge_mode = \"official\"）已下线移除，不再支持；请邀请方改用自建 WSS 边缘房间、自建中继或 Seed 重新生成邀请"
+                    .into(),
+            );
+        }
         Some(other) => {
             return Err(format!(
                 "邀请链接使用了当前版本不支持的边缘模式「{other}」，请升级 MobiHop 后再入网"
@@ -394,17 +399,14 @@ pub fn build_node_invite_with_options(
 
     // 仅当既无 UDP 中继、又无 Seed、又无 WSS 边缘房间时，才把本机作为默认 Seed（同局域网直连入网）。
     // 已配置 WSS 边缘房间时不再强行塞入本机局域网 Seed，避免前端误显为「1 Seed / 0 盲中继」。
-    let edge_mode = config.edge.as_ref().map(|e| e.edge_mode());
     let edge_url = config
         .edge
         .as_ref()
         .filter(|e| e.edge_mode() == crate::config::EdgeMode::Custom)
-        .map(|e| e.url.clone());
-    // custom 保持旧载荷（不写 edge_mode，保证旧链接逐字节兼容）；官方模式只写模式标记。
-    let edge_payload_mode = edge_mode
-        .filter(|mode| *mode == crate::config::EdgeMode::Official)
-        .map(|mode| mode.as_str().to_string());
-    if relays.is_empty() && seeds.is_empty() && edge_mode.is_none() && edge_url.is_none() {
+        .map(|e| e.url.clone())
+        .filter(|u| !u.trim().is_empty());
+    // custom 保持旧载荷（只写 edge_url、不写 edge_mode，保证旧链接逐字节兼容）。
+    if relays.is_empty() && seeds.is_empty() && edge_url.is_none() {
         seeds.push(self_seed(config)?);
     }
 
@@ -440,7 +442,7 @@ pub fn build_node_invite_with_options(
                 .collect()
         }),
         edge_url,
-        edge_mode: edge_payload_mode,
+        edge_mode: None,
     };
     let json = serde_json::to_vec(&payload).map_err(|e| format!("序列化邀请载荷失败: {e}"))?;
     Ok(NodeInvite {
@@ -448,9 +450,7 @@ pub fn build_node_invite_with_options(
         network_name: config.network_name.clone(),
         blind_relay_count: payload.relays.len(),
         seed_count: payload.seeds.len(),
-        edge_room_count: usize::from(
-            payload.edge_url.is_some() || payload.edge_mode.as_deref() == Some("official"),
-        ),
+        edge_room_count: usize::from(payload.edge_url.is_some()),
         edge_url: payload.edge_url.clone(),
         edge_mode: payload.edge_mode.clone(),
         expires_at_ms: exp.map(|seconds| seconds.saturating_mul(1000)),
@@ -493,10 +493,6 @@ fn self_seed(config: &Config) -> Result<InviteSeed, String> {
 /// 只用于控制面回显「邀请发往哪里」，不是秘密；失败原因与生成邀请一致。
 pub fn invite_guide_addr(config: &Config) -> Result<String, String> {
     if let Some(edge) = config.edge.as_ref() {
-        if edge.edge_mode() == crate::config::EdgeMode::Official {
-            // 官方模式不暴露域名。
-            return Ok("official".to_string());
-        }
         let trimmed = edge.url.trim();
         if !trimmed.is_empty() {
             return Ok(trimmed.to_string());
@@ -816,58 +812,7 @@ identity_pubkey = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     }
 
     #[test]
-    fn official_edge_invite_writes_only_mode_marker_without_url() {
-        let mut config = config();
-        config.seeds.clear();
-        config.relays.clear();
-        config.edge = Some(crate::config::EdgeRoomConfig {
-            mode: Some("official".into()),
-            url: String::new(),
-            connect_ip_mode: Some("official_auto".into()),
-            connect_ip: None,
-            insecure_skip_verify: false,
-        });
-        let invite = build_node_invite(&config).unwrap();
-        assert_eq!(invite.edge_room_count, 1);
-        assert!(invite.edge_url.is_none(), "官方邀请不得携带明文域名");
-        assert_eq!(invite.edge_mode.as_deref(), Some("official"));
-        assert_eq!(invite.seed_count, 0, "官方模式不应强塞局域网 self_seed");
-        assert_eq!(invite_guide_addr(&config).unwrap(), "official");
-
-        let encoded = invite.uri.trim_start_matches(JOIN_URI_PREFIX);
-        let payload: InvitePayload =
-            serde_json::from_slice(&b64url_decode(encoded).unwrap()).unwrap();
-        assert_eq!(payload.edge_mode.as_deref(), Some("official"));
-        assert!(payload.edge_url.is_none());
-        let link = decode_join_uri(&invite.uri).unwrap();
-        assert_eq!(link.edge_mode.as_deref(), Some("official"));
-        assert!(link.edge_url.is_none());
-    }
-
-    #[test]
-    fn unknown_edge_mode_in_invite_prompts_upgrade() {
-        let mut config = config();
-        config.edge = Some(crate::config::EdgeRoomConfig {
-            mode: Some("official".into()),
-            url: String::new(),
-            connect_ip_mode: None,
-            connect_ip: None,
-            insecure_skip_verify: false,
-        });
-        let invite = build_node_invite(&config).unwrap();
-        let encoded = invite.uri.trim_start_matches(JOIN_URI_PREFIX);
-        let mut payload: serde_json::Value =
-            serde_json::from_slice(&b64url_decode(encoded).unwrap()).unwrap();
-        payload["edge_mode"] = serde_json::Value::String("future-mode".into());
-        let raw = serde_json::to_vec(&payload).unwrap();
-        let uri = format!("{JOIN_URI_PREFIX}{}", b64url_encode(&raw));
-        let err = decode_join_uri(&uri).unwrap_err();
-        assert!(err.contains("升级"), "{err}");
-    }
-
-    #[test]
-    fn official_edge_invite_is_accepted_as_guide() {
-        // 只有 edge_mode=official、没有 Seed/中继/域名时也必须被接受为合法引导。
+    fn official_edge_invite_payload_is_rejected_hard_cut() {
         let payload = serde_json::json!({
             "v": 1,
             "network_name": "official-net",
@@ -878,11 +823,47 @@ identity_pubkey = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
         });
         let raw = serde_json::to_vec(&payload).unwrap();
         let uri = format!("{JOIN_URI_PREFIX}{}", b64url_encode(&raw));
-        let link = decode_join_uri(&uri).unwrap();
-        assert_eq!(link.edge_mode.as_deref(), Some("official"));
-        assert!(link.edge_url.is_none());
+        let err = decode_join_uri(&uri).unwrap_err();
+        assert!(err.contains("官方") && err.contains("已下线"), "{err}");
     }
 
+    #[test]
+    fn custom_edge_invite_does_not_write_mode_marker() {
+        let mut config = config();
+        config.edge = Some(crate::config::EdgeRoomConfig {
+            mode: Some("custom".into()),
+            url: "wss://custom.example.com".into(),
+            connect_ip_mode: Some("auto_dns".into()),
+            connect_ip: None,
+            insecure_skip_verify: false,
+        });
+        let invite = build_node_invite(&config).unwrap();
+        assert_eq!(invite.edge_room_count, 1);
+        assert_eq!(invite.edge_url.as_deref(), Some("wss://custom.example.com"));
+        assert_eq!(
+            invite.edge_mode, None,
+            "custom 邀请保持旧载荷不写 edge_mode"
+        );
+        let link = decode_join_uri(&invite.uri).unwrap();
+        assert_eq!(
+            link.edge_url.as_deref(),
+            Some("wss://custom.example.com:443")
+        );
+    }
+
+    #[test]
+    fn unknown_edge_mode_in_invite_prompts_upgrade() {
+        let config = config();
+        let invite = build_node_invite(&config).unwrap();
+        let encoded = invite.uri.trim_start_matches(JOIN_URI_PREFIX);
+        let mut payload: serde_json::Value =
+            serde_json::from_slice(&b64url_decode(encoded).unwrap()).unwrap();
+        payload["edge_mode"] = serde_json::Value::String("future-mode".into());
+        let raw = serde_json::to_vec(&payload).unwrap();
+        let uri = format!("{JOIN_URI_PREFIX}{}", b64url_encode(&raw));
+        let err = decode_join_uri(&uri).unwrap_err();
+        assert!(err.contains("升级"), "{err}");
+    }
     fn b64url_decode(input: &str) -> Result<Vec<u8>, String> {
         fn val(c: u8) -> Option<u32> {
             match c {

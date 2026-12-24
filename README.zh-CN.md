@@ -101,7 +101,7 @@ MOBIHOP_IMAGE=ghcr.io/xmwengxing/mobihop-node:0.3.0-beta.3 \
 | 完全自托管 | ✅ 控制面 + 盲中继 + 可选 Cloudflare Workers 边缘 | ⚠️ 官方控制面不可自托管；可用社区 Headscale 替代 | ⚠️ Controller 可自托管（商业使用需授权）；私有 Roots/Moon 已弃用或仅企业合作 | ✅ 无强制中心服务；可自建共享节点/中继 | 不适用（主机端 Sunshine 自建；无控制面） |
 | P2P 直连 + 多跳 Mesh | ✅ UDP/WSS 打洞、直连失败自动中继、多跳 Mesh 与故障切换 | P2P 直连 + DERP 中继；无同类多跳 Mesh 转发 | P2P 直连 + Roots 中继；无同类多跳 Mesh 转发 | ✅ P2P 直连、共享节点中继、多路径与故障切换 | 不适用；可经局域网/公网/VPN 连接主机 |
 | 后量子混合握手 | ✅ X25519 + ML-KEM-768 | ⚠️ 部分：v1.106+ 在更新后的对等端之间为数据面增加 ML-KEM-768 混合握手；控制面等未覆盖 | ❌ 公开文档未提供；VL1 当前不提供前向保密 | ❌ 公开文档未见后量子混合握手 | ❌ 不适用（依赖底层网络/串流协议） |
-| 零知识边缘中继（如 Cloudflare Workers） | ✅ 官方盲中继 CF Worker + 签名优选 IP 清单（可选） | ❌ 无同类 Cloudflare Workers 零知识优选边缘方案 | ❌ Roots 对中继流量加密，但无同类 Cloudflare Workers 零知识优选边缘方案 | ❌ 共享节点可加密中继，但无同类 Cloudflare Workers 零知识优选边缘方案 | 不适用 |
+| 零知识边缘中继（如 Cloudflare Workers） | ✅ 自建 Cloudflare Workers 零知识边缘盲中继（可选 WSS 边缘房间） | ❌ 无同类 Cloudflare Workers 零知识优选边缘方案 | ❌ Roots 对中继流量加密，但无同类 Cloudflare Workers 零知识优选边缘方案 | ❌ 共享节点可加密中继，但无同类 Cloudflare Workers 零知识优选边缘方案 | 不适用 |
 | 插件市场 / npm 插件 | ✅ 沙箱插件、Ed25519 签名信任链、插件市场索引、npm 插件安装 | ❌ 无同类沙箱插件市场 | ❌ | ❌ | ❌ |
 | AI 智能体协同（MCP / 远程终端） | ✅ 内置 MCP 服务、智能体协同、远程会话与终端 | ⚠️ 可连接 AI 工作负载与远程访问；无内置同类 MCP 编排或远程会话工作台 | ❌ 无内置同类能力 | ❌ 无内置同类能力 | ❌ 仅远程画面串流，不含智能体编排 |
 | 远程桌面 / 串流 | ✅ 官方远程桌面插件（浏览器查看器；受平台权限限制） | ⚠️ 可经 Tailnet 使用系统或第三方客户端访问 RDP/SSH | ⚠️ 可经虚拟二层网络使用第三方客户端访问 RDP/VNC | ⚠️ 可经虚拟网络使用第三方远程桌面客户端 | ✅ 配合 Sunshine 或兼容主机实现低延迟游戏/桌面串流 |

@@ -204,16 +204,6 @@ Step 'edge worker' {
     } finally { Pop-Location }
 }
 
-# Phase 2：官方盲中继每日优选 IP 生成器（纯 Node 单测；无第三方依赖）。
-Step 'official edge ips generator' {
-    if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
-        Write-Host 'FAILED: 未安装 node —— 官方优选 IP 生成器单测无法执行' -ForegroundColor Red
-        $global:LASTEXITCODE = 1
-        return
-    }
-    & node --test scripts/build-official-edge-ips.test.mjs
-}
-
 # Phase 2（发布准备）：@mobihop/cli npm 包模板、版本一致性与零生命周期脚本检查。
 Step 'npm packaging check' {
     if (-not (Get-Command node -ErrorAction SilentlyContinue)) {

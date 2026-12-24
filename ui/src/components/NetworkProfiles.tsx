@@ -94,8 +94,8 @@ interface CreateDraft {
   virtualIpv4?: string | null;
   relays?: NodeConfigRelay[] | null;
   edgeUrl?: string | null;
-  edgeMode?: 'official' | 'custom' | null;
-  edgeConnectIpMode?: 'autoDns' | 'officialAuto' | 'custom' | null;
+  edgeMode?: 'custom' | null;
+  edgeConnectIpMode?: 'autoDns' | 'custom' | null;
 }
 
 function CreateNetworkForm({ busy, allowed, replacing, hasArrival, showAdvanced, suggestedIpv4, currentListen, tn, onCreate }: {
@@ -116,7 +116,7 @@ function CreateNetworkForm({ busy, allowed, replacing, hasArrival, showAdvanced,
   const [psk, setPsk] = useState('');
   const [virtualIpv4, setVirtualIpv4] = useState('');
   const [edgeUrl, setEdgeUrl] = useState('');
-  const [edgeMode, setEdgeMode] = useState<'official' | 'custom' | ''>('');
+  const [edgeMode, setEdgeMode] = useState<'' | 'custom'>('');
   const [relayAddr, setRelayAddr] = useState('');
   const [relayTcp, setRelayTcp] = useState(true);
   const relayRegistry = useApi(fetchRelayRegistry);
@@ -156,11 +156,9 @@ function CreateNetworkForm({ busy, allowed, replacing, hasArrival, showAdvanced,
     ...(showAdvanced && psk.trim() ? { psk: psk.trim() } : {}),
     ...(showAdvanced && virtualIpv4.trim() ? { virtualIpv4: virtualIpv4.trim() } : {}),
     ...(trimmedRelay ? { relays: [{ addr: trimmedRelay, nodeId: '', blind: true, tcp: relayTcp }] } : {}),
-    ...(edgeMode === 'official'
-      ? { edgeMode: 'official' as const, edgeConnectIpMode: 'officialAuto' as const }
-      : trimmedEdge
-        ? { edgeUrl: trimmedEdge, edgeMode: 'custom' as const, edgeConnectIpMode: 'autoDns' as const }
-        : {}),
+    ...(trimmedEdge
+      ? { edgeUrl: trimmedEdge, edgeMode: 'custom' as const, edgeConnectIpMode: 'autoDns' as const }
+      : {}),
   };
   const arrivalFields = <>
     <div className="space-y-2 rounded-lg border border-slate-700/80 bg-slate-950/30 p-2.5">
@@ -171,10 +169,9 @@ function CreateNetworkForm({ busy, allowed, replacing, hasArrival, showAdvanced,
           className="console-input mt-1 block w-full text-xs"
           value={edgeMode}
           disabled={busy}
-          onChange={(event) => setEdgeMode(event.target.value as '' | 'official' | 'custom')}
+          onChange={(event) => setEdgeMode(event.target.value as '' | 'custom')}
         >
           <option value="">{tn('net.profiles.edgeModeNone')}</option>
-          <option value="official">{tn('net.profiles.edgeModeOfficial')}</option>
           <option value="custom">{tn('net.profiles.edgeModeCustom')}</option>
         </select>
       </label>
@@ -192,7 +189,7 @@ function CreateNetworkForm({ busy, allowed, replacing, hasArrival, showAdvanced,
         <option value="">{tn('net.profiles.selectDeployedEdgePlaceholder')}</option>
         {edgeOptions.map((item) => <option key={item.addr} value={item.addr}>{item.label}</option>)}
       </select> : null}
-      {edgeMode !== 'official' ? <input id="create-edge-url" className="console-input block w-full font-mono text-xs" value={edgeUrl} onChange={(event) => { setEdgeUrl(event.target.value); if (event.target.value.trim()) setEdgeMode('custom'); }} disabled={busy} placeholder={tn('net.profiles.edgeUrlPlaceholder')} /> : null}
+      <input id="create-edge-url" className="console-input block w-full font-mono text-xs" value={edgeUrl} onChange={(event) => { setEdgeUrl(event.target.value); if (event.target.value.trim()) setEdgeMode('custom'); }} disabled={busy} placeholder={tn('net.profiles.edgeUrlPlaceholder')} />
     </div>
     <div className="space-y-2 rounded-lg border border-slate-700/80 bg-slate-950/30 p-2.5">
       <div className="flex min-w-0 items-center gap-1.5 text-xs text-slate-300">
@@ -319,16 +316,7 @@ function ProfileEditForm({ profile, busy, allowed, tn, cancelText, onSave, onCan
   const [icon, setIcon] = useState(profile.icon);
   const [color, setColor] = useState(profile.color);
   const [edgeUrl, setEdgeUrl] = useState(profile.edgeUrl ?? '');
-  const [edgeMode, setEdgeMode] = useState<'official' | 'custom'>(
-    profile.edgeMode === 'official' ? 'official' : 'custom',
-  );
-  const [edgeConnectIpMode, setEdgeConnectIpMode] = useState<'autoDns' | 'officialAuto' | 'custom'>(() => (
-    profile.edgeConnectIpMode === 'officialAuto'
-      ? 'officialAuto'
-      : profile.edgeConnectIpMode === 'custom' || profile.edgeConnectIp
-        ? 'custom'
-        : 'autoDns'
-  ));
+
   const [edgeConnectIp, setEdgeConnectIp] = useState(profile.edgeConnectIp ?? '');
   const [relays, setRelays] = useState<NodeConfigRelay[]>(() => (profile.relays ?? []).map((r) => ({ ...r })));
   const [seeds, setSeeds] = useState<NodeConfigSeed[]>(() => (profile.seeds ?? []).map((s) => ({ ...s })));
@@ -348,18 +336,10 @@ function ProfileEditForm({ profile, busy, allowed, tn, cancelText, onSave, onCan
       ...(newPsk ? { psk: newPsk } : {}),
       virtualIpv4: virtualIpv4.trim(),
       virtualIpv4Auto,
-      ...(edgeMode === 'official'
-        ? {
-            edgeMode: 'official' as const,
-            edgeConnectIpMode: edgeConnectIpMode === 'autoDns' ? 'autoDns' as const : 'officialAuto' as const,
-            edgeConnectIp: '',
-          }
-        : {
-            edgeUrl: edgeUrl.trim(),
-            ...(edgeUrl.trim() ? { edgeMode: 'custom' as const } : {}),
-            edgeConnectIpMode: edgeConnectIp.trim() ? 'custom' as const : 'autoDns' as const,
-            edgeConnectIp: edgeConnectIp.trim(),
-          }),
+      edgeUrl: edgeUrl.trim(),
+      ...(edgeUrl.trim() ? { edgeMode: 'custom' as const } : {}),
+      edgeConnectIpMode: edgeConnectIp.trim() ? 'custom' as const : 'autoDns' as const,
+      edgeConnectIp: edgeConnectIp.trim(),
       relays,
       seeds,
     });
@@ -411,42 +391,13 @@ function ProfileEditForm({ profile, busy, allowed, tn, cancelText, onSave, onCan
     <details className="text-sm">
       <summary className="text-slate-200">{tn('net.profiles.editEdgeSummary')}</summary>
       <div className="mt-2.5 space-y-2 px-1">
-        <label className="block text-sm">{tn('net.profiles.editEdgeModeLabel')}
-          <select
-            aria-label={tn('net.profiles.editEdgeModeAria')}
-            className="console-input mt-1 block w-full text-xs"
-            value={edgeMode}
-            disabled={busy}
-            onChange={(event) => setEdgeMode(event.target.value as 'official' | 'custom')}
-          >
-            <option value="official">{tn('net.profiles.edgeModeOfficial')}</option>
-            <option value="custom">{tn('net.profiles.edgeModeCustom')}</option>
-          </select>
+        <label className="block text-sm">{tn('net.profiles.editEdgeUrlRequired')}
+          <input className="console-input mt-1 block w-full font-mono text-xs" autoComplete="off" value={edgeUrl} onChange={(event) => setEdgeUrl(event.target.value)} disabled={busy} placeholder={tn('net.profiles.editEdgeUrlPlaceholder')} />
         </label>
-        {edgeMode === 'official' ? <>
-          <label className="block text-sm">{tn('net.profiles.editConnectIpLabel')}
-            <select
-              aria-label={tn('net.profiles.editOfficialIpAria')}
-              className="console-input mt-1 block w-full text-xs"
-              value={edgeConnectIpMode === 'autoDns' ? 'autoDns' : 'officialAuto'}
-              disabled={busy}
-              onChange={(event) => setEdgeConnectIpMode(event.target.value as 'autoDns' | 'officialAuto')}
-            >
-              <option value="officialAuto">{tn('net.profiles.editOfficialAuto')}</option>
-              <option value="autoDns">{tn('net.profiles.editAutoDns')}</option>
-            </select>
-          </label>
-          <p className="text-xs text-slate-400">{tn('net.profiles.editOfficialIpNote')}</p>
-        </> : <>
-          <label className="block text-sm">{tn('net.profiles.editEdgeUrlRequired')}
-            <input className="console-input mt-1 block w-full font-mono text-xs" autoComplete="off" value={edgeUrl} onChange={(event) => setEdgeUrl(event.target.value)} disabled={busy} placeholder={tn('net.profiles.editEdgeUrlPlaceholder')} />
-          </label>
-          <label className="block text-sm">{tn('net.profiles.editCustomIpLabel')}
-            <input aria-label={tn('net.profiles.editCustomIpAria')} className="console-input mt-1 block w-full font-mono text-xs" autoComplete="off" value={edgeConnectIp} onChange={(event) => setEdgeConnectIp(event.target.value)} disabled={busy} placeholder={tn('net.profiles.editCustomIpPlaceholder')} />
-            <span className="mt-1 block text-xs text-slate-400">{tn('net.profiles.editCustomIpHint')}</span>
-          </label>
-        </>}
-      </div>
+        <label className="block text-sm">{tn('net.profiles.editCustomIpLabel')}
+          <input aria-label={tn('net.profiles.editCustomIpAria')} className="console-input mt-1 block w-full font-mono text-xs" autoComplete="off" value={edgeConnectIp} onChange={(event) => setEdgeConnectIp(event.target.value)} disabled={busy} placeholder={tn('net.profiles.editCustomIpPlaceholder')} />
+          <span className="mt-1 block text-xs text-slate-400">{tn('net.profiles.editCustomIpHint')}</span>
+        </label>      </div>
     </details>
     <details className="text-sm" open={relays.length > 0}>
       <summary className="text-slate-200">{tn('net.profiles.editRelaysSummary', { count: relays.length })}</summary>
@@ -550,7 +501,7 @@ export function NetworkPanel({ surface, tab = 'overview', blocked = false, openC
   // 有旧目录先留着显示、没有才显示加载态，不能误报成「档案读取失败」。
   const profilesTransient = busy || restarting || profiles.pending !== null;
   const gui = surface === 'gui';
-  const hasArrival = Boolean(config?.seeds.length || config?.relays?.length || config?.edgeUrl?.trim() || config?.edgeMode === 'official');
+  const hasArrival = Boolean(config?.seeds.length || config?.relays?.length || config?.edgeUrl?.trim());
   const selectionCb = useRef(onSelectionChange);
   selectionCb.current = onSelectionChange;
   useEffect(() => {
@@ -850,7 +801,7 @@ export function NetworkPanel({ surface, tab = 'overview', blocked = false, openC
                 <p className="mt-0.5 truncate font-mono text-[11px] text-slate-400">{entry.networkName} · {entry.virtualIpv4}</p>
                 <p className="mt-0.5 text-[11px] text-slate-400">
                   {[
-                    entry.edgeMode === 'official' ? tn('net.profiles.edgeOfficialTag') : entry.edgeUrl ? tn('net.profiles.edgeCustomTag') : null,
+                    entry.edgeUrl ? tn('net.profiles.edgeCustomTag') : null,
                     entry.relayCount > 0 ? tn('net.profiles.udpRelayCount', { count: entry.relayCount }) : null,
                     entry.seedCount > 0 ? tn('net.profiles.seedCount', { count: entry.seedCount }) : null,
                   ].filter(Boolean).join(' · ') || tn('net.profiles.noRelayTag')}

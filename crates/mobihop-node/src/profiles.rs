@@ -71,10 +71,10 @@ pub struct StoredProfile {
     /// 档案自带的 WSS 边缘房间地址（可选）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_url: Option<String>,
-    /// 档案自带的边缘模式：`official` / `custom`（缺省按 `edge_url` 推 `custom`）。
+    /// 档案自带的边缘模式：`custom`（缺省按 `edge_url` 推 `custom`；`official` 已下线并拒绝）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_mode: Option<String>,
-    /// 档案自带的固定连接 IP 模式：`auto_dns` / `official_auto` / `custom`。
+    /// 档案自带的固定连接 IP 模式：`auto_dns` / `custom`（`official_auto` 已下线并拒绝）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_connect_ip_mode: Option<String>,
     /// 档案自带的固定连接 IP（手动边缘模式 `custom` 时必填）。
@@ -133,6 +133,38 @@ fn profile_edge_mode(edge_mode: Option<&str>, edge_url: Option<&str>) -> Option<
         .map(|_| EdgeMode::Custom)
 }
 
+/// 硬切校验：请求中的边缘模式 / 固定连接 IP 模式若含已下线的 `official` / `official_auto` 明确报错。
+fn ensure_request_profile_edge_supported(
+    edge_mode: Option<&str>,
+    edge_connect_ip_mode: Option<&str>,
+) -> Result<(), ConfigStoreError> {
+    if let Some(raw) = edge_mode.map(str::trim).filter(|s| !s.is_empty()) {
+        if EdgeMode::parse(raw).is_none() {
+            return Err(ConfigStoreError::Invalid(
+                crate::config::edge_mode_error_message(raw),
+            ));
+        }
+    }
+    if let Some(raw) = edge_connect_ip_mode
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if EdgeConnectIpMode::parse(raw).is_none() {
+            return Err(ConfigStoreError::Invalid(
+                crate::config::connect_ip_mode_error_message(raw),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 硬切校验：档案文件中残留的 `official` / `official_auto` 在更新或激活前明确报错。
+fn ensure_stored_profile_edge_supported(profile: &StoredProfile) -> Result<(), ConfigStoreError> {
+    ensure_request_profile_edge_supported(
+        profile.edge_mode.as_deref(),
+        profile.edge_connect_ip_mode.as_deref(),
+    )
+}
 /// 配置中的边缘模式（缺省按 `url` 非空推 `custom`）。
 fn config_edge_mode(config: &Config) -> Option<EdgeMode> {
     config.edge.as_ref().map(|e| e.edge_mode())
@@ -496,6 +528,10 @@ pub fn create_profile_with_node(
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(normalize_edge_url);
+    ensure_request_profile_edge_supported(
+        request.edge_mode.as_deref(),
+        request.edge_connect_ip_mode.as_deref(),
+    )?;
     let mut edge_mode = match request
         .edge_mode
         .as_deref()
@@ -528,27 +564,13 @@ pub fn create_profile_with_node(
     if edge_mode.is_none() && edge_url.is_some() {
         edge_mode = Some("custom".into());
     }
-    if edge_mode.as_deref() == Some("official") && edge_url.is_some() {
-        return Err(ConfigStoreError::Invalid(
-            "官方边缘模式不保存明文边缘地址".into(),
-        ));
-    }
+
     if edge_mode.as_deref() != Some("custom") && connect_ip.is_some() {
         return Err(ConfigStoreError::Invalid(
             "固定连接 IP 仅在手动边缘模式下可用".into(),
         ));
     }
-    if edge_mode.as_deref() == Some("official") && connect_ip_mode.as_deref() == Some("custom") {
-        return Err(ConfigStoreError::Invalid(
-            "官方边缘模式不支持手动固定连接 IP".into(),
-        ));
-    }
-    if edge_mode.as_deref() == Some("custom") && connect_ip_mode.as_deref() == Some("official_auto")
-    {
-        return Err(ConfigStoreError::Invalid(
-            "手动边缘模式不支持官方优选 IP".into(),
-        ));
-    }
+
     if edge_mode.as_deref() == Some("custom") && edge_url.is_none() {
         return Err(ConfigStoreError::Invalid(
             "手动边缘模式必须填写边缘房间地址".into(),
@@ -888,6 +910,11 @@ pub fn update_profile(
         .iter()
         .position(|p| p.id == id)
         .ok_or_else(|| ConfigStoreError::NotFound(format!("网络配置档案 {id} 不存在")))?;
+    ensure_stored_profile_edge_supported(&file.profiles[index])?;
+    ensure_request_profile_edge_supported(
+        request.edge_mode.as_deref(),
+        request.edge_connect_ip_mode.as_deref(),
+    )?;
     // 激活判定必须在改动前算（改名/换凭据后与当前配置的配对会变）。
     let was_active = active_profile_id(file, current).as_deref() == Some(id);
     let existing_cidr = parse_virtual_ipv4(&file.profiles[index].virtual_ipv4).ok();
@@ -1035,11 +1062,6 @@ pub fn update_profile(
             let parsed = EdgeMode::parse(raw_mode)
                 .ok_or_else(|| ConfigStoreError::Invalid(format!("未知边缘模式「{raw_mode}」")))?;
             profile.edge_mode = Some(parsed.as_str().to_string());
-            if parsed == EdgeMode::Official {
-                // 官方模式不保存明文边缘地址与固定连接 IP。
-                profile.edge_url = None;
-                profile.edge_connect_ip = None;
-            }
         }
     }
     if let Some(raw_mode) = request.edge_connect_ip_mode.as_deref() {
@@ -1066,11 +1088,6 @@ pub fn update_profile(
         if edge_url.is_empty() {
             profile.edge_url = None;
         } else {
-            if profile.edge_mode.as_deref() == Some("official") {
-                return Err(ConfigStoreError::Invalid(
-                    "官方边缘模式不保存明文边缘地址".into(),
-                ));
-            }
             profile.edge_url = Some(normalize_edge_url(edge_url));
             // 旧客户端只传 edge_url 时自动映射为 custom。
             if profile.edge_mode.is_none() {
@@ -1081,23 +1098,7 @@ pub fn update_profile(
     // 模式与固定连接 IP 模式必须相容（编辑后再次校验）。
     let effective_mode =
         profile_edge_mode(profile.edge_mode.as_deref(), profile.edge_url.as_deref());
-    if effective_mode == Some(EdgeMode::Official) {
-        profile.edge_url = None;
-        profile.edge_connect_ip = None;
-        if profile.edge_connect_ip_mode.as_deref() == Some(EdgeConnectIpMode::Custom.as_str()) {
-            if request.edge_connect_ip_mode.is_some() {
-                return Err(ConfigStoreError::Invalid(
-                    "官方边缘模式不支持手动固定连接 IP".into(),
-                ));
-            }
-            profile.edge_connect_ip_mode = Some(EdgeConnectIpMode::AutoDns.as_str().to_string());
-        }
-    } else if effective_mode == Some(EdgeMode::Custom) {
-        if profile.edge_connect_ip_mode.as_deref() == Some("official_auto") {
-            return Err(ConfigStoreError::Invalid(
-                "手动边缘模式不支持官方优选 IP".into(),
-            ));
-        }
+    if effective_mode == Some(EdgeMode::Custom) {
         if profile
             .edge_url
             .as_deref()
@@ -1165,6 +1166,7 @@ pub fn activate_candidate(
     current_text: &str,
     profile: &StoredProfile,
 ) -> Result<String, ConfigStoreError> {
+    ensure_stored_profile_edge_supported(profile)?;
     let mut value: Value = toml::from_str(current_text)
         .map_err(|_| ConfigStoreError::Unavailable("当前配置文件不是合法 TOML".into()))?;
     let table = value
@@ -1233,19 +1235,7 @@ pub fn activate_candidate(
     // 档案显式指定边缘模式 / 地址时写入 `edge`；未指定时保留当前边缘房间配置
     // （边缘房间按网络标识 + PSK 隔离房间，切网可复用同一 Worker 与优选固定 IP）。
     let stored_mode = profile_edge_mode(profile.edge_mode.as_deref(), profile.edge_url.as_deref());
-    if stored_mode == Some(EdgeMode::Official) {
-        let edge_table = table
-            .entry("edge".to_string())
-            .or_insert_with(|| Value::Table(toml::map::Map::new()));
-        if let Value::Table(t) = edge_table {
-            t.remove("url");
-            t.remove("connect_ip");
-            t.insert("mode".into(), Value::String("official".into()));
-            if let Some(ip_mode) = profile.edge_connect_ip_mode.as_deref() {
-                t.insert("connect_ip_mode".into(), Value::String(ip_mode.to_string()));
-            }
-        }
-    } else if let Some(edge_url) = profile
+    if let Some(edge_url) = profile
         .edge_url
         .as_deref()
         .map(str::trim)
@@ -1275,11 +1265,6 @@ pub fn activate_candidate(
                     EdgeConnectIpMode::AutoDns
                 });
             match ip_mode {
-                EdgeConnectIpMode::OfficialAuto => {
-                    return Err(ConfigStoreError::Invalid(
-                        "手动边缘模式不支持官方优选 IP".into(),
-                    ));
-                }
                 EdgeConnectIpMode::Custom => {
                     let raw_ip = connect_ip.ok_or_else(|| {
                         ConfigStoreError::Invalid("手动固定连接 IP 模式必须填写固定连接 IP".into())
@@ -2374,56 +2359,55 @@ blind = true
     }
 
     #[test]
-    fn official_edge_mode_persists_through_profile_sync_and_activate() {
-        let key = mobihop_crypto::identity::IdentityKey::generate().public();
-        crate::official_edge::test_override::with_official(
-            "wss://official-edge.example.test",
-            key,
-            || {
-                let mut file = ProfileFile::default();
-                let mut req = request("官方边缘网");
-                req.network_name = Some("official-edge-mesh".into());
-                req.edge_mode = Some("official".into());
-                req.edge_connect_ip_mode = Some("official_auto".into());
-                let created = create_profile(&mut file, &req, None, &[]).unwrap();
-                assert_eq!(created.edge_mode.as_deref(), Some("official"));
-                assert!(created.edge_url.is_none(), "官方档案不得保存明文域名");
+    fn official_edge_mode_requests_and_stored_profiles_are_rejected() {
+        let mut file = ProfileFile::default();
+        let mut req = request("遗留官方边缘网");
+        req.network_name = Some("legacy-official-mesh".into());
+        req.edge_mode = Some("official".into());
+        req.edge_connect_ip_mode = Some("official_auto".into());
+        let err = create_profile(&mut file, &req, None, &[]).unwrap_err();
+        assert!(err.to_string().contains("已下线"), "{err}");
+        assert!(file.profiles.is_empty(), "拒绝创建不得写入档案");
 
-                let cat = catalog(&file, None, &[]);
-                assert_eq!(cat.profiles[0].edge_mode.as_deref(), Some("official"));
-                assert_eq!(
-                    cat.profiles[0].edge_connect_ip_mode.as_deref(),
-                    Some("officialAuto")
-                );
-                assert!(cat.profiles[0].edge_url.is_none());
+        // 先建一个合法的 custom 档案，再模拟磁盘档案里残留 official 字段。
+        let mut ok_req = request("自建边缘网");
+        ok_req.network_name = Some("custom-edge-mesh".into());
+        ok_req.edge_mode = Some("custom".into());
+        ok_req.edge_url = Some("wss://custom.example.com".into());
+        let created = create_profile(&mut file, &ok_req, None, &[]).unwrap();
 
-                let activated = activate_candidate(
-                    "network_name = \"old\"\npsk = \"p\"\nlisten = \"0.0.0.0:51820\"\nvirtual_ipv4 = \"10.77.1.1/24\"\n",
-                    &created,
-                )
-                .unwrap();
-                let parsed: Config = toml::from_str(&activated).unwrap();
-                let edge = parsed.edge.clone().expect("激活后应写入 [edge]");
-                assert_eq!(edge.edge_mode(), EdgeMode::Official);
-                assert!(edge.url.is_empty());
-                assert_eq!(
-                    edge.resolved_connect_ip_mode(),
-                    EdgeConnectIpMode::OfficialAuto
-                );
-                assert!(!activated.contains("official-edge.example.test"));
+        let mut poisoned = created.clone();
+        poisoned.edge_mode = Some("official".into());
+        poisoned.edge_url = None;
+        let base = "network_name = \"old\"\npsk = \"p\"\nlisten = \"0.0.0.0:51820\"\nvirtual_ipv4 = \"10.77.1.1/24\"\n";
+        let aerr = activate_candidate(base, &poisoned).unwrap_err();
+        assert!(aerr.to_string().contains("已下线"), "{aerr}");
 
-                // 激活档案后保存 node.toml，同步回档案仍保持 official 且不写域名。
-                let mut file2 = file.clone();
-                // 模拟档案仍停留在旧的手动配置：同步后应被纠正为 official。
-                file2.profiles[0].edge_mode = Some("custom".into());
-                file2.profiles[0].edge_url = Some("wss://stale.example.com".into());
-                assert!(sync_active_profile(&mut file2, &parsed, &parsed));
-                assert_eq!(file2.profiles[0].edge_mode.as_deref(), Some("official"));
-                assert!(file2.profiles[0].edge_url.is_none());
-            },
-        );
+        let mut poisoned_ip = created.clone();
+        poisoned_ip.edge_connect_ip_mode = Some("official_auto".into());
+        let aerr2 = activate_candidate(base, &poisoned_ip).unwrap_err();
+        assert!(aerr2.to_string().contains("已下线"), "{aerr2}");
+
+        // 更新请求携带 official 也必须拒绝。
+        file.profiles[0] = created.clone();
+        let up = NetworkProfileUpdateRequest {
+            confirm: true,
+            edge_mode: Some("official".into()),
+            ..Default::default()
+        };
+        let uerr = update_profile(&mut file, None, &[], &created.id, &up).unwrap_err();
+        assert!(uerr.to_string().contains("已下线"), "{uerr}");
+
+        // 磁盘档案残留 official 时，即使只改名字也必须报错拒绝更新。
+        file.profiles[0].edge_mode = Some("official".into());
+        let up_name = NetworkProfileUpdateRequest {
+            confirm: true,
+            name: Some("只改名字".into()),
+            ..Default::default()
+        };
+        let uerr2 = update_profile(&mut file, None, &[], &created.id, &up_name).unwrap_err();
+        assert!(uerr2.to_string().contains("已下线"), "{uerr2}");
     }
-
     #[test]
     fn legacy_profile_without_mode_infers_custom_from_edge_url() {
         let file = ProfileFile {

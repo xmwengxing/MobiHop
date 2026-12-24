@@ -20,33 +20,31 @@ test("zh-CN 与 en-US 字典 1:1 对齐且非空，t() 语言回退正确", () =
   assert.equal(L.t("en-US", "__missing_key__"), "__missing_key__");
 });
 
-test("surface 归一化与 GUI 摘要边界（官方域名/IP 零回显）", () => {
+test("surface 归一化与 GUI 摘要边界（非自建边缘零回显域名/IP）", () => {
   assert.equal(L.normalizeSurface("gui"), "gui");
   assert.equal(L.normalizeSurface("standalone"), "standalone");
   assert.equal(L.normalizeSurface("bogus"), "webui");
   assert.equal(L.surfaceLayout("gui"), "gui-summary");
   assert.equal(L.surfaceLayout("webui"), "webui-full");
 
-  const offOfficial = L.buildGuiSummary(
-    { edgeConfig: { mode: "official", isCustom: false, edgeUrl: null, edgeConnectIp: null }, records: [] },
+  const offSummary = L.buildGuiSummary(
+    { edgeConfig: { mode: "off", isCustom: false, edgeUrl: null, edgeConnectIp: null }, records: [] },
     "zh-CN",
   );
-  assert.ok(offOfficial.edgeText.includes("官方"));
-  assert.ok(!offOfficial.edgeText.includes("official.example"));
+  assert.ok(offSummary.edgeText.length > 0);
 
   const poison = L.buildGuiSummary(
     {
-      edgeConfig: { mode: "official", isCustom: false, edgeUrl: "wss://secret-official.example", edgeConnectIp: "104.16.9.9" },
+      edgeConfig: { mode: "off", isCustom: false, edgeUrl: "wss://secret-noncustom.example", edgeConnectIp: "104.16.9.9" },
       records: [{ name: "my-relay", kind: "selfHosted", addr: "203.0.113.7:52018", blind: true }],
     },
     "zh-CN",
   );
-  assert.ok(!poison.edgeText.includes("secret-official.example"), "官方模式摘要绝不拼接 edgeUrl");
-  assert.ok(!poison.edgeText.includes("104.16.9.9"), "官方模式摘要绝不拼接固定 IP");
+  assert.ok(!poison.edgeText.includes("secret-noncustom.example"), "非自建摘要绝不拼接残留 edgeUrl");
+  assert.ok(!poison.edgeText.includes("104.16.9.9"), "非自建摘要绝不拼接残留固定 IP");
   assert.equal(poison.relayOptions.length, 1);
   assert.equal(poison.relayOptions[0].kind, "selfHosted");
 });
-
 test("三步向导每屏手填必填项 ≤ 1", () => {
   const steps = L.wizardStepIds();
   assert.equal(steps.length, 3);

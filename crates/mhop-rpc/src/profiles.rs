@@ -94,10 +94,10 @@ pub struct NetworkProfile {
     /// 档案自带的 WSS 边缘房间地址（如 `wss://relay.example.com`，可选）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_url: Option<String>,
-    /// 档案自带的边缘模式：`official` / `custom`（缺省按 `edgeUrl` 推）。
+    /// 档案自带的边缘模式：`custom`（缺省按 `edgeUrl` 推；`official` 已下线并拒绝）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_mode: Option<String>,
-    /// 档案自带的固定连接 IP 模式：`autoDns` / `officialAuto` / `custom`。
+    /// 档案自带的固定连接 IP 模式：`autoDns` / `custom`（`officialAuto` 已下线并拒绝）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_connect_ip_mode: Option<String>,
     /// 档案自带的固定连接 IP（手动边缘模式可选；`custom` 模式必填）。
@@ -177,10 +177,10 @@ pub struct NetworkProfileCreateRequest {
     /// 高级项：初始 WSS 边缘房间地址（如 `wss://relay.example.com` 或 `relay.example.com`），随档案一起保存。
     #[serde(default)]
     pub edge_url: Option<String>,
-    /// 高级项：边缘模式（`official` / `custom`）。
+    /// 高级项：边缘模式（`custom`）。
     #[serde(default)]
     pub edge_mode: Option<String>,
-    /// 高级项：固定连接 IP 模式（`autoDns` / `officialAuto` / `custom`）。
+    /// 高级项：固定连接 IP 模式（`autoDns` / `custom`）。
     #[serde(default)]
     pub edge_connect_ip_mode: Option<String>,
     /// 高级项：固定连接 IP（手动边缘模式可选）。

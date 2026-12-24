@@ -631,203 +631,16 @@ fn mock_apply_info() -> NodeConfigApplyInfo {
     }
 }
 
-/// Phase 1：官方模式的 NodeView（不泄露官方域名 / IP，只给非敏感观测字段）。
-struct OfficialView {
-    self_id: NodeId,
-}
-
-#[async_trait::async_trait]
-impl NodeView for OfficialView {
-    fn node_id(&self) -> NodeId {
-        self.self_id
-    }
-    fn network_name(&self) -> String {
-        "official-net".into()
-    }
-    fn nat_type(&self) -> Option<String> {
-        Some("cone".into())
-    }
-    async fn descriptors(&self) -> Vec<NodeDescriptor> {
-        Vec::new()
-    }
-    fn next_hop(&self, _target: NodeId) -> Option<NodeId> {
-        None
-    }
-    fn routes(&self) -> Vec<(ipnet::IpNet, NodeId)> {
-        Vec::new()
-    }
-    fn traffic(&self) -> (u64, u64) {
-        (0, 0)
-    }
-    fn edge_room(&self) -> Option<mhop_rpc::model::EdgeRoomSnapshot> {
-        Some(mhop_rpc::model::EdgeRoomSnapshot {
-            configured: true,
-            mode: "official".into(),
-            endpoint: Some("official".into()),
-            connect_ip_mode: "officialAuto".into(),
-            colo: Some("HKG".into()),
-            latency_ms: Some(28),
-            preferred_updated_at_ms: Some(1_700_000_000_000),
-            connected: true,
-            peers: 1,
-            last_error: None,
-            last_connected_ms: Some(1_700_000_000_000),
-            reconnects: 2,
-        })
-    }
-    async fn refresh_official_edge(
-        &self,
-    ) -> Result<mhop_rpc::model::OfficialEdgeRefreshResult, String> {
-        Ok(mhop_rpc::model::OfficialEdgeRefreshResult {
-            ok: true,
-            colo: Some("HKG".into()),
-            latency_ms: Some(28),
-            candidate_count: 24,
-            updated_at_ms: 1_700_000_000_000,
-        })
-    }
-}
-
-/// 官方模式的配置存储：快照 / 邀请都不含官方域名与 IP。
-struct OfficialConfigStore(Arc<MockConfigStore>);
-
-impl NodeConfigStore for OfficialConfigStore {
-    fn read(&self) -> Result<NodeConfigSnapshot, ConfigStoreError> {
-        let mut snapshot = self.0.read()?;
-        snapshot.edge_mode = Some("official".into());
-        snapshot.edge_url = None;
-        snapshot.edge_connect_ip = None;
-        snapshot.edge_connect_ip_mode = Some("officialAuto".into());
-        Ok(snapshot)
-    }
-
-    fn validate(
-        &self,
-        update: &NodeConfigUpdate,
-    ) -> Result<NodeConfigValidation, ConfigStoreError> {
-        self.0.validate(update)
-    }
-
-    fn apply(
-        &self,
-        update: NodeConfigUpdate,
-        expected_revision: &str,
-    ) -> Result<NodeConfigSnapshot, ConfigStoreError> {
-        self.0.apply(update, expected_revision)
-    }
-
-    fn rollback(&self, expected_revision: &str) -> Result<NodeConfigSnapshot, ConfigStoreError> {
-        self.0.rollback(expected_revision)
-    }
-
-    fn invite(&self, ttl_secs: Option<u64>) -> Result<NodeInvite, ConfigStoreError> {
-        let mut invite = self.0.invite(ttl_secs)?;
-        invite.edge_room_count = 1;
-        invite.edge_url = None;
-        invite.edge_mode = Some("official".into());
-        Ok(invite)
-    }
-}
-
-/// Phase 1 全链路脱敏契约：official 模式下配置 / 状态 / 邀请 / 注册表 / 诊断 JSON
-/// 均零出现官方明文域名与官方 IP。
+/// 官方默认线路已下线：`/api/v1/edge/official/refresh` 为显式鉴权墓碑（未鉴权 401、已鉴权 410 JSON，绝不落入 SPA HTML 200）。
 #[tokio::test]
-async fn official_edge_mode_never_leaks_domain_or_ip_across_rpc_surfaces() {
-    const OFFICIAL_DOMAIN: &str = "official-edge.example.test";
-    const OFFICIAL_IP: &str = "104.16.1.1";
-
-    let view = Arc::new(OfficialView {
-        self_id: NodeId([5; 8]),
-    });
-    let state = ApiState::new(view, TokenAuth::new("test-token"));
-    state.attach_config_store(Arc::new(OfficialConfigStore(MockConfigStore::new())));
-    let addr = spawn_server(state).await;
-
-    // 配置 API：official 模式固定回 null，不暴露官方域名/IP。
-    let (status, body) = http(addr, "GET", "/api/v1/node/config", Some("test-token"), None).await;
-    assert_eq!(status, 200, "{body}");
-    let cfg: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(cfg["edgeMode"], "official");
-    assert_eq!(cfg["edgeConnectIpMode"], "officialAuto");
-    assert!(cfg["edgeUrl"].is_null(), "{body}");
-    assert!(cfg["edgeConnectIp"].is_null(), "{body}");
-    assert!(
-        !body.contains(OFFICIAL_DOMAIN) && !body.contains(OFFICIAL_IP),
-        "{body}"
-    );
-
-    // 状态 API：endpoint 固定 "official"，只给非敏感观测字段。
-    let (status, body) = http(addr, "GET", "/api/v1/status", Some("test-token"), None).await;
-    assert_eq!(status, 200, "{body}");
-    let snap: serde_json::Value = serde_json::from_str(&body).unwrap();
-    let edge = &snap["edgeRoom"];
-    assert_eq!(edge["mode"], "official");
-    assert_eq!(edge["endpoint"], "official");
-    assert_eq!(edge["connectIpMode"], "officialAuto");
-    assert_eq!(edge["colo"], "HKG");
-    assert_eq!(edge["latencyMs"], 28);
-    assert_eq!(edge["preferredUpdatedAtMs"], 1_700_000_000_000u64);
-    assert!(
-        !body.contains(OFFICIAL_DOMAIN) && !body.contains(OFFICIAL_IP),
-        "{body}"
-    );
-
-    // 诊断包里的 status.json 结构化节同样不含官方域名 / IP。
-    let section = mhop_rpc::diag::DiagSection::json("status.json", &snap).unwrap();
-    let diag_text = String::from_utf8_lossy(&section.bytes);
-    assert!(
-        !diag_text.contains(OFFICIAL_DOMAIN) && !diag_text.contains(OFFICIAL_IP),
-        "{diag_text}"
-    );
-
-    // 邀请 API：只写 edgeMode=official，edgeUrl 为 null。
-    let (status, body) = http(
-        addr,
-        "POST",
-        "/api/v1/node/invite",
-        Some("test-token"),
-        Some(r#"{"confirm":true}"#),
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    let invite: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(invite["edgeRoomCount"], 1);
-    assert_eq!(invite["edgeMode"], "official");
-    assert!(invite["edgeUrl"].is_null(), "{body}");
-    assert!(
-        !body.contains(OFFICIAL_DOMAIN) && !body.contains(OFFICIAL_IP),
-        "{body}"
-    );
-
-    // 中继注册表：当前官方模式没有自定义 edgeUrl，不应出现官方域名/IP。
-    let (status, body) = http(
-        addr,
-        "GET",
-        "/api/v1/relay/registry",
-        Some("test-token"),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    assert!(
-        !body.contains(OFFICIAL_DOMAIN) && !body.contains(OFFICIAL_IP),
-        "{body}"
-    );
-}
-
-/// Phase 1：官方优选刷新端点必须鉴权，响应只含非敏感字段、不含 IP。
-#[tokio::test]
-async fn edge_official_refresh_requires_auth_and_returns_no_ip() {
-    let view = Arc::new(OfficialView {
-        self_id: NodeId([6; 8]),
-    });
-    let state = ApiState::new(view, TokenAuth::new("test-token"));
+async fn edge_official_refresh_route_is_removed() {
+    let state = test_state();
     let addr = spawn_server(state).await;
 
     let (status, _) = http(addr, "POST", "/api/v1/edge/official/refresh", None, None).await;
-    assert_eq!(status, 401, "刷新官方优选必须鉴权");
+    assert_eq!(status, 401, "已下线墓碑端点未鉴权必须先返回 401");
 
-    let (status, body) = http(
+    let (status2, body2) = http(
         addr,
         "POST",
         "/api/v1/edge/official/refresh",
@@ -835,19 +648,17 @@ async fn edge_official_refresh_requires_auth_and_returns_no_ip() {
         None,
     )
     .await;
-    assert_eq!(status, 200, "{body}");
-    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(v["ok"], true);
-    assert_eq!(v["colo"], "HKG");
-    assert_eq!(v["latencyMs"], 28);
-    assert_eq!(v["candidateCount"], 24);
-    assert_eq!(v["updatedAtMs"], 1_700_000_000_000u64);
+    assert_eq!(
+        status2, 410,
+        "已下线端点即使携带合法令牌也必须返回 410: {body2}"
+    );
+    assert!(body2.contains("已下线"), "{body2}");
+    assert!(!body2.contains("candidateCount"), "{body2}");
     assert!(
-        v.get("ip").is_none() && v.get("preferred").is_none(),
-        "{body}"
+        !body2.trim_start().starts_with("<"),
+        "不得落入 SPA HTML: {body2}"
     );
 }
-
 fn config_test_state() -> Arc<ApiState> {
     let state = test_state();
     state.attach_config_store(MockConfigStore::new());
@@ -3848,8 +3659,8 @@ async fn relay_edge_ip_apply_enforces_bearer_target_match_and_public_ip() {
     let (sp8443, _) = http(addr, "POST", url, Some("test-token"), Some(&p8443)).await;
     assert_eq!(sp8443, 200);
 
-    // 官方模式拒绝固定连接 IP（不能借插件覆盖官方优选）。
-    store.set_edge_for_test("official", None, None, "officialAuto");
+    // 非 custom 模式拒绝固定连接 IP。
+    store.set_edge_for_test("off", None, None, "autoDns");
     let official = serde_json::json!({"confirm":true,"ip":"104.16.1.2","targetDomain":"p.example.com","port":8443}).to_string();
     let (soff, _) = http(addr, "POST", url, Some("test-token"), Some(&official)).await;
     assert_eq!(soff, 400);

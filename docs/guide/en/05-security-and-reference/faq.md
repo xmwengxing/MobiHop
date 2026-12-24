@@ -15,6 +15,9 @@ A: Not on the same LAN or when hole punching works. Across NAT without hole punc
 **Q: My invite link expired—what now?**
 A: Generate a new invite. Leaving the lifetime blank means no expiry; the default 2 hours simply limits exposure if a link leaks.
 
+**Q: Why is my old `official` edge config or invite link rejected after upgrading?**
+A: The hosted official default (signaling-only) line and its daily signed preferred-IP service have been retired and removed from the client. For a hard, explicit cutover, configs containing `mode = "official"` or `connect_ip_mode = "official_auto"`, profiles holding `official` / `officialAuto`, and invites carrying `edge_mode = "official"` now fail with a clear error instead of silently falling back to an empty custom address. To recover: change `[edge]` to `mode = "custom"` with your own WSS domain (or delete `[edge]`), or use a self-hosted UDP relay, blind relay, or Seed and generate a fresh invite.
+
 **Q: After "Disconnect this device", can it come back?**
 A: Possibly. With a shared PSK, disconnect only blocks it locally and drops the link; it is not cryptographic revocation. To invalidate an old member permanently, **rotate the network key**, after which every device rejoins.
 

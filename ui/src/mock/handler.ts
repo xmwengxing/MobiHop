@@ -64,7 +64,6 @@ import type {
   EdgePreferredIpEntry,
   EdgePreferredIpPolicy,
   EdgePreferredIpStoreSnapshot,
-  OfficialEdgeRefreshResult,
   EdgePreferredOverwriteRule,
   RelayEndpointApplyRequest,
   RelayEndpointApplyResult,
@@ -521,20 +520,14 @@ function validateNodeConfigUpdate(update: NodeConfigUpdate): NodeConfigValidatio
   if (update.edgeConnectIp?.trim() && !/^[0-9a-fA-F:.]+$/.test(update.edgeConnectIp.trim())) {
     errors.push({ field: 'edgeConnectIp', message: '边缘固定连接 IP 必须是 IPv4 或 IPv6' });
   }
-  if (update.edgeMode != null && !['off', 'official', 'custom'].includes(update.edgeMode)) {
-    errors.push({ field: 'edgeMode', message: '边缘模式必须是 off / official / custom' });
+  if (update.edgeMode != null && !['off', 'custom'].includes(update.edgeMode)) {
+    errors.push({ field: 'edgeMode', message: '边缘模式必须是 off / custom（官方默认线路 official 已下线）' });
   }
   if (
     update.edgeConnectIpMode != null &&
-    !['autoDns', 'officialAuto', 'custom'].includes(update.edgeConnectIpMode)
+    !['autoDns', 'custom'].includes(update.edgeConnectIpMode)
   ) {
-    errors.push({ field: 'edgeConnectIpMode', message: '固定连接 IP 模式必须是 autoDns / officialAuto / custom' });
-  }
-  if (update.edgeMode === 'official' && update.edgeConnectIpMode === 'custom') {
-    errors.push({ field: 'edgeConnectIpMode', message: '官方边缘模式不支持手动固定连接 IP' });
-  }
-  if (update.edgeMode === 'custom' && update.edgeConnectIpMode === 'officialAuto') {
-    errors.push({ field: 'edgeConnectIpMode', message: '手动边缘地址不支持官方优选 IP' });
+    errors.push({ field: 'edgeConnectIpMode', message: '固定连接 IP 模式必须是 autoDns / custom（officialAuto 已下线）' });
   }
   // P0-6：出口节点 / 本机出口能力（与 Rust `collect_update_issues` 同一口径）。
   const exitNode = update.exitNode?.trim();
@@ -1620,8 +1613,8 @@ export async function handleMockRequest(path: string, init: RequestInit): Promis
         relays: body.relays ?? [],
         seeds: [],
         edgeUrl: body.edgeUrl?.trim() ? (body.edgeUrl.trim().includes('://') ? body.edgeUrl.trim() : `wss://${body.edgeUrl.trim()}`) : null,
-        edgeMode: body.edgeMode === 'official' || body.edgeMode === 'custom' ? body.edgeMode : body.edgeUrl?.trim() ? 'custom' : null,
-        edgeConnectIpMode: body.edgeConnectIpMode ?? (body.edgeConnectIp?.trim() ? 'custom' : body.edgeUrl?.trim() ? 'autoDns' : null),
+        edgeMode: body.edgeMode === 'custom' ? 'custom' : body.edgeUrl?.trim() ? 'custom' : null,
+        edgeConnectIpMode: body.edgeConnectIpMode === 'autoDns' || body.edgeConnectIpMode === 'custom' ? body.edgeConnectIpMode : body.edgeConnectIp?.trim() ? 'custom' : body.edgeUrl?.trim() ? 'autoDns' : null,
         edgeConnectIp: body.edgeMode === 'custom' && body.edgeConnectIp?.trim() ? body.edgeConnectIp.trim() : null,
         active: false,
         conflict: null,
@@ -1693,7 +1686,6 @@ export async function handleMockRequest(path: string, init: RequestInit): Promis
       const target = state.profiles.find((item) => item.id === id);
       if (!target) throw new Error(`网络配置档案 ${id} 不存在`);
       state.nodeConfigSeq += 1;
-      const officialEdge = target.edgeMode === 'official';
       state.nodeConfigPrevious = state.nodeConfig;
       state.nodeConfig = {
         ...state.nodeConfig,
@@ -1701,14 +1693,12 @@ export async function handleMockRequest(path: string, init: RequestInit): Promis
         networkName: target.networkName,
         virtualIpv4: target.virtualIpv4,
         virtualIpv4Auto: target.virtualIpv4Auto,
-        edgeMode: officialEdge ? 'official' : target.edgeUrl ? 'custom' : state.nodeConfig.edgeMode,
-        edgeUrl: officialEdge ? null : target.edgeUrl ?? state.nodeConfig.edgeUrl,
-        edgeConnectIpMode: officialEdge
-          ? (target.edgeConnectIpMode === 'autoDns' ? 'autoDns' : 'officialAuto')
-          : target.edgeUrl
-            ? (target.edgeConnectIp ? 'custom' : 'autoDns')
-            : state.nodeConfig.edgeConnectIpMode,
-        edgeConnectIp: officialEdge ? null : target.edgeConnectIp ?? null,
+        edgeMode: target.edgeUrl ? 'custom' : state.nodeConfig.edgeMode,
+        edgeUrl: target.edgeUrl ?? state.nodeConfig.edgeUrl,
+        edgeConnectIpMode: target.edgeUrl
+          ? (target.edgeConnectIp ? 'custom' : 'autoDns')
+          : state.nodeConfig.edgeConnectIpMode,
+        edgeConnectIp: target.edgeConnectIp ?? null,
         pskConfigured: true,
         updatedAtMs: Date.now(),
         rollbackAvailable: true,
@@ -1742,10 +1732,9 @@ export async function handleMockRequest(path: string, init: RequestInit): Promis
         ...(typeof body.networkName === 'string' && body.networkName.trim() ? { networkName: body.networkName.trim() } : {}),
         ...(typeof body.virtualIpv4 === 'string' && body.virtualIpv4.trim() ? { virtualIpv4: body.virtualIpv4.trim(), virtualIpv4Auto: body.virtualIpv4Auto === true ? true : target.active ? target.virtualIpv4Auto : false } : {}),
         ...(typeof body.edgeUrl === 'string' ? { edgeUrl: body.edgeUrl.trim() ? (body.edgeUrl.trim().includes('://') ? body.edgeUrl.trim() : `wss://${body.edgeUrl.trim()}`) : null } : {}),
-        ...(body.edgeMode === 'official' || body.edgeMode === 'custom' ? { edgeMode: body.edgeMode } : {}),
-        ...(body.edgeConnectIpMode === 'autoDns' || body.edgeConnectIpMode === 'officialAuto' || body.edgeConnectIpMode === 'custom' ? { edgeConnectIpMode: body.edgeConnectIpMode } : {}),
-        ...(typeof body.edgeConnectIp === 'string' ? { edgeConnectIp: body.edgeMode === 'official' || !body.edgeConnectIp.trim() ? null : body.edgeConnectIp.trim() } : {}),
-        ...(body.edgeMode === 'official' ? { edgeUrl: null, edgeConnectIp: null, edgeConnectIpMode: body.edgeConnectIpMode === 'autoDns' ? 'autoDns' : 'officialAuto' } : {}),
+        ...(body.edgeMode === 'custom' ? { edgeMode: body.edgeMode } : {}),
+        ...(body.edgeConnectIpMode === 'autoDns' || body.edgeConnectIpMode === 'custom' ? { edgeConnectIpMode: body.edgeConnectIpMode } : {}),
+        ...(typeof body.edgeConnectIp === 'string' ? { edgeConnectIp: !body.edgeConnectIp.trim() ? null : body.edgeConnectIp.trim() } : {}),
         ...(body.edgeMode === 'custom' && typeof body.edgeConnectIp === 'string' && body.edgeConnectIp.trim() ? { edgeConnectIpMode: 'custom' } : {}),
         ...(Array.isArray(body.relays) ? { relays: body.relays as NetworkProfile['relays'], relayCount: (body.relays as unknown[]).filter((r) => typeof (r as { addr?: unknown })?.addr === 'string' && ((r as { addr: string }).addr.trim())).length } : {}),
         ...(Array.isArray(body.seeds) ? { seeds: body.seeds as NetworkProfile['seeds'], seedCount: (body.seeds as unknown[]).filter((s) => typeof (s as { addr?: unknown })?.addr === 'string' && ((s as { addr: string }).addr.trim())).length } : {}),
@@ -1762,10 +1751,10 @@ export async function handleMockRequest(path: string, init: RequestInit): Promis
         networkName: updated.networkName,
         virtualIpv4: updated.virtualIpv4,
         virtualIpv4Auto: updated.virtualIpv4Auto,
-        edgeMode: updated.edgeMode === 'official' ? 'official' : updated.edgeUrl ? 'custom' : 'off',
-        edgeUrl: updated.edgeMode === 'official' ? null : updated.edgeUrl ?? null,
-        edgeConnectIpMode: updated.edgeMode === 'official' ? (updated.edgeConnectIpMode === 'autoDns' ? 'autoDns' : 'officialAuto') : updated.edgeConnectIpMode ?? 'autoDns',
-        edgeConnectIp: updated.edgeMode === 'official' ? null : updated.edgeConnectIp ?? null,
+        edgeMode: updated.edgeUrl ? 'custom' : 'off',
+        edgeUrl: updated.edgeUrl ?? null,
+        edgeConnectIpMode: updated.edgeConnectIpMode ?? 'autoDns',
+        edgeConnectIp: updated.edgeConnectIp ?? null,
         relays: updated.relays ?? [],
         updatedAtMs: Date.now(),
         rollbackAvailable: true,
@@ -2225,15 +2214,15 @@ export async function handleMockRequest(path: string, init: RequestInit): Promis
         : {
             configured: true,
             mode: edgeMode,
-            endpoint: edgeMode === 'official' ? 'official' : state.nodeConfig.edgeUrl ?? null,
+            endpoint: state.nodeConfig.edgeUrl ?? null,
             connectIpMode: state.nodeConfig.edgeConnectIpMode ?? 'autoDns',
-            colo: edgeMode === 'official' ? 'HKG' : null,
-            latencyMs: edgeMode === 'official' ? 28 : null,
-            preferredUpdatedAtMs: edgeMode === 'official' ? Date.now() - 3600_000 : null,
-            connected: edgeMode === 'official',
-            peers: edgeMode === 'official' ? 1 : 0,
+            colo: null,
+            latencyMs: null,
+            preferredUpdatedAtMs: null,
+            connected: false,
+            peers: 0,
             lastError: null,
-            lastConnectedMs: edgeMode === 'official' ? Date.now() - 600_000 : null,
+            lastConnectedMs: null,
             reconnects: 0,
           };
       return {
@@ -2268,9 +2257,9 @@ export async function handleMockRequest(path: string, init: RequestInit): Promis
         networkName: state.nodeConfig.networkName,
         blindRelayCount: 0,
         seedCount: state.nodeConfig.seeds.length,
-        edgeRoomCount: state.nodeConfig.edgeMode === 'official' || state.nodeConfig.edgeUrl ? 1 : 0,
+        edgeRoomCount: state.nodeConfig.edgeUrl ? 1 : 0,
         edgeUrl: state.nodeConfig.edgeMode === 'custom' ? state.nodeConfig.edgeUrl ?? null : null,
-        edgeMode: state.nodeConfig.edgeMode === 'official' ? 'official' : null,
+        edgeMode: null,
         expiresAtMs: body.ttlSecs === 0 ? null : Date.now() + Math.max(300, Math.min(86_400, body.ttlSecs ?? 7200)) * 1000,
         sessionId,
         warning: 'Mock：真实链接的载荷会包含网络 PSK；仅通过安全渠道传递。',
@@ -2793,13 +2782,11 @@ export async function handleMockRequest(path: string, init: RequestInit): Promis
           : state.nodeConfig.controlEnrollmentConfigured,
         edgeMode: nextEdgeMode,
         edgeUrl:
-          nextEdgeMode === 'official'
+          nextEdgeMode === 'off'
             ? null
-            : nextEdgeMode === 'off'
-              ? null
-              : body.edgeUrl == null
-                ? state.nodeConfig.edgeUrl
-                : body.edgeUrl.trim() || null,
+            : body.edgeUrl == null
+              ? state.nodeConfig.edgeUrl
+              : body.edgeUrl.trim() || null,
         edgeConnectIpMode: nextConnectIpMode,
         edgeConnectIp:
           nextEdgeMode !== 'custom' || nextConnectIpMode !== 'custom'
@@ -3026,7 +3013,7 @@ export async function handleMockRequest(path: string, init: RequestInit): Promis
           tags: ['relay', 'cloudflare'],
           descriptionI18n: {
             en: 'Official blind relay deployment helper (Cloudflare / VPS / edge IP).',
-            'zh-CN': '官方盲中继部署助手（Cloudflare / VPS / 优选 IP）。',
+            'zh-CN': '中继部署助手（Cloudflare / VPS / 优选 IP）。',
           },
           npm: { package: '@mobihop/plugin-relay-deploy' },
           official: true,
@@ -3631,20 +3618,6 @@ export async function handleMockRequest(path: string, init: RequestInit): Promis
         warnings,
       };
       return applied;
-    }
-
-    case 'POST /api/v1/edge/official/refresh': {
-      if (state.nodeConfig.edgeMode !== 'official') {
-        throw new ApiError('当前节点未启用官方盲中继', 503);
-      }
-      const result: OfficialEdgeRefreshResult = {
-        ok: true,
-        colo: 'HKG',
-        latencyMs: 28,
-        candidateCount: 24,
-        updatedAtMs: Date.now(),
-      };
-      return result;
     }
 
     default: {

@@ -30,7 +30,7 @@ import {
 export interface Env {
   /** wrangler.toml 中的 Durable Object 绑定：一个房间一个实例。 */
   MESH_ROOM: DurableObjectNamespace;
-  /** D1 监测数据库绑定（官方盲中继模式不绑定、路径上不访问）。 */
+  /** D1 监测数据库绑定。 */
   DB: D1Database;
   /** 监测上报令牌（secret）；未设置时监测端点返回 503。 */
   MONITOR_TOKEN?: string;
@@ -38,13 +38,9 @@ export interface Env {
   MONITOR_SETUP_TOKEN?: string;
   /** 版本号（plain_text）；缺省用内置常量。 */
   EDGE_VERSION?: string;
-  /** 官方盲中继专用模式（"1"/"true"）：剥离监测台与 D1，仅开放 /health 与 /mesh/*。 */
-  OFFICIAL_RELAY_ONLY?: string;
   /** 纯信令模式（"1"/"true"）：仅转发信令帧，保留监测台与 D1。 */
   SIGNALING_ONLY?: string;
-  /** 官方优选清单 KV（可选）：绑定后 `GET /official-edge-ips.json` 返回签名清单。 */
-  OFFICIAL_MANIFEST?: KVNamespace;
-  /** 每连接滑动窗口（字符串形式的整数；缺省见 DEFAULT_LIMITS / OFFICIAL_DEFAULT_LIMITS）。 */
+  /** 每连接滑动窗口（字符串形式的整数；缺省见 DEFAULT_LIMITS / SIGNALING_ONLY_LIMITS）。 */
   WINDOW_MS?: string;
   MAX_BYTES_PER_WINDOW?: string;
   MAX_PACKETS_PER_WINDOW?: string;
@@ -61,7 +57,7 @@ export interface Env {
  * 每发送方默认限速（2026.12.3 起整体 4× 上调：1 MiB/s → 4 MiB/s、2000 → 8000 pkt/s）。
  *
  * 取值依据（Cloudflare 免费额度，完整推导见 `edge/cf-worker-relay/README.md`）：
- * - DO 单实例是**单线程**的，官方软上限约 1000 请求/s（入站 WS 消息按 1 请求计）——
+ * - DO 单实例是**单线程**的，Cloudflare 软上限约 1000 请求/s（入站 WS 消息按 1 请求计）——
  *   4 MiB/s ≈ 2930 pkt/s（满帧 1432 B）已经高于单房间的 DO 吞吐天花板，
  *   再往上调不会提升单发送方的实际可达速率，只会放大对同房间其他 peer 的挤占；
  * - Workers Free 额度：Worker 10 万请求/天（**WS 消息不计 Worker 请求**），
@@ -77,8 +73,8 @@ const DEFAULT_LIMITS: RateLimits = {
   maxBytes: 4 * 1024 * 1024,
   maxPackets: 8000,
 };
-/** 官方盲中继默认每连接限速：512 KiB/s、1000 pkt/s。 */
-const OFFICIAL_DEFAULT_LIMITS: RateLimits = {
+/** 纯信令模式默认每连接限速：512 KiB/s、1000 pkt/s。 */
+const SIGNALING_ONLY_LIMITS: RateLimits = {
   windowMs: 1000,
   maxBytes: 512 * 1024,
   maxPackets: 1000,
@@ -89,16 +85,16 @@ const DEFAULT_ROOM_LIMITS: RateLimits = {
   maxBytes: 8 * 1024 * 1024,
   maxPackets: 16_000,
 };
-/** 官方盲中继房间级聚合限速：1 MiB/s、2000 pkt/s。 */
-const OFFICIAL_DEFAULT_ROOM_LIMITS: RateLimits = {
+/** 纯信令模式房间级聚合限速：1 MiB/s、2000 pkt/s。 */
+const SIGNALING_ONLY_ROOM_LIMITS: RateLimits = {
   windowMs: 1000,
   maxBytes: 1024 * 1024,
   maxPackets: 2000,
 };
 const DEFAULT_BROADCAST_MAX_PACKETS = 40;
-const OFFICIAL_DEFAULT_BROADCAST_MAX_PACKETS = 20;
+const SIGNALING_ONLY_BROADCAST_MAX_PACKETS = 20;
 const DEFAULT_MAX_PEERS = 512;
-const OFFICIAL_DEFAULT_MAX_PEERS = 64;
+const SIGNALING_ONLY_MAX_PEERS = 64;
 const MAX_PEERS_HARD_CAP = 4096;
 const EDGE_VERSION = "2026.12.3";
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -127,30 +123,19 @@ function envInt(raw: string | undefined, fallback: number, min: number, max: num
   return Math.min(Math.floor(value), max);
 }
 
-/** 官方盲中继模式（OFFICIAL_RELAY_ONLY=1/true）：解除 D1 / 监测台依赖。 */
-export function isOfficialOnly(env: Env): boolean {
-  const raw = (env.OFFICIAL_RELAY_ONLY ?? "").trim().toLowerCase();
-  return raw === "1" || raw === "true";
-}
-
 /** 纯信令模式（SIGNALING_ONLY=1/true）：仅转发信令帧，保留监测台 / D1。 */
 export function isSignalingOnly(env: Env): boolean {
   const raw = (env.SIGNALING_ONLY ?? "").trim().toLowerCase();
   return raw === "1" || raw === "true";
 }
 
-/** 官方模式与纯信令模式都使用更小的默认限速 / 房间容量。 */
+/** 纯信令模式使用更小的默认限速 / 房间容量。 */
 function usesTightLimits(env: Env): boolean {
-  return isOfficialOnly(env) || isSignalingOnly(env);
-}
-
-/** 是否只转发信令帧：官方模式始终为纯信令；用户自建可用 SIGNALING_ONLY 单独开启。 */
-function signalingOnlyEnabled(env: Env): boolean {
-  return isOfficialOnly(env) || isSignalingOnly(env);
+  return isSignalingOnly(env);
 }
 
 function limitsFromEnv(env: Env): RateLimits {
-  const base = usesTightLimits(env) ? OFFICIAL_DEFAULT_LIMITS : DEFAULT_LIMITS;
+  const base = usesTightLimits(env) ? SIGNALING_ONLY_LIMITS : DEFAULT_LIMITS;
   return {
     windowMs: envInt(env.WINDOW_MS, base.windowMs, 1, 60_000),
     maxBytes: envInt(env.MAX_BYTES_PER_WINDOW, base.maxBytes, 32, 1 << 30),
@@ -159,7 +144,7 @@ function limitsFromEnv(env: Env): RateLimits {
 }
 
 function roomLimitsFromEnv(env: Env): RateLimits {
-  const base = usesTightLimits(env) ? OFFICIAL_DEFAULT_ROOM_LIMITS : DEFAULT_ROOM_LIMITS;
+  const base = usesTightLimits(env) ? SIGNALING_ONLY_ROOM_LIMITS : DEFAULT_ROOM_LIMITS;
   return {
     windowMs: envInt(env.WINDOW_MS, base.windowMs, 1, 60_000),
     maxBytes: envInt(env.ROOM_MAX_BYTES_PER_WINDOW, base.maxBytes, 32, 1 << 30),
@@ -168,11 +153,11 @@ function roomLimitsFromEnv(env: Env): RateLimits {
 }
 
 function broadcastLimitsFromEnv(env: Env): RateLimits {
-  const base = usesTightLimits(env) ? OFFICIAL_DEFAULT_ROOM_LIMITS : DEFAULT_ROOM_LIMITS;
+  const base = usesTightLimits(env) ? SIGNALING_ONLY_ROOM_LIMITS : DEFAULT_ROOM_LIMITS;
   const maxPackets = envInt(
     env.BROADCAST_MAX_PACKETS_PER_WINDOW,
     usesTightLimits(env)
-      ? OFFICIAL_DEFAULT_BROADCAST_MAX_PACKETS
+      ? SIGNALING_ONLY_BROADCAST_MAX_PACKETS
       : DEFAULT_BROADCAST_MAX_PACKETS,
     1,
     100_000,
@@ -186,7 +171,7 @@ function broadcastLimitsFromEnv(env: Env): RateLimits {
 }
 
 function maxPeersFromEnv(env: Env): number {
-  const fallback = usesTightLimits(env) ? OFFICIAL_DEFAULT_MAX_PEERS : DEFAULT_MAX_PEERS;
+  const fallback = usesTightLimits(env) ? SIGNALING_ONLY_MAX_PEERS : DEFAULT_MAX_PEERS;
   return envInt(env.MAX_PEERS_PER_ROOM, fallback, 1, MAX_PEERS_HARD_CAP);
 }
 
@@ -1118,35 +1103,6 @@ async function handleDeviceDetail(request: Request, env: Env, nodeId: string): P
 }
 
 function handleHealth(env: Env): Response {
-  const official = isOfficialOnly(env);
-  if (official) {
-    const perConnection = limitsFromEnv(env);
-    const room = roomLimitsFromEnv(env);
-    const broadcast = broadcastLimitsFromEnv(env);
-    return json({
-      ok: true,
-      service: "mobihop-edge-relay",
-      mode: "official",
-      version: env.EDGE_VERSION || EDGE_VERSION,
-      apiVersion: 1,
-      timeMs: Date.now(),
-      features: {
-        dashboard: false,
-        cookieAuth: false,
-        csrf: false,
-        deviceSamples: false,
-        retention: false,
-        signalingOnly: true,
-      },
-      limits: {
-        maxPeers: maxPeersFromEnv(env),
-        ...perConnection,
-        roomMaxBytes: room.maxBytes,
-        roomMaxPackets: room.maxPackets,
-        broadcastMaxPackets: broadcast.maxPackets,
-      },
-    });
-  }
   return json({
     ok: true,
     service: "mobihop-edge-relay",
@@ -1172,36 +1128,6 @@ function handleHealth(env: Env): Response {
       sessionMs: SESSION_RETENTION_MS,
     },
   });
-}
-
-/**
- * 官方优选清单端点：`GET /official-edge-ips.json`。
- *
- * 清单由 `scripts/build-official-edge-ips.mjs` 生成并经 Ed25519 签名后写入 KV；
- * Worker 只做静态转发，不校验内容（客户端自行验签 / 校验 CIDR / seq / 过期）。
- * 未绑定 KV 或未发布时返回 404，客户端会回退到其他镜像源或本地缓存。
- */
-async function handleOfficialManifest(env: Env): Promise<Response> {
-  const kv = env.OFFICIAL_MANIFEST;
-  if (!kv) {
-    return json({ code: "not_found", message: "official manifest not configured" }, 404);
-  }
-  try {
-    const text = await kv.get("official-edge-ips.json", "text");
-    if (typeof text !== "string" || text.trim() === "") {
-      return json({ code: "not_found", message: "official manifest not published" }, 404);
-    }
-    return new Response(text, {
-      status: 200,
-      headers: {
-        ...SECURITY_HEADERS,
-        "Content-Type": "application/json; charset=utf-8",
-        "Cache-Control": "public, max-age=300",
-      },
-    });
-  } catch {
-    return json({ code: "internal", message: "official manifest unavailable" }, 503);
-  }
 }
 
 /**
@@ -1294,30 +1220,8 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname;
     const method = request.method.toUpperCase();
-    const official = isOfficialOnly(env);
 
     try {
-      if (official) {
-        // 官方盲中继：仅开放 GET /health 与 /mesh/<hash> WS 升级；不访问 env.DB。
-        if (path === "/health" && method === "GET") {
-          return handleHealth(env);
-        }
-        if (path === "/official-edge-ips.json" && method === "GET") {
-          return await handleOfficialManifest(env);
-        }
-        if (
-          path.startsWith("/mesh/") &&
-          method === "GET" &&
-          isWebSocketUpgrade(request)
-        ) {
-          return await handleMeshFetch(request, env);
-        }
-        return new Response("Not Found", {
-          status: 404,
-          headers: { ...SECURITY_HEADERS, "Content-Type": "text/plain; charset=utf-8" },
-        });
-      }
-
       if (method === "OPTIONS") {
         return new Response(null, {
           status: 204,
@@ -1326,9 +1230,6 @@ export default {
       }
       if (path === "/health" && method === "GET") {
         return handleHealth(env);
-      }
-      if (path === "/official-edge-ips.json" && method === "GET") {
-        return await handleOfficialManifest(env);
       }
       if (path === "/" && method === "GET" && !isWebSocketUpgrade(request)) {
         const nonce = randomHex(16);
@@ -1381,7 +1282,6 @@ export default {
     env: Env,
     ctx: ExecutionContext,
   ): Promise<void> {
-    if (isOfficialOnly(env)) return;
     ctx.waitUntil(
       (async () => {
         try {
@@ -1405,9 +1305,9 @@ export class MeshRoom {
   private readonly state: DurableObjectState;
   private readonly limits: RateLimits;
   private readonly maxPeers: number;
-  /** 官方盲中继纯信令模式：丢弃 Data / AgentRpcStream / RelayMgmt。 */
+  /** 纯信令模式：丢弃 Data / AgentRpcStream / RelayMgmt。 */
   private readonly signalingOnly: boolean;
-  /** 官方模式关闭高频常规日志，仅保留汇总异常。 */
+  /** 纯信令模式关闭高频常规日志，仅保留汇总异常。 */
   private readonly quiet: boolean;
   /** 房间级聚合滑动窗口（所有发送方共享）。 */
   private readonly roomWindow: SlidingWindow;
@@ -1437,7 +1337,7 @@ export class MeshRoom {
     this.state = state;
     this.limits = limitsFromEnv(env);
     this.maxPeers = maxPeersFromEnv(env);
-    this.signalingOnly = signalingOnlyEnabled(env);
+    this.signalingOnly = isSignalingOnly(env);
     this.quiet = this.signalingOnly;
     this.roomWindow = new SlidingWindow(roomLimitsFromEnv(env));
     this.broadcastWindow = new SlidingWindow(broadcastLimitsFromEnv(env));
@@ -1701,7 +1601,7 @@ export class MeshRoom {
   private maybeLogStats(peerId: string, byteLen: number): void {
     const now = Date.now();
     if (this.quiet) {
-      // 官方模式：关闭常规高频日志，仅保留汇总异常 / 熔断日志（30s 至多一条）。
+      // 纯信令模式：关闭常规高频日志，仅保留汇总异常 / 熔断日志（30s 至多一条）。
       const anomalies =
         this.dropped +
         this.rateLimited +

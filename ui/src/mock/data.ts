@@ -91,7 +91,7 @@ export const MOCK_NODE_CONFIG: NodeConfigSnapshot = {
   edgeConnectIp: null,
   edgeMode: 'off',
   edgeConnectIpMode: 'autoDns',
-  edgeOfficialAvailable: true,
+  edgeOfficialAvailable: false,
 };
 
 /** Mock 配方目录；真实环境以 `/api/v1/node/presets` 为准。 */

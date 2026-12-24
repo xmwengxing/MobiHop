@@ -406,15 +406,6 @@ pub trait NodeView: Send + Sync {
         None
     }
 
-    /// Phase 1：手动刷新官方优选 IP 清单（多源拉取 → 验签 → 本机终选 → 热切）。
-    ///
-    /// 默认不可用（未启用官方中继 / 旧实现 / 测试桩）。
-    async fn refresh_official_edge(
-        &self,
-    ) -> Result<crate::model::OfficialEdgeRefreshResult, String> {
-        Err("当前节点未启用官方盲中继".into())
-    }
-
     // ---- P2.7 后端可观测字段 ----
     //
     // 全部给**默认实现**：`mhop-rpc` 的既有单测 / 示例 / bench 里的 mock
@@ -1267,7 +1258,7 @@ pub fn build_router(state: Arc<ApiState>) -> Router {
         .route("/api/v1/relay/registry", get(get_relay_registry))
         .route(
             "/api/v1/edge/official/refresh",
-            post(post_edge_official_refresh),
+            post(post_edge_official_retired),
         )
         .route(
             "/api/v1/relay/registry/self-hosted",
@@ -3078,7 +3069,6 @@ fn base_config_update_from_snapshot(
         edge_url: current.edge_url.clone(),
         edge_connect_ip: current.edge_connect_ip.clone(),
         edge_mode: Some(match current.edge_mode.as_deref() {
-            Some("official") => "official".into(),
             Some("custom") => "custom".into(),
             _ => "off".into(),
         }),
@@ -3226,20 +3216,15 @@ async fn post_relay_edge_ip_apply(
     }))
 }
 
-/// `POST /api/v1/edge/official/refresh`：手动刷新官方优选 IP 清单。
-///
-/// 响应**不含**任何 IP 明文，只回 Colo / 延迟 / 候选数 / 更新时间。
-async fn post_edge_official_refresh(
+/// 已下线端点的显式 410 墓碑（先鉴权）：避免落入 SPA HTML 200 回退误导旧客户端。
+async fn post_edge_official_retired(
     State(state): State<Arc<ApiState>>,
     headers: axum::http::HeaderMap,
-) -> Result<Json<crate::model::OfficialEdgeRefreshResult>, ApiError> {
+) -> Result<Response, ApiError> {
     authorize(&state, &headers, None)?;
-    let result = state
-        .view
-        .refresh_official_edge()
-        .await
-        .map_err(ApiError::Unavailable)?;
-    Ok(Json(result))
+    Err(ApiError::Gone(
+        "官方默认边缘线路与官方优选 IP 已下线移除：POST /api/v1/edge/official/refresh 不再提供；请改用自建 custom 边缘地址（autoDns 或 custom 固定连接 IP）".into(),
+    ))
 }
 
 /// `GET /api/v1/relay/registry`：返回本机已保存 CF 账号、中继实例注册表与同网对端共享的中继实例。

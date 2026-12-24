@@ -927,19 +927,16 @@ pub struct Seed {
     pub tcp: bool,
 }
 
-/// 边缘房间地址模式。
+/// 边缘房间地址模式（官方默认线路已下线，仅保留自建边缘）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EdgeMode {
-    /// 官方默认盲中继（域名由编译期内置，不写入 `node.toml`，也不对外回显）。
-    Official,
-    /// 用户手动填写的边缘房间地址。
+    /// 用户手动填写的自建边缘房间地址。
     Custom,
 }
 
 impl EdgeMode {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "official" => Some(Self::Official),
             "custom" => Some(Self::Custom),
             _ => None,
         }
@@ -947,7 +944,6 @@ impl EdgeMode {
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Official => "official",
             Self::Custom => "custom",
         }
     }
@@ -958,8 +954,6 @@ impl EdgeMode {
 pub enum EdgeConnectIpMode {
     /// 按边缘域名做标准 DNS 解析。
     AutoDns,
-    /// 使用官方每日签名优选清单（本机延迟终选，热注入，不写 `node.toml`）。
-    OfficialAuto,
     /// 用户手工填写的固定连接 IP。
     Custom,
 }
@@ -967,13 +961,11 @@ pub enum EdgeConnectIpMode {
 impl EdgeConnectIpMode {
     /// 解析存储名或 API 名（snake_case / camelCase 均接受，大小写不敏感）。
     ///
-    /// 档案更新接口直接透传前端 API 名（`autoDns` / `officialAuto`），
-    /// 只认 snake_case 会把「清空固定连接 IP 回到自动 DNS」误判为非法模式。
+    /// 已下线的 `official_auto` / `officialAuto` 一律返回 `None`（由调用方报错拒绝）。
     pub fn parse(raw: &str) -> Option<Self> {
         let normalized = raw.trim().to_ascii_lowercase().replace(['_', '-'], "");
         match normalized.as_str() {
             "autodns" => Some(Self::AutoDns),
-            "officialauto" => Some(Self::OfficialAuto),
             "custom" => Some(Self::Custom),
             _ => None,
         }
@@ -982,7 +974,6 @@ impl EdgeConnectIpMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::AutoDns => "auto_dns",
-            Self::OfficialAuto => "official_auto",
             Self::Custom => "custom",
         }
     }
@@ -991,31 +982,78 @@ impl EdgeConnectIpMode {
     pub fn api_name(self) -> &'static str {
         match self {
             Self::AutoDns => "autoDns",
-            Self::OfficialAuto => "officialAuto",
             Self::Custom => "custom",
         }
     }
 }
 
+pub(crate) fn edge_mode_error_message(raw: &str) -> String {
+    if raw.trim().eq_ignore_ascii_case("official") {
+        "官方默认边缘线路（mode = \"official\"）已下线移除：请改为 mode = \"custom\" 并填写自建 url，或删除 [edge] 配置"
+            .to_string()
+    } else {
+        format!("非法 edge.mode「{raw}」（可用 custom；official 已下线）")
+    }
+}
+
+pub(crate) fn connect_ip_mode_error_message(raw: &str) -> String {
+    let normalized = raw.trim().to_ascii_lowercase().replace(['_', '-'], "");
+    if normalized == "officialauto" {
+        "官方优选 IP 模式（connect_ip_mode = \"official_auto\" / officialAuto）已下线移除：请改用 auto_dns / autoDns 或 custom"
+            .to_string()
+    } else {
+        format!("非法固定连接 IP 模式「{raw}」（可用 auto_dns / autoDns / custom）")
+    }
+}
+
+fn deserialize_edge_mode_opt<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    if let Some(ref value) = raw {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() && EdgeMode::parse(trimmed).is_none() {
+            return Err(serde::de::Error::custom(edge_mode_error_message(trimmed)));
+        }
+    }
+    Ok(raw)
+}
+
+fn deserialize_connect_ip_mode_opt<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    if let Some(ref value) = raw {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() && EdgeConnectIpMode::parse(trimmed).is_none() {
+            return Err(serde::de::Error::custom(connect_ip_mode_error_message(
+                trimmed,
+            )));
+        }
+    }
+    Ok(raw)
+}
 /// N6：Cloudflare 边缘房间配置。
 ///
 /// `url` 可写裸域名（`edge.example.com`）、`https://...` 或 `wss://...`；
 /// 程序补全 `wss://` 与 `/mesh/<派生房间>?peer_id=<本机>`，不接受用户手填房间名。
 ///
-/// 官方模式（`mode = "official"`）下 `url` 留空：官方域名来自编译期常量，不写盘、
-/// 不回显、不进日志 / 诊断包。
+/// 仅支持自建边缘模式（`mode = "custom"` 或省略 `mode` 并填写 `url`）。
+/// 已下线的 `official` / `official_auto` 在 TOML 反序列化与校验阶段明确报错拒绝。
 #[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct EdgeRoomConfig {
-    /// 地址模式：`official` | `custom`。缺省按 `url` 非空推为 `custom`。
-    #[serde(default)]
+    /// 地址模式：`custom`。缺省按 `url` 非空推为 `custom`。
+    #[serde(default, deserialize_with = "deserialize_edge_mode_opt")]
     pub mode: Option<String>,
-    /// 边缘基址（只到域名 / 端口，不含路径、`/mesh/` 与查询串）。官方模式留空。
+    /// 边缘基址（只到域名 / 端口，不含路径、`/mesh/` 与查询串）。
     #[serde(default)]
     pub url: String,
-    /// 固定连接 IP 模式：`auto_dns` | `official_auto` | `custom`。
+    /// 固定连接 IP 模式：`auto_dns` | `custom`。
     /// 缺省按 `connect_ip` 非空推为 `custom`，否则 `auto_dns`。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_connect_ip_mode_opt")]
     pub connect_ip_mode: Option<String>,
     /// 可选：TCP 直连 IP（Cloudflare 优选 IP）；SNI / Host 仍用 `url` 的域名。
     /// 仅 `connect_ip_mode = custom` 允许。
@@ -1050,7 +1088,7 @@ impl EdgeRoomConfig {
 
 impl std::fmt::Debug for EdgeRoomConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // 官方域名 / 优选 IP 不得经 Debug 泄漏：一律脱敏输出。
+        // 边缘域名与固定连接 IP 不直接经 Debug 明文输出，统一脱敏。
         f.debug_struct("EdgeRoomConfig")
             .field("mode", &self.edge_mode().as_str())
             .field(
@@ -1346,36 +1384,30 @@ impl Config {
             }
         }
         if let Some(edge) = &self.edge {
-            if let Some(raw) = edge.mode.as_deref() {
+            if let Some(raw) = edge
+                .mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 if EdgeMode::parse(raw).is_none() {
-                    anyhow::bail!("edge.mode 非法: {raw}（可用 official / custom）");
+                    anyhow::bail!("{}", edge_mode_error_message(raw));
                 }
             }
-            if let Some(raw) = edge.connect_ip_mode.as_deref() {
+            if let Some(raw) = edge
+                .connect_ip_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 if EdgeConnectIpMode::parse(raw).is_none() {
-                    anyhow::bail!(
-                        "edge.connect_ip_mode 非法: {raw}（可用 auto_dns / official_auto / custom）"
-                    );
+                    anyhow::bail!("{}", connect_ip_mode_error_message(raw));
                 }
             }
-            match edge.edge_mode() {
-                EdgeMode::Official => {
-                    if !edge.url.trim().is_empty() {
-                        anyhow::bail!(
-                            "edge.mode = official 时不应配置 edge.url（官方地址由内置常量提供）"
-                        );
-                    }
-                }
-                EdgeMode::Custom => {
-                    let base = crate::edge_room::normalize_base_url(&edge.url)
-                        .map_err(|e| anyhow::anyhow!("edge.url 非法: {e}"))?;
-                    if base.contains("/mesh/") || base.contains('?') || base.contains('#') {
-                        anyhow::bail!("edge.url 只填域名 / 基址，不要包含 /mesh/、查询串或片段");
-                    }
-                    if edge.resolved_connect_ip_mode() == EdgeConnectIpMode::OfficialAuto {
-                        anyhow::bail!("edge.connect_ip_mode = official_auto 仅适用于官方边缘模式");
-                    }
-                }
+            let base = crate::edge_room::normalize_base_url(&edge.url)
+                .map_err(|e| anyhow::anyhow!("edge.url 非法: {e}"))?;
+            if base.contains("/mesh/") || base.contains('?') || base.contains('#') {
+                anyhow::bail!("edge.url 只填域名 / 基址，不要包含 /mesh/、查询串或片段");
             }
             if edge.resolved_connect_ip_mode() != EdgeConnectIpMode::Custom
                 && edge.connect_ip.is_some()

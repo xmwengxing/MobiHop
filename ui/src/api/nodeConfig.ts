@@ -47,10 +47,10 @@ export interface NodeConfigDraft {
   portMappingGateway: string;
   edgeUrl: string;
   edgeConnectIp: string;
-  /** 边缘模式：`off` / `official` / `custom`。 */
-  edgeMode: 'off' | 'official' | 'custom';
-  /** 固定连接 IP 模式：`autoDns` / `officialAuto` / `custom`。 */
-  edgeConnectIpMode: 'autoDns' | 'officialAuto' | 'custom';
+  /** 边缘模式：`off` / `custom`。 */
+  edgeMode: 'off' | 'custom';
+  /** 固定连接 IP 模式：`autoDns` / `custom`。 */
+  edgeConnectIpMode: 'autoDns' | 'custom';
   monitoringEnabled: boolean;
   monitoringEndpoint: string;
   monitoringIntervalSecs: string;
@@ -79,13 +79,13 @@ export function configDraft(snapshot: NodeConfigSnapshot): NodeConfigDraft {
 
 export function updateFromDraft(form: NodeConfigDraft): NodeConfigUpdate {
   const relays = new Map(form.relays.map((relay) => [relay.addr.trim(), { ...relay, addr: relay.addr.trim(), nodeId: relay.nodeId.trim() }]));
-  // 官方模式固定回 null（不把明文域名 / IP 带回给节点）；关闭时清空。
+  // custom 保留边缘地址与固定 IP；关闭时清空。
   const edgeMode = form.edgeMode;
-  const edgeConnectIpMode = edgeMode === 'custom' ? form.edgeConnectIpMode : edgeMode === 'official' ? form.edgeConnectIpMode : 'autoDns';
-  const edgeUrl = edgeMode === 'custom' ? form.edgeUrl.trim() : edgeMode === 'official' ? null : '';
+  const edgeConnectIpMode = edgeMode === 'custom' ? form.edgeConnectIpMode : 'autoDns';
+  const edgeUrl = edgeMode === 'custom' ? form.edgeUrl.trim() : '';
   const edgeConnectIp = edgeMode === 'custom' && edgeConnectIpMode === 'custom'
     ? form.edgeConnectIp.trim()
-    : edgeMode === 'official' ? null : '';
+    : '';
   return {
     networkName: form.networkName.trim(), nodeAlias: form.nodeAlias.trim() || null, listen: form.listen.trim(),
     tcpListen: form.tcpListen.trim(),
@@ -187,10 +187,10 @@ export function importConfig(text: string): NodeConfigDraft {
     virtualIpv4: value('virtualIpv4'), virtualIpv4Auto: data.virtualIpv4Auto === true, virtualIpv6: value('virtualIpv6'),
     newPsk: '', mtu: num('mtu'), portMapping: value('portMapping') || 'off', portMappingLeaseSecs: num('portMappingLeaseSecs'),
     portMappingGateway: value('portMappingGateway'), edgeUrl: value('edgeUrl'), edgeConnectIp: value('edgeConnectIp'),
-    edgeMode: data.edgeMode === 'official' || data.edgeMode === 'custom' || data.edgeMode === 'off'
+    edgeMode: data.edgeMode === 'custom' || data.edgeMode === 'off'
       ? data.edgeMode
       : (value('edgeUrl').trim() ? 'custom' : 'off'),
-    edgeConnectIpMode: data.edgeConnectIpMode === 'autoDns' || data.edgeConnectIpMode === 'officialAuto' || data.edgeConnectIpMode === 'custom'
+    edgeConnectIpMode: data.edgeConnectIpMode === 'autoDns' || data.edgeConnectIpMode === 'custom'
       ? data.edgeConnectIpMode
       : (value('edgeConnectIp').trim() ? 'custom' : 'autoDns'),
     monitoringEnabled: data.monitoringEnabled === true,

@@ -1533,7 +1533,7 @@ fn edge_test_snapshot(
         edge_connect_ip: ip.map(str::to_string),
         edge_mode: Some(mode.into()),
         edge_connect_ip_mode: Some("autoDns".into()),
-        edge_official_available: true,
+        edge_official_available: false,
         monitoring_enabled: false,
         monitoring_endpoint: None,
         monitoring_token_configured: false,

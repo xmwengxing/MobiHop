@@ -30,11 +30,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  MHOP_OFFICIAL_EDGE_HOST: ${{ secrets.MHOP_OFFICIAL_EDGE_HOST }}
 
 jobs:
   # ------------------------------------------------------------------
-  # 版本 / 文档 / schema / 官方源元数据预检。
+  # 版本 / 文档 / schema 预检。
   preflight:
     name: preflight version and metadata
     runs-on: ubuntu-latest
@@ -109,28 +108,18 @@ jobs:
           echo "dry_run=$dry_run" >> "$GITHUB_OUTPUT"
           echo "release version=$version tag=$tag prerelease=$is_prerelease dry_run=$dry_run"
 
-      - name: Verify docs, screenshots, schemas and official edge metadata
+      - name: Verify docs, screenshots and schemas
         shell: bash
         run: |
           set -euo pipefail
           for f in \
             README.md LICENSE \
             docs/README.md docs/ROADMAP.md \
-            docs/mhop-plugin.schema.json docs/guide/zh/README.md docs/guide/en/README.md \
-            tools/official-edge.json; do
+            docs/mhop-plugin.schema.json docs/guide/zh/README.md docs/guide/en/README.md; do
             if [ ! -s "$f" ]; then echo "required release file missing or empty: $f" >&2; exit 1; fi
           done
           node scripts/check-docs.mjs
           node ui/scripts/capture-docs-screenshots.mjs --verify
-          node - <<'NODE'
-          const fs = require('node:fs');
-          const edge = JSON.parse(fs.readFileSync('tools/official-edge.json', 'utf8'));
-          for (const key of ['url', 'host', 'pubkey']) {
-            if (typeof edge[key] !== 'string' || edge[key].trim() === '') throw new Error(`tools/official-edge.json missing ${key}`);
-          }
-          if (!/^[0-9a-f]{64}$/i.test(edge.pubkey)) throw new Error('tools/official-edge.json pubkey must be 64 hex chars');
-          console.log(`official edge pubkey: ${edge.pubkey}`);
-          NODE
           # 非 dry-run 发布要求 tag 带注释型发布说明（不再依赖仓库内 CHANGELOG）。
           if [ "${{ steps.meta.outputs.dry_run }}" != "true" ]; then
             tag='${{ steps.meta.outputs.tag }}'

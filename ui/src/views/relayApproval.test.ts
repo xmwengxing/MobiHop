@@ -85,7 +85,7 @@ test('Phase 5：解析边缘目标 URL 与固定 IP 目标匹配判定', () => {
   assert.equal(checkRelayEdgeIpTargetMatch('relay.example.com', 443, 'custom', 'wss://relay.example.com').matches, true);
   assert.equal(checkRelayEdgeIpTargetMatch('other.example.com', 443, 'custom', 'wss://relay.example.com').matches, false);
   assert.equal(checkRelayEdgeIpTargetMatch('relay.example.com', 8443, 'custom', 'wss://relay.example.com').matches, false);
-  assert.equal(checkRelayEdgeIpTargetMatch('relay.example.com', 443, 'official', undefined).matches, false);
+  assert.equal(checkRelayEdgeIpTargetMatch('relay.example.com', 443, 'off', undefined).matches, false);
 });
 
 test('Phase 6：句柄秘密字段只转为宿主 Modal 键值行', () => {
@@ -146,17 +146,18 @@ test('Phase 6：host.open.webui 白名单与到达点替换/追加文案', () =>
     kind: 'cloudflareEdgeRoom',
     addr: 'my.example.com',
     enableMonitoring: true,
-    currentEdgeMode: 'official',
+    currentEdgeMode: 'custom',
     locale: 'zh-CN',
   });
-  assert.ok(cfCopy.summary.includes('离开官方线路') && cfCopy.summary.includes('替换'));
+  assert.ok(cfCopy.summary.includes('替换为该地址') && cfCopy.summary.includes('替换'));
+  assert.ok(!cfCopy.summary.includes('离开官方线路'));
   assert.ok(cfCopy.detail.includes('开启云监测上报'));
 
   const vpsCopy = buildEndpointApplyConfirmCopy({
     kind: 'selfHosted',
     addr: '1.2.3.4:52018',
     enableMonitoring: false,
-    currentEdgeMode: 'official',
+    currentEdgeMode: 'custom',
     locale: 'zh-CN',
   });
   assert.ok(vpsCopy.summary.includes('追加') && vpsCopy.summary.includes('不会替换当前 WSS'));
