@@ -35,6 +35,8 @@
 | `mobihop mcp-bridge` | 智能体 MCP 桥接入口 |
 
 > 子命令的实际名称与参数可能随版本增加，运行 `mobihop --help` 查看当前列表。
+>
+> HTTP 传输模式（`mcp-bridge http`）仅允许绑定回环 IP，并强制要求 `Authorization: Bearer` 请求头。首次启动会自动生成令牌文件 `<数据目录>/mcp-http.token`（Unix 权限 `0600`），MCP 客户端需从该文件读取令牌；若文件内容损坏会直接报错而不是静默覆盖。
 
 ## 常用示例
 
@@ -55,10 +57,24 @@ mobihop diag --json
 # 多实例
 mobihop multi --manifest ./multi-instance.toml --status --json
 
-# 中继部署
+# 中继部署（重型子命令需本地节点与插件运行）
+MH_CLOUDFLARE_TOKEN='<token>' MH_CLOUDFLARE_ACCOUNT_ID='<account-id>' \
+  mobihop relay-deploy cloudflare --domain relay.example.com --yes --json
 mobihop relay-deploy self-hosted --public-addr 203.0.113.10:52018
+mobihop relay-deploy instances
+mobihop relay-deploy rollback --worker-name mobihop-edge-relay --yes
+# parse 完全离线（无需节点、Token 文件或插件）；apply 直接走 Core 唯一写路径
+mobihop relay-deploy parse --output "$(cat relay-init.txt)" --json
 mobihop relay-deploy apply --kind selfHosted --addr 203.0.113.10:52018 --blind --yes
 ```
+
+`relay-deploy` 子命令的运行模型与安全边界：
+
+- **单一 Companion 进程**：`cloudflare`、`self-hosted`、`instances`、`rollback` 都通过本地控制 API 的 Bearer 作业代理（`POST /api/v1/relay-deploy/jobs` 并轮询 `GET .../jobs/{id}`）调用节点托管的那个 Companion，CLI **绝不自行启动 Companion**。节点未启动时会明确提示「请先启动节点」，插件未安装、未启用或缺少 `native.rpc` / `native.data_dir` 权限时会明确报错。
+- **`--yes` 语义**：`cloudflare`、`rollback`、`apply` 必须显式加 `--yes`（不带 `--yes` 会直接拒绝执行）。CLI 在本地控制 API 路径的 `--yes` 由服务端内部 Bearer 审批票据确认并在服务端盖章 `confirm: true`；而插件 iframe 界面的非只读操作必须经宿主原生确认框与单次 `approvalId` 票据（iframe 自填 `confirm` 无效）。`--yes` 不会把 Cloudflare Token 打印到 stdout（`--json` 时 stdout 保持纯 JSON，进度写 stderr）。
+- **`parse` 完全离线**：直接从 stdin 或 `--output` 解析 `MOBIHOP_RELAY_*`、JSON 或 TOML 片段，不读控制 Token、不连节点、不需要插件运行；非盲结果中的准入令牌单独放在 `relay_token` 字段，不写入 `[[relays]]` 片段。
+- **`apply` 与令牌只写**：`apply` 调 Core `POST /api/v1/relay/deploy/apply`（需 `--yes`），参数为 `--kind`（`cloudflareEdgeRoom` 或 `selfHosted`）、`--addr`、可选 `--node-id` 与 `--blind`。非盲准入令牌的只写回填字段 `relayToken` 由 Core `apply` API 与插件界面提供（CLI `apply` 无 `--relay-token` 旗标）；配置中 `relay_token` 不回显明文，改动需重启。
+- **限流与队列**：Companion 队列最多 4 并发 + 16 排队，满载返回 `busy`（本地 API HTTP 429、`code: "busy"`），CLI 以非零码退出，请稍后重试；支持安全点合作式取消与补偿报告。这些部署工具同时声明了 `expose_to_agent = false`，不会暴露给 `mcp-bridge` 智能体工具调用。详细指南见 [中继部署插件](../03-agents-and-plugins/plugin-relay-deploy.md)。
 
 ## 插件子命令
 

@@ -35,6 +35,8 @@ You need a quick lookup for command purposes, common options, and machine-readab
 | `mobihop mcp-bridge` | Bridge entry for agent MCP integration |
 
 > Commands and options may grow between releases; run `mobihop --help` for the current list.
+>
+> In HTTP transport mode (`mcp-bridge http`), the bridge binds loopback IPs only and requires an `Authorization: Bearer` header. The first start creates `<data-dir>/mcp-http.token` (mode `0600` on Unix); configure MCP clients to read the token from this file. A corrupt token file causes an explicit error rather than being silently overwritten.
 
 ## Common examples
 
@@ -55,10 +57,24 @@ mobihop diag --json
 # Multi-instance
 mobihop multi --manifest ./multi-instance.toml --status --json
 
-# Relay deployment
+# Relay deployment (heavy subcommands need a running node and enabled plugin)
+MH_CLOUDFLARE_TOKEN='<token>' MH_CLOUDFLARE_ACCOUNT_ID='<account-id>' \
+  mobihop relay-deploy cloudflare --domain relay.example.com --yes --json
 mobihop relay-deploy self-hosted --public-addr 203.0.113.10:52018
+mobihop relay-deploy instances
+mobihop relay-deploy rollback --worker-name mobihop-edge-relay --yes
+# parse is fully offline (no node, token file, or plugin); apply uses the single Core write path
+mobihop relay-deploy parse --output "$(cat relay-init.txt)" --json
 mobihop relay-deploy apply --kind selfHosted --addr 203.0.113.10:52018 --blind --yes
 ```
+
+Execution model and security boundaries for `relay-deploy` subcommands:
+
+- **Single Companion process**: `cloudflare`, `self-hosted`, `instances`, and `rollback` go through the local control API Bearer job proxy (`POST /api/v1/relay-deploy/jobs` and polling `GET .../jobs/{id}`) into the Companion already managed by the node. The CLI **never** spawns its own Companion. If the node is not running they print a clear start-node hint; missing, disabled, or under-permissioned plugins (`native.rpc`, `native.data_dir`) fail explicitly.
+- **`--yes` semantics**: `cloudflare`, `rollback`, and `apply` require `--yes` (otherwise they refuse to run). For CLI local API calls, `--yes` is confirmed by a server-internal Bearer approval ticket and `confirm: true` is stamped on the server. By contrast, non-read actions from a plugin iframe require native host confirmation plus a single-use `approvalId` ticket (self-filled `confirm` is ignored). `--yes` never prints Cloudflare tokens to stdout (`--json` keeps stdout pure JSON and writes progress to stderr).
+- **`parse` is fully offline**: parses `MOBIHOP_RELAY_*`, JSON, or TOML snippets from stdin or `--output` without reading token files, connecting to a node, or requiring the plugin. Extracted non-blind tokens go into the separate `relay_token` result field, never into `[[relays]]` snippets.
+- **`apply` and write-only tokens**: `apply` calls Core `POST /api/v1/relay/deploy/apply` (`--yes` required) with `--kind` (`cloudflareEdgeRoom` or `selfHosted`), `--addr`, and optional `--node-id` / `--blind`. Write-only admission tokens use `relayToken` via the Core apply API or plugin UI (the CLI `apply` subcommand has no `--relay-token` flag). `relay_token` is never echoed and requires a restart when changed.
+- **Queue and rate limits**: the Companion queue is bounded at 4 concurrent + 16 queued jobs. A full queue returns `busy` (HTTP 429, `code: "busy"` on the local API) and the CLI exits non-zero with a retry hint. Safe-checkpoint cancellation and compensation reporting are supported. All deployment tools also declare `expose_to_agent = false` so `mcp-bridge` does not expose them to agents. See the [Relay Deploy plugin guide](../03-agents-and-plugins/plugin-relay-deploy.md) for details.
 
 ## Plugin subcommands
 

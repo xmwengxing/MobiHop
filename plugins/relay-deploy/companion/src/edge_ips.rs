@@ -1,29 +1,31 @@
-//! Cloudflare 边缘优选 IP 引擎（Phase 2）。
+//! 边缘优选 IP 引擎（运行在 relay-deploy Companion 内）。
 //!
 //! 职责：
-//! 1. 内置来自 内置清单（`sources-builtin.json`）的候选来源清单（IP / 域名 / API 源），
+//! 1. 内置来自资产清单（`assets/edge-sources-builtin.json`）的候选来源（IP / 域名 / API 源，
+//!    含运营商标签与少量默认推荐源），
 //!    同时支持用户自定义候选 IP 列表与自定义 HTTPS 来源 URL（均受 SSRF 与公网 IP 校验保护）；
 //! 2. 分阶段真连接探测：
 //!    - 阶段一：并发 TCP 握手初筛，快速淘汰不可达或高延迟 IP；
-//!    - 阶段二：携带真实边缘中继域名做 TLS(SNI) + HTTP `GET /health` 实连验证，
-//!      提取 `cf-ray` 机房代码（如 `HKG` / `SIN` / `NRT` / `LAX`），确保选出的 IP
-//!      真能路由到用户的 MobiHop 盲中继 Worker（而非租户专用或风控失效 IP）；
-//! 3. 将优选结果持久化到 `<data_dir>/edge-preferred-ips.json`，支持上限（1–200）与三种覆盖规则
-//!    （`mergeFastest` / `replace` / `appendKeepPinned`）以及手工置顶与增删，供「网络管理 →
-//!    WSS 边缘房间 → 固定连接 IP」直接下拉选择。
+//!    - 阶段二：携带目标域名做 TLS(SNI) + HTTP `GET /health` 实连验证并核对服务身份
+//!      （`service == "mobihop-edge-relay"` 记 verified；旧版缺该字段记 unknown 提示；其它服务淘汰），
+//!      提取 `cf-ray` 机房代码（如 `HKG` / `SIN`）；
+//!    - 可选阶段三：串行多流下行吞吐测试（丢弃慢启动预热，吞吐单位为 **MiB/s**，字段 `steadyMiBPerSec`）；
+//! 3. 将优选结果持久化到 `<data_dir>/edge-preferred-ips.json`：按 `(targetDomain, port)` 分区独立合并与裁剪
+//!    （联合键 `targetDomain + port + ip`），保留运营商字段；公共公网 IP 过滤与全项目共享
+//!    `mhop_relay_contract::validate::is_public_ip` 同一实现。
 
-// 与 Core 共享的引擎实现；插件只用其中一部分导出函数。允许未使用的导出，
-// 保持与 Core 逐字对齐，降低两边漂移风险。
-#![allow(dead_code)]
 // 与 Core 一致使用 rustls ring provider（该函数在当前 rustls 版本被标记 deprecated）。
 #![allow(deprecated)]
 
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::relay_deploy::{cancelled_checkpoint, report_stage, RunFailure};
+use mhop_relay_contract::store;
 use mhop_relay_contract::{
     EdgeIpSourceInfo, EdgePreferredIpClearRequest, EdgePreferredIpEntry,
     EdgePreferredIpEntryUpsertRequest, EdgePreferredIpPolicy, EdgePreferredIpPolicyUpdateRequest,
@@ -32,7 +34,7 @@ use mhop_relay_contract::{
     MAX_EDGE_IP_MAX_ENTRIES, MIN_EDGE_IP_MAX_ENTRIES,
 };
 use reqwest::redirect::Policy as RedirectPolicy;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tokio::sync::Semaphore;
 
 const BUILTIN_SOURCES_JSON: &str = include_str!("../assets/edge-sources-builtin.json");
@@ -77,14 +79,48 @@ const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Appl
 #[derive(Deserialize)]
 struct BuiltinSourcesFile {
     // 行格式 [id, 名称, 主链接, 运营商?, 备用镜像?]；
-    // 运营商列（index 3）本引擎不消费，只透传 mirrors（index 4）。
+    // 运营商列（index 3：ct/cu/cm）映射为运营商标签，mirrors（index 4）透传。
     sources: Vec<Vec<serde_json::Value>>,
 }
 
-fn builtin_row_parts(row: &[serde_json::Value]) -> Option<(String, String, String, Vec<String>)> {
+fn normalize_operator_label(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ct" | "chinatelecom" | "telecom" => Some("电信".into()),
+        "cu" | "chinaunicom" | "unicom" => Some("联通".into()),
+        "cm" | "cmcc" | "chinamobile" => Some("移动".into()),
+        other if !other.is_empty() => Some(raw.trim().chars().take(24).collect()),
+        _ => None,
+    }
+}
+
+fn infer_operator_from_text(text: &str) -> Option<String> {
+    if text.contains("三网") {
+        return Some("三网通用".into());
+    }
+    if text.contains("电信") {
+        return Some("电信".into());
+    }
+    if text.contains("联通") {
+        return Some("联通".into());
+    }
+    if text.contains("移动") {
+        return Some("移动".into());
+    }
+    None
+}
+
+type BuiltinRowParts = (String, String, String, Option<String>, Vec<String>);
+
+fn builtin_row_parts(row: &[serde_json::Value]) -> Option<BuiltinRowParts> {
     let id = row.first()?.as_str()?.to_string();
     let name = row.get(1)?.as_str()?.to_string();
     let url = row.get(2)?.as_str()?.to_string();
+    // index 3 为资产内置的运营商列（ct/cu/cm），缺失时从名称（电信/联通/移动/三网）推断。
+    let operator = row
+        .get(3)
+        .and_then(serde_json::Value::as_str)
+        .and_then(normalize_operator_label)
+        .or_else(|| infer_operator_from_text(&name));
     let mirrors = match row.get(4) {
         Some(serde_json::Value::Array(items)) => items
             .iter()
@@ -92,47 +128,18 @@ fn builtin_row_parts(row: &[serde_json::Value]) -> Option<(String, String, Strin
             .collect(),
         _ => Vec::new(),
     };
-    Some((id, name, url, mirrors))
+    Some((id, name, url, operator, mirrors))
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct PersistedEdgeIpStore {
-    #[serde(default = "default_store_version")]
-    version: u32,
-    #[serde(default)]
-    updated_at_ms: u64,
-    #[serde(default)]
-    policy: EdgePreferredIpPolicy,
-    #[serde(default)]
-    entries: Vec<EdgePreferredIpEntry>,
-}
-
-fn default_store_version() -> u32 {
-    1
-}
-
-impl Default for PersistedEdgeIpStore {
-    fn default() -> Self {
-        Self {
-            version: 1,
-            updated_at_ms: 0,
-            policy: EdgePreferredIpPolicy::default(),
-            entries: Vec::new(),
-        }
+fn map_store_err(e: String) -> RelayDeployError {
+    if let Some(msg) = e.strip_prefix("__BAD_REQUEST__:") {
+        RelayDeployError::BadRequest(msg.to_string())
+    } else {
+        RelayDeployError::Internal(e)
     }
 }
 
-impl From<PersistedEdgeIpStore> for EdgePreferredIpStoreSnapshot {
-    fn from(value: PersistedEdgeIpStore) -> Self {
-        Self {
-            updated_at_ms: value.updated_at_ms,
-            policy: value.policy,
-            entries: value.entries,
-        }
-    }
-}
-
-/// 返回全部内置数据源清单（条数以资产文件为准）。
+/// 返回全部内置数据源清单（条数以资产文件为准，当前资产为 80 条，不硬编码写死文案数字）。
 pub fn builtin_edge_ip_sources() -> &'static [EdgeIpSourceInfo] {
     static CACHE: OnceLock<Vec<EdgeIpSourceInfo>> = OnceLock::new();
     CACHE.get_or_init(|| {
@@ -142,7 +149,7 @@ pub fn builtin_edge_ip_sources() -> &'static [EdgeIpSourceInfo] {
             .sources
             .iter()
             .filter_map(|row| builtin_row_parts(row))
-            .map(|(id, name, url, mirrors)| {
+            .map(|(id, name, url, operator, mirrors)| {
                 let category = if name.starts_with("域名·") {
                     "domain"
                 } else if name.starts_with("API·") {
@@ -151,41 +158,49 @@ pub fn builtin_edge_ip_sources() -> &'static [EdgeIpSourceInfo] {
                     "ip"
                 }
                 .to_string();
+                let recommended = matches!(
+                    id.as_str(),
+                    "bestcf-gslege-all" | "bestcf-tc2-tw" | "bestcf-wetest-ipv4"
+                );
                 EdgeIpSourceInfo {
                     id,
                     name,
                     url,
                     category,
                     mirrors,
+                    operator,
+                    recommended,
                 }
             })
             .collect()
     })
 }
 
+/// 默认推荐源 ID 列表（测试断言辅助；生产界面直接读取源元数据里的 recommended 字段）。
+#[cfg(test)]
+pub fn default_recommended_source_ids() -> Vec<String> {
+    builtin_edge_ip_sources()
+        .iter()
+        .filter(|s| s.recommended)
+        .map(|s| s.id.clone())
+        .collect()
+}
+
 /// 边缘优选 IP 管理器（与 [`crate::relay_deploy::RelayDeployer`] 共享 `<data_dir>`）。
 #[derive(Debug)]
 pub struct EdgePreferredIpManager {
     data_dir: PathBuf,
-    store_lock: Arc<Mutex<()>>,
-    fetch_client: reqwest::Client,
+    /// 按 `(target_domain, ip, port, timeout)` 缓存已固定目标 IP 的 HTTP 客户端，
+    /// 避免每次探测为同一候选反复重建 TLS 上下文；不同 IP 的 SNI/Host 仍严格隔离。
+    health_clients: std::sync::Arc<std::sync::Mutex<HashMap<String, reqwest::Client>>>,
 }
 
 impl EdgePreferredIpManager {
     pub fn new(data_dir: PathBuf) -> Result<Self, RelayDeployError> {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let fetch_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(SOURCE_TIMEOUT_SECS))
-            .redirect(RedirectPolicy::limited(3))
-            .user_agent(BROWSER_USER_AGENT)
-            .build()
-            .map_err(|e| {
-                RelayDeployError::Internal(format!("初始化优选源 HTTP 客户端失败: {e}"))
-            })?;
         Ok(Self {
             data_dir,
-            store_lock: Arc::new(Mutex::new(())),
-            fetch_client,
+            health_clients: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
         })
     }
 
@@ -193,9 +208,10 @@ impl EdgePreferredIpManager {
         builtin_edge_ip_sources().to_vec()
     }
 
-    pub fn get_store(&self) -> EdgePreferredIpStoreSnapshot {
-        let _guard = self.store_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.load_store_unlocked().into()
+    pub fn get_store(&self) -> Result<EdgePreferredIpStoreSnapshot, RelayDeployError> {
+        store::read_edge_store(&self.store_path())
+            .map(|s| s.to_snapshot())
+            .map_err(map_store_err)
     }
 
     pub fn update_policy(
@@ -208,16 +224,18 @@ impl EdgePreferredIpManager {
             ));
         }
         let max_entries = validate_max_entries(request.max_entries)?;
-        let _guard = self.store_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut store = self.load_store_unlocked();
-        store.policy = EdgePreferredIpPolicy {
-            max_entries,
-            overwrite_rule: request.overwrite_rule,
-        };
-        store.entries = trim_entries(store.entries, max_entries);
-        store.updated_at_ms = now_ms();
-        self.save_store_unlocked(&store)?;
-        Ok(store.into())
+        store::update_edge_store(&self.store_path(), |store| {
+            store.policy = EdgePreferredIpPolicy {
+                max_entries,
+                overwrite_rule: request.overwrite_rule,
+            };
+            store.entries =
+                trim_entries_per_partition(std::mem::take(&mut store.entries), max_entries);
+            store.updated_at_ms = now_ms();
+            Ok(())
+        })
+        .map(|s| s.to_snapshot())
+        .map_err(map_store_err)
     }
 
     pub fn upsert_entry(
@@ -244,65 +262,103 @@ impl EdgePreferredIpManager {
                 "端口号必须在 1–65535 之间".into(),
             ));
         }
+        let target_domain = match request.target_domain.as_deref().map(str::trim) {
+            Some(raw) if !raw.is_empty() => Some(normalize_target_domain(raw)?),
+            _ => None,
+        };
         let has_note = request.note.is_some();
         let note = request
             .note
             .map(|n| n.trim().chars().take(64).collect::<String>())
             .filter(|n| !n.is_empty());
+        let has_op = request.operator.is_some();
+        let operator = request
+            .operator
+            .as_deref()
+            .and_then(normalize_operator_label)
+            .or_else(|| note.as_deref().and_then(infer_operator_from_text));
 
-        let _guard = self.store_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut store = self.load_store_unlocked();
-        let now = now_ms();
-        if let Some(existing) = store.entries.iter_mut().find(|e| e.ip == ip) {
-            if let Some(p) = request.port {
-                existing.port = p;
+        store::update_edge_store(&self.store_path(), |store| {
+            let now = now_ms();
+            if let Some(existing) = store
+                .entries
+                .iter_mut()
+                .find(|e| e.ip == ip && e.port == port && e.target_domain == target_domain)
+            {
+                if has_note {
+                    existing.note = note.clone();
+                }
+                if let Some(pinned) = request.pinned {
+                    existing.pinned = pinned;
+                }
+                if has_op || operator.is_some() {
+                    existing.operator = operator.clone();
+                }
+                if existing.tested_at_ms == 0 {
+                    existing.tested_at_ms = now;
+                }
+            } else {
+                store.entries.push(EdgePreferredIpEntry {
+                    ip: ip.clone(),
+                    port,
+                    target_domain: target_domain.clone(),
+                    operator: operator.clone(),
+                    note: note.clone(),
+                    source: "manual".into(),
+                    pinned: request.pinned.unwrap_or(true),
+                    tested_at_ms: now,
+                    ..Default::default()
+                });
             }
-            if has_note {
-                existing.note = note;
-            }
-            if let Some(pinned) = request.pinned {
-                existing.pinned = pinned;
-            }
-            if existing.tested_at_ms == 0 {
-                existing.tested_at_ms = now;
-            }
-        } else {
-            store.entries.push(EdgePreferredIpEntry {
-                ip,
-                port,
-                colo: None,
-                tcp_ms: None,
-                http_ms: None,
-                steady_mbps: None,
-                peak_mbps: None,
-                speed_bytes: None,
-                target_domain: None,
-                source: "manual".into(),
-                note,
-                pinned: request.pinned.unwrap_or(true),
-                tested_at_ms: now,
-            });
-        }
-        store.entries = trim_entries(store.entries, store.policy.max_entries);
-        store.updated_at_ms = now;
-        self.save_store_unlocked(&store)?;
-        Ok(store.into())
+            store.entries = trim_entries_per_partition(
+                std::mem::take(&mut store.entries),
+                store.policy.max_entries,
+            );
+            store.updated_at_ms = now;
+            Ok(())
+        })
+        .map(|s| s.to_snapshot())
+        .map_err(map_store_err)
     }
 
-    pub fn delete_entry(&self, ip: &str) -> Result<EdgePreferredIpStoreSnapshot, RelayDeployError> {
+    pub fn delete_entry(
+        &self,
+        ip: &str,
+        target_domain: Option<&str>,
+        port: Option<u16>,
+    ) -> Result<EdgePreferredIpStoreSnapshot, RelayDeployError> {
         let target = ip.trim();
-        let _guard = self.store_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut store = self.load_store_unlocked();
-        let before = store.entries.len();
-        store.entries.retain(|e| e.ip != target);
-        if store.entries.len() == before {
-            return Err(RelayDeployError::BadRequest(format!(
-                "未找到优选 IP 条目：{target}"
-            )));
+        let td_filter = match target_domain.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(normalize_target_domain(raw)?),
+            None => None,
+        };
+        if matches!(port, Some(0)) {
+            return Err(RelayDeployError::BadRequest(
+                "端口号必须在 1–65535 之间".into(),
+            ));
         }
-        store.updated_at_ms = now_ms();
-        self.save_store_unlocked(&store)?;
-        Ok(store.into())
+        store::update_edge_store(&self.store_path(), |store| {
+            let before = store.entries.len();
+            store.entries.retain(|e| {
+                let ip_match = e.ip != target;
+                let td_match = match &td_filter {
+                    Some(td) => e.target_domain.as_deref() != Some(td.as_str()),
+                    None => false,
+                };
+                let port_match = match port {
+                    Some(p) => e.port != p,
+                    None => false,
+                };
+                ip_match || td_match || port_match
+            });
+            if store.entries.len() == before {
+                return Err(format!("__BAD_REQUEST__:未找到优选 IP 条目：{target}"));
+            }
+            store.updated_at_ms = now_ms();
+            Ok(())
+        })
+        .map(|s| s.to_snapshot())
+        .map_err(map_store_err)
     }
 
     pub fn clear_entries(
@@ -315,16 +371,17 @@ impl EdgePreferredIpManager {
             ));
         }
         let keep_pinned = request.keep_pinned.unwrap_or(true);
-        let _guard = self.store_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut store = self.load_store_unlocked();
-        if keep_pinned {
-            store.entries.retain(|e| e.pinned);
-        } else {
-            store.entries.clear();
-        }
-        store.updated_at_ms = now_ms();
-        self.save_store_unlocked(&store)?;
-        Ok(store.into())
+        store::update_edge_store(&self.store_path(), |store| {
+            if keep_pinned {
+                store.entries.retain(|e| e.pinned);
+            } else {
+                store.entries.clear();
+            }
+            store.updated_at_ms = now_ms();
+            Ok(())
+        })
+        .map(|s| s.to_snapshot())
+        .map_err(map_store_err)
     }
 
     /// 执行一次完整的边缘优选 IP 采集与分阶段真连接探测。
@@ -332,18 +389,29 @@ impl EdgePreferredIpManager {
         &self,
         request: EdgePreferredIpProbeRequest,
     ) -> Result<EdgePreferredIpProbeResult, RelayDeployError> {
+        self.probe_observed(request, None)
+            .await
+            .map_err(RelayDeployError::from)
+    }
+
+    /// 带阶段进度回调与阶段边界合作式取消的优选探测。
+    pub async fn probe_observed(
+        &self,
+        request: EdgePreferredIpProbeRequest,
+        obs: Option<&dyn crate::relay_deploy::DeployJobObserver>,
+    ) -> Result<EdgePreferredIpProbeResult, RunFailure> {
         if !request.confirm {
-            return Err(RelayDeployError::BadRequest(
+            return Err(RunFailure::Engine(RelayDeployError::BadRequest(
                 "开始优选 IP 探测会发起外部网络请求，请显式传 confirm=true".into(),
-            ));
+            )));
         }
         let started = Instant::now();
         let target_domain = normalize_target_domain(&request.target_domain)?;
         let port = request.port.unwrap_or(DEFAULT_PORT);
         if port == 0 {
-            return Err(RelayDeployError::BadRequest(
+            return Err(RunFailure::Engine(RelayDeployError::BadRequest(
                 "端口号必须在 1–65535 之间".into(),
-            ));
+            )));
         }
         let max_candidates = request
             .max_candidates
@@ -375,6 +443,10 @@ impl EdgePreferredIpManager {
         let mut warnings: Vec<String> = Vec::new();
         let mut candidates: Vec<RawCandidate> = Vec::new();
         let mut domain_candidates: Vec<(String, String)> = Vec::new();
+        let source_operators: HashMap<String, Option<String>> = builtin_edge_ip_sources()
+            .iter()
+            .map(|s| (s.id.clone(), s.operator.clone()))
+            .collect();
 
         // 1) 解析自定义候选 IP / 域名文本。
         if !request.custom_candidates.trim().is_empty() {
@@ -436,11 +508,10 @@ impl EdgePreferredIpManager {
             let sem = Arc::new(Semaphore::new(6));
             let mut handles = Vec::with_capacity(fetch_targets.len());
             for (src_id, url, candidates) in fetch_targets {
-                let client = self.fetch_client.clone();
                 let sem = Arc::clone(&sem);
                 handles.push(tokio::spawn(async move {
                     let _permit = sem.acquire_owned().await.ok()?;
-                    let res = fetch_source_text(&client, &candidates).await;
+                    let res = fetch_source_text(&candidates).await;
                     Some((src_id, url, res))
                 }));
             }
@@ -450,7 +521,13 @@ impl EdgePreferredIpManager {
                         Ok(text) => {
                             sources_fetched += 1;
                             let parsed = parse_candidates_text(&text, &src_id, port);
-                            candidates.extend(parsed.ips);
+                            for mut cand in parsed.ips {
+                                if cand.operator.is_none() {
+                                    cand.operator =
+                                        source_operators.get(&src_id).cloned().flatten();
+                                }
+                                candidates.push(cand);
+                            }
                             domain_candidates.extend(parsed.domains);
                         }
                         Err(err) => {
@@ -477,6 +554,7 @@ impl EdgePreferredIpManager {
             let mut handles = Vec::with_capacity(unique_domains.len());
             for (domain, src_id) in unique_domains {
                 let sem = Arc::clone(&sem);
+                let cand_op = source_operators.get(&src_id).cloned().flatten();
                 handles.push(tokio::spawn(async move {
                     let _permit = sem.acquire_owned().await.ok()?;
                     let addrs = tokio::time::timeout(
@@ -495,6 +573,7 @@ impl EdgePreferredIpManager {
                             port,
                             source: src_id.clone(),
                             note: Some(domain.clone()),
+                            operator: cand_op.clone(),
                         })
                         .collect();
                     Some(resolved)
@@ -517,22 +596,30 @@ impl EdgePreferredIpManager {
         }
         let raw_candidates = deduped.len();
         if raw_candidates == 0 {
-            let store = self.get_store();
-            return Err(RelayDeployError::BadRequest(if sources_failed > 0 {
-                format!(
+            return Err(RunFailure::Engine(RelayDeployError::BadRequest(
+                if sources_failed > 0 {
+                    format!(
                     "未能从选中的数据源获取到任何有效公网候选 IP（{sources_failed} 个源拉取失败）。请尝试勾选其他数据源或填写自定义候选 IP。"
                 )
-            } else {
-                let _ = store;
-                "未提供有效公网候选 IP（请勾选至少一条数据源，或在自定义候选列表中粘贴公网 IP）。"
+                } else {
+                    "未提供有效公网候选 IP（请勾选至少一条数据源，或在自定义候选列表中粘贴公网 IP）。"
                     .into()
-            }));
+                },
+            )));
         }
         if deduped.len() > max_candidates {
             warnings.push(format!(
                 "共去重收集 {raw_candidates} 个候选 IP，本次按上限截取前 {max_candidates} 个参与探测。"
             ));
             deduped.truncate(max_candidates);
+        }
+
+        report_stage(obs, "stage1_tcp", 15, "阶段一：并发 TCP 握手初筛");
+        if cancelled_checkpoint(obs) {
+            return Err(RunFailure::Cancelled {
+                partial_changes: Vec::new(),
+                compensation: vec!["TCP 初筛前取消：未修改本地优选清单".into()],
+            });
         }
 
         // 6) 阶段一：并发 TCP 握手初筛。
@@ -567,25 +654,48 @@ impl EdgePreferredIpManager {
         tcp_survivors.sort_by_key(|(_, ms)| *ms);
         let tcp_passed = tcp_survivors.len();
 
+        report_stage(
+            obs,
+            "stage2_http",
+            45,
+            "阶段二：TLS(SNI) 与 /health 实连验证",
+        );
+        if cancelled_checkpoint(obs) {
+            return Err(RunFailure::Cancelled {
+                partial_changes: Vec::new(),
+                compensation: vec!["阶段二前取消：未写入优选清单（保留原结果）".into()],
+            });
+        }
+
         // 7) 阶段二：带目标域名 SNI 的真实 TLS + HTTP `/health` 验证。
-        let current_max = override_max.unwrap_or_else(|| self.get_store().policy.max_entries);
+        let current_max = override_max.unwrap_or_else(|| {
+            self.get_store()
+                .map(|s| s.policy.max_entries)
+                .unwrap_or(DEFAULT_MAX_ENTRIES)
+        });
         let stage2_limit = (current_max.saturating_mul(3)).clamp(16, 48);
         tcp_survivors.truncate(stage2_limit);
 
         let http_sem = Arc::new(Semaphore::new(concurrency.min(16)));
+        let health_cache = std::sync::Arc::clone(&self.health_clients);
         let mut http_handles = Vec::with_capacity(tcp_survivors.len());
         for (cand, tcp_ms) in tcp_survivors {
             let sem = Arc::clone(&http_sem);
             let domain = target_domain.clone();
+            let cache = std::sync::Arc::clone(&health_cache);
             http_handles.push(tokio::spawn(async move {
                 let _permit = sem.acquire_owned().await.ok()?;
-                probe_http_health(cand, tcp_ms, &domain, http_timeout).await
+                probe_http_health(cache, cand, tcp_ms, &domain, http_timeout).await
             }));
         }
 
         let mut results: Vec<EdgePreferredIpEntry> = Vec::new();
+        let mut unknown_identity = 0usize;
         for h in http_handles {
-            if let Ok(Some(entry)) = h.await {
+            if let Ok(Some((entry, is_unknown))) = h.await {
+                if is_unknown {
+                    unknown_identity += 1;
+                }
                 results.push(entry);
             }
         }
@@ -599,8 +709,20 @@ impl EdgePreferredIpManager {
         let http_passed = results.len();
         if http_passed == 0 {
             warnings.push(format!(
-                "TCP 阶段通过 {tcp_passed} 个候选，但均未通过 https://{target_domain}/health 的 TLS(SNI) 实连验证；请确认验证域名指向正常运行的 Cloudflare 盲中继或换一批数据源重试。"
+                "TCP 阶段通过 {tcp_passed} 个候选，但均未通过 https://{target_domain}/health 的 TLS(SNI) 实连与 MobiHop 服务身份验证（非 MobiHop 服务或连接失败会被剔除）；请确认验证域名指向正常运行的中继或换一批数据源重试。"
             ));
+        } else if unknown_identity > 0 {
+            warnings.push(format!(
+                "有 {unknown_identity} 个候选返回 HTTP 2xx 但未包含可确认的 `service=\"mobihop-edge-relay\"`（或 apiVersion 异常），已兼容记录为 identity=unknown（服务身份未确认）。"
+            ));
+        }
+
+        report_stage(obs, "stage3_speed", 70, "阶段三：多流下行带宽压测");
+        if cancelled_checkpoint(obs) {
+            return Err(RunFailure::Cancelled {
+                partial_changes: Vec::new(),
+                compensation: vec!["压测前取消：未写入优选清单（保留原结果）".into()],
+            });
         }
 
         // 7.5) 可选阶段三：仅对通过阶段二 `/health` 校验的前 N 个候选逐个执行多流下行带宽压测
@@ -644,6 +766,7 @@ impl EdgePreferredIpManager {
                     continue;
                 };
                 speed_tested += 1;
+                // 压测目标 URL 也必须做公网解析校验并绑定到当前候选 IP（固定 SocketAddr，禁自动重定向）。
                 if let Some((steady, peak, bytes)) = measure_ip_throughput(
                     ip,
                     entry.port,
@@ -654,8 +777,8 @@ impl EdgePreferredIpManager {
                 )
                 .await
                 {
-                    entry.steady_mbps = Some(steady);
-                    entry.peak_mbps = Some(peak);
+                    entry.steady_mib_per_sec = Some(steady);
+                    entry.peak_mib_per_sec = Some(peak);
                     entry.speed_bytes = Some(bytes);
                     entry.tested_at_ms = now_ms();
                     speed_passed += 1;
@@ -671,27 +794,41 @@ impl EdgePreferredIpManager {
             results.sort_by(compare_entries_for_rank);
         }
 
+        report_stage(obs, "persist", 92, "保存优选 IP 清单");
+        if cancelled_checkpoint(obs) {
+            return Err(RunFailure::Cancelled {
+                partial_changes: Vec::new(),
+                compensation: vec!["写入清单前取消：已保留原有优选清单不变".into()],
+            });
+        }
+
         // 8) 按上限与覆盖规则持久化到本地优选清单。
         let store_snapshot = if should_save {
-            let _guard = self.store_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let mut store = self.load_store_unlocked();
-            if let Some(m) = override_max {
-                store.policy.max_entries = m;
-            }
-            if let Some(rule) = request.overwrite_rule {
-                store.policy.overwrite_rule = rule;
-            }
-            if !results.is_empty() {
-                store.entries = merge_preferred_entries(store.entries, &results, &store.policy);
-                store.updated_at_ms = now_ms();
-            } else if override_max.is_some() || request.overwrite_rule.is_some() {
-                store.entries = trim_entries(store.entries, store.policy.max_entries);
-                store.updated_at_ms = now_ms();
-            }
-            self.save_store_unlocked(&store)?;
-            store.into()
+            store::update_edge_store(&self.store_path(), |store| {
+                if let Some(m) = override_max {
+                    store.policy.max_entries = m;
+                }
+                if let Some(rule) = request.overwrite_rule {
+                    store.policy.overwrite_rule = rule;
+                }
+                if !results.is_empty() {
+                    store.entries = merge_preferred_entries(
+                        std::mem::take(&mut store.entries),
+                        &results,
+                        &store.policy,
+                    );
+                    store.updated_at_ms = now_ms();
+                } else if override_max.is_some() || request.overwrite_rule.is_some() {
+                    store.entries =
+                        trim_entries(std::mem::take(&mut store.entries), store.policy.max_entries);
+                    store.updated_at_ms = now_ms();
+                }
+                Ok(())
+            })
+            .map(|s| s.to_snapshot())
+            .map_err(map_store_err)?
         } else {
-            self.get_store()
+            self.get_store()?
         };
 
         Ok(EdgePreferredIpProbeResult {
@@ -715,33 +852,6 @@ impl EdgePreferredIpManager {
     fn store_path(&self) -> PathBuf {
         self.data_dir.join("edge-preferred-ips.json")
     }
-
-    fn load_store_unlocked(&self) -> PersistedEdgeIpStore {
-        let path = self.store_path();
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            return PersistedEdgeIpStore::default();
-        };
-        let mut parsed: PersistedEdgeIpStore = serde_json::from_str(&raw).unwrap_or_default();
-        parsed.policy.max_entries = parsed
-            .policy
-            .max_entries
-            .clamp(MIN_EDGE_IP_MAX_ENTRIES, MAX_EDGE_IP_MAX_ENTRIES);
-        parsed
-    }
-
-    fn save_store_unlocked(&self, store: &PersistedEdgeIpStore) -> Result<(), RelayDeployError> {
-        std::fs::create_dir_all(&self.data_dir)
-            .map_err(|e| RelayDeployError::Internal(format!("创建优选 IP 目录失败: {e}")))?;
-        let path = self.store_path();
-        let tmp = path.with_extension("json.tmp");
-        let data = serde_json::to_string_pretty(store)
-            .map_err(|e| RelayDeployError::Internal(format!("序列化优选 IP 清单失败: {e}")))?;
-        std::fs::write(&tmp, data)
-            .map_err(|e| RelayDeployError::Internal(format!("写入优选 IP 清单失败: {e}")))?;
-        std::fs::rename(&tmp, &path)
-            .map_err(|e| RelayDeployError::Internal(format!("替换优选 IP 清单失败: {e}")))?;
-        Ok(())
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -750,6 +860,7 @@ struct RawCandidate {
     port: u16,
     source: String,
     note: Option<String>,
+    operator: Option<String>,
 }
 
 #[derive(Default)]
@@ -758,19 +869,58 @@ struct ParsedCandidates {
     domains: Vec<(String, String)>,
 }
 
+pub fn classify_health_identity(json: &Value) -> Option<(&'static str, bool)> {
+    let api_version_ok = match json.get("apiVersion") {
+        None | Some(Value::Null) => true,
+        Some(Value::Number(n)) => n.as_u64().is_some_and(|v| v >= 1),
+        Some(Value::String(s)) => s.trim().parse::<u64>().ok().is_some_and(|v| v >= 1),
+        _ => false,
+    };
+    match json.get("service") {
+        Some(Value::String(s)) if s == "mobihop-edge-relay" && api_version_ok => {
+            Some(("verified", false))
+        }
+        Some(Value::String(s)) if s == "mobihop-edge-relay" => Some(("unknown", true)),
+        None | Some(Value::Null) => Some(("unknown", true)),
+        _ => None,
+    }
+}
+
 async fn probe_http_health(
+    cache: std::sync::Arc<std::sync::Mutex<HashMap<String, reqwest::Client>>>,
     cand: RawCandidate,
     tcp_ms: u64,
     target_domain: &str,
     timeout: Duration,
-) -> Option<EdgePreferredIpEntry> {
-    let client = reqwest::Client::builder()
-        .resolve(target_domain, SocketAddr::new(cand.ip, cand.port))
-        .redirect(RedirectPolicy::none())
-        .timeout(timeout)
-        .user_agent(BROWSER_USER_AGENT)
-        .build()
-        .ok()?;
+) -> Option<(EdgePreferredIpEntry, bool)> {
+    let key = format!(
+        "{target_domain}|{}|{}|{}",
+        cand.ip,
+        cand.port,
+        timeout.as_millis()
+    );
+    let client = {
+        let cached = cache.lock().ok()?.get(&key).cloned();
+        match cached {
+            Some(c) => c,
+            None => {
+                let built = reqwest::Client::builder()
+                    .resolve(target_domain, SocketAddr::new(cand.ip, cand.port))
+                    .redirect(RedirectPolicy::none())
+                    .timeout(timeout)
+                    .user_agent(BROWSER_USER_AGENT)
+                    .build()
+                    .ok()?;
+                if let Ok(mut map) = cache.lock() {
+                    if map.len() >= 512 {
+                        map.clear();
+                    }
+                    map.insert(key, built.clone());
+                }
+                built
+            }
+        }
+    };
 
     let url = if cand.port == 443 {
         format!("https://{target_domain}/health")
@@ -790,25 +940,38 @@ async fn probe_http_health(
         .and_then(|v| v.to_str().ok())
         .and_then(extract_cf_colo);
 
-    Some(EdgePreferredIpEntry {
-        ip: cand.ip.to_string(),
-        port: cand.port,
-        colo,
-        tcp_ms: Some(tcp_ms),
-        http_ms: Some(http_ms),
-        steady_mbps: None,
-        peak_mbps: None,
-        speed_bytes: None,
-        target_domain: Some(target_domain.to_string()),
-        source: cand.source,
-        note: cand.note,
-        pinned: false,
-        tested_at_ms: now_ms(),
-    })
+    // 有界读取 /health JSON（≤32 KiB）校验服务身份：非 MobiHop 服务明确剔除；缺字段兼容标 unknown。
+    let mut resp = resp;
+    let mut body: Vec<u8> = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        if body.len().saturating_add(chunk.len()) > 32 * 1024 {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let json: Value = serde_json::from_slice(&body).ok()?;
+    let (identity, is_unknown) = classify_health_identity(&json)?;
+
+    Some((
+        EdgePreferredIpEntry {
+            ip: cand.ip.to_string(),
+            port: cand.port,
+            colo,
+            tcp_ms: Some(tcp_ms),
+            http_ms: Some(http_ms),
+            target_domain: Some(target_domain.to_string()),
+            source: cand.source,
+            note: cand.note,
+            operator: cand.operator,
+            service_identity: Some(identity.to_string()),
+            ..Default::default()
+        },
+        is_unknown,
+    ))
 }
 
 /// 滑动窗口吞吐计量器：
-/// - 丢弃前 `warmup`（默认 1000ms）TCP 慢启动样本，对外输出**稳态均值**（MB/s）；
+/// - 丢弃前 `warmup`（默认 1000ms）TCP 慢启动样本，对外输出**稳态均值**（MiB/s）；
 /// - 空窗不计时，跨预热边界窗口按边界之后时长等比折算；
 /// - 若整段传输在预热期内即完成，退回峰值避免误报 0。
 struct WindowMeter {
@@ -817,7 +980,7 @@ struct WindowMeter {
     window_start: Instant,
     window_bytes: u64,
     total_bytes: u64,
-    peak_mbps: f64,
+    peak_mib_per_sec: f64,
     steady_bytes: f64,
     steady_seconds: f64,
 }
@@ -830,7 +993,7 @@ impl WindowMeter {
             window_start: started_at,
             window_bytes: 0,
             total_bytes: 0,
-            peak_mbps: 0.0,
+            peak_mib_per_sec: 0.0,
             steady_bytes: 0.0,
             steady_seconds: 0.0,
         }
@@ -874,8 +1037,8 @@ impl WindowMeter {
         // 忽略不足 50ms 的收尾碎片窗，避免单块缓冲瞬间到达把诊断峰值拉成假高值。
         if dt >= 0.05 {
             let speed = (n as f64) / (1024.0 * 1024.0) / dt;
-            if speed > self.peak_mbps {
-                self.peak_mbps = speed;
+            if speed > self.peak_mib_per_sec {
+                self.peak_mib_per_sec = speed;
             }
         }
     }
@@ -883,15 +1046,15 @@ impl WindowMeter {
     fn finish(&mut self, now: Instant) -> (u64, f64, f64) {
         self.settle(now);
         let elapsed = now.saturating_duration_since(self.started_at).as_secs_f64();
-        if self.peak_mbps == 0.0 && self.total_bytes > 0 && elapsed > 0.0 {
-            self.peak_mbps = (self.total_bytes as f64) / (1024.0 * 1024.0) / elapsed;
+        if self.peak_mib_per_sec == 0.0 && self.total_bytes > 0 && elapsed > 0.0 {
+            self.peak_mib_per_sec = (self.total_bytes as f64) / (1024.0 * 1024.0) / elapsed;
         }
         let steady = if self.steady_seconds > 0.0 {
             self.steady_bytes / (1024.0 * 1024.0) / self.steady_seconds
         } else {
-            self.peak_mbps
+            self.peak_mib_per_sec
         };
-        (self.total_bytes, steady, self.peak_mbps)
+        (self.total_bytes, steady, self.peak_mib_per_sec)
     }
 }
 
@@ -1074,13 +1237,21 @@ fn source_candidates(url: &str, mirrors: &[String]) -> Vec<String> {
     out
 }
 
-/// 拉取一个数据源：前 SOURCE_RACE_MAX 个候选并发竞速（首个完整成功胜出，
-/// 其余任务中止），竞速全败后剩余候选顺序兜底；全部共享同一总预算
-/// （`SOURCE_TIMEOUT_SECS` 秒），最坏耗时不随候选数量叠加。
-async fn fetch_source_text(
-    client: &reqwest::Client,
-    candidates: &[String],
-) -> Result<String, String> {
+/// 拉取一个数据源：前 SOURCE_RACE_MAX 个候选并发竞速（首个完整成功胜出，其余任务中止），
+/// 竞速全败后剩余候选顺序兜底；所有候选都必须通过完整 SSRF 校验（HTTPS + 全公网 DNS + 禁降级重定向）。
+async fn fetch_source_text(candidates: &[String]) -> Result<String, String> {
+    race_source_fetch(
+        |url| async move { fetch_single_url(&url).await },
+        candidates,
+    )
+    .await
+}
+
+async fn race_source_fetch<F, Fut>(fetcher: F, candidates: &[String]) -> Result<String, String>
+where
+    F: Fn(String) -> Fut + Send + Sync + Clone + 'static,
+    Fut: std::future::Future<Output = Result<String, String>> + Send + 'static,
+{
     if candidates.is_empty() {
         return Err("数据源没有可用链接".into());
     }
@@ -1090,11 +1261,11 @@ async fn fetch_source_text(
     let race_n = SOURCE_RACE_MAX.min(candidates.len());
     let mut race_set = tokio::task::JoinSet::new();
     for cand in candidates.iter().take(race_n) {
-        let client = client.clone();
+        let fetcher = fetcher.clone();
         let url = cand.clone();
         let budget = remaining();
         race_set.spawn(async move {
-            match tokio::time::timeout(budget, fetch_single_url(&client, &url)).await {
+            match tokio::time::timeout(budget, fetcher(url)).await {
                 Ok(res) => res,
                 Err(_) => Err("拉取超时".into()),
             }
@@ -1117,7 +1288,7 @@ async fn fetch_source_text(
         if budget.is_zero() {
             break;
         }
-        match tokio::time::timeout(budget, fetch_single_url(client, cand)).await {
+        match tokio::time::timeout(budget, fetcher(cand.clone())).await {
             Ok(Ok(text)) => return Ok(text),
             Ok(Err(err)) => errors.push(err),
             Err(_) => errors.push("拉取超时".into()),
@@ -1126,23 +1297,133 @@ async fn fetch_source_text(
     Err(errors.join("；"))
 }
 
-async fn fetch_single_url(client: &reqwest::Client, url: &str) -> Result<String, String> {
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("网络请求失败: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status().as_u16()));
+/// 校验一批解析出的 IP 全部属于公网单播（空列表或非公网一律拒绝，防 DNS rebinding 混入内网地址）。
+pub fn ensure_all_public_ips(ips: &[IpAddr]) -> Result<(), String> {
+    if ips.is_empty() {
+        return Err("域名未解析到任何 IP 地址".into());
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("读取响应体失败: {e}"))?;
-    if bytes.len() > SOURCE_MAX_BYTES {
-        return Err(format!("响应体积超过 {} 字节上限", SOURCE_MAX_BYTES));
+    if let Some(bad) = ips.iter().find(|ip| !is_public_ip(**ip)) {
+        return Err(format!(
+            "域名解析结果包含非公网地址 {bad}（已拦截 DNS rebinding / 内网指向）"
+        ));
     }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(())
+}
+
+/// 逐跳安全解析重定向目标：只允许 HTTPS（禁止 https->http 降级）、无凭据、非本地/内网 Host、字面 IP 必须公网。
+/// 对非字面域名会在发起下一跳请求前再次执行 DNS 全公网解析（见 `fetch_single_url` 循环）。
+pub fn resolve_safe_redirect(prev: &reqwest::Url, location: &str) -> Result<String, String> {
+    let trimmed = location.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return Err("重定向 Location 为空或含控制字符".into());
+    }
+    let next = prev
+        .join(trimmed)
+        .map_err(|e| format!("重定向 Location 非法：{e}"))?;
+    validate_source_url(next.as_str())
+}
+
+async fn resolve_public_https_host(
+    parsed: &reqwest::Url,
+) -> Result<(String, u16, Vec<IpAddr>), String> {
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    if port == 0 {
+        return Err("目标端口不能为 0".into());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "URL 缺少主机名".to_string())?
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        ensure_all_public_ips(&[ip])?;
+        return Ok((host, port, vec![ip]));
+    }
+    if is_blocked_host(&host) {
+        return Err(format!("不允许本机或内网域名：{host}"));
+    }
+    let resolved = tokio::time::timeout(
+        Duration::from_secs(4),
+        tokio::net::lookup_host((host.as_str(), port)),
+    )
+    .await
+    .map_err(|_| format!("解析域名 {host} DNS 超时"))?
+    .map_err(|e| format!("解析域名 {host} DNS 失败：{e}"))?;
+    let mut ips: Vec<IpAddr> = Vec::new();
+    for sa in resolved {
+        if !ips.contains(&sa.ip()) {
+            ips.push(sa.ip());
+        }
+    }
+    // 严格要求全部解析 IP 为公网（混合 127.0.0.1 / 10.x 的响应直接整批拒绝，绝不挑选公网那条去连）。
+    ensure_all_public_ips(&ips)?;
+    Ok((host, port, ips))
+}
+
+async fn fetch_single_url(raw_url: &str) -> Result<String, String> {
+    let deadline = Instant::now() + Duration::from_secs(SOURCE_TIMEOUT_SECS);
+    const MAX_HOPS: usize = 3;
+    let mut current = validate_source_url(raw_url)?;
+
+    for hop in 0..=MAX_HOPS {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("拉取超时".into());
+        }
+        // 每一跳都重新执行 scheme/凭据/Host/字面 IP 校验 + 域名 DNS 全公网解析，并用 .resolve 固定连接 IP。
+        let clean = validate_source_url(&current)?;
+        let parsed = reqwest::Url::parse(&clean).map_err(|e| format!("URL 解析失败：{e}"))?;
+        let (host, port, ips) = resolve_public_https_host(&parsed).await?;
+        let chosen_ip = *ips.first().ok_or_else(|| "没有可用公网 IP".to_string())?;
+        let budget = deadline.saturating_duration_since(Instant::now());
+        if budget.is_zero() {
+            return Err("拉取超时".into());
+        }
+        let client = reqwest::Client::builder()
+            .resolve(&host, SocketAddr::new(chosen_ip, port))
+            .redirect(RedirectPolicy::none())
+            .timeout(budget)
+            .user_agent(BROWSER_USER_AGENT)
+            .build()
+            .map_err(|e| format!("构建受限 HTTP 客户端失败：{e}"))?;
+        let mut resp = client
+            .get(&clean)
+            .send()
+            .await
+            .map_err(|e| format!("网络请求失败：{e}"))?;
+        let status = resp.status();
+        if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+            if hop >= MAX_HOPS {
+                return Err(format!("重定向超过 {MAX_HOPS} 次上限"));
+            }
+            let location = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| format!("HTTP {} 重定向缺少 Location", status.as_u16()))?;
+            current = resolve_safe_redirect(&parsed, location)?;
+            continue;
+        }
+        if !status.is_success() {
+            return Err(format!("HTTP {}", status.as_u16()));
+        }
+        let mut body: Vec<u8> = Vec::new();
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if body.len().saturating_add(chunk.len()) > SOURCE_MAX_BYTES {
+                        return Err(format!("响应体积超过 {} 字节上限", SOURCE_MAX_BYTES));
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(e) => return Err(format!("读取响应体失败：{e}")),
+            }
+        }
+        return Ok(String::from_utf8_lossy(&body).into_owned());
+    }
+    Err("重定向处理异常退出".into())
 }
 
 fn validate_max_entries(v: usize) -> Result<usize, RelayDeployError> {
@@ -1241,60 +1522,8 @@ fn is_blocked_host(host: &str) -> bool {
         || host.ends_with(".internal")
 }
 
-/// 判断一个 IP 是否为可安全探测的公网单播地址（拒绝私网 / 回环 / 保留 / 组播）。
-pub fn is_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_public_ipv4(v4),
-        IpAddr::V6(v6) => is_public_ipv6(v6),
-    }
-}
+pub use mhop_relay_contract::validate::is_public_ip;
 
-fn is_public_ipv4(v4: Ipv4Addr) -> bool {
-    let [a, b, c, _] = v4.octets();
-    if a == 0 || a == 10 || a == 127 || a >= 224 {
-        return false;
-    }
-    if a == 100 && (64..=127).contains(&b) {
-        return false; // CGNAT 100.64.0.0/10
-    }
-    if a == 169 && b == 254 {
-        return false; // link-local
-    }
-    if a == 172 && (16..=31).contains(&b) {
-        return false; // RFC1918
-    }
-    if a == 192 && (b == 168 || b == 0) {
-        return false; // RFC1918 & 192.0.0.0/16
-    }
-    if a == 198 && (b == 18 || b == 19) {
-        return false; // benchmarking
-    }
-    if (a == 198 && b == 51 && c == 100) || (a == 203 && b == 0 && c == 113) {
-        return false; // TEST-NET
-    }
-    true
-}
-
-fn is_public_ipv6(v6: Ipv6Addr) -> bool {
-    if let Some(v4) = v6.to_ipv4_mapped() {
-        return is_public_ipv4(v4);
-    }
-    if v6.is_unspecified() || v6.is_loopback() || v6.is_multicast() {
-        return false;
-    }
-    let seg0 = v6.segments()[0];
-    // fc00::/7 (ULA), fe80::/10 (link-local), fec0::/10 (deprecated site-local)
-    if (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80 || (seg0 & 0xffc0) == 0xfec0 {
-        return false;
-    }
-    // 2001:db8::/32 documentation
-    if seg0 == 0x2001 && v6.segments()[1] == 0x0db8 {
-        return false;
-    }
-    true
-}
-
-/// 解析多格式候选文本（JSON 数组 / CSV / `IP:端口#备注` / 裸 IP / 域名）。
 fn parse_candidates_text(raw: &str, source: &str, default_port: u16) -> ParsedCandidates {
     let mut out = ParsedCandidates::default();
     let trimmed = raw.trim();
@@ -1330,7 +1559,19 @@ fn parse_candidates_text(raw: &str, source: &str, default_port: u16) -> ParsedCa
                             .map(|s| s.trim().chars().take(48).collect::<String>())
                             .filter(|s| !s.is_empty());
                         if let Some(token) = raw_ip {
+                            let before_len = out.ips.len();
                             parse_single_token(token, source, port, note, &mut out);
+                            if out.ips.len() > before_len {
+                                if let Some(op) = map
+                                    .get("operator")
+                                    .and_then(serde_json::Value::as_str)
+                                    .and_then(normalize_operator_label)
+                                {
+                                    if let Some(last) = out.ips.last_mut() {
+                                        last.operator = Some(op);
+                                    }
+                                }
+                            }
                         }
                     }
                     _ => {}
@@ -1436,11 +1677,13 @@ fn parse_single_token(
     }
     if let Some((ip, port)) = parse_ip_and_port(cleaned, default_port) {
         if is_public_ip(ip) {
+            let op = note.as_deref().and_then(infer_operator_from_text);
             out.ips.push(RawCandidate {
                 ip,
                 port,
                 source: source.to_string(),
                 note,
+                operator: op,
             });
         }
         return;
@@ -1498,7 +1741,47 @@ fn looks_like_public_domain(host: &str) -> bool {
     })
 }
 
-/// 按覆盖规则与上限合并新旧优选 IP 清单。
+fn normalized_entry_target_key(entry: &EdgePreferredIpEntry) -> (String, u16) {
+    let td = entry
+        .target_domain
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    (td, entry.port)
+}
+
+fn entry_identity_key(entry: &EdgePreferredIpEntry) -> String {
+    let (td, port) = normalized_entry_target_key(entry);
+    format!("{td}|{port}|{}", entry.ip)
+}
+
+/// 在每个独立的 `(targetDomain, port)` 分区内分别按策略裁剪到 `max_entries`（绝不让 A 域挤掉 B 域）。
+pub fn trim_entries_per_partition(
+    entries: Vec<EdgePreferredIpEntry>,
+    max_entries: usize,
+) -> Vec<EdgePreferredIpEntry> {
+    let mut order: Vec<(String, u16)> = Vec::new();
+    let mut groups: HashMap<(String, u16), Vec<EdgePreferredIpEntry>> = HashMap::new();
+    for entry in entries {
+        let key = normalized_entry_target_key(&entry);
+        if !groups.contains_key(&key) {
+            order.push(key.clone());
+        }
+        groups.entry(key).or_default().push(entry);
+    }
+    let mut out = Vec::new();
+    for key in order {
+        if let Some(group) = groups.remove(&key) {
+            out.extend(trim_entries(group, max_entries));
+        }
+    }
+    out
+}
+
+/// 按覆盖规则与上限合并新旧优选 IP 清单（**按 `(targetDomain, port)` 分区独立合并**）：
+/// - 本次探测未涉及的其它域名/端口分区原样保留并按各自分区上限裁剪，绝不跨域覆盖；
+/// - 分区内部联合键为 `(targetDomain, port, ip)`，保留运营商字段与置顶/备注属性。
 pub fn merge_preferred_entries(
     existing: Vec<EdgePreferredIpEntry>,
     fresh: &[EdgePreferredIpEntry],
@@ -1507,52 +1790,78 @@ pub fn merge_preferred_entries(
     let max_entries = policy
         .max_entries
         .clamp(MIN_EDGE_IP_MAX_ENTRIES, MAX_EDGE_IP_MAX_ENTRIES);
+    let fresh_targets: HashSet<(String, u16)> =
+        fresh.iter().map(normalized_entry_target_key).collect();
+    if fresh_targets.is_empty() {
+        return trim_entries_per_partition(existing, max_entries);
+    }
 
-    let mut by_ip: HashMap<String, EdgePreferredIpEntry> = HashMap::new();
+    let mut other_partition: Vec<EdgePreferredIpEntry> = Vec::new();
+    let mut in_scope_existing: Vec<EdgePreferredIpEntry> = Vec::new();
+    for item in existing {
+        if fresh_targets.contains(&normalized_entry_target_key(&item)) {
+            in_scope_existing.push(item);
+        } else {
+            other_partition.push(item);
+        }
+    }
+    let other_kept = trim_entries_per_partition(other_partition, max_entries);
+
+    let mut by_key: HashMap<String, EdgePreferredIpEntry> = HashMap::new();
     match policy.overwrite_rule {
         EdgePreferredOverwriteRule::Replace => {
-            // 保留已有置顶项，其余非置顶项全部用本次结果替换。
-            for item in existing.into_iter().filter(|e| e.pinned) {
-                by_ip.insert(item.ip.clone(), item);
+            for item in in_scope_existing.into_iter().filter(|e| e.pinned) {
+                by_key.insert(entry_identity_key(&item), item);
             }
             for item in fresh {
-                if let Some(prev) = by_ip.get_mut(&item.ip) {
+                let k = entry_identity_key(item);
+                if let Some(prev) = by_key.get_mut(&k) {
                     let keep_note = prev.note.clone();
+                    let keep_op = prev.operator.clone();
                     *prev = item.clone();
                     prev.pinned = true;
                     if prev.note.is_none() {
                         prev.note = keep_note;
                     }
+                    if prev.operator.is_none() {
+                        prev.operator = keep_op;
+                    }
                 } else {
-                    by_ip.insert(item.ip.clone(), item.clone());
+                    by_key.insert(k, item.clone());
                 }
             }
         }
         EdgePreferredOverwriteRule::MergeFastest => {
-            for item in existing {
-                by_ip.insert(item.ip.clone(), item);
+            for item in in_scope_existing {
+                by_key.insert(entry_identity_key(&item), item);
             }
             for item in fresh {
-                if let Some(prev) = by_ip.get_mut(&item.ip) {
+                let k = entry_identity_key(item);
+                if let Some(prev) = by_key.get_mut(&k) {
                     let pinned = prev.pinned;
                     let keep_note = prev.note.clone();
+                    let keep_op = prev.operator.clone();
                     let prev_ms = prev.http_ms.unwrap_or(u64::MAX);
                     let new_ms = item.http_ms.unwrap_or(u64::MAX);
-                    let better_speed = match (item.steady_mbps, prev.steady_mbps) {
+                    let better_speed = match (item.steady_mib_per_sec, prev.steady_mib_per_sec) {
                         (Some(ns), Some(ps)) => ns >= ps,
                         (Some(_), None) => true,
                         (None, Some(_)) => false,
                         (None, None) => new_ms <= prev_ms || prev.http_ms.is_none(),
                     };
                     if better_speed {
-                        let prev_steady = prev.steady_mbps;
-                        let prev_peak = prev.peak_mbps;
+                        let prev_steady = prev.steady_mib_per_sec;
+                        let prev_peak = prev.peak_mib_per_sec;
                         let prev_bytes = prev.speed_bytes;
+                        let prev_ident = prev.service_identity.clone();
                         *prev = item.clone();
-                        if prev.steady_mbps.is_none() {
-                            prev.steady_mbps = prev_steady;
-                            prev.peak_mbps = prev_peak;
+                        if prev.steady_mib_per_sec.is_none() {
+                            prev.steady_mib_per_sec = prev_steady;
+                            prev.peak_mib_per_sec = prev_peak;
                             prev.speed_bytes = prev_bytes;
+                        }
+                        if prev.service_identity.is_none() {
+                            prev.service_identity = prev_ident;
                         }
                     } else {
                         prev.tested_at_ms = item.tested_at_ms;
@@ -1561,22 +1870,32 @@ pub fn merge_preferred_entries(
                     if prev.note.is_none() {
                         prev.note = keep_note;
                     }
+                    if prev.operator.is_none() {
+                        prev.operator = keep_op;
+                    }
                 } else {
-                    by_ip.insert(item.ip.clone(), item.clone());
+                    by_key.insert(k, item.clone());
                 }
             }
         }
         EdgePreferredOverwriteRule::AppendKeepPinned => {
-            for item in existing {
-                by_ip.insert(item.ip.clone(), item);
+            for item in in_scope_existing {
+                by_key.insert(entry_identity_key(&item), item);
             }
             for item in fresh {
-                by_ip.entry(item.ip.clone()).or_insert_with(|| item.clone());
+                by_key
+                    .entry(entry_identity_key(item))
+                    .or_insert_with(|| item.clone());
             }
         }
     }
 
-    trim_entries(by_ip.into_values().collect(), max_entries)
+    let mut merged = other_kept;
+    merged.extend(trim_entries_per_partition(
+        by_key.into_values().collect(),
+        max_entries,
+    ));
+    merged
 }
 
 fn compare_entries_for_rank(
@@ -1585,11 +1904,15 @@ fn compare_entries_for_rank(
 ) -> std::cmp::Ordering {
     b.pinned
         .cmp(&a.pinned)
-        .then_with(|| b.steady_mbps.is_some().cmp(&a.steady_mbps.is_some()))
         .then_with(|| {
-            b.steady_mbps
+            b.steady_mib_per_sec
+                .is_some()
+                .cmp(&a.steady_mib_per_sec.is_some())
+        })
+        .then_with(|| {
+            b.steady_mib_per_sec
                 .unwrap_or(0.0)
-                .total_cmp(&a.steady_mbps.unwrap_or(0.0))
+                .total_cmp(&a.steady_mib_per_sec.unwrap_or(0.0))
         })
         .then_with(|| {
             a.http_ms
@@ -1633,11 +1956,7 @@ mod tests {
     #[test]
     fn builtin_sources_has_exact_80_cfpilot_entries() {
         let sources = builtin_edge_ip_sources();
-        assert_eq!(
-            sources.len(),
-            80,
-            "应内置全部 80 条来源清单"
-        );
+        assert_eq!(sources.len(), 80, "应内置全部 80 条来源清单");
         let ids: HashSet<&str> = sources.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids.len(), 80, "所有来源 ID 必须唯一");
         assert!(sources.iter().any(|s| s.category == "domain"));
@@ -1711,49 +2030,248 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_source_text_race_mirror_wins_over_hanging_primary() {
-        // 主链接挂起（等取消），镜像立即回正文：竞速应由镜像胜出，不等主链接超时。
-        let hang = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let hang_addr = hang.local_addr().unwrap();
-        let hang_task = tokio::spawn(async move {
-            let (_sock, _) = hang.accept().await.unwrap();
-            // 挂着不回，直到测试结束被 abort。
-            std::future::pending::<()>().await
-        });
-        let fast = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let fast_addr = fast.local_addr().unwrap();
-        let fast_task = tokio::spawn(async move {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let (mut sock, _) = fast.accept().await.unwrap();
-            let mut buf = [0u8; 1024];
-            let _ = sock.read(&mut buf).await;
-            let body = "104.16.0.1\n";
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = sock.write_all(resp.as_bytes()).await;
-        });
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let client = reqwest::Client::new();
+        // 用纯内存假 fetcher 测竞速编排（零网络访问）：主源挂起，镜像立即成功 -> 镜像胜出。
+        let fetcher = |url: String| async move {
+            if url.contains("slow") {
+                std::future::pending::<Result<String, String>>().await
+            } else {
+                Ok("104.16.0.1\n".to_string())
+            }
+        };
         let candidates = vec![
-            format!("http://{hang_addr}/ips.txt"),
-            format!("http://{fast_addr}/ips.txt"),
+            "https://slow.example/ips.txt".to_string(),
+            "https://fast.example/ips.txt".to_string(),
         ];
         let started = Instant::now();
-        let text = fetch_source_text(&client, &candidates)
+        let text = race_source_fetch(fetcher, &candidates)
             .await
             .expect("镜像竞速应胜出");
         assert!(text.contains("104.16.0.1"));
         assert!(
-            started.elapsed() < Duration::from_secs(5),
+            started.elapsed() < Duration::from_secs(3),
             "竞速耗时过长：{:?}",
             started.elapsed()
         );
-        hang_task.abort();
-        fast_task.abort();
     }
 
+    #[tokio::test]
+    async fn ssrf_localhost_http_never_connects_and_redirect_guards_hold() {
+        // 本机 127.0.0.1 监听端口：传入 http://127.0.0.1 与 https://127.0.0.1 必须在 TCP 连接前就被拒绝。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            tokio::select! {
+                _ = listener.accept() => { let _ = tx.send(()); }
+                _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+            }
+        });
+        let r1 = fetch_single_url(&format!("http://127.0.0.1:{port}/ips.txt")).await;
+        let r2 = fetch_single_url(&format!("https://127.0.0.1:{port}/ips.txt")).await;
+        assert!(r1.is_err() && r2.is_err(), "本机回环 URL 必须被拒绝");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let connected = tokio::time::timeout(Duration::from_millis(10), &mut rx)
+            .await
+            .is_ok();
+        srv.abort();
+        assert!(!connected, "SSRF 校验失败前绝不能对本机端口建立 TCP 连接");
+
+        // 每跳重定向校验：禁 https->http 降级、禁跳转到私网/回环 IP、禁用户凭据；同源/跨主机 HTTPS 公网目标放行。
+        let prev = reqwest::Url::parse("https://public.example.com/a/list.txt").unwrap();
+        assert!(resolve_safe_redirect(&prev, "https://public.example.com/b/list.txt").is_ok());
+        assert!(resolve_safe_redirect(&prev, "../next.txt").is_ok());
+        assert!(resolve_safe_redirect(&prev, "https://cdn.example.org/ok.txt").is_ok());
+        assert!(
+            resolve_safe_redirect(&prev, "http://public.example.com/down.txt").is_err(),
+            "https->http 降级必须拒绝"
+        );
+        assert!(
+            resolve_safe_redirect(&prev, "//127.0.0.1/x").is_err(),
+            "跳转到 127.0.0.1 必须拒绝"
+        );
+        assert!(
+            resolve_safe_redirect(&prev, "https://169.254.169.254/meta").is_err(),
+            "跳转到云元数据 IP 必须拒绝"
+        );
+        assert!(resolve_safe_redirect(&prev, "https://user:pw@public.example.com/x").is_err());
+        assert!(resolve_safe_redirect(&prev, "https://evil.internal/x").is_err());
+    }
+
+    #[test]
+    fn dns_rebinding_mixed_or_private_answers_rejected_and_is_public_ip_shared() {
+        // 公网域名若解析到 127.0.0.1 或 10.x（哪怕同时混有公网 IP）必须整批拒绝。
+        let mixed_loopback: Vec<IpAddr> =
+            vec!["104.16.1.1".parse().unwrap(), "127.0.0.1".parse().unwrap()];
+        let mixed_private: Vec<IpAddr> =
+            vec!["10.0.0.8".parse().unwrap(), "1.1.1.1".parse().unwrap()];
+        let public_only: Vec<IpAddr> = vec![
+            "104.16.1.1".parse().unwrap(),
+            "2606:4700::1".parse().unwrap(),
+        ];
+        assert!(ensure_all_public_ips(&mixed_loopback).is_err());
+        assert!(ensure_all_public_ips(&mixed_private).is_err());
+        assert!(ensure_all_public_ips(&[]).is_err());
+        assert!(ensure_all_public_ips(&public_only).is_ok());
+        // 共享单一 is_public_ip 实现：192.0.1.5 不误杀、192.0.0.1 / ::10.0.0.1 / 2001:db8::1 拒绝。
+        assert!(is_public_ip("192.0.1.5".parse().unwrap()));
+        assert!(!is_public_ip("192.0.0.1".parse().unwrap()));
+        assert!(!is_public_ip("::10.0.0.1".parse().unwrap()));
+        assert!(!is_public_ip("2001:db8::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn health_identity_classifier_distinguishes_verified_unknown_and_non_mobihop() {
+        assert_eq!(
+            classify_health_identity(
+                &serde_json::json!({"service":"mobihop-edge-relay","apiVersion":1})
+            ),
+            Some(("verified", false))
+        );
+        assert_eq!(
+            classify_health_identity(&serde_json::json!({"ok":true,"apiVersion":1})),
+            Some(("unknown", true)),
+            "老版本无 service 字段应兼容记 unknown"
+        );
+        assert_eq!(
+            classify_health_identity(
+                &serde_json::json!({"service":"mobihop-edge-relay","apiVersion":0})
+            ),
+            Some(("unknown", true)),
+            "apiVersion 异常记 unknown 并提示"
+        );
+        assert_eq!(
+            classify_health_identity(&serde_json::json!({"service":"nginx-other","apiVersion":1})),
+            None,
+            "明确其它 service 的非 MobiHop HTTP 服务必须淘汰"
+        );
+    }
+
+    #[test]
+    fn preferred_store_partitions_merge_crud_and_legacy_migration_stay_isolated() {
+        let mk_for = |td: &str, ip: &str, http_ms: u64, pinned: bool| EdgePreferredIpEntry {
+            ip: ip.into(),
+            port: 443,
+            http_ms: Some(http_ms),
+            target_domain: if td.is_empty() { None } else { Some(td.into()) },
+            operator: Some("电信".into()),
+            pinned,
+            tested_at_ms: 100,
+            ..Default::default()
+        };
+        let pol = EdgePreferredIpPolicy {
+            max_entries: 1,
+            overwrite_rule: EdgePreferredOverwriteRule::Replace,
+        };
+
+        // 域 A 用 replace 规则合并上限 1，绝不影响域 B 的优选条目。
+        let existing = vec![
+            mk_for("a.example.com", "104.16.0.1", 10, false),
+            mk_for("b.example.com", "104.16.0.2", 20, false),
+        ];
+        let fresh_a = vec![mk_for("a.example.com", "104.16.0.9", 5, false)];
+        let merged = merge_preferred_entries(existing, &fresh_a, &pol);
+        assert_eq!(merged.len(), 2, "跨域条目必须保留且各分区按各自上限裁剪");
+        assert!(merged
+            .iter()
+            .any(|e| e.target_domain.as_deref() == Some("b.example.com") && e.ip == "104.16.0.2"));
+        assert!(merged
+            .iter()
+            .any(|e| e.target_domain.as_deref() == Some("a.example.com") && e.ip == "104.16.0.9"));
+
+        // 同一 IP 在域 A 与域 B 同时存在：按目标删除只删对应分区。
+        let dir = std::env::temp_dir().join(format!("mhop-edge-part-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 写入旧版 snake_case `steady_mbps` 且无 targetDomain 的旧格式文件 -> 读取迁移保留并隔离。
+        let legacy_path = dir.join("edge-preferred-ips.json");
+        std::fs::write(&legacy_path, r#"{"version":1,"updated_at_ms":7,"policy":{"maxEntries":20,"overwriteRule":"mergeFastest"},"entries":[{"ip":"104.16.5.1","port":443,"httpMs":30,"steady_mbps":4.5,"operator":"联通","source":"old"}]}"#).unwrap();
+        let mgr = EdgePreferredIpManager::new(dir.clone()).unwrap();
+        let migrated = mgr.get_store().unwrap();
+        assert_eq!(migrated.entries.len(), 1);
+        assert_eq!(migrated.entries[0].target_domain, None);
+        assert_eq!(
+            migrated.entries[0].steady_mib_per_sec,
+            Some(4.5),
+            "旧 steady_mbps 必须兼容读入"
+        );
+        assert_eq!(
+            migrated.entries[0].operator.as_deref(),
+            Some("联通"),
+            "运营商字段必须保留"
+        );
+        assert!(migrated.entries[0].service_identity.as_deref() == Some("unknown"));
+
+        // 第一次写入触发原子替换并生成迁移前备份 .bak（原文件有效 JSON 保留）。
+        mgr.upsert_entry(EdgePreferredIpEntryUpsertRequest {
+            confirm: true,
+            ip: "104.16.5.1".into(),
+            port: Some(443),
+            target_domain: Some("a.example.com".into()),
+            operator: Some("电信".into()),
+            note: None,
+            pinned: Some(false),
+        })
+        .unwrap();
+        mgr.upsert_entry(EdgePreferredIpEntryUpsertRequest {
+            confirm: true,
+            ip: "104.16.5.1".into(),
+            port: Some(443),
+            target_domain: Some("b.example.com".into()),
+            operator: None,
+            note: None,
+            pinned: Some(false),
+        })
+        .unwrap();
+        let after = mgr.get_store().unwrap();
+        assert!(after
+            .entries
+            .iter()
+            .any(|e| e.target_domain.as_deref() == Some("a.example.com")));
+        assert!(after
+            .entries
+            .iter()
+            .any(|e| e.target_domain.as_deref() == Some("b.example.com")));
+        assert!(
+            dir.join("edge-preferred-ips.json.bak").exists(),
+            "写入后必须保留迁移前 .bak 备份"
+        );
+
+        // 只删域 A 的该 IP：域 B 的同 IP 不受影响，未绑定旧条目也不受影响。
+        let after_del = mgr
+            .delete_entry("104.16.5.1", Some("a.example.com"), Some(443))
+            .unwrap();
+        assert!(!after_del
+            .entries
+            .iter()
+            .any(|e| e.target_domain.as_deref() == Some("a.example.com")));
+        assert!(after_del
+            .entries
+            .iter()
+            .any(|e| e.target_domain.as_deref() == Some("b.example.com")));
+        assert!(after_del.entries.iter().any(|e| e.target_domain.is_none()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recommended_sources_are_few_and_operator_metadata_preserved() {
+        let sources = builtin_edge_ip_sources();
+        let rec = default_recommended_source_ids();
+        assert!(
+            !rec.is_empty() && rec.len() <= 3,
+            "默认推荐源应为 1–3 个，实际 {}",
+            rec.len()
+        );
+        assert_eq!(rec.len(), sources.iter().filter(|s| s.recommended).count());
+        assert!(sources
+            .iter()
+            .any(|s| s.operator.as_deref() == Some("电信")));
+        assert!(sources
+            .iter()
+            .any(|s| s.operator.as_deref() == Some("联通")));
+        assert!(sources
+            .iter()
+            .any(|s| s.operator.as_deref() == Some("移动")));
+    }
     #[test]
     fn ssrf_guard_rejects_private_http_and_local_hosts() {
         assert!(validate_source_url("https://bestcf.pages.dev/wetest/ipv4.txt").is_ok());
@@ -1813,10 +2331,12 @@ cf.example.com
             colo: Some("HKG".into()),
             tcp_ms: Some(http_ms / 2),
             http_ms: Some(http_ms),
-            steady_mbps: None,
-            peak_mbps: None,
+            steady_mib_per_sec: None,
+            peak_mib_per_sec: None,
             speed_bytes: None,
             target_domain: Some("relay.example.com".into()),
+            operator: None,
+            service_identity: None,
             source: "test".into(),
             note: None,
             pinned,
@@ -1869,12 +2389,17 @@ cf.example.com
         let _ = std::fs::remove_dir_all(&dir);
         let mgr = EdgePreferredIpManager::new(dir.clone()).unwrap();
 
-        assert_eq!(mgr.get_store().policy.max_entries, DEFAULT_MAX_ENTRIES);
+        assert_eq!(
+            mgr.get_store().unwrap().policy.max_entries,
+            DEFAULT_MAX_ENTRIES
+        );
         let updated = mgr
             .upsert_entry(EdgePreferredIpEntryUpsertRequest {
                 confirm: true,
                 ip: "104.16.132.229".into(),
                 port: Some(443),
+                target_domain: None,
+                operator: None,
                 note: Some("手工置顶".into()),
                 pinned: Some(true),
             })
@@ -1903,7 +2428,7 @@ cf.example.com
             .unwrap();
         assert_eq!(cleared_keep.entries.len(), 1);
 
-        let deleted = mgr.delete_entry("104.16.132.229").unwrap();
+        let deleted = mgr.delete_entry("104.16.132.229", None, None).unwrap();
         assert!(deleted.entries.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1919,13 +2444,13 @@ cf.example.com
     fn window_meter_discards_warmup_and_computes_steady_speed() {
         let t0 = Instant::now();
         let mut m = WindowMeter::new(t0, Duration::from_secs(1));
-        // 预热期 0..1s 慢启动：0.2 MB/s，应被丢弃不计入稳态。
+        // 预热期 0..1s 慢启动：0.2 MiB/s，应被丢弃不计入稳态。
         m.add(200 * 1024);
         m.settle(t0 + Duration::from_millis(500));
         m.add(200 * 1024);
         m.settle(t0 + Duration::from_secs(1));
         assert_eq!(m.steady_seconds, 0.0);
-        // 稳态期 1..2s：2 MB/s（1048576 字节 / 0.5s）。
+        // 稳态期 1..2s：2 MiB/s（1048576 字节 / 0.5s）。
         m.add(1024 * 1024);
         m.settle(t0 + Duration::from_millis(1500));
         m.add(2 * 1024 * 1024);
@@ -1933,11 +2458,11 @@ cf.example.com
         assert_eq!(total, 400 * 1024 + 3 * 1024 * 1024);
         assert!(
             (steady - 3.0).abs() < 0.05,
-            "稳态速度应约为 3.0 MB/s，实际 {steady}"
+            "稳态速度应约为 3.0 MiB/s，实际 {steady}"
         );
         assert!(
             (peak - 4.0).abs() < 0.05,
-            "峰值应约为 4.0 MB/s，实际 {peak}"
+            "峰值应约为 4.0 MiB/s，实际 {peak}"
         );
     }
 
@@ -1947,21 +2472,21 @@ cf.example.com
             ip: "104.16.0.10".into(),
             port: 443,
             http_ms: Some(30),
-            steady_mbps: Some(1.2),
+            steady_mib_per_sec: Some(1.2),
             ..Default::default()
         };
         let fast_speed = EdgePreferredIpEntry {
             ip: "104.16.0.11".into(),
             port: 443,
             http_ms: Some(90),
-            steady_mbps: Some(5.6),
+            steady_mib_per_sec: Some(5.6),
             ..Default::default()
         };
         let no_speed = EdgePreferredIpEntry {
             ip: "104.16.0.12".into(),
             port: 443,
             http_ms: Some(20),
-            steady_mbps: None,
+            steady_mib_per_sec: None,
             ..Default::default()
         };
         let sorted = trim_entries(vec![no_speed, slow_speed, fast_speed], 10);
@@ -2015,14 +2540,14 @@ cf.example.com
         );
         for item in res.results.iter().take(6) {
             println!(
-                "  PREFERRED {} port={} colo={:?} tcp={:?}ms http={:?}ms steady={:?}MB/s peak={:?}MB/s bytes={:?} src={}",
+                "  PREFERRED {} port={} colo={:?} tcp={:?}ms http={:?}ms steady={:?}MiB/s peak={:?}MiB/s bytes={:?} src={}",
                 item.ip,
                 item.port,
                 item.colo,
                 item.tcp_ms,
                 item.http_ms,
-                item.steady_mbps,
-                item.peak_mbps,
+                item.steady_mib_per_sec,
+                item.peak_mib_per_sec,
                 item.speed_bytes,
                 item.source
             );
@@ -2035,7 +2560,10 @@ cf.example.com
             res.speed_passed > 0,
             "阶段三多流下行压测应至少测出 1 个有效稳态吞吐 IP"
         );
-        assert_eq!(mgr.get_store().entries.len(), res.store.entries.len());
+        assert_eq!(
+            mgr.get_store().unwrap().entries.len(),
+            res.store.entries.len()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

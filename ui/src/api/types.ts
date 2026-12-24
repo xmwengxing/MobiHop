@@ -856,6 +856,8 @@ export interface NodeConfigUpdate {
   controlEndpoint?: string | null;
   /** 只写 enrollment 凭据；缺省表示保持原值。 */
   controlEnrollmentToken?: string | null;
+  /** 只写非盲中继准入令牌；缺省保持原值，修改后需重启生效。 */
+  relayToken?: string | null;
   /** N6：边缘房间地址；空字符串清除，缺省保持。 */
   edgeUrl?: string | null;
   /** N6：边缘固定连接 IP；空字符串清除，缺省保持。 */
@@ -2811,6 +2813,10 @@ export interface CloudflareDeployRequest {
   monitorPassword?: string;
   /** 监控令牌；缺省时由服务端生成，只返回掩码。 */
   monitorToken?: string;
+  /** 纯信令模式（保留监测台）。 */
+  signalingOnly?: boolean;
+  /** 显式改绑已绑定到其它 Worker 的自定义域名（仅经确认计划批准）。 */
+  overrideExistingOrigin?: boolean;
 }
 
 /** `POST /api/v1/relay/deploy/cloudflare` 响应体。 */
@@ -2828,6 +2834,13 @@ export interface CloudflareDeployResult {
   d1Reused: boolean;
   /** 只在本次返回一次；服务端不保存明文。 */
   monitorPassword?: string;
+  signalingOnly?: boolean;
+  /** 部署后非秘密核验结果（/health 身份与模式 + WSS 101）。 */
+  verification?: {
+    healthOk: boolean;
+    modeMatched: boolean;
+    wss101Ok: boolean;
+  };
   /** 掩码；明文不回显。 */
   monitorTokenMasked: string;
   endpoint: RelayEndpoint;
@@ -2870,6 +2883,10 @@ export interface RelayDeployParseResult {
   /** `IP:端口`；解析失败时缺省。 */
   addr?: string;
   blind: boolean;
+  /** 非盲中继准入令牌（只写回填用，不在界面明文展示）。 */
+  relayToken?: string;
+  /** 输出声明的 TCP 开关。 */
+  tcp?: boolean;
   /** 可直接粘贴的 `[[relays]]` 片段。 */
   configSnippet: string;
   /** 解析结果的说明。 */
@@ -2975,12 +2992,15 @@ export interface SavedRelayRecord {
   blind: boolean;
   nodeId?: string | null;
   accountRef?: string | null;
+  accountId?: string | null;
   workerName?: string | null;
   domains: string[];
   hasMonitorDb: boolean;
   dashboardUrl?: string | null;
   monitorSecretAvailable: boolean;
   note?: string | null;
+  managedByPlugin?: boolean;
+  orphaned?: boolean;
   updatedAtMs: number;
 }
 
@@ -3015,6 +3035,8 @@ export interface RelayInstance {
   domains: string[];
   /** 是否有同名 D1 监控库。 */
   hasMonitorDb: boolean;
+  /** 是否确认是 MobiHop 中继（本地台账或 `/health` 身份匹配）；未确认的实例不提供一键回滚/删除。 */
+  verifiedRelay?: boolean;
 }
 
 /** `POST /api/v1/relay/deploy/instances` 响应体。 */
@@ -3047,6 +3069,10 @@ export interface RelayEndpointApplyRequest {
   monitoringIntervalSecs?: number;
   /** 关联 Worker 名（辅助定位本机秘密文件）。 */
   monitoringWorkerName?: string;
+  /** 非盲中继准入令牌（只写，不回显）。 */
+  relayToken?: string;
+  /** 自建中继是否启用 TCP 传输。 */
+  tcp?: boolean;
 }
 
 /** `POST /api/v1/relay/deploy/apply` 响应体。 */
@@ -3077,6 +3103,10 @@ export interface EdgeIpSourceInfo {
   category: 'ip' | 'domain' | 'api' | string;
   /** 备用镜像链接（主链接失败时的兜底候选）；GitHub raw 的 jsDelivr 镜像由后端派生。 */
   mirrors?: string[];
+  /** 运营商标签（电信 / 联通 / 移动 / 三网通用，可选）。 */
+  operator?: string | null;
+  /** 是否属于默认推荐的 1–3 个少源低噪声源。 */
+  recommended?: boolean;
 }
 
 /** 优选 IP 清单覆盖规则。 */
@@ -3095,13 +3125,18 @@ export interface EdgePreferredIpEntry {
   colo?: string | null;
   tcpMs?: number | null;
   httpMs?: number | null;
-  /** 阶段三可选多流下行压测稳态吞吐（MB/s，丢弃预热期后的主口径）。 */
-  steadyMbps?: number | null;
-  /** 阶段三滑动窗口峰值（MB/s，诊断参考）。 */
-  peakMbps?: number | null;
+  /** 阶段三可选多流下行压测稳态吞吐（MiB/s，bytes / 1024² / s，丢弃预热期后的主口径）。 */
+  steadyMiBPerSec?: number | null;
+  /** 阶段三滑动窗口峰值（MiB/s，诊断参考）。 */
+  peakMiBPerSec?: number | null;
   /** 阶段三实收字节数。 */
   speedBytes?: number | null;
+  /** 验证目标域名（联合键 targetDomain + port + ip 的一部分；null 为未标注旧数据分区）。 */
   targetDomain?: string | null;
+  /** 运营商标签（可选，供筛选）。 */
+  operator?: string | null;
+  /** `/health` 服务身份核验：`verified`（service 匹配）或 `unknown`（未返回该字段）。 */
+  serviceIdentity?: 'verified' | 'unknown' | string | null;
   source: string;
   note?: string | null;
   pinned: boolean;
@@ -3168,6 +3203,8 @@ export interface EdgePreferredIpEntryUpsertRequest {
   confirm: boolean;
   ip: string;
   port?: number;
+  targetDomain?: string | null;
+  operator?: string | null;
   note?: string | null;
   pinned?: boolean;
 }

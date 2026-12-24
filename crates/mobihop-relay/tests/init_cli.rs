@@ -160,6 +160,65 @@ fn token_mode_generates_once_and_reuses_it() {
     assert!(out2.contains("沿用已有令牌"), "\n{out2}");
 }
 
+/// 真实 `--init` 二进制输出 → 共享契约解析器 端到端往返测试。
+/// 防止测试夹具与真实输出格式（如 `blind = true  # 注释`）再次漂移。
+#[test]
+fn real_init_output_roundtrips_through_shared_parser() {
+    let blind_dir = TempDir::new("roundtrip-blind");
+    let out = run(&[
+        "--init",
+        "--relay-only",
+        "--listen",
+        "0.0.0.0:52018",
+        "--public-addr",
+        "203.0.113.10:52018",
+        "--data-dir",
+        blind_dir.str(),
+    ]);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    let text = stdout(&out);
+    let parsed = mhop_relay_contract::parse_relay_output(&text);
+    assert!(
+        parsed.ok,
+        "盲中继真实输出必须解析可回填：{parsed:?}\n{text}"
+    );
+    assert!(parsed.blind, "真实盲中继输出不得被解析成非盲：\n{text}");
+    assert_eq!(parsed.addr.as_deref(), Some("203.0.113.10:52018"));
+    assert_eq!(
+        parsed.node_id.as_deref(),
+        field(&text, "MOBIHOP_RELAY_NODE_ID=").as_deref()
+    );
+    assert!(parsed.relay_token.is_none());
+
+    let token_dir = TempDir::new("roundtrip-token");
+    let t_out = run(&[
+        "--init",
+        "--listen",
+        "0.0.0.0:52019",
+        "--public-addr",
+        "203.0.113.11:52019",
+        "--data-dir",
+        token_dir.str(),
+    ]);
+    assert!(t_out.status.success(), "stderr={}", stderr(&t_out));
+    let t_text = stdout(&t_out);
+    let tparsed = mhop_relay_contract::parse_relay_output(&t_text);
+    assert!(
+        tparsed.ok && !tparsed.blind,
+        "令牌中继真实输出解析失败：{tparsed:?}\n{t_text}"
+    );
+    assert_eq!(tparsed.addr.as_deref(), Some("203.0.113.11:52019"));
+    assert_eq!(
+        tparsed.relay_token.as_deref(),
+        field(&t_text, "MOBIHOP_RELAY_TOKEN=").as_deref(),
+        "解析出的令牌必须与真实二进制输出的令牌一致"
+    );
+    assert_eq!(
+        tparsed.node_id.as_deref(),
+        field(&t_text, "MOBIHOP_RELAY_NODE_ID=").as_deref()
+    );
+}
+
 #[test]
 fn explicit_token_is_persisted_and_short_one_rejected() {
     let dir = TempDir::new("explicit");

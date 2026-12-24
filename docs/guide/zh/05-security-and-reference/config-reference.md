@@ -53,9 +53,12 @@ identity_pubkey = "<SEED_IDENTITY_PUBKEY_HEX>"
 | 字段 | 说明 |
 |---|---|
 | `[[seeds]]` | 可信直连对端：`addr`、`node_id`、`identity_pubkey`，可选 `ws` / `ws_only` / `ws_fingerprint` |
-| `[[relays]]` | UDP 令牌或盲中继：`addr`、`node_id`、`blind = true` 或 `token = "..."` |
-| `[edge]` | Cloudflare WSS 边缘房间：`url`、可选固定连接 IP / 模式 / 纯信令等由 UI 与部署结果写入 |
+| `[[relays]]` | UDP/TCP 中继条目（严格字段集，不接受条目内 `token`）：`addr`、`node_id`（盲中继可留空自动发现）、`priority`（可选）、`blind`（是否零知识盲中继）、`tcp`（可选，同时走 TCP 传输） |
+| `relay_token` | **顶层只写**中继准入令牌（非盲中继使用，不在 `[[relays]]` 内写 `token`）：控制 API / 配置存储只写不回显，快照仅返回 `relayTokenConfigured` 布尔值；更新其它配置传 `null`/省略时保留原值，修改后需重启节点生效（`requiresRestart` 标记 `relayToken`） |
+| `[edge]` | Cloudflare WSS 边缘房间：`mode`（`"official"` / `"custom"`）、`url`（只到域名/端口，不含 `/mesh/` 路径；官方模式留空）、`connect_ip_mode`（`"auto_dns"` / `"official_auto"` / `"custom"`）、`connect_ip`（仅 `connect_ip_mode = "custom"` 时写入与回显；官方模式快照不返回域名或固定 IP） |
 | `bootstrap-pins.json`（数据目录） | 域名到达点自动发现后钉扎的 NodeId；身份变化会拒绝自动切换 |
+
+> 云监测上报令牌（`monitoring_token`）同样在配置中只写：API 更新里 `monitoringToken` 传 `null`（或省略）时保留已有令牌，不会把未填密码误解为清空。在「中继部署」插件界面应用 CF 到达点或撤销上次变更时也遵循这一保留规则。
 
 ### 传输与路径
 

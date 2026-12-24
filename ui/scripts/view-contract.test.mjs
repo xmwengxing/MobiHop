@@ -1327,3 +1327,21 @@ test('P2-5 真实 Mock 与 CONTRACT_ENDPOINTS 契约：新增与重构端点不�
     else delete globalThis.localStorage;
   }
 });
+
+test('Phase 6：relay-deploy 插件 UI 引导式向导、GUI 摘要边界与逻辑模块引用', () => {
+  const pluginUi = read('../plugins/relay-deploy/plugin/ui/index.html');
+  const pluginApp = read('../plugins/relay-deploy/plugin/ui/app.js');
+  assert.match(pluginUi, /<link rel="stylesheet" href="\.\/style\.css">/);
+  assert.match(pluginUi, /<script src="\.\/logic\.js"><\/script>/);
+  assert.match(pluginUi, /id="view-gui"/);
+  assert.match(pluginUi, /id="view-webui"/);
+  assert.match(pluginUi, /data-wiz-method="cf"/);
+  assert.match(pluginUi, /data-wiz-method="vps"/);
+  assert.match(pluginUi, /data-wiz-method="existing"/);
+  assert.match(pluginUi, /id="cf-domain" list="cf-domain-datalist"/);
+  for (const m of pluginUi.matchAll(/<pre\b[^>]*>([\s\S]*?)<\/pre>/g)) {
+    assert.ok(m[1].trim().length < 200, '不应有裸露大段静态 JSON 文本块（动态诊断内容已折叠并脱敏）');
+  }
+  assert.match(pluginApp, /host\.open\.webui/);
+  assert.match(pluginApp, /surface = L\.normalizeSurface\(params && params\.surface\)/);
+});

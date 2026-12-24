@@ -374,6 +374,9 @@ pub struct NodeConfigUpdate {
     /// 云监测上报周期（秒，5..=3600）。`None` = 保持原值。
     #[serde(default)]
     pub monitoring_interval_secs: Option<u64>,
+    /// 非盲中继准入令牌（只写不回显；`None` = 保持原值，空字符串表示清除）。修改后需重启节点生效。
+    #[serde(default)]
+    pub relay_token: Option<String>,
 }
 
 /// 单条配置校验错误。

@@ -37,40 +37,6 @@
       }
     },
     {
-      "id": "com.mobihop.relay-deploy",
-      "name": "Relay Deploy",
-      "version": "0.1.0",
-      "description": "Official relay deployment plugin for Cloudflare blind relays, self-hosted VPS commands, and preferred edge IP probing.",
-      "publisher": "MobiHop",
-      "homepage": "https://github.com/xmwengxing/MobiHop",
-      "permissions": [],
-      "packageUrl": "",
-      "packageSha256": "",
-      "minMobihopVersion": "",
-      "category": "networking",
-      "runtime": "native-companion",
-      "platforms": [
-        "windows",
-        "linux",
-        "macos"
-      ],
-      "tags": [
-        "relay",
-        "cloudflare",
-        "deploy",
-        "networking"
-      ],
-      "descriptionI18n": {
-        "en": "Official relay deployment plugin for Cloudflare blind relays, self-hosted VPS commands, and preferred edge IP probing.",
-        "zh-CN": "MobiHop 官方中继部署插件，支持 Cloudflare 盲中继一键部署、自建 VPS 命令生成、边缘优选 IP 探测与压测。"
-      },
-      "official": true,
-      "signatureKeyId": "8304D000B4C801E9",
-      "npm": {
-        "package": "@mobihop/plugin-relay-deploy"
-      }
-    },
-    {
       "id": "com.mobihop.remote-desktop",
       "name": "Remote Desktop",
       "version": "0.11.70",

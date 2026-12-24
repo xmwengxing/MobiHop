@@ -39,7 +39,8 @@ For development hot reload, run `mobihop plugin dev .` (build → pack → unins
 - The manifest follows `docs/mhop-plugin.schema.json` and the `docs/mhop-plugin.*.example.toml` examples, declaring ID, version, runtime, permissions, platforms, and entrypoint.
 - Keep permissions minimal: declare only the Host APIs and data directories you truly need. Declaring a permission does not auto-grant it—the user reviews permissions in a dialog.
 - `[config]` renders configuration controls in the WebUI; the GUI Quick Panel renders enum controls only. Never log secrets.
-- Plugin UIs run in a sandboxed iframe. The message bridge verifies `event.source` and opaque origin before forwarding host calls. UIs must not bypass Host APIs to touch files or the network directly.
+- Plugin UIs run in a sandboxed iframe. The message bridge verifies `event.source` and opaque origin before forwarding host calls. UIs must not bypass Host APIs to touch files or the network directly. Non-read background jobs that require confirmation should execute with a single-use server `approvalId` ticket minted after native host confirmation; self-filled `confirm: true` in an iframe does not grant approval.
+- **`expose_to_agent` (native-companion only)**: defaults to `true` for compatibility. When set to `false`, agent tool bridges such as `mcp-bridge` **never** spawn a Companion process for that plugin and **never** register its tools with LLM/MCP clients (recommended for UI-orchestrated or high-risk cloud-writing plugins such as the official `relay-deploy`). This flag does not block the host plugin UI from calling Companion via the controlled `native.call` bridge, which remains subject to server permission and approval-ticket gates. Package every static asset referenced by `ui/index.html` (for example `logic.js` and `style.css`) inside the package's `ui/` directory.
 
 ## Signing, publishing, and npm
 

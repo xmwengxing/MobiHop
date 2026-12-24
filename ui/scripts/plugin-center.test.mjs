@@ -342,7 +342,9 @@ test('Phase 3：中继配置应用必须经宿主原生二次确认并走 Core �
   assert.ok(view.includes('relay.edge_ip.apply'), '必须处理 relay.edge_ip.apply');
   assert.ok(view.includes('useConfirm'), '必须使用宿主原生确认框');
   assert.ok(view.includes('applyRelayEndpoint'), '到达点写入必须走 Core 的 apply 端点');
-  assert.ok(view.includes('saveNodeConfig'), '固定连接 IP 写入必须走 Core 配置保存端点');
+  const clientTs = read('src/api/client.ts');
+  assert.ok(view.includes('applyRelayEdgeIp') && clientTs.includes('/api/v1/relay/edge-ips/apply'), '固定连接 IP 写入必须走 Core 窄写端点（目标域/端口双层校验）');
+  assert.ok(view.includes('checkRelayEdgeIpTargetMatch'), '固定连接 IP 应用前必须做 Host 侧目标一致性预检');
   assert.ok(view.includes('plugin.grantedPermissions.includes(\'relay.apply\')'), '必须按已授予的 relay.apply 权限把关');
   assert.ok(view.includes('用户取消了中继配置写入'), '取消确认时不得写入');
   // 服务端拒绝（单写原则）。
@@ -384,4 +386,96 @@ test('插件市场（Phase 3）：双语市场模块、npm 预览先行与严格
   for (const key of ["'pg.market.npmTitle'", "'pg.market.marketTitle'", "'pg.origin.npm'", "'pg.market.cat.security'"]) {
     assert.ok(zh.includes(key) && en.includes(key), `双语字典缺少 ${key}`);
   }
+});
+
+test('Phase 4：relay-deploy 非只读/计划执行由宿主确认 + 服务端单次票据授权，iframe 无法自批', () => {
+  const client = read('src/api/client.ts');
+  const appJs = read('../plugins/relay-deploy/plugin/ui/app.js');
+  const rpc = read('../crates/mhop-rpc/src/plugin_ui.rs');
+  assert.ok(view.includes('mintRelayApproval'), '宿主必须调用 Bearer 审批票据铸造接口');
+  assert.ok(view.includes('handleRelayNativeCall'), '必须注册 native.call 宿主处理函数');
+  assert.ok(view.includes('classifyRelayNativeCall'), '必须走纯函数分类器（fail-closed）');
+  assert.ok(view.includes('plan_get'), '计划确认必须拉取服务端权威 plan_get 摘要');
+  assert.ok(view.includes('plan_discard'), '用户取消时必须作废计划');
+  const relayClassify = read('src/views/relayApproval.ts');
+  assert.ok(relayClassify.includes('export function relayJobRequiresApproval'), '非只读判定集中在 relayApproval.ts');
+  assert.ok(relayClassify.includes('delete args.approvalId'), '分类器必须剥离 iframe 自填的 approvalId');
+  assert.ok(client.includes('/api/v1/relay-deploy/approvals'), 'client.ts 必须封装 approvals 铸造端点');
+  assert.ok(client.includes('/api/v1/relay-deploy/secrets/reveal'), 'client.ts 必须封装宿主 secrets/reveal 端点');
+  assert.ok(rpc.includes('relay_job_requires_approval(kind)'), '服务端 /ui/rpc 必须独立强制票据');
+  assert.ok(rpc.includes('-32006'), '服务端缺少票据必须返回 -32006');
+  assert.ok(appJs.includes('async function runPlanFlow(') && appJs.includes('nativeCall("cf_plan"'), 'app.js 必须走 cf_plan -> plan_execute 计划流');
+  assert.ok(!appJs.includes('runJob("cf_deploy"'), '部署不得绕过计划确认直接 runJob');
+  assert.ok(!appJs.includes('if (!(await askConfirm("确认把 Worker'), '回滚不得弹两次确认框');
+});
+
+test('Phase 5：边缘优选按目标分区、relay.edge_config.get 窄读与跨域双层拦截', () => {
+  const clientTs = read('src/api/client.ts');
+  const typesTs = read('src/api/types.ts');
+  const appJs = read('../plugins/relay-deploy/plugin/ui/app.js');
+  const indexHtml = read('../plugins/relay-deploy/plugin/ui/index.html');
+  const rpc = read('../crates/mhop-rpc/src/plugin_ui.rs');
+  const serverRs = read('../crates/mhop-rpc/src/server.rs');
+  assert.ok(rpc.includes('"relay.edge_config.get"') && rpc.includes('safe_edge_config_view'), '服务端必须提供脱敏窄读 relay.edge_config.get');
+  assert.ok(serverRs.includes('/api/v1/relay/edge-ips/apply') && serverRs.includes('不能直接套到当前'), 'Core 必须实现并校验 /api/v1/relay/edge-ips/apply');
+  assert.ok(clientTs.includes('applyRelayEdgeIp') && clientTs.includes('/api/v1/relay/edge-ips/apply'), 'client.ts 必须封装固定 IP 窄写端点');
+  assert.ok(typesTs.includes('steadyMiBPerSec') && typesTs.includes('operator?:'), '类型必须明确 MiB/s 与运营商字段');
+  assert.ok(appJs.includes('relay.edge_config.get') && appJs.includes('relay.edge_ip.apply'), '插件 UI 必须用 relay.edge_config.get 预填目标并走宿主 relay.edge_ip.apply');
+  assert.ok(appJs.includes('entry.steadyMiBPerSec') && appJs.includes('targetDomain: entry.targetDomain'), '渲染与应用必须按 targetDomain / MiB/s 分区字段');
+  assert.ok(appJs.includes('recommended') && indexHtml.includes('btn-edge-sources-quick'), '默认少源推荐与快速优选源按钮必须存在');
+  assert.ok(indexHtml.includes('MiB/s') && !indexHtml.includes('88 源'), '表头必须标 MiB/s 且不再硬编码 88 源文案');
+  assert.ok(indexHtml.includes('公网 IP'), '必须展示外部源可见公网 IP 的隐私提示');
+});
+
+test('Phase 6：surface 注入、GUI 只读边界、宿主顶层秘密 Modal（秘密不回传 iframe）与撤销语义', () => {
+  const guiPage = read('src/views/gui/GuiPluginsPage.tsx');
+  const winView = read('src/views/PluginWindowView.tsx');
+  const clientTs = read('src/api/client.ts');
+  const appJs = read('../plugins/relay-deploy/plugin/ui/app.js');
+  const indexHtml = read('../plugins/relay-deploy/plugin/ui/index.html');
+  const logicJs = read('../plugins/relay-deploy/plugin/ui/logic.js');
+  const styleCss = read('../plugins/relay-deploy/plugin/ui/style.css');
+  const pgScript = read('../tools/phase-gate.ps1');
+  const gateScript = read('../tools/gate.ps1');
+  const linStage = read('../plugins/relay-deploy/scripts/stage-package-linux.sh');
+  const macStage = read('../plugins/relay-deploy/scripts/stage-package-macos.sh');
+
+  assert.ok(guiPage.includes('surface="gui"'), 'GUI 插件页必须传 surface="gui"');
+  assert.ok(winView.includes('surface="standalone"'), '独立宿主窗必须传 surface="standalone"');
+  assert.ok(view.includes('protocolVersion, surface }'), 'host.ready 必须携带 surface');
+  assert.ok(view.includes("'host.open.webui'") && view.includes('validRelayWebuiPage') && view.includes("openShellWindow('full', page)"), '必须支持校验后的 host.open.webui 跳转');
+
+  for (const apiName of ['relay.secret.reveal', 'relay.monitor.export', 'relay.operation.run', 'relay.endpoint.undo']) {
+    assert.ok(view.includes(`'${apiName}'`), `宿主必须处理 ${apiName}`);
+  }
+  assert.ok(clientTs.includes('revealRelaySecret') && clientTs.includes('exportRelayMonitorHandle'), 'client.ts 必须封装 Bearer 揭示与导出');
+
+  // 秘密绝不通过 postMessage 传回 iframe：逐段检查 handleRelayExtraHostApi 中所有 postMessage 语句不含秘密字段。
+  const extraStart = view.indexOf('const handleRelayExtraHostApi = useCallback(');
+  const extraEnd = view.indexOf('/** 发送 `host.ready`', extraStart);
+  assert.ok(extraStart > 0 && extraEnd > extraStart, '必须定位 handleRelayExtraHostApi');
+  const slice = view.slice(extraStart, extraEnd);
+  for (const seg of slice.split('frame.postMessage').slice(1)) {
+    const stmt = seg.slice(0, seg.indexOf(');') + 2);
+    assert.ok(!stmt.includes('data.secret') && !stmt.includes('rows') && !stmt.includes('secret:'), `postMessage 不得携带秘密：${stmt}`);
+  }
+  assert.ok(slice.includes('result: { shown: true'), '秘密揭示只向 iframe 回执 shown');
+
+  // 撤销只恢复非秘密快照并保留 monitoring_token。
+  assert.ok(view.includes('buildRelayUndoSnapshot') && view.includes("draft.monitoringToken = ''") && view.includes('monitoringTokenKept'), '撤销快照不含秘密并保留 monitor token');
+  assert.ok(view.includes('buildEndpointApplyConfirmCopy'), '到达点确认必须明确替换 WSS / 追加中继文案');
+
+  // 插件 iframe UI 与 logic.js 分层。
+  assert.ok(indexHtml.includes('./logic.js') && indexHtml.includes('./style.css'), 'index.html 必须加载 logic.js 与 style.css');
+  assert.ok(appJs.includes('job_batch_status') && appJs.includes('job_cancel') && appJs.includes('job_list'), '批量轮询/取消/重进接管必须存在');
+  assert.ok(appJs.includes('webuiRoot.remove()') && appJs.includes('guiRoot.remove()'), 'GUI 与 WebUI 必须按 surface 移除另一面 DOM');
+  assert.ok(appJs.includes('host.locale') && appJs.includes('host.theme') && appJs.includes('redactForDiagnostics'), '必须响应宿主语言/主题并脱敏诊断');
+  assert.ok(logicJs.includes('module.exports = api') && logicJs.includes('computeBackoffDelay') && logicJs.includes('redactForDiagnostics'), 'logic.js 必须同时导出 CommonJS 与纯函数');
+  assert.ok(styleCss.includes('[data-theme="light"]') && styleCss.includes('min-height: 40px') && styleCss.includes('tabular-nums'), 'style.css 必须含浅色主题、40px 触控与等宽数字');
+  assert.ok(!appJs.includes('window.confirm('), 'iframe 无 allow-modals 不得调用 window.confirm');
+
+  // 门禁与打包覆盖 logic.js。
+  assert.ok(pgScript.includes('relay-deploy ui logic') && pgScript.includes('logic.test.cjs'), 'phase-gate.ps1 必须运行 logic.test.cjs');
+  assert.ok(gateScript.includes('relay-deploy ui logic') && gateScript.includes('logic.test.cjs'), 'gate.ps1 必须运行 logic.test.cjs');
+  assert.ok(linStage.includes('cp -R "$ROOT/plugin/ui/."') && macStage.includes('cp -R "$ROOT/plugin/ui/."'), 'Linux/macOS 打包必须复制整个 ui 目录以包含 logic.js/style.css');
 });

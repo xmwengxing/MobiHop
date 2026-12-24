@@ -2250,7 +2250,10 @@ version = "0.3.0-beta.3"
 dependencies = [
  "async-trait",
  "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
+ "toml",
 ]
 
 [[package]]
@@ -2568,6 +2571,7 @@ version = "0.3.0-beta.3"
 dependencies = [
  "blake3",
  "bytes",
+ "mhop-relay-contract",
  "mobihop-crypto",
  "mobihop-proto",
  "mobihop-routing",

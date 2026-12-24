@@ -112,6 +112,7 @@ export default function PluginWindowView() {
           key={`${plugin.id}:${session.session}`}
           plugin={plugin}
           session={session}
+          surface="standalone"
           fill
           onClose={handleClose}
           onReopen={() => setReloadKey((value) => value + 1)}

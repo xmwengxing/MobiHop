@@ -318,6 +318,7 @@ export function GuiPluginsPage({ socket }: { socket: UseWebSocketResult }) {
           key={`${active.plugin.id}:${active.session.session}`}
           plugin={active.plugin}
           session={active.session}
+          surface="gui"
           onClose={() => setActive(null)}
           onReopen={() => {
             const plugin = active.plugin;

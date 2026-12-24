@@ -14,6 +14,15 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod parse;
+pub mod store;
+pub mod validate;
+
+pub use parse::parse_relay_output;
+pub use validate::{
+    normalize_relay_addr, validate_account_id_hex, validate_custom_domain, validate_worker_name,
+};
+
 /// 中继部署的两种目标形态。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,8 +53,8 @@ pub struct CloudflareDeployRequest {
     #[serde(default)]
     pub account_label: Option<String>,
 
-    /// Cloudflare API Token（需 Workers Scripts:Edit + Durable Objects:Edit +
-    /// D1:Edit + Zone:Read/DNS:Edit；不强制要求 `cfat_` 前缀）。
+    /// Cloudflare API Token（官方权限名：Workers Scripts Edit + D1 Edit +
+    /// Zone Read + DNS Edit；可选 Account Settings Read 用于列出账号、Workers KV Storage Read 用于绑定官方清单 KV；不强制要求 `cfat_` 前缀）。
     ///
     /// **只进不回**：响应里只会出现掩码。使用 `account_ref` 时可留空。
     #[serde(default)]
@@ -82,6 +91,23 @@ pub struct CloudflareDeployRequest {
     /// 一律丢弃；仍保留 D1 云监测台与面板。缺省 false（标准 WSS 盲中继）。
     #[serde(default)]
     pub signaling_only: Option<bool>,
+
+    /// 显式改绑已存在的自定义域名（把已绑定到同账号**其它** Worker 的域名迁移到本次 `worker_name`）。
+    /// 缺省 / false 时绑定到其它 Worker 的域名一律拒绝抢占；只有经确认计划明确批准后才置 true。
+    #[serde(default)]
+    pub override_existing_origin: Option<bool>,
+}
+
+/// 部署后非秘密核验结果（`/health` 服务标识与模式核验、WSS 101 握手核验）。
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayDeployVerification {
+    /// `/health` 返回 200 且 `ok=true`、`service="mobihop-edge-relay"`。
+    pub health_ok: bool,
+    /// `features.signalingOnly` 与请求的纯信令模式一致（且监测面板特性保留）。
+    pub mode_matched: bool,
+    /// `/mesh/...` WebSocket 升级握手返回 HTTP 101。
+    pub wss101_ok: bool,
 }
 
 /// 部署完成后可直接回填的「到达点」。
@@ -125,9 +151,12 @@ pub struct CloudflareDeployResult {
     pub d1_uuid: String,
     /// 是否复用了已存在的 D1。
     pub d1_reused: bool,
-    /// 监测台密码（**只在本次返回一次**；服务端不保存明文）。
+    /// 监测台密码（仅当本次新生成并成功设置时返回一次；本机受限秘密库保存有效值供管理使用，列表不回显）。
     #[serde(default)]
     pub monitor_password: Option<String>,
+    /// 部署后自动核验结果（不含秘密）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<RelayDeployVerification>,
     /// 上报令牌掩码（明文不返回）。
     pub monitor_token_masked: String,
     /// 可直接回填到 `[[relays]]` 的到达点。
@@ -188,10 +217,16 @@ pub struct RelayDeployParseResult {
     pub ok: bool,
     /// 解析出的中继 NodeId（可能为空）。
     pub node_id: Option<String>,
-    /// 解析出的对外地址。
+    /// 解析出的对外地址（已规范化为 `host:port` / `[v6]:port`）。
     pub addr: Option<String>,
-    /// 是否是盲中继（输出里有 `blind = true`）。
+    /// 是否是盲中继（显式 `blind` 优先，否则按是否存在有效准入令牌推断）。
     pub blind: bool,
+    /// 非盲中继准入令牌（只写秘密，仅用于用户显式回填；日志与诊断不得记录）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_token: Option<String>,
+    /// 输出中声明的 TCP 开关（若输出显式给出）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp: Option<bool>,
     /// 可直接粘贴进 `[[relays]]` 的片段。
     pub config_snippet: String,
     /// 解析结果说明 / 未识别的原因。
@@ -389,6 +424,9 @@ pub struct SavedRelayRecord {
     /// 关联的本机 CF 账号引用 ID（仅 CF 实例）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_ref: Option<String>,
+    /// 真实 Cloudflare Account ID（内部归属边界，防止不同账号同名 Worker 串号；非密钥）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
     /// Worker 名称（仅 CF 实例）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_name: Option<String>,
@@ -407,6 +445,15 @@ pub struct SavedRelayRecord {
     /// 备注信息（不存任何密码/密钥）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// 是否由本机插件部署/登记产生（可信管理边界标记之一）。
+    #[serde(default)]
+    pub managed_by_plugin: bool,
+    /// 是否通过服务身份校验或本地台账确认为 MobiHop 中继。
+    #[serde(default)]
+    pub verified_relay: bool,
+    /// 远端同步时标记：远端已不存在（保留本地地址供人工核对，不跨账号误删）。
+    #[serde(default)]
+    pub orphaned: bool,
     /// 更新时间（epoch 毫秒）。
     #[serde(default)]
     pub updated_at_ms: u64,
@@ -474,6 +521,10 @@ pub struct RelayInstance {
     pub domains: Vec<String>,
     /// 是否有同名 D1 监控库。
     pub has_monitor_db: bool,
+    /// 是否确认是 MobiHop 盲中继（本地部署台账命中或自定义域 `/health` 服务标识匹配）。
+    /// 名称相似但未确认身份的 Worker 不允许一键回滚/删除，防止误伤同账号其它业务。
+    #[serde(default)]
+    pub verified_relay: bool,
 }
 
 /// `POST /api/v1/relay/deploy/instances` 响应。
@@ -667,10 +718,12 @@ pub trait RelayDeployControl: Send + Sync {
         ))
     }
 
-    /// 删除指定优选 IP 条目。
+    /// 删除指定优选 IP 条目（给定 `target_domain` 时只删该验证目标分区内的匹配项，避免误删其它域同 IP）。
     async fn delete_edge_preferred_ip_entry(
         &self,
         _ip: &str,
+        _target_domain: Option<&str>,
+        _port: Option<u16>,
     ) -> Result<EdgePreferredIpStoreSnapshot, RelayDeployError> {
         Err(RelayDeployError::Unavailable(
             "当前节点未启用边缘优选 IP 引擎".into(),
@@ -702,6 +755,12 @@ pub struct EdgeIpSourceInfo {
     /// jsDelivr 镜像由拉取层运行时派生，不写入此字段）。
     #[serde(default)]
     pub mirrors: Vec<String>,
+    /// 运营商标签（电信 / 联通 / 移动 / 三网通用，可选）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator: Option<String>,
+    /// 是否为默认推荐的少源低噪声优选源（默认只预选 1–3 个推荐源，其余源默认不勾选）。
+    #[serde(default)]
+    pub recommended: bool,
 }
 
 /// 优选 IP 清单覆盖规则。
@@ -722,10 +781,10 @@ pub enum EdgePreferredOverwriteRule {
 #[serde(rename_all = "camelCase")]
 pub struct EdgePreferredIpPolicy {
     /// 清单保留条目上限（1–200，默认 20）。
-    #[serde(default = "default_edge_ip_max_entries")]
+    #[serde(default = "default_edge_ip_max_entries", alias = "max_entries")]
     pub max_entries: usize,
     /// 覆盖规则。
-    #[serde(default)]
+    #[serde(default, alias = "overwrite_rule")]
     pub overwrite_rule: EdgePreferredOverwriteRule,
 }
 
@@ -759,17 +818,35 @@ pub struct EdgePreferredIpEntry {
     pub tcp_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_ms: Option<u64>,
-    /// 阶段三可选下行压测稳态吞吐（MB/s，丢弃慢启动预热后的时长加权均值，对外主口径）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub steady_mbps: Option<f64>,
-    /// 阶段三可选下行压测滑动窗口峰值（MB/s，仅作诊断参考）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub peak_mbps: Option<f64>,
+    /// 阶段三可选下行压测稳态吞吐（**MiB/s**，即 bytes / 1024² / s，丢弃慢启动预热后的时长加权均值）。
+    /// 序列化只输出明确的 `steadyMiBPerSec`，读取兼容旧键 `steady_mbps`。
+    #[serde(
+        rename = "steadyMiBPerSec",
+        alias = "steady_mbps",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub steady_mib_per_sec: Option<f64>,
+    /// 阶段三可选下行压测滑动窗口峰值（**MiB/s**，仅作诊断参考；读取兼容旧键 `peak_mbps`）。
+    #[serde(
+        rename = "peakMiBPerSec",
+        alias = "peak_mbps",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub peak_mib_per_sec: Option<f64>,
     /// 阶段三实收总字节数。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed_bytes: Option<u64>,
+    /// 验证目标域名（联合键 `(targetDomain, port, ip)` 的一部分；旧文件未标注域名的条目保留为 `None` 独立分区，绝不自动并入其它域）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_domain: Option<String>,
+    /// 运营商标签（电信 / 联通 / 移动 / 三网通用，可选，供筛选）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator: Option<String>,
+    /// `/health` 服务身份核验状态：`verified`（`service == "mobihop-edge-relay"`）或 `unknown`（老版本未返回该字段）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_identity: Option<String>,
     #[serde(default)]
     pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -900,6 +977,11 @@ pub struct EdgePreferredIpEntryUpsertRequest {
     pub ip: String,
     #[serde(default)]
     pub port: Option<u16>,
+    /// 验证目标域名（写入 `(targetDomain, port, ip)` 分区；为空则写入未绑定目标的旧式手工分区）。
+    #[serde(default)]
+    pub target_domain: Option<String>,
+    #[serde(default)]
+    pub operator: Option<String>,
     #[serde(default)]
     pub note: Option<String>,
     #[serde(default)]

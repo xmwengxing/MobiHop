@@ -218,6 +218,13 @@ async fn load_one(
             entry.tools = tools.into_iter().map(|tool| tool.name).collect();
         }
         Runtime::NativeCompanion => {
+            if !plugin.manifest.exposes_to_agent() {
+                info!(
+                    plugin = %id,
+                    "native companion skipped for agent bridge (expose_to_agent = false)"
+                );
+                return Ok(None);
+            }
             let companion = Arc::new(std::sync::Mutex::new(NativeCompanion::start(&loaded)?));
             match register_native_tools(bridge, companion.clone()) {
                 Ok(tools) => {

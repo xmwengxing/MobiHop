@@ -53,9 +53,12 @@ identity_pubkey = "<SEED_IDENTITY_PUBKEY_HEX>"
 | Field | Meaning |
 |---|---|
 | `[[seeds]]` | Trusted direct peer: `addr`, `node_id`, `identity_pubkey`, plus optional `ws` / `ws_only` / `ws_fingerprint` |
-| `[[relays]]` | UDP token or blind relay: `addr`, `node_id`, `blind = true` or `token = "..."` |
-| `[edge]` | Cloudflare WSS edge room: `url` and optional fixed connect IP / mode / signaling-only written by the UI and deployment result |
+| `[[relays]]` | UDP/TCP relay entry (strict field set; per-entry `token` is **not** accepted): `addr`, `node_id` (may be empty for blind TOFU discovery), optional `priority`, `blind` (zero-knowledge blind relay), optional `tcp` (TCP transport enabled) |
+| `relay_token` | **Top-level write-only** relay admission token (used by non-blind relays, never inside `[[relays]]`): never echoed by API or snapshots (snapshots return only `relayTokenConfigured`); passing `null`/omitting on unrelated updates preserves the stored value; changing it requires a node restart (`requiresRestart` lists `relayToken`) |
+| `[edge]` | Cloudflare WSS edge room: `mode` (`"official"` or `"custom"`), `url` (domain/port only, no `/mesh/` path; empty for official), `connect_ip_mode` (`"auto_dns"`, `"official_auto"`, `"custom"`), `connect_ip` (accepted and returned only when `connect_ip_mode = "custom"`; official snapshots never return domain or IP) |
 | `bootstrap-pins.json` (data directory) | Pinned NodeId after automatic discovery for domain endpoints; a changed identity refuses automatic switching |
+
+> Cloud monitor tokens (`monitoring_token`) are write-only too: passing `monitoringToken: null` (or omitting it) in an API update keeps the stored token. Applying an endpoint or undoing the last endpoint change in the Relay Deploy plugin follows this same preservation rule.
 
 ### Transport and path selection
 

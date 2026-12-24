@@ -25,3 +25,6 @@ tracing.workspace = true
 # 排障时看不到任何中继侧日志。只加 subscriber，不引入新外部 crate（workspace 已有）。
 tracing-subscriber.workspace = true
 blake3.workspace = true
+
+[dev-dependencies]
+mhop-relay-contract = { path = "../mhop-relay-contract" }

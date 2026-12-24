@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { connect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -95,7 +95,37 @@ try {
   });
   await waitForPort(port);
 
-  const httpTransport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`));
+  // 独立 MCP HTTP 强制 Bearer 与回环 Host/Origin：先验证负向请求被拒绝，再让官方 SDK 带 token 连接。
+  const token = (await readFile(join(work, 'mcp-http.token'), 'utf8')).trim();
+  assert.ok(token.length >= 32, 'HTTP: mcp-http.token 未生成或长度非法');
+  const initBody = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+  const unauth = await fetch(`http://127.0.0.1:${port}/mcp`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: initBody,
+  });
+  assert.equal(unauth.status, 401, 'HTTP: 缺少 Bearer 的请求必须返回 401');
+  // Node fetch 会按规范丢弃自定义 Host 头，这里用原始 TCP 发送伪造 Host 才能真实验证服务端拦截。
+  const badHostStatus = await new Promise((done, fail) => {
+    const socket = connect(port, '127.0.0.1');
+    let response = '';
+    socket.on('connect', () => {
+      socket.write(
+        `POST /mcp HTTP/1.1\r\nHost: attacker.example\r\nAuthorization: Bearer ${token}\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(initBody)}\r\nConnection: close\r\n\r\n${initBody}`,
+      );
+    });
+    socket.on('data', (chunk) => { response += chunk.toString(); });
+    socket.once('error', fail);
+    socket.once('end', () => {
+      const match = /^HTTP\/1\.1 (\d{3})/.exec(response);
+      done(match ? Number(match[1]) : 0);
+    });
+  });
+  assert.equal(badHostStatus, 403, 'HTTP: 非回环 Host（DNS Rebinding 形态）必须返回 403');
+
+  const httpTransport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`), {
+    requestInit: { headers: { Authorization: `Bearer ${token}` } },
+  });
   const httpClient = new Client({ name: 'mobihop-conformance', version: '1.0.0' });
   await httpClient.connect(httpTransport);
   assert.ok(httpTransport.protocolVersion, 'HTTP: 未完成 MCP 协议版本协商');

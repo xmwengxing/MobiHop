@@ -23,3 +23,5 @@ mod plugin_index_api;
 mod plugin_npm_api;
 #[path = "plugin/plugin_ui.rs"]
 mod plugin_ui;
+#[path = "plugin/relay_jobs_api.rs"]
+mod relay_jobs_api;

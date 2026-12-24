@@ -145,6 +145,8 @@ export const pluginsGuiZh = {
   'pg.frame.relayConfirmMsgBefore': '插件请求把到达点',
   'pg.frame.relayConfirmMsgAfter': '写入本机节点配置。',
   'pg.frame.relayConfirmDetail': '将走与「网络管理」相同的配置存储、校验与回滚逻辑，可随时撤销。',
+  'pg.frame.relayConfirmMonitorNote': '注意：本次同时开启云监测自动上报（向该监测台发送设备标识、别名与网络指标）。',
+  'pg.frame.relayConfirmTokenNote': '注意：本次会写入非盲中继准入令牌（不回显明文），保存后需重启节点生效。',
   'pg.frame.relayConfirmOk': '确认写入',
   'pg.frame.relayApplyCancelled': '用户取消了中继配置写入',
   'pg.frame.edgeIpMissingArg': 'relay.edge_ip.apply 需要 ip',

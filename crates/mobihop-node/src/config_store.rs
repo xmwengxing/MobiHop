@@ -779,6 +779,7 @@ impl FileConfigStore {
             "exitNode" => "远端出口节点",
             "exitCapability" => "本机出口能力",
             "monitoring" => "云监测台自动上报",
+            "relayToken" => "中继准入令牌",
             _ => "配置项",
         }
     }
@@ -824,6 +825,9 @@ impl FileConfigStore {
         }
         if !same_relays(old, new) {
             live_fields.push("relays".into());
+        }
+        if old.relay_token != new.relay_token {
+            restart_fields.push("relayToken".into());
         }
         if old.edge != new.edge {
             live_fields.push("edge".into());
@@ -1169,6 +1173,9 @@ impl FileConfigStore {
                 "control_enrollment_token",
                 normalize_optional(Some(token)),
             );
+        }
+        if let Some(token) = update.relay_token.as_deref() {
+            insert_optional(table, "relay_token", normalize_optional(Some(token)));
         }
         // N6 / Phase 1：边缘房间（官方默认 / 手动 / 关闭）与固定连接 IP 三态。
         apply_edge_update(table, update)?;
@@ -3452,6 +3459,17 @@ fn collect_update_issues(
             ));
         }
     }
+    if let Some(raw) = update.relay_token.as_deref() {
+        let token = raw.trim();
+        if token.len() < 8 || token.len() > 4096 {
+            issues.push(issue(
+                "relayToken",
+                "中继准入令牌长度需为 8–4096 字节（不修改请传 null）",
+            ));
+        } else if token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            issues.push(issue("relayToken", "中继准入令牌不能包含空白或控制字符"));
+        }
+    }
     collect_edge_issues(update, &mut issues);
     // P0-6：出口节点 / 本机出口能力。两者都只在显式给出时校验（`None` = 保持原值）。
     if let Some(raw) = update.exit_node.as_deref() {
@@ -4564,7 +4582,42 @@ ws_fingerprint = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
             monitoring_endpoint: None,
             monitoring_token: None,
             monitoring_interval_secs: None,
+            relay_token: None,
         }
+    }
+
+    #[test]
+    fn relay_token_is_write_only_and_reports_restart_required() {
+        let (_dir, store) = store();
+        let snap = store.read().unwrap();
+        let mut update = update_from(&snap);
+        update.relay_token = Some("relay-token-secret-abcdef123456".into());
+        let updated = store.apply(update, &snap.revision).unwrap();
+        assert!(updated.relay_token_configured);
+        let json = serde_json::to_string(&updated).unwrap();
+        assert!(
+            !json.contains("relay-token-secret-abcdef123456"),
+            "快照不得回显明文令牌：{json}"
+        );
+        let info = updated.live_apply.as_ref().expect("live_apply info");
+        assert!(
+            info.requires_restart,
+            "relay_token 变化必须如实报告需要重启"
+        );
+        assert!(
+            info.restart_fields.iter().any(|f| f == "relayToken"),
+            "{:?}",
+            info.restart_fields
+        );
+
+        // 后续其它配置更新传 None 时必须保留已有令牌（快照 relay_token_configured 仍为 true），不得误清。
+        let mut next = update_from(&updated);
+        next.relay_token = None;
+        let kept = store.apply(next, &updated.revision).unwrap();
+        assert!(
+            kept.relay_token_configured,
+            "传 None 后续更新不得清除已保存的 relay_token"
+        );
     }
 
     #[test]

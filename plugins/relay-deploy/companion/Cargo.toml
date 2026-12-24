@@ -1,6 +1,6 @@
 [package]
 name = "mobihop-relay-deploy"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "AGPL-3.0-only"
 description = "MobiHop 官方中继部署插件 Companion：Cloudflare 部署/账号/回滚/删除、VPS 脚本生成与解析、边缘优选 IP 探测与多流压测"

@@ -49,6 +49,12 @@ pub struct RelayEndpointApplyRequest {
     /// 关联的 Worker 名（用于定位本机 0600 监测秘密文件，可选）。
     #[serde(default)]
     pub monitoring_worker_name: Option<String>,
+    /// 自建非盲令牌中继的准入令牌（只写秘密，不回显；`None` = 保持节点原有 `relay_token`）。
+    #[serde(default)]
+    pub relay_token: Option<String>,
+    /// 自建 UDP 中继是否同时启用 TCP 传输（缺省 false 保持兼容）。
+    #[serde(default)]
+    pub tcp: Option<bool>,
 }
 
 /// `POST /api/v1/relay/deploy/apply` 响应。
@@ -64,4 +70,31 @@ pub struct RelayEndpointApplyResult {
     pub requires_restart: bool,
     /// 提示 / 警告。
     pub warnings: Vec<String>,
+}
+
+fn default_edge_ip_port_443() -> u16 {
+    443
+}
+
+/// `POST /api/v1/relay/edge-ips/apply` 请求（Phase 5）：宿主确认后把一条优选 IP 应用为自建边缘房间的固定连接 IP。
+///
+/// 安全约束：**只有 Bearer 控制面调用方可调用**（插件经 `/ui/rpc` 不可直接调用）；
+/// Core 会再次校验当前边缘模式必须是 `custom`，且当前 `edgeUrl` 的 `(域名, 端口)` 与请求里该 IP
+/// 验证时的 `(targetDomain, port)` 完全一致，防止把给域 X 测出的 IP 套到域 Y。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayEdgeIpApplyRequest {
+    /// 写操作确认位；缺省 false 时拒绝。
+    #[serde(default)]
+    pub confirm: bool,
+    /// 要固定的公网 IP（IPv4 或 IPv6 字面地址，不接受带端口字符串）。
+    pub ip: String,
+    /// 该 IP 验证时对应的目标边缘域名（必须与当前 custom `edgeUrl` 域名一致）。
+    pub target_domain: String,
+    /// 验证目标端口（默认 443，必须与当前 custom `edgeUrl` 端口一致）。
+    #[serde(default = "default_edge_ip_port_443")]
+    pub port: u16,
+    /// 可选期望的 `revision`（乐观锁；缺省用当前最新 revision）。
+    #[serde(default)]
+    pub expected_revision: Option<String>,
 }

@@ -158,6 +158,17 @@ Step 'ui unit tests' {
     } finally { Pop-Location }
 }
 
+# relay-deploy 插件 iframe UI 纯逻辑行为测试（logic.js 状态机 / 脱敏 / 轮询退避 / GUI 边界）。
+Step 'relay-deploy ui logic' {
+    if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+        Write-Host 'FAILED: 未安装 node —— relay-deploy UI logic 测试无法执行' -ForegroundColor Red
+        $global:LASTEXITCODE = 1
+        return
+    }
+    & node --test (Join-Path $root 'plugins\relay-deploy\plugin\tests\logic.test.cjs')
+    if ($LASTEXITCODE -ne 0) { $global:LASTEXITCODE = 1 }
+}
+
 # 主题与触控基线的**真实浏览器**审计（P1-6）：40px 是命中区要求、浅色对比度也只有
 # 渲染后才知道，`min-height` 会被 `display: inline` 忽略 —— 纯静态检查挡不住。
 # 需要本机 Chrome；缺失时如实失败，不静默跳过。
@@ -213,14 +224,27 @@ Step 'npm packaging check' {
     & node packaging/npm/scripts/prepare-npm-packages.mjs --check
 }
 
-# Phase 3：官方内置插件「中继部署」Companion（独立 workspace）单测。
-Step 'relay-deploy plugin companion' {
+# 官方内置插件「中继部署」Companion（独立 workspace，根 cargo --workspace 覆盖不到）：
+# fmt / clippy / test 分开成独立 Step，避免后一条命令掩盖前一条失败。
+Step 'fmt (relay-deploy plugin companion)' {
+    Push-Location (Join-Path $root 'plugins\relay-deploy\companion')
+    try { cargo fmt --all -- --check } finally { Pop-Location }
+}
+Step 'clippy (relay-deploy plugin companion)' {
+    Push-Location (Join-Path $root 'plugins\relay-deploy\companion')
+    try { cargo clippy -j 2 --all-targets -- -D warnings } finally { Pop-Location }
+}
+Step 'test (relay-deploy plugin companion)' {
     Push-Location (Join-Path $root 'plugins\relay-deploy\companion')
     try { cargo test -j 2 } finally { Pop-Location }
 }
 
 if (-not $SkipDeny) {
     Step 'deny (主 workspace)' { cargo deny --locked check licenses bans advisories sources }
+    Step 'deny (relay-deploy plugin companion)' {
+        Push-Location (Join-Path $root 'plugins\relay-deploy\companion')
+        try { cargo deny --locked --config (Join-Path $root 'deny.toml') check licenses bans advisories sources } finally { Pop-Location }
+    }
 }
 
 if (-not $SkipDesktop) {

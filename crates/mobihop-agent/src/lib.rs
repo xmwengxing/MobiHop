@@ -41,7 +41,9 @@ pub use identity::{
 };
 pub use mcp::{AgentTransport, LocalToolHandler, McpBridge, RpcId, RpcRequest, RpcResponse};
 pub use mcp_http::build_router as build_mcp_http_router;
-pub use mcp_http::run_http as run_mcp_http;
+pub use mcp_http::{
+    load_or_create_http_token, mcp_http_token_path, run_http as run_mcp_http, MCP_HTTP_TOKEN_FILE,
+};
 pub use registry::{ExposedTool, ToolRegistry};
 pub use remote::RemoteAgentEndpoint;
 pub use sandbox::{

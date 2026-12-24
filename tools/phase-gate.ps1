@@ -110,12 +110,19 @@ if ($rootManifestChanged) {
 }
 
 $rustChanged = @($paths | Where-Object { $_ -match '\.rs$' -or $_ -match '(^|/)Cargo\.toml$' }).Count -gt 0
-$uiChanged = @($paths | Where-Object { $_ -match '^ui/' }).Count -gt 0
+$uiChanged = @($paths | Where-Object { $_ -match '^ui/' -or $_ -match '^plugins/[^/]+/plugin/ui/' }).Count -gt 0
 $edgeChanged = @($paths | Where-Object { $_ -match '^edge/' }).Count -gt 0
 $desktopChanged = @($paths | Where-Object { $_ -match '^crates/mhop-desktop/' }).Count -gt 0
-$pluginChanged = @($paths | Where-Object { $_ -match '^plugins/' -or $_ -match '^crates/mhop-plugin' }).Count -gt 0
 $psChanged = @($paths | Where-Object { $_ -match '\.ps1$' })
-$pluginWasmFeature = @($paths | Where-Object { $_ -match '^plugins/' -or $_ -match '^crates/mhop-plugin-host/' }).Count -gt 0
+# 只有 Wasm 宿主本身变化才跑 plugin-wasm 特性测试；native 插件或插件 UI 变化不触发 Wasm 测试。
+# Manifest / Host API / RPC 契约变化由上面的包映射驱动对应 crate 测试覆盖。
+$pluginWasmFeature = @($paths | Where-Object { $_ -match '^crates/mhop-plugin-host/' }).Count -gt 0
+# relay-deploy Companion 是独立 workspace：其源码、共享 contract 或内嵌 Worker 源变化都要跑其全套检查。
+$relayCompanionChanged = @($paths | Where-Object {
+    $_ -match '^plugins/relay-deploy/companion/' -or
+    $_ -match '^crates/mhop-relay-contract/' -or
+    $_ -match '^edge/cf-worker-relay/'
+}).Count -gt 0
 
 # ---------- 包名映射 ----------
 $packageArgs = @()
@@ -213,14 +220,25 @@ if ($pluginWasmFeature -and -not $script:hardFail) {
     }
 }
 
-# Phase 3：官方内置插件（独立 workspace）的 Companion 单测。
-if ($pluginChanged -and -not $script:hardFail) {
-    foreach ($pluginDir in @('plugins/relay-deploy/companion')) {
-        if (-not (Test-Path (Join-Path $root (Join-Path $pluginDir 'Cargo.toml')))) { continue }
-        if (@($paths | Where-Object { $_ -match [regex]::Escape($pluginDir) }).Count -eq 0) { continue }
-        Step "plugin companion test ($pluginDir)" {
-            Push-Location (Join-Path $root $pluginDir)
-            try { cargo test -j 2 } finally { Pop-Location }
+# 官方内置插件 relay-deploy（独立 workspace）的 fmt / clippy / test；不能只看 cargo test 的退出码掩盖前序失败。
+if ($relayCompanionChanged -and -not $script:hardFail) {
+    $relayDir = Join-Path $root 'plugins/relay-deploy/companion'
+    if (Test-Path (Join-Path $relayDir 'Cargo.toml')) {
+        Step 'fmt (relay companion)' {
+            Push-Location $relayDir
+            try { cargo fmt --all -- --check } finally { Pop-Location }
+        }
+        if (-not $script:hardFail) {
+            Step 'clippy (relay companion)' {
+                Push-Location $relayDir
+                try { cargo clippy -j 2 --all-targets -- -D warnings } finally { Pop-Location }
+            }
+        }
+        if (-not $script:hardFail) {
+            Step 'test (relay companion)' {
+                Push-Location $relayDir
+                try { cargo test -j 2 } finally { Pop-Location }
+            }
         }
     }
 }
@@ -240,6 +258,18 @@ if ($uiChanged -and -not $script:hardFail) {
             Step 'ui views' {
                 Push-Location (Join-Path $root 'ui')
                 try { npm run test:views } finally { Pop-Location }
+            }
+        }
+        if (-not $script:hardFail) {
+            Step 'ui plugin-center' {
+                Push-Location (Join-Path $root 'ui')
+                try { npm run test:plugin-center } finally { Pop-Location }
+            }
+        }
+        if (-not $script:hardFail) {
+            Step 'relay-deploy ui logic' {
+                Push-Location $root
+                try { node --test (Join-Path $root 'plugins\relay-deploy\plugin\tests\logic.test.cjs') } finally { Pop-Location }
             }
         }
     }

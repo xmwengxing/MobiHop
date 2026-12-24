@@ -1460,3 +1460,172 @@ native_rpc = true
 
     let _ = std::fs::remove_dir_all(&data);
 }
+
+struct StaticEdgeConfigStore {
+    snap: mhop_rpc::config::NodeConfigSnapshot,
+}
+
+impl mhop_rpc::config::NodeConfigStore for StaticEdgeConfigStore {
+    fn read(
+        &self,
+    ) -> Result<mhop_rpc::config::NodeConfigSnapshot, mhop_rpc::config::ConfigStoreError> {
+        Ok(self.snap.clone())
+    }
+    fn validate(
+        &self,
+        _update: &mhop_rpc::config::NodeConfigUpdate,
+    ) -> Result<mhop_rpc::config::NodeConfigValidation, mhop_rpc::config::ConfigStoreError> {
+        Ok(mhop_rpc::config::NodeConfigValidation {
+            valid: true,
+            errors: Vec::new(),
+        })
+    }
+    fn apply(
+        &self,
+        _update: mhop_rpc::config::NodeConfigUpdate,
+        _expected_revision: &str,
+    ) -> Result<mhop_rpc::config::NodeConfigSnapshot, mhop_rpc::config::ConfigStoreError> {
+        Ok(self.snap.clone())
+    }
+    fn rollback(
+        &self,
+        _expected_revision: &str,
+    ) -> Result<mhop_rpc::config::NodeConfigSnapshot, mhop_rpc::config::ConfigStoreError> {
+        Ok(self.snap.clone())
+    }
+}
+
+fn edge_test_snapshot(
+    mode: &str,
+    url: Option<&str>,
+    ip: Option<&str>,
+) -> mhop_rpc::config::NodeConfigSnapshot {
+    mhop_rpc::config::NodeConfigSnapshot {
+        revision: "rev-1".into(),
+        network_name: "test-net".into(),
+        node_alias: None,
+        listen: "0.0.0.0:51820".into(),
+        tcp_listen: None,
+        virtual_ipv4: Some("10.77.0.1/24".into()),
+        virtual_ipv6: None,
+        virtual_ipv4_auto: false,
+        seeds: Vec::new(),
+        relays: Vec::new(),
+        psk_configured: true,
+        relay_token_configured: false,
+        updated_at_ms: Some(1),
+        rollback_available: false,
+        live_apply: None,
+        mtu: 1384,
+        port_mapping: "off".into(),
+        port_mapping_lease_secs: None,
+        port_mapping_gateway: None,
+        unified_tunnel: false,
+        exit_capability: None,
+        exit_fail_mode: None,
+        exit_proxy_endpoint: None,
+        exit_quota_bytes: None,
+        exit_quota_flows: None,
+        exit_node: None,
+        control_endpoint: None,
+        control_enrollment_configured: false,
+        edge_url: url.map(str::to_string),
+        edge_connect_ip: ip.map(str::to_string),
+        edge_mode: Some(mode.into()),
+        edge_connect_ip_mode: Some("autoDns".into()),
+        edge_official_available: true,
+        monitoring_enabled: false,
+        monitoring_endpoint: None,
+        monitoring_token_configured: false,
+        monitoring_interval_secs: 30,
+        static_routes: Vec::new(),
+        advertise_subnets: Vec::new(),
+        gateway_mode: None,
+        gateway_lan_ip: None,
+        gateway_lan_interface: None,
+        dns_upstreams: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn relay_edge_config_get_requires_network_read_and_never_leaks_official_domain() {
+    let data = unique_dir("edge-config-get");
+    install_plugin(&data, PLUGIN, false).await;
+    install_plugin_with(&data, PLUGIN_C, &["network_read = true"]).await;
+
+    let custom_snap = edge_test_snapshot(
+        "custom",
+        Some("wss://my-relay.example.com:8443"),
+        Some("104.16.8.8"),
+    );
+    let state = test_state(&data);
+    state.attach_config_store(Arc::new(StaticEdgeConfigStore { snap: custom_snap }));
+    let addr = spawn_server(state.clone()).await;
+
+    // PLUGIN 无 network.read -> -32003。
+    let s_a = create_session(addr, PLUGIN).await;
+    let ta = s_a["session"].as_str().unwrap();
+    let denied = rpc(
+        addr,
+        PLUGIN,
+        ta,
+        "relay.edge_config.get",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(denied["error"]["code"], -32003, "{denied}");
+
+    // PLUGIN_C 有 network.read -> custom 模式回传自建域名/固定 IP/目标端口供优选页预填。
+    let s_c = create_session(addr, PLUGIN_C).await;
+    let tc = s_c["session"].as_str().unwrap();
+    let got = rpc(
+        addr,
+        PLUGIN_C,
+        tc,
+        "relay.edge_config.get",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(got["result"]["isCustom"], true, "{got}");
+    assert_eq!(got["result"]["targetDomain"], "my-relay.example.com");
+    assert_eq!(got["result"]["port"], 8443);
+    assert_eq!(got["result"]["edgeConnectIp"], "104.16.8.8");
+
+    // 切到官方模式（并故意残留毒化 url/ip 字段）：Host API 绝不回传官方域名或 IP。
+    let official_snap = edge_test_snapshot(
+        "official",
+        Some("wss://official-poison-domain.example"),
+        Some("104.77.77.77"),
+    );
+    let state_off = test_state(&data);
+    state_off.attach_config_store(Arc::new(StaticEdgeConfigStore {
+        snap: official_snap,
+    }));
+    let addr_off = spawn_server(state_off).await;
+    let s_off = create_session(addr_off, PLUGIN_C).await;
+    let t_off = s_off["session"].as_str().unwrap();
+    let got_off = rpc(
+        addr_off,
+        PLUGIN_C,
+        t_off,
+        "relay.edge_config.get",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(got_off["result"]["mode"], "official", "{got_off}");
+    assert_eq!(got_off["result"]["isCustom"], false);
+    assert!(got_off["result"]["edgeUrl"].is_null());
+    assert!(got_off["result"]["edgeConnectIp"].is_null());
+    assert!(got_off["result"]["targetDomain"].is_null());
+    let raw_text = got_off.to_string();
+    assert!(
+        !raw_text.contains("official-poison-domain"),
+        "官方域名不得泄露：{raw_text}"
+    );
+    assert!(
+        !raw_text.contains("104.77.77.77"),
+        "官方 IP 不得泄露：{raw_text}"
+    );
+
+    let _ = std::fs::remove_dir_all(&data);
+}

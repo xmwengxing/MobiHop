@@ -147,6 +147,8 @@ export const pluginsGuiEn: Record<keyof typeof pluginsGuiZh, string> = {
   'pg.frame.relayConfirmMsgBefore': 'The plugin requests writing endpoint',
   'pg.frame.relayConfirmMsgAfter': 'to local node configuration.',
   'pg.frame.relayConfirmDetail': 'Uses the same config store, validation, and rollback path as Network Management. You can revert anytime.',
+  'pg.frame.relayConfirmMonitorNote': 'Note: this also enables cloud monitoring reports (device ID, alias, and network metrics are sent to that monitor).',
+  'pg.frame.relayConfirmTokenNote': 'Note: this writes a non-blind relay token (never echoed in plaintext); a node restart is required for it to take effect.',
   'pg.frame.relayConfirmOk': 'Apply',
   'pg.frame.relayApplyCancelled': 'User cancelled relay config write',
   'pg.frame.edgeIpMissingArg': 'relay.edge_ip.apply requires ip',

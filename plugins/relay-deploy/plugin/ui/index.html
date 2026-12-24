@@ -1,237 +1,351 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>中继部署</title>
-<style>
-  :root { color-scheme: dark; }
-  * { box-sizing: border-box; }
-  body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; background: #0b1220; color: #e2e8f0; font-size: 13px; line-height: 1.5; }
-  header { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid #1e293b; background: #0f172a; }
-  header h1 { font-size: 14px; margin: 0; font-weight: 600; color: #f1f5f9; }
-  .badge { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px; font-size: 11px; border: 1px solid #334155; color: #94a3b8; }
-  .badge.ok { border-color: #065f46; color: #6ee7b7; background: rgba(16,185,129,.1); }
-  .badge.warn { border-color: #92400e; color: #fcd34d; background: rgba(245,158,11,.1); }
-  .dot { width: 7px; height: 7px; border-radius: 50%; background: #64748b; }
-  .dot.ok { background: #34d399; } .dot.warn { background: #fbbf24; }
-  nav { display: flex; gap: 4px; padding: 8px 16px 0; border-bottom: 1px solid #1e293b; }
-  nav button { background: transparent; border: 0; color: #94a3b8; padding: 8px 14px; cursor: pointer; border-bottom: 2px solid transparent; font-size: 13px; }
-  nav button.active { color: #67e8f9; border-bottom-color: #22d3ee; }
-  main { padding: 14px 16px 28px; max-width: 1100px; }
-  section.panel { display: none; } section.panel.active { display: block; }
-  .card { border: 1px solid #1e293b; border-radius: 10px; padding: 12px 14px; margin-bottom: 12px; background: #0f172a; }
-  .card h2 { margin: 0 0 8px; font-size: 13px; color: #cbd5e1; font-weight: 600; }
-  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; margin-bottom: 8px; }
-  label { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: #94a3b8; min-width: 140px; flex: 1 1 160px; }
-  input, select, textarea { width: 100%; background: #0b1220; border: 1px solid #334155; border-radius: 6px; color: #e2e8f0; padding: 6px 8px; font-size: 12px; font-family: inherit; }
-  textarea { min-height: 70px; resize: vertical; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
-  input[type=checkbox] { width: auto; }
-  .check { flex-direction: row; align-items: center; gap: 6px; min-width: 0; }
-  button.primary, button.ghost, button.danger { border-radius: 6px; padding: 6px 12px; font-size: 12px; cursor: pointer; }
-  button.primary { background: linear-gradient(135deg, rgba(34,211,238,.25), rgba(139,92,246,.25)); border: 1px solid rgba(34,211,238,.4); color: #cffafe; }
-  button.ghost { background: #111c33; border: 1px solid #334155; color: #cbd5e1; }
-  button.danger { background: rgba(244,63,94,.15); border: 1px solid rgba(244,63,94,.4); color: #fecdd3; }
-  button:disabled { opacity: .45; cursor: not-allowed; }
-  .muted { color: #64748b; font-size: 11px; }
-  .ok-msg { color: #6ee7b7; } .err-msg { color: #fda4af; }
-  pre { margin: 6px 0 0; padding: 10px; background: #0b1220; border: 1px solid #1e293b; border-radius: 8px; overflow: auto; max-height: 280px; font-size: 11px; color: #cbd5e1; }
-  table { width: 100%; border-collapse: collapse; font-size: 12px; }
-  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #1e293b; vertical-align: top; }
-  th { color: #94a3b8; font-weight: 500; font-size: 11px; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 4px 10px; }
-  .hidden { display: none !important; }
-  .job { font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: #93c5fd; }
-  .progress { height: 5px; background: #1e293b; border-radius: 999px; overflow: hidden; margin: 6px 0; }
-  .progress > div { height: 100%; width: 35%; background: linear-gradient(90deg, #22d3ee, #8b5cf6); animation: slide 1.2s infinite ease-in-out; }
-  @keyframes slide { 0% { margin-left: -35%; } 100% { margin-left: 100%; } }
-  code { font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: #67e8f9; }
-  .dialog-mask { position: fixed; inset: 0; background: rgba(2,6,23,.72); display: flex; align-items: center; justify-content: center; z-index: 50; padding: 16px; }
-  .dialog { width: min(440px, 100%); background: #0f172a; border: 1px solid #334155; border-radius: 12px; padding: 14px 16px; box-shadow: 0 20px 60px rgba(0,0,0,.5); }
-  .dialog h3 { margin: 0 0 8px; font-size: 13px; color: #f1f5f9; }
-  .dialog p { margin: 0 0 10px; color: #cbd5e1; font-size: 12px; white-space: pre-wrap; }
-  .dialog .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
-</style>
+<link rel="stylesheet" href="./style.css">
 </head>
 <body>
 <header>
-  <h1>中继部署</h1>
+  <h1 data-i18n="appTitle">中继部署</h1>
   <span class="badge" id="host-badge"><span class="dot" id="host-dot"></span><span id="host-state">等待宿主握手…</span></span>
-  <span class="badge" id="native-badge">Companion: 未检测</span>
+  <span class="badge" id="native-badge">Companion: 检测中</span>
 </header>
-<nav>
-  <button type="button" data-tab="instances" class="active">部署实例与账号</button>
-  <button type="button" data-tab="deploy">部署方式（CF / VPS）</button>
-  <button type="button" data-tab="edge">边缘优选 IP 与压测</button>
-</nav>
-<main>
-  <div id="notice" class="ok-msg hidden"></div>
-  <div id="error" class="err-msg hidden"></div>
+<div id="notice" class="notice-box hidden" role="status" aria-live="polite"></div>
+<div id="error" class="notice-box hidden" role="alert"></div>
 
-  <!-- 页签 1：部署实例与账号管理 -->
-  <section class="panel active" id="panel-instances">
+<!-- GUI（快速面板）专属只读摘要视图：非 GUI surface 时由 app.js 从 DOM 彻底移除 -->
+<div id="view-gui" class="view hidden">
+  <main>
     <div class="card">
-      <h2>Cloudflare 账号</h2>
-      <div class="row">
-        <label>API Token（只进不回）<input id="acc-token" type="password" placeholder="Cloudflare API Token" autocomplete="off"></label>
-        <label>账号 ID（可选）<input id="acc-id" type="text" placeholder="32 位 hex；留空自动识别"></label>
-        <label>备注名（可选）<input id="acc-label" type="text" placeholder="如：我的 CF 账号"></label>
-        <button type="button" class="primary" id="btn-acc-save">校验并保存账号</button>
-      </div>
-      <div class="muted">需要 Workers Scripts:Edit、Durable Objects:Edit、D1:Edit、Zone:Read/DNS:Edit 权限。令牌只进不回，响应仅显示掩码。</div>
-      <table id="accounts-table"><thead><tr><th>备注</th><th>账号</th><th>Token</th><th>托管域名</th><th>同步时间</th><th>操作</th></tr></thead><tbody></tbody></table>
+      <h2 data-i18n="guiTitle">中继快速状态</h2>
+      <p class="muted" data-i18n="guiDesc">快速面板只提供状态查看与已有中继切换。</p>
+      <p><strong data-i18n="guiCurrentEdge">当前边缘</strong>：<span id="gui-edge-text" class="num">—</span></p>
+      <p class="muted" data-i18n="guiPrivacyNote">此处不显示也不输入任何 Token 或密码</p>
     </div>
     <div class="card">
-      <h2>已保存的中继实例</h2>
       <div class="row">
-        <label>账号引用（可选）<input id="inst-account" type="text" placeholder="留空则用手填 Token/账号 ID"></label>
-        <label>API Token（可选）<input id="inst-token" type="password" placeholder="仅查实例时使用" autocomplete="off"></label>
-        <label>账号 ID（可选）<input id="inst-account-id" type="text" placeholder="32 位 hex"></label>
-        <button type="button" class="ghost" id="btn-inst-load">刷新实例</button>
+        <label><span data-i18n="guiSelectRelay">选择已有中继</span><select id="gui-relay-select"></select></label>
+        <button type="button" class="primary" id="btn-gui-apply" data-i18n="guiApplySelected">应用到本机</button>
       </div>
-      <table id="instances-table"><thead><tr><th>Worker</th><th>绑定域名</th><th>监测库</th><th>操作</th></tr></thead><tbody></tbody></table>
       <div class="row">
-        <label>Worker 名称（回滚/删除）<input id="inst-worker" type="text" placeholder="mobihop-edge-relay"></label>
-        <label>回滚到版本号（可选）<input id="inst-version" type="number" min="1" placeholder="留空 = 上一版本"></label>
-        <button type="button" class="ghost" id="btn-inst-rollback">回滚 Worker</button>
-        <button type="button" class="danger" id="btn-inst-delete">删除 Worker</button>
+        <button type="button" class="ghost" id="btn-gui-open-webui" data-i18n="guiOpenFullAdd">在完整控制台添加 / 管理</button>
+        <button type="button" class="ghost" id="btn-gui-open-network" data-i18n="guiOpenNetwork">在完整控制台调整网络设置</button>
       </div>
+      <p class="muted"><span data-i18n="activeJobsTitle">进行中的后台作业</span>：<span id="gui-jobs-text" class="num">0</span></p>
     </div>
-    <div class="card">
-      <h2>本机实例注册表</h2>
-      <div class="row"><button type="button" class="ghost" id="btn-registry">刷新注册表</button></div>
-      <table id="registry-table"><thead><tr><th>名称</th><th>类型</th><th>地址</th><th>监测</th><th>操作</th></tr></thead><tbody></tbody></table>
-    </div>
-  </section>
-
-  <!-- 页签 2：部署方式 CF / VPS -->
-  <section class="panel" id="panel-deploy">
-    <div class="card">
-      <h2>Cloudflare 盲中继一键部署</h2>
-      <div class="row">
-        <label>账号引用（可选）<input id="cf-account-ref" type="text" placeholder="已保存账号引用 ID"></label>
-        <label>API Token（只进不回）<input id="cf-token" type="password" placeholder="未用账号引用时填写" autocomplete="off"></label>
-        <label>账号 ID（可选）<input id="cf-account-id" type="text" placeholder="32 位 hex"></label>
-        <label>自定义域名（必须）<input id="cf-domain" type="text" placeholder="relay.example.com"></label>
-      </div>
-      <div class="row">
-        <label>Worker 名称<input id="cf-worker" type="text" value="mobihop-edge-relay"></label>
-        <label>D1 数据库名<input id="cf-d1" type="text" placeholder="留空 = &lt;worker&gt;-monitor"></label>
-        <label>监测台密码（可选）<input id="cf-mon-pass" type="password" placeholder="留空自动生成，只返回一次" autocomplete="off"></label>
-        <label>上报令牌（可选）<input id="cf-mon-token" type="password" placeholder="留空自动生成" autocomplete="off"></label>
-      </div>
-      <div class="row">
-        <label class="check"><input type="checkbox" id="cf-signaling-only"> 纯信令模式（仅转发信令帧，业务数据不走此中继；仍保留云监测台）</label>
-      </div>
-      <div class="row">
-        <label class="check"><input type="checkbox" id="cf-save-account"> 部署时保存本次令牌为本机账号</label>
-        <label>账号备注（可选）<input id="cf-save-label" type="text" placeholder="保存账号时的备注名"></label>
-        <button type="button" class="primary" id="btn-cf-deploy">开始部署（异步作业）</button>
-      </div>
-      <div id="cf-progress" class="hidden"><div class="progress"><div></div></div><div class="job" id="cf-job"></div></div>
-      <div id="cf-result" class="hidden">
-        <pre id="cf-result-json"></pre>
-        <div class="row">
-          <button type="button" class="primary" id="btn-cf-apply">应用为当前到达点</button>
-          <label class="check"><input type="checkbox" id="cf-apply-monitor"> 同时开启云监测自动上报</label>
-        </div>
-      </div>
-    </div>
-    <div class="card">
-      <h2>云服务器 / VPS 自建中继</h2>
-      <div class="row">
-        <label>服务器公网地址<input id="vps-addr" type="text" placeholder="IP 或 IP:端口"></label>
-        <label>监听端口（可选）<input id="vps-port" type="number" min="1" max="65535" placeholder="52018"></label>
-        <label class="check"><input type="checkbox" id="vps-blind" checked> 零知识盲中继（--relay-only）</label>
-        <button type="button" class="primary" id="btn-vps-prepare">生成一键安装命令</button>
-      </div>
-      <pre id="vps-command" class="hidden"></pre>
-      <div class="row" style="margin-top:8px">
-        <label>粘贴 --init 输出（回填到达点）<textarea id="vps-output" placeholder="MOBIHOP_RELAY_ADDR=...&#10;MOBIHOP_RELAY_NODE_ID=..."></textarea></label>
-        <button type="button" class="ghost" id="btn-vps-parse">解析输出</button>
-        <button type="button" class="ghost" id="btn-vps-save">登记到实例清单</button>
-        <button type="button" class="primary" id="btn-vps-apply">应用到本机</button>
-      </div>
-      <div id="vps-parsed" class="muted"></div>
-    </div>
-  </section>
-
-  <!-- 页签 3：边缘优选 IP 与多流压测 -->
-  <section class="panel" id="panel-edge">
-    <div class="card">
-      <h2>88 源边缘优选 IP 探测</h2>
-      <div class="row">
-        <label>目标边缘域名（TLS SNI / Host）<input id="edge-domain" type="text" placeholder="relay.example.com"></label>
-        <label>端口<input id="edge-port" type="number" min="1" max="65535" value="443"></label>
-        <label>最多候选<input id="edge-max" type="number" min="1" max="400" value="120"></label>
-        <label>并发<input id="edge-conc" type="number" min="1" max="64" value="24"></label>
-      </div>
-      <div class="row">
-        <label class="check"><input type="checkbox" id="edge-speed"> 开启阶段三多流下行压测</label>
-        <label>压测候选数<input id="edge-speed-top" type="number" min="1" max="20" value="6"></label>
-        <label>单 IP 并发连接<input id="edge-speed-conns" type="number" min="1" max="8" value="4"></label>
-        <label>单 IP 时长（毫秒）<input id="edge-speed-ms" type="number" min="2000" max="10000" value="5000"></label>
-      </div>
-      <div class="row">
-        <label>自定义候选 IP / 域名（可选）<textarea id="edge-custom" placeholder="支持多行、逗号、IP:端口、IP#备注、CSV、JSON"></textarea></label>
-        <label>自定义来源 URL（每行一个，可选）<textarea id="edge-sources" placeholder="https://..."></textarea></label>
-      </div>
-      <div class="card" style="margin:8px 0">
-        <h2>内置数据源（勾选参与本次探测）</h2>
-        <div class="row">
-          <button type="button" class="ghost" id="btn-edge-sources-load">加载 88 源清单</button>
-          <button type="button" class="ghost" id="btn-edge-sources-all">全选</button>
-          <button type="button" class="ghost" id="btn-edge-sources-none">清空</button>
-          <span class="muted" id="edge-sources-count"></span>
-        </div>
-        <div class="grid" id="edge-sources-grid"></div>
-      </div>
-      <div class="row">
-        <label class="check"><input type="checkbox" id="edge-save" checked> 探测完成后写入本机优选清单</label>
-        <label>本次覆盖规则（可选）<select id="edge-rule"><option value="">沿用本机策略</option><option value="mergeFastest">mergeFastest（合并取最快）</option><option value="replace">replace（覆盖非置顶）</option><option value="appendKeepPinned">appendKeepPinned（增量保留置顶）</option></select></label>
-        <button type="button" class="primary" id="btn-edge-probe">开始探测（异步作业）</button>
-        <button type="button" class="ghost" id="btn-edge-get">刷新本机清单</button>
-      </div>
-      <div id="edge-progress" class="hidden"><div class="progress"><div></div></div><div class="job" id="edge-job"></div></div>
-      <div id="edge-result" class="hidden"><pre id="edge-result-json"></pre></div>
-    </div>
-    <div class="card">
-      <h2>本机优选清单（固定连接 IP 候选）</h2>
-      <div class="row">
-        <label>上限<input id="edge-policy-max" type="number" min="1" max="200" value="20"></label>
-        <label>覆盖规则<select id="edge-policy-rule"><option value="mergeFastest">mergeFastest</option><option value="replace">replace</option><option value="appendKeepPinned">appendKeepPinned</option></select></label>
-        <button type="button" class="ghost" id="btn-edge-policy">保存策略</button>
-        <label>手动 IP<input id="edge-manual-ip" type="text" placeholder="104.16.x.x"></label>
-        <label>备注<input id="edge-manual-note" type="text" placeholder="可选"></label>
-        <label class="check"><input type="checkbox" id="edge-manual-pinned"> 置顶</label>
-        <button type="button" class="ghost" id="btn-edge-add">新增/更新</button>
-        <button type="button" class="danger" id="btn-edge-clear">清空非置顶</button>
-      </div>
-      <table id="edge-table"><thead><tr><th>IP</th><th>端口</th><th>Colo</th><th>TCP</th><th>HTTP</th><th>稳态 MB/s</th><th>来源</th><th>置顶</th><th>操作</th></tr></thead><tbody></tbody></table>
-    </div>
-  </section>
-</main>
-<script src="./app.js"></script>
-<div id="confirm-dialog" class="dialog-mask hidden" role="dialog" aria-modal="true">
-  <div class="dialog">
-    <h3 id="confirm-title">确认操作</h3>
-    <p id="confirm-message"></p>
-    <div class="actions">
-      <button type="button" class="ghost" id="confirm-cancel">取消</button>
-      <button type="button" class="danger" id="confirm-ok">确认</button>
-    </div>
-  </div>
+  </main>
 </div>
-<div id="prompt-dialog" class="dialog-mask hidden" role="dialog" aria-modal="true">
+
+<!-- WebUI / 独立窗完整视图：GUI surface 时由 app.js 从 DOM 彻底移除（不渲染 Token/D1/压测表单） -->
+<div id="view-webui" class="view">
+  <nav id="webui-tabs" aria-label="中继部署导航">
+    <button type="button" data-tab="overview" class="active" data-i18n="tabOverview">我的中继</button>
+    <button type="button" data-tab="wizard" data-i18n="tabWizard">添加中继</button>
+    <button type="button" data-tab="edge" data-i18n="tabEdge">优选连接 IP</button>
+    <button type="button" data-tab="advanced" data-i18n="tabAdvanced">账号与高级设置</button>
+  </nav>
+  <main>
+    <!-- 1) 我的中继概览 -->
+    <section class="panel active" id="panel-overview">
+      <div class="card">
+        <h2 data-i18n="overviewTitle">我的中继概览</h2>
+        <p class="muted" data-i18n="overviewSub">查看当前到达点与已保存中继。</p>
+        <p><strong data-i18n="currentEdgeLabel">当前到达点</strong>：<span id="ov-edge-text" class="num">—</span></p>
+        <div class="row">
+          <button type="button" class="primary" id="btn-ov-refresh" data-i18n="btnRefreshAll">刷新状态</button>
+          <button type="button" class="ghost" id="btn-ov-undo" data-i18n="btnUndoLast">撤销上次到达点变更</button>
+          <label><span data-i18n="edgeDomainLabel">验证域名</span><input id="ov-monitor-domain" type="text" data-i18n-placeholder="monitorDomainPlaceholder" placeholder="自定义域名，如 relay.example.com"></label>
+          <button type="button" class="ghost" id="btn-ov-monitor-export" data-i18n="btnMonitorExport">在宿主安全窗口查看已存监测凭据</button>
+        </div>
+      </div>
+      <div class="card">
+        <h2 data-i18n="myRelaysTitle">已保存的中继</h2>
+        <div class="table-wrap">
+          <table id="ov-relays-table">
+            <thead><tr><th data-i18n="colRelayName">名称</th><th data-i18n="colRelayAddr">地址</th><th data-i18n="colRelayKind">类型</th><th data-i18n="colRelayMonitor">监测</th><th data-i18n="colActions">操作</th></tr></thead>
+            <tbody id="ov-relays-body"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <h2 data-i18n="activeJobsTitle">进行中的后台作业</h2>
+        <div id="ov-active-jobs"></div>
+        <p class="muted" id="ov-job-note"></p>
+      </div>
+      <div class="card">
+        <h2 data-i18n="recentJobsTitle">最近作业结果</h2>
+        <div id="ov-recent-jobs" class="muted">—</div>
+      </div>
+    </section>
+
+    <!-- 2) 三步添加中继向导（CF / VPS 自建中继 / 粘贴已有） -->
+    <section class="panel" id="panel-wizard">
+      <div class="card">
+        <h2 data-i18n="wizardTitle">三步添加中继</h2>
+        <p class="muted" data-i18n="wizardSub">支持 Cloudflare、VPS 或粘贴已有输出。</p>
+        <p class="muted">支持 Cloudflare 盲中继、VPS 自建中继（默认零知识盲中继模式，可选纯信令模式并保留云监测台），也可以直接粘贴已有的 --init 输出或 TOML 片段。每屏最多 1 个必填手填项，其余已预填或下拉选择。</p>
+        <div class="row" role="group" aria-label="添加方式">
+          <button type="button" class="btn-wiz-method primary" data-wiz-method="cf" data-i18n="wizMethodCf">Cloudflare 盲中继</button>
+          <button type="button" class="btn-wiz-method ghost" data-wiz-method="vps" data-i18n="wizMethodVps">VPS 自建中继</button>
+          <button type="button" class="btn-wiz-method ghost" data-wiz-method="existing" data-i18n="wizMethodExisting">粘贴已有输出</button>
+        </div>
+        <div class="stepper">
+          <span class="step-pill active" id="wiz-pill-0" data-i18n="wizStep1">第 1 步：来源与凭据</span>
+          <span class="step-pill" id="wiz-pill-1" data-i18n="wizStep2">第 2 步：目标与选项（已预填）</span>
+          <span class="step-pill" id="wiz-pill-2" data-i18n="wizStep3">第 3 步：执行与回填</span>
+        </div>
+
+        <!-- 第 1 步 -->
+        <div data-wiz-step="0">
+          <div id="wiz-cf-source">
+            <div class="row">
+              <label><span data-i18n="cfAccountModeLabel">使用哪个 Cloudflare 账号？</span>
+                <select id="cf-account-mode">
+                  <option value="token">输入新 API Token</option>
+                  <option value="saved">使用已保存的账号</option>
+                </select>
+              </label>
+              <label id="cf-account-wrap" class="hidden"><span data-i18n="cfAccountSelectLabel">已保存账号（下拉选择）</span><select id="cf-account-select"></select></label>
+              <label id="cf-token-wrap"><span data-i18n="cfTokenLabel">Cloudflare API Token</span><input id="cf-token" type="password" autocomplete="off" placeholder="cfut_... 或 cfat_..."></label>
+            </div>
+            <p class="muted">令牌只进入 Companion 预检内存，不会写入计划摘要；账号也可先在「账号与高级设置」保存后直接下拉选择。</p>
+          </div>
+          <div id="wiz-vps-source" class="hidden">
+            <div class="row">
+              <label><span data-i18n="vpsAddrLabel">服务器公网 IP 或域名</span><input id="vps-addr" type="text" placeholder="203.0.113.10"></label>
+            </div>
+            <p class="muted" data-i18n="vpsBlindNote">VPS 自建中继支持零知识盲中继。</p>
+          </div>
+          <div id="wiz-existing-source" class="hidden">
+            <label style="width:100%"><span data-i18n="existingPasteLabel">粘贴已有 --init 输出或配置片段</span><textarea id="existing-paste" placeholder="MOBIHOP_RELAY_ADDR=... 或 [[relays]] ..."></textarea></label>
+            <p class="muted" data-i18n="existingPasteHint">解析在本地纯内存完成，不调用外部 API。</p>
+          </div>
+        </div>
+
+        <!-- 第 2 步 -->
+        <div data-wiz-step="1" class="hidden">
+          <div id="wiz-cf-options">
+            <div class="row">
+              <label><span data-i18n="cfDomainLabel">中继自定义域名</span><input id="cf-domain" list="cf-domain-datalist" type="text" placeholder="relay.example.com"><datalist id="cf-domain-datalist"></datalist></label>
+              <label><span data-i18n="cfWorkerLabel">Worker 名称</span><input id="cf-worker" list="cf-worker-datalist" type="text" value="mobihop-edge-relay"><datalist id="cf-worker-datalist"><option value="mobihop-edge-relay"></option></datalist></label>
+            </div>
+            <details class="drawer">
+              <summary data-i18n="cfAdvSummary">高级选项（默认已填好，通常不用改）</summary>
+              <div class="row">
+                <label>账号 ID（32 位 hex，可自动识别）<input id="cf-account-id" type="text" placeholder="留空自动识别"></label>
+                <label><span data-i18n="cfD1Label">D1 监测库名称（可选）</span><input id="cf-d1" type="text" placeholder="留空自动生成"></label>
+              </div>
+              <div class="row">
+                <label><span data-i18n="cfMonPassLabel">自定义监测密码（可选）</span><input id="cf-mon-pass" type="password" autocomplete="off" placeholder="留空自动生成"></label>
+                <label><span data-i18n="cfMonTokenLabel">自定义监测 Token（可选）</span><input id="cf-mon-token" type="password" autocomplete="off" placeholder="留空自动生成"></label>
+              </div>
+              <div class="row">
+                <label class="check"><input type="checkbox" id="cf-signaling-only" checked><span data-i18n="cfSignalingOnly">纯信令模式（保留云监测台）</span></label>
+                <label class="check"><input type="checkbox" id="cf-save-account" checked><span data-i18n="cfSaveAccount">保存本次 Token 到本机账号库</span></label>
+                <label class="check"><input type="checkbox" id="cf-override"><span data-i18n="cfOverrideOrigin">域名已被其它 Worker 占用时允许改绑</span></label>
+              </div>
+            </details>
+          </div>
+          <div id="wiz-vps-options" class="hidden">
+            <div class="row">
+              <label><span data-i18n="vpsPortLabel">监听端口（默认 52018）</span><input id="vps-port" type="number" min="1" max="65535" value="52018"></label>
+              <label class="check"><input type="checkbox" id="vps-blind" checked><span data-i18n="vpsBlindLabel">零知识盲中继模式（推荐）</span></label>
+            </div>
+            <p class="muted">取消勾选盲中继则生成令牌准入中继（准入令牌通过只写配置字段回填，不回显）。</p>
+          </div>
+          <div id="wiz-existing-options" class="hidden">
+            <p class="muted">下一步会对第 1 步粘贴的输出执行纯本地解析并预览非秘密摘要。</p>
+            <button type="button" class="ghost" id="btn-existing-parse" data-i18n="vpsParseBtn">解析输出</button>
+          </div>
+        </div>
+
+        <!-- 第 3 步 -->
+        <div data-wiz-step="2" class="hidden">
+          <h3 data-i18n="wizConfirmSummaryTitle">确认执行计划</h3>
+          <div id="wiz-summary" class="notice-box card"></div>
+          <div class="row">
+            <button type="button" class="primary" id="btn-wiz-run-cf" data-i18n="wizStartCfBtn">预检并确认部署</button>
+            <button type="button" class="primary hidden" id="btn-wiz-run-existing" data-i18n="btnApply">应用为当前到达点</button>
+          </div>
+          <div id="wiz-vps-actions" class="hidden">
+            <div class="row">
+              <button type="button" class="primary" id="btn-vps-prepare" data-i18n="btnBuildVpsScript">生成自包含安装脚本</button>
+              <button type="button" class="ghost" id="btn-vps-copy" data-i18n="btnCopyScript">复制脚本</button>
+            </div>
+            <pre id="vps-command" class="hidden"></pre>
+            <div class="row">
+              <label style="width:100%"><span data-i18n="vpsPasteLabel">粘贴脚本末尾输出</span><textarea id="vps-paste" placeholder="粘贴服务器执行完成后末尾的 MOBIHOP_RELAY_* 输出"></textarea></label>
+            </div>
+            <div class="row">
+              <button type="button" class="ghost" id="btn-vps-parse" data-i18n="vpsParseBtn">解析输出</button>
+              <button type="button" class="ghost" id="btn-vps-save" data-i18n="btnSaveVpsRecord">登记到本机中继清单</button>
+            </div>
+          </div>
+          <div id="wiz-result-summary" class="muted" role="status" aria-live="polite"></div>
+          <div class="row">
+            <button type="button" class="primary hidden" id="btn-wiz-apply" data-i18n="wizApplyResultBtn">应用到本机到达点</button>
+            <button type="button" class="ghost hidden" id="btn-wiz-reveal" data-i18n="btnRevealNewPassword">在宿主安全窗口查看密码</button>
+            <button type="button" class="ghost" id="btn-wiz-undo" data-i18n="btnUndoLast">撤销上次到达点变更</button>
+          </div>
+          <p class="muted" data-i18n="wizSecretHandleNote">新密码通过一次性凭据句柄由宿主安全展示。</p>
+        </div>
+
+        <div class="row">
+          <button type="button" class="ghost" id="btn-wiz-back" data-i18n="btnPrev">上一步</button>
+          <button type="button" class="ghost" id="btn-wiz-next" data-i18n="btnNext">下一步</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3) 优选连接 IP -->
+    <section class="panel" id="panel-edge">
+      <div class="card">
+        <h2 data-i18n="edgeTitle">边缘优选连接 IP</h2>
+        <p class="muted" id="edge-target-mode-hint">按验证域名与端口分区保存优选结果；不同目标域名的 IP 不混用。</p>
+        <div class="row">
+          <label><span data-i18n="edgeDomainLabel">验证域名（TLS SNI / Host）</span><input id="edge-domain" type="text" placeholder="relay.example.com"></label>
+          <label><span data-i18n="edgePortLabel">端口</span><input id="edge-port" type="number" min="1" max="65535" value="443"></label>
+          <label><span data-i18n="edgeMaxLabel">最多候选</span><input id="edge-max" type="number" min="1" max="400" value="120"></label>
+          <label><span data-i18n="edgeConcLabel">并发</span><input id="edge-conc" type="number" min="1" max="64" value="24"></label>
+        </div>
+        <p class="muted" data-i18n="edgePrivacyNote">隐私与流量提示：候选列表将从所选外部源获取，外部源可看到你的公网 IP；开启多流压测会消耗下行流量并对测速端点产生负载。压测默认关闭。</p>
+        <div class="row">
+          <label class="check"><input type="checkbox" id="edge-speed"><span data-i18n="edgeSpeedToggle">开启阶段三多流下行压测（消耗下行流量）</span></label>
+        </div>
+        <details class="drawer">
+          <summary data-i18n="edgeSpeedAdvSummary">压测高级参数</summary>
+          <div class="row">
+            <label><span data-i18n="edgeSpeedTopLabel">压测候选数</span><input id="edge-speed-top" type="number" min="1" max="20" value="6"></label>
+            <label><span data-i18n="edgeSpeedConnsLabel">单 IP 并发连接</span><input id="edge-speed-conns" type="number" min="1" max="8" value="4"></label>
+            <label><span data-i18n="edgeSpeedMsLabel">单 IP 时长（毫秒）</span><input id="edge-speed-ms" type="number" min="2000" max="10000" value="5000"></label>
+          </div>
+        </details>
+        <div class="row">
+          <label><span data-i18n="edgeCustomCandLabel">自定义候选 IP / 域名（可选）</span><textarea id="edge-custom" placeholder="IP:端口、IP#备注"></textarea></label>
+          <label><span data-i18n="edgeCustomUrlLabel">自定义 HTTPS 源（每行一个，可选）</span><textarea id="edge-sources" placeholder="https://..."></textarea></label>
+        </div>
+        <details class="drawer">
+          <summary><span data-i18n="edgeSrcCardTitle">内置数据源</span></summary>
+          <div class="row">
+            <button type="button" class="ghost" id="btn-edge-sources-load" data-i18n="btnEdgeSourcesRefresh">刷新源清单</button>
+            <button type="button" class="ghost" id="btn-edge-sources-quick" data-i18n="btnEdgeSourcesQuick">快速优选源（少源低噪声）</button>
+            <button type="button" class="ghost" id="btn-edge-sources-all" data-i18n="btnEdgeSourcesAll">全选（当前筛选）</button>
+            <button type="button" class="ghost" id="btn-edge-sources-none" data-i18n="btnEdgeSourcesNone">清空选择</button>
+            <span class="muted" id="edge-sources-count"></span>
+          </div>
+          <div class="row">
+            <label><span data-i18n="edgeSrcSearchLabel">搜索源</span><input id="edge-src-filter" type="search" placeholder="名称 / URL / 运营商"></label>
+            <label><span data-i18n="edgeSrcOpLabel">运营商</span><select id="edge-src-operator"><option value="">全部运营商</option></select></label>
+          </div>
+          <div class="grid" id="edge-sources-grid"></div>
+        </details>
+        <div class="row">
+          <label class="check"><input type="checkbox" id="edge-save" checked><span data-i18n="edgeSaveStore">探测完成后写入本机优选清单</span></label>
+          <label><span data-i18n="edgeRuleLabel">本次覆盖规则</span><select id="edge-rule"><option value="">沿用本机策略</option><option value="mergeFastest">mergeFastest</option><option value="replace">replace</option><option value="appendKeepPinned">appendKeepPinned</option></select></label>
+          <button type="button" class="primary" id="btn-edge-probe" data-i18n="btnStartProbe">开始探测</button>
+          <button type="button" class="ghost" id="btn-edge-get" data-i18n="btnRefreshStore">刷新本机清单</button>
+        </div>
+        <div id="edge-progress" class="hidden"><div class="progress"><div></div></div><div class="job" id="edge-job"></div></div>
+        <details id="edge-result" class="hidden"><summary data-i18n="edgeRawJsonSummary">诊断详情（已自动脱敏）</summary><pre id="edge-result-json"></pre></details>
+      </div>
+      <div class="card">
+        <h2 data-i18n="edgeStoreTitle">本机优选清单（按目标域名与端口分区）</h2>
+        <div class="row">
+          <label><span data-i18n="edgePolMaxLabel">分区上限</span><input id="edge-policy-max" type="number" min="1" max="200" value="20"></label>
+          <label><span data-i18n="edgePolRuleLabel">覆盖规则</span><select id="edge-policy-rule"><option value="mergeFastest">mergeFastest</option><option value="replace">replace</option><option value="appendKeepPinned">appendKeepPinned</option></select></label>
+          <button type="button" class="ghost" id="btn-edge-policy" data-i18n="btnSaveEdgePolicy">保存策略</button>
+          <label><span data-i18n="edgePartitionFilterLabel">分区筛选</span><select id="edge-store-target"><option value="">全部分区</option></select></label>
+        </div>
+        <div class="row">
+          <label><span data-i18n="edgeManualIpLabel">手动 IP</span><input id="edge-manual-ip" type="text" placeholder="104.16.x.x"></label>
+          <label><span data-i18n="edgeManualNoteLabel">备注</span><input id="edge-manual-note" type="text" placeholder="可选"></label>
+          <label class="check"><input type="checkbox" id="edge-manual-pinned"><span data-i18n="edgeManualPinnedLabel">置顶</span></label>
+          <button type="button" class="ghost" id="btn-edge-add" data-i18n="btnAddEdgeManual">新增/更新到目标分区</button>
+          <button type="button" class="danger" id="btn-edge-clear" data-i18n="btnClearEdgeNonPinned">清空非置顶</button>
+        </div>
+        <div class="table-wrap">
+          <table id="edge-table">
+            <thead><tr><th data-i18n="edgeColIp">IP</th><th data-i18n="edgeColPort">端口</th><th data-i18n="edgeColTarget">验证目标</th><th data-i18n="edgeColOperator">运营商</th><th data-i18n="edgeColColo">Colo</th><th data-i18n="edgeColTcp">TCP</th><th data-i18n="edgeColHttp">HTTP</th><th data-i18n="edgeColSpeedMiB">稳态 MiB/s</th><th data-i18n="edgeColSource">来源</th><th data-i18n="edgeColActions">操作</th></tr></thead>
+            <tbody id="edge-table-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4) 账号与高级设置（低频高级项全部折叠收纳） -->
+    <section class="panel" id="panel-advanced">
+      <p class="muted" data-i18n="advSub">Cloudflare 账号库与高级管理。</p>
+      <details class="drawer" open>
+        <summary data-i18n="accSaveTitle">保存 Cloudflare 账号</summary>
+        <div class="row">
+          <label><span data-i18n="accTokenLabel">API Token</span><input id="acc-token" type="password" autocomplete="off"></label>
+          <label><span data-i18n="accIdLabel">账号 ID</span><input id="acc-id" type="text" placeholder="32 hex"></label>
+          <label><span data-i18n="accNameLabel">备注名</span><input id="acc-label" type="text"></label>
+          <button type="button" class="primary" id="btn-acc-save" data-i18n="btnSaveAcc">校验并保存</button>
+          <button type="button" class="ghost" id="btn-acc-refresh" data-i18n="btnRefreshAcc">刷新账号</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th data-i18n="accTableLabel">账号</th><th data-i18n="accTableToken">Token 掩码</th><th data-i18n="accTableZones">域名</th><th data-i18n="colActions">操作</th></tr></thead>
+            <tbody id="acc-table-body"></tbody>
+          </table>
+        </div>
+      </details>
+      <details class="drawer">
+        <summary data-i18n="instTitle">Cloudflare Worker 实例管理</summary>
+        <div class="row">
+          <label><span data-i18n="instAccountRefLabel">账号引用</span><select id="inst-account"><option value="">留空（手填或本机账号）</option></select></label>
+          <label><span data-i18n="instApiTokenLabel">临时 API Token</span><input id="inst-token" type="password" autocomplete="off"></label>
+          <label><span data-i18n="instAccountIdLabel">账号 ID</span><input id="inst-account-id" type="text"></label>
+          <button type="button" class="ghost" id="btn-inst-load" data-i18n="btnRefreshInst">加载实例列表</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th data-i18n="instWorkerCol">Worker</th><th data-i18n="instDomainsCol">绑定域名</th><th data-i18n="instDbCol">监测库</th><th data-i18n="instActionCol">选择</th></tr></thead>
+            <tbody id="inst-table-body"></tbody>
+          </table>
+        </div>
+        <div class="row">
+          <label><span data-i18n="instWorkerLabel">目标 Worker</span><input id="inst-worker" list="inst-worker-datalist" type="text" value="mobihop-edge-relay"><datalist id="inst-worker-datalist"></datalist></label>
+          <label><span data-i18n="instVersionLabel">回滚版本号</span><input id="inst-version" type="number" min="1" placeholder="留空上一版本"></label>
+          <button type="button" class="ghost" id="btn-inst-rollback" data-i18n="btnRollbackW">回滚 Worker</button>
+          <button type="button" class="danger" id="btn-inst-delete" data-i18n="btnDeleteW">删除 Worker</button>
+        </div>
+        <div class="row">
+          <label><span data-i18n="instResetDomainLabel">监测台域名</span><input id="inst-domain" type="text" placeholder="可选"></label>
+          <button type="button" class="ghost" id="btn-inst-reset-pw" data-i18n="btnResetMonPass">重置监测台密码</button>
+        </div>
+      </details>
+      <details class="drawer">
+        <summary data-i18n="regTitle">本机中继注册表</summary>
+        <div class="row"><button type="button" class="ghost" id="btn-registry" data-i18n="btnRefreshReg">刷新注册表</button></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th data-i18n="colRelayName">名称</th><th data-i18n="colRelayAddr">地址</th><th data-i18n="colRelayKind">类型</th><th data-i18n="colActions">操作</th></tr></thead>
+            <tbody id="reg-table-body"></tbody>
+          </table>
+        </div>
+      </details>
+    </section>
+  </main>
+</div>
+
+<!-- 插件内仅保留「输入名称」提示框（高危确认全部由宿主原生确认框承担）；支持 Esc 关闭与焦点恢复 -->
+<div id="prompt-dialog" class="dialog-mask hidden" role="dialog" aria-modal="true" aria-labelledby="prompt-title">
   <div class="dialog">
-    <h3 id="prompt-title">输入</h3>
+    <h3 id="prompt-title">输入实例名称</h3>
     <p id="prompt-message"></p>
     <input type="text" id="prompt-input" autocomplete="off">
     <div class="actions">
-      <button type="button" class="ghost" id="prompt-cancel">取消</button>
-      <button type="button" class="primary" id="prompt-ok">确认</button>
+      <button type="button" class="ghost" id="prompt-cancel" data-i18n="commonCancel">取消</button>
+      <button type="button" class="primary" id="prompt-ok" data-i18n="commonConfirm">确认</button>
     </div>
   </div>
 </div>
+
+<script src="./logic.js"></script>
+<script src="./app.js"></script>
 </body>
 </html>

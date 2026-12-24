@@ -1,11 +1,21 @@
 //! MCP Streamable HTTP：单请求 JSON/SSE、同源校验与服务端登记的随机会话。
+//!
+//! 安全边界：
+//! - 独立 `run_http` 服务**只绑定回环 SocketAddr**，并强制 `Authorization: Bearer <token>`；
+//! - 独立服务同时校验 `Host` 必须是 `localhost` 或回环 IP 字面量，`Origin`（若存在）同样
+//!   限回环/localhost 且拒绝 `Origin: null`，阻断非浏览器直连与 DNS Rebinding 网页绕过；
+//! - 附着到控制面的入口（`handle_authenticated*`）由控制面完成 Bearer 鉴权，这里不重复
+//!   要求第二份 token，保持原鉴权边界不变。
 
 use std::collections::HashMap;
+use std::io::Write as _;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::State;
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -20,6 +30,8 @@ use crate::mcp_stdio::{is_notification, parse_message, to_line, to_request};
 const PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
 const STATELESS_PROTOCOL_VERSION: &str = "2025-11-25";
 const SUPPORTED_PROTOCOL_VERSIONS: [&str; 2] = ["2025-06-18", STATELESS_PROTOCOL_VERSION];
+/// 独立 MCP HTTP 服务的本地 Bearer Token 文件名（位于节点/桥数据目录）。
+pub const MCP_HTTP_TOKEN_FILE: &str = "mcp-http.token";
 
 /// 校验 `MCP-Protocol-Version`；缺省表示旧客户端，沿用会话模式。
 fn validated_protocol_version(headers: &HeaderMap) -> Result<Option<&str>, StatusCode> {
@@ -70,6 +82,8 @@ pub struct HttpState {
     sessions: McpSessions,
     /// G-5：观测用的传输标签（`http` = 真正的 MCP 客户端；`control-api` = 控制台单次调用）。
     transport_label: &'static str,
+    /// 独立 `run_http` 服务的 Bearer Token；`None` 表示已由外层（控制面）完成鉴权。
+    auth_token: Option<Arc<str>>,
 }
 
 /// P0-14：有界 TTL 的 MCP 会话表（`session_id -> 最近活跃时刻 ms`）。
@@ -95,7 +109,145 @@ pub fn new_sessions() -> McpSessions {
     Arc::new(Mutex::new(HashMap::new()))
 }
 
-pub fn build_router(bridge: Arc<McpBridge>) -> Router {
+pub fn mcp_http_token_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(MCP_HTTP_TOKEN_FILE)
+}
+
+fn valid_token_format(value: &str) -> bool {
+    (32..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// 常量时间比较（与 `mhop-rpc::auth` 同规则，避免时序侧信道）。
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// 读取或创建 `<data_dir>/mcp-http.token`。
+///
+/// - 原子写入：唯一临时文件在创建时即设 `0600`（Unix），写完并 `sync_all` 后 rename；
+/// - 并发首次创建竞争时，后完成方读取已落盘的那一份，避免两端各持不同 token；
+/// - 已有文件内容非法时明确报错，绝不静默覆盖让运维误以为原 token 仍有效；
+/// - Windows 额外收紧为当前用户 SID + Administrators + SYSTEM 的显式 DACL。
+pub fn load_or_create_http_token(data_dir: &Path) -> std::io::Result<String> {
+    std::fs::create_dir_all(data_dir)?;
+    let path = mcp_http_token_path(data_dir);
+    if path.exists() {
+        let raw = std::fs::read_to_string(&path)?;
+        let token = raw.trim();
+        if !valid_token_format(token) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "MCP HTTP token 文件内容非法（{}）；如需轮换请删除该文件后重启服务",
+                    path.display()
+                ),
+            ));
+        }
+        harden_token_file(&path);
+        return Ok(token.to_string());
+    }
+
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let mut salt = [0u8; 8];
+    OsRng.fill_bytes(&mut salt);
+    let salt_hex: String = salt.iter().map(|b| format!("{b:02x}")).collect();
+    let tmp = data_dir.join(format!(
+        ".{MCP_HTTP_TOKEN_FILE}.{}.{salt_hex}.tmp",
+        std::process::id()
+    ));
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(token.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, &path)
+    })();
+
+    match write_result {
+        Ok(()) => {
+            harden_token_file(&path);
+            Ok(token)
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&tmp);
+            // 并发首次启动：另一进程可能已抢先落盘，读取同一份而不是各自使用不同 token。
+            if let Ok(existing) = std::fs::read_to_string(&path) {
+                let existing = existing.trim();
+                if valid_token_format(existing) {
+                    harden_token_file(&path);
+                    return Ok(existing.to_string());
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
+fn harden_token_file(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            tracing::warn!(path = %path.display(), %error, "收紧 MCP HTTP token 文件权限失败");
+        }
+    }
+    #[cfg(windows)]
+    {
+        let sid = std::process::Command::new("whoami")
+            .arg("/user")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .split_whitespace()
+                    .find(|t| t.starts_with("S-1-"))
+                    .map(str::to_string)
+            });
+        let Some(sid) = sid else {
+            tracing::warn!("无法获取当前用户 SID，MCP HTTP token 文件沿用继承 ACL");
+            return;
+        };
+        match std::process::Command::new("icacls")
+            .arg(path)
+            .arg("/inheritance:r")
+            .arg("/grant:r")
+            .arg(format!("*{sid}:F"))
+            .arg("*S-1-5-32-544:F")
+            .arg("*S-1-5-18:F")
+            .output()
+        {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => tracing::warn!(
+                status = %out.status,
+                "icacls 收紧 MCP HTTP token 文件 ACL 失败"
+            ),
+            Err(error) => {
+                tracing::warn!(%error, "执行 icacls 失败，MCP HTTP token 文件沿用继承 ACL")
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = path;
+}
+
+pub fn build_router(bridge: Arc<McpBridge>, auth_token: Option<String>) -> Router {
     Router::new()
         .route("/", get(sse_get).post(post_rpc).delete(delete_session))
         .route("/mcp", get(sse_get).post(post_rpc).delete(delete_session))
@@ -103,12 +255,147 @@ pub fn build_router(bridge: Arc<McpBridge>) -> Router {
             bridge,
             sessions: new_sessions(),
             transport_label: "http",
+            auth_token: auth_token.map(Into::into),
         })
 }
 
-pub async fn run_http(bridge: Arc<McpBridge>, listen: &str) -> std::io::Result<()> {
-    let listener = tokio::net::TcpListener::bind(listen).await?;
-    axum::serve(listener, build_router(bridge)).await
+pub async fn run_http(bridge: Arc<McpBridge>, listen: &str, token: &str) -> std::io::Result<()> {
+    let addr: SocketAddr = listen.trim().parse().map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "MCP HTTP 监听地址必须是回环 IP SocketAddr（例如 127.0.0.1:8765 或 [::1]:8765）",
+        )
+    })?;
+    if !addr.ip().is_loopback() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "MCP HTTP 仅允许绑定回环地址（127.0.0.1 / ::1），拒绝暴露到局域网或公网",
+        ));
+    }
+    if !valid_token_format(token) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "MCP HTTP Bearer token 格式非法（需 32–128 位字母数字）",
+        ));
+    }
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, build_router(bridge, Some(token.to_string()))).await
+}
+
+fn authority_host(raw: &str) -> Option<String> {
+    let a = raw.trim();
+    if a.is_empty() || a.chars().any(char::is_control) {
+        return None;
+    }
+    if let Some(rest) = a.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let inner = &rest[..end];
+        let suffix = &rest[end + 1..];
+        if !suffix.is_empty() {
+            let valid_port = suffix
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+            if !valid_port {
+                return None;
+            }
+        }
+        return inner
+            .parse::<std::net::Ipv6Addr>()
+            .ok()
+            .map(|ip| ip.to_string());
+    }
+    if a.matches(':').count() == 1 {
+        let (h, p) = a.split_once(':')?;
+        if !p.is_empty() && !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if h.is_empty() {
+            return None;
+        }
+        Some(h.to_string())
+    } else {
+        (!a.contains(':')).then(|| a.to_string())
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let normalized = host.trim_matches(['[', ']']).trim_end_matches('.');
+    normalized.eq_ignore_ascii_case("localhost")
+        || normalized
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// 独立服务的 Host / Origin 校验：Host 必填且只能是 localhost 或回环 IP；Origin 若带必须是回环 HTTP(S)。
+fn valid_loopback_host_origin(headers: &HeaderMap) -> bool {
+    let Some(host_raw) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Some(host) = authority_host(host_raw) else {
+        return false;
+    };
+    if !is_loopback_host(&host) {
+        return false;
+    }
+    if let Some(origin_raw) = headers.get(header::ORIGIN) {
+        let Ok(origin) = origin_raw.to_str() else {
+            return false;
+        };
+        let origin = origin.trim();
+        if !origin.is_empty() {
+            if origin.eq_ignore_ascii_case("null") {
+                return false;
+            }
+            let Ok(uri) = origin.parse::<axum::http::Uri>() else {
+                return false;
+            };
+            if uri.scheme_str() != Some("http") && uri.scheme_str() != Some("https") {
+                return false;
+            }
+            let Some(origin_host) = uri.host() else {
+                return false;
+            };
+            if !is_loopback_host(origin_host) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn valid_bearer(headers: &HeaderMap, expected: &str) -> bool {
+    let Some(raw) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let mut parts = raw.split_whitespace();
+    let scheme = parts.next();
+    let supplied = parts.next();
+    if parts.next().is_some() {
+        return false;
+    }
+    match (scheme, supplied) {
+        (Some(scheme), Some(supplied)) if scheme.eq_ignore_ascii_case("bearer") => {
+            constant_time_eq(supplied.as_bytes(), expected.as_bytes())
+        }
+        _ => false,
+    }
+}
+
+/// 仅在独立 HTTP 服务模式（`auth_token.is_some()`）执行强鉴权；控制面已鉴权路径直接放行。
+fn check_http_access(state: &HttpState, headers: &HeaderMap) -> Result<(), StatusCode> {
+    let Some(expected) = state.auth_token.as_deref() else {
+        return Ok(());
+    };
+    if !valid_loopback_host_origin(headers) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if !valid_bearer(headers, expected) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(())
 }
 
 fn new_session_id() -> String {
@@ -216,9 +503,6 @@ pub async fn post_rpc(
     headers: HeaderMap,
     body: String,
 ) -> Response {
-    if !valid_origin(&headers) {
-        return (StatusCode::FORBIDDEN, "Origin 不被允许").into_response();
-    }
     post_rpc_checked(State(state), headers, body).await
 }
 
@@ -246,6 +530,7 @@ pub async fn handle_authenticated_with_sessions(
         bridge,
         sessions: sessions.clone(),
         transport_label: "control-api",
+        auth_token: None,
     };
     post_rpc_checked(State(state), headers.clone(), body.to_string()).await
 }
@@ -255,7 +540,11 @@ async fn post_rpc_checked(
     headers: HeaderMap,
     body: String,
 ) -> Response {
-    if !valid_origin(&headers) {
+    if state.auth_token.is_some() {
+        if let Err(status) = check_http_access(&state, &headers) {
+            return status.into_response();
+        }
+    } else if !valid_origin(&headers) {
         return (StatusCode::FORBIDDEN, "Origin 不被允许").into_response();
     }
     let version = match validated_protocol_version(&headers) {
@@ -356,7 +645,11 @@ async fn post_rpc_checked(
 }
 
 async fn sse_get(State(state): State<HttpState>, headers: HeaderMap) -> Response {
-    if !valid_origin(&headers) {
+    if state.auth_token.is_some() {
+        if let Err(status) = check_http_access(&state, &headers) {
+            return status.into_response();
+        }
+    } else if !valid_origin(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let version = match validated_protocol_version(&headers) {
@@ -450,7 +743,11 @@ async fn sse_get(State(state): State<HttpState>, headers: HeaderMap) -> Response
 }
 
 async fn delete_session(State(state): State<HttpState>, headers: HeaderMap) -> StatusCode {
-    if !valid_origin(&headers) {
+    if state.auth_token.is_some() {
+        if let Err(status) = check_http_access(&state, &headers) {
+            return status;
+        }
+    } else if !valid_origin(&headers) {
         return StatusCode::FORBIDDEN;
     }
     if validated_protocol_version(&headers).is_err() {
@@ -502,6 +799,7 @@ mod tests {
             bridge: Arc::new(bridge),
             sessions: Default::default(),
             transport_label: "http",
+            auth_token: None,
         }
     }
 
@@ -819,5 +1117,180 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("true")
         );
+    }
+
+    #[test]
+    fn token_file_is_persistent_and_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = load_or_create_http_token(dir.path()).unwrap();
+        assert!(valid_token_format(&first));
+        let second = load_or_create_http_token(dir.path()).unwrap();
+        assert_eq!(first, second, "重启读取应复用同一份持久化 token");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(mcp_http_token_path(dir.path()))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "Unix token 文件必须仅所有者可读写");
+        }
+
+        std::fs::write(mcp_http_token_path(dir.path()), "broken").unwrap();
+        assert!(
+            load_or_create_http_token(dir.path()).is_err(),
+            "损坏 token 文件必须显式报错而不是静默覆盖"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_http_rejects_non_loopback_and_short_token_before_binding() {
+        let bridge = state().bridge;
+        let err = run_http(bridge.clone(), "0.0.0.0:0", &"a".repeat(64))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let err = run_http(bridge, "127.0.0.1:0", "too-short")
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    async fn raw_http(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+        body: &str,
+    ) -> (u16, String) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let host = extra_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+            .map(|(_, v)| (*v).to_string())
+            .unwrap_or_else(|| addr.to_string());
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
+        for (k, v) in extra_headers {
+            if !k.eq_ignore_ascii_case("host") {
+                req.push_str(&format!("{k}: {v}\r\n"));
+            }
+        }
+        if !body.is_empty() {
+            req.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                body.len()
+            ));
+        }
+        req.push_str("\r\n");
+        req.push_str(body);
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap_or((text.as_str(), ""));
+        let status = head
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        (status, body.to_string())
+    }
+
+    #[tokio::test]
+    async fn standalone_router_requires_bearer_and_blocks_dns_rebinding() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let app = build_router(state().bridge, Some(token.to_string()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#;
+
+        let (status, _) = raw_http(addr, "POST", "/mcp", &[], body).await;
+        assert_eq!(status, 401, "缺少 Bearer 必须 401");
+        let (status, _) = raw_http(
+            addr,
+            "POST",
+            "/mcp",
+            &[(
+                "Authorization",
+                "Bearer wrong-wrong-wrong-wrong-wrong-wrong",
+            )],
+            body,
+        )
+        .await;
+        assert_eq!(status, 401, "错误 Bearer 必须 401");
+        let bearer = format!("Bearer {token}");
+        // 非回环 Origin 拒绝（Cross-site 写入）。
+        let (status, _) = raw_http(
+            addr,
+            "POST",
+            "/mcp",
+            &[
+                ("Authorization", &bearer),
+                ("Origin", "https://evil.example"),
+            ],
+            body,
+        )
+        .await;
+        assert_eq!(status, 403, "非回环 Origin 必须 403");
+        // Origin: null（沙箱 iframe）拒绝。
+        let (status, _) = raw_http(
+            addr,
+            "POST",
+            "/mcp",
+            &[("Authorization", &bearer), ("Origin", "null")],
+            body,
+        )
+        .await;
+        assert_eq!(status, 403, "Origin: null 必须 403");
+
+        // 伪造 Host：手工构造原始 TCP 请求绕过 helper 的默认 Host 覆盖逻辑验证。
+        {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "POST /mcp HTTP/1.1\r\nHost: attacker.example\r\nAuthorization: {bearer}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.unwrap();
+            let text = String::from_utf8_lossy(&buf);
+            assert!(
+                text.starts_with("HTTP/1.1 403"),
+                "非回环 Host 必须 403：{text}"
+            );
+        }
+
+        // 合法回环 Host + 合法 Bearer：正常初始化并返回 session id。
+        let (status, body_out) = raw_http(
+            addr,
+            "POST",
+            "/mcp",
+            &[
+                ("Authorization", &bearer),
+                ("Host", &format!("localhost:{}", addr.port())),
+                ("Origin", &format!("http://127.0.0.1:{}", addr.port())),
+            ],
+            body,
+        )
+        .await;
+        assert_eq!(status, 200, "合法 Bearer 初始化必须成功：{body_out}");
+        assert!(body_out.contains("protocolVersion"));
+
+        // GET SSE 与 DELETE 同样要求鉴权。
+        let (status, _) = raw_http(addr, "GET", "/mcp", &[], "").await;
+        assert_eq!(status, 401, "SSE GET 缺少 Bearer 必须 401");
+        let (status, _) = raw_http(addr, "DELETE", "/mcp", &[], "").await;
+        assert_eq!(status, 401, "DELETE 缺少 Bearer 必须 401");
+
+        server.abort();
+        let _ = server.await;
     }
 }

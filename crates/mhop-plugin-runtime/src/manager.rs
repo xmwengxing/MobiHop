@@ -80,6 +80,8 @@ fn companion_tool_timeout(tool: &str) -> Duration {
         | "desktop_host_start"
         | "open_ui"
         | "open_panel" => Duration::from_secs(30),
+        // cf_plan 预检需串行做若干只读 API 查询（zone/域/D1/脚本/版本），给 30s 余量避免预检超时杀进程。
+        "cf_plan" => Duration::from_secs(30),
         // shutdown 可能还要等待后台 daemon 优雅退出，给比默认 5s 更宽的余量。
         "shutdown" => Duration::from_secs(10),
         _ => Duration::from_secs(5),
@@ -356,9 +358,32 @@ impl NativeCompanionManager {
             let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
             map.drain().map(|(_, v)| v).collect()
         };
-        for slot in all {
+        for (idx, slot) in all.into_iter().enumerate() {
             match slot.try_lock() {
-                Ok(mut guard) => guard.stop(),
+                Ok(mut guard) => {
+                    // 进程退出前同样给显式声明 `shutdown` 工具的 Companion 一次有界收敛机会
+                    // （例如 relay-deploy 在安全点停止在途部署并落盘非秘密作业状态）。
+                    // 单个 Companion 最多等 3s（比停用单插件的 10s 短，避免多插件退出无限拉长）。
+                    if guard.tools.iter().any(|tool| tool == "shutdown")
+                        && guard
+                            .companion
+                            .as_mut()
+                            .map(|comp| comp.is_running())
+                            .unwrap_or(false)
+                    {
+                        if let Some(comp) = guard.companion.as_mut() {
+                            comp.set_timeout(Duration::from_secs(3));
+                            if let Err(error) = comp.call_tool("shutdown", &serde_json::json!({})) {
+                                warn!(
+                                    slot_index = idx,
+                                    error = %error,
+                                    "companion shutdown hook during stop_all failed; stopping anyway"
+                                );
+                            }
+                        }
+                    }
+                    guard.stop();
+                }
                 Err(_) => warn!("companion has a call in flight; stop deferred until it returns"),
             }
         }

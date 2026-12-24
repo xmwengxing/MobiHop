@@ -954,6 +954,42 @@ async fn runtime_set_registers_enabled_native_plugin() {
     drop(runtimes);
 }
 
+#[tokio::test]
+async fn runtime_set_skips_companion_when_expose_to_agent_false() {
+    let dir = TempDir::new().unwrap();
+    let id = "com.example.no-agent-native";
+    let exe_name = format!("companion-echo{}", std::env::consts::EXE_SUFFIX);
+    let manifest = base_manifest(
+        id,
+        "native-companion",
+        Some(&exe_name),
+        "native_rpc = true\n",
+    )
+    .replacen(
+        "[permissions]",
+        "expose_to_agent = false\n\n[permissions]",
+        1,
+    );
+    let source = plugin_source(dir.path(), "source", &manifest);
+    std::fs::copy(env!("CARGO_BIN_EXE_companion-echo"), source.join(&exe_name)).unwrap();
+    let (_store, _root) = install_enabled(&source, dir.path(), id);
+
+    let bridge = bridge(dir.path());
+    let runtimes = PluginRuntimeSet::load(dir.path(), &bridge).await.unwrap();
+    assert!(
+        runtimes.companions().is_empty(),
+        "expose_to_agent=false 时 mcp-bridge 运行时不得拉起 Companion 子进程"
+    );
+    assert!(
+        runtimes.loaded_ids().is_empty(),
+        "未注册工具的插件不应进入已加载运行时清单"
+    );
+    assert!(
+        !bridge.tool_names().contains(&"companion_echo".to_string()),
+        "expose_to_agent=false 时不得向 McpBridge 注册工具"
+    );
+}
+
 #[test]
 fn runtime_tool_is_serializable() {
     let tool = mhop_plugin_runtime::RuntimeTool {

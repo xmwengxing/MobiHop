@@ -213,6 +213,13 @@ struct MockConfigInner {
 }
 
 impl MockConfigStore {
+    fn set_edge_for_test(&self, mode: &str, url: Option<&str>, ip: Option<&str>, ip_mode: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.snapshot.edge_mode = Some(mode.to_string());
+        inner.snapshot.edge_url = url.map(str::to_string);
+        inner.snapshot.edge_connect_ip = ip.map(str::to_string);
+        inner.snapshot.edge_connect_ip_mode = Some(ip_mode.to_string());
+    }
     fn new() -> Arc<Self> {
         Arc::new(Self {
             sandbox: Mutex::default(),
@@ -3517,6 +3524,8 @@ impl RelayDeployControl for MockLightRelayView {
             node_id: None,
             addr: None,
             blind: false,
+            relay_token: None,
+            tcp: None,
             config_snippet: String::new(),
             message: "已迁移到插件 com.mobihop.relay-deploy".into(),
         }
@@ -3548,12 +3557,16 @@ impl RelayDeployControl for MockLightRelayView {
             blind: true,
             node_id: Some("12dbe03aa9b73434".into()),
             account_ref: None,
+            account_id: None,
             worker_name: None,
             domains: Vec::new(),
             has_monitor_db: false,
             dashboard_url: None,
             monitor_secret_available: false,
             note: None,
+            managed_by_plugin: false,
+            verified_relay: false,
+            orphaned: false,
             updated_at_ms: 1_700_000_000_000,
         }])
     }
@@ -3765,4 +3778,79 @@ async fn status_exposes_relay_capacity_and_path_accounting_consistent_with_metri
             "status.{field} 必须与 /metrics 的 {prefix} 一致"
         );
     }
+}
+
+#[tokio::test]
+async fn relay_edge_ip_apply_enforces_bearer_target_match_and_public_ip() {
+    let store = MockConfigStore::new();
+    store.set_edge_for_test("custom", Some("wss://a.example.com"), None, "autoDns");
+    let state = test_state();
+    state.attach_config_store(store.clone());
+    let addr = spawn_server(state).await;
+    let url = "/api/v1/relay/edge-ips/apply";
+
+    // 无 Bearer -> 401。
+    let body = serde_json::json!({"confirm":true,"ip":"104.16.1.1","targetDomain":"a.example.com","port":443}).to_string();
+    let (s401, _) = http(addr, "POST", url, None, Some(&body)).await;
+    assert_eq!(s401, 401);
+
+    // confirm=false -> 400。
+    let body_no_confirm = serde_json::json!({"confirm":false,"ip":"104.16.1.1","targetDomain":"a.example.com","port":443}).to_string();
+    let (sc, _) = http(
+        addr,
+        "POST",
+        url,
+        Some("test-token"),
+        Some(&body_no_confirm),
+    )
+    .await;
+    assert_eq!(sc, 400);
+
+    // 非公网 / 特殊用途 IP -> 400。
+    for bad_ip in ["10.0.0.1", "192.0.0.5", "192.168.1.1"] {
+        let b = serde_json::json!({"confirm":true,"ip":bad_ip,"targetDomain":"a.example.com","port":443}).to_string();
+        let (sb, _) = http(addr, "POST", url, Some("test-token"), Some(&b)).await;
+        assert_eq!(sb, 400, "非公网 {bad_ip} 必须 400");
+    }
+
+    // 跨域误套（为 b.example.com 测的 IP 套到当前 a.example.com）-> 400 且配置不变。
+    let cross = serde_json::json!({"confirm":true,"ip":"104.16.1.1","targetDomain":"b.example.com","port":443}).to_string();
+    let (sx, bx) = http(addr, "POST", url, Some("test-token"), Some(&cross)).await;
+    assert_eq!(sx, 400, "{bx}");
+    assert!(bx.contains("不能直接套到当前"), "{bx}");
+    assert_eq!(store.read().unwrap().edge_connect_ip, None);
+
+    // 跨端口误套 -> 400。
+    let cross_port = serde_json::json!({"confirm":true,"ip":"104.16.1.1","targetDomain":"a.example.com","port":8443}).to_string();
+    let (sp, _) = http(addr, "POST", url, Some("test-token"), Some(&cross_port)).await;
+    assert_eq!(sp, 400);
+
+    // 目标域与端口一致 -> 200 且写入唯一配置存储路径（edgeConnectIp / edgeConnectIpMode=custom）。
+    let ok = serde_json::json!({"confirm":true,"ip":"104.16.1.1","targetDomain":"a.example.com","port":443}).to_string();
+    let (sok, bok) = http(addr, "POST", url, Some("test-token"), Some(&ok)).await;
+    assert_eq!(sok, 200, "{bok}");
+    let v: serde_json::Value = serde_json::from_str(&bok).unwrap();
+    assert_eq!(
+        v["config"]["edgeConnectIp"],
+        serde_json::json!("104.16.1.1")
+    );
+    assert_eq!(
+        v["config"]["edgeConnectIpMode"],
+        serde_json::json!("custom")
+    );
+
+    // 非 443 端口 custom 边缘 URL：必须严格匹配端口。
+    store.set_edge_for_test("custom", Some("wss://p.example.com:8443"), None, "autoDns");
+    let p443 = serde_json::json!({"confirm":true,"ip":"104.16.1.2","targetDomain":"p.example.com","port":443}).to_string();
+    let (sp443, _) = http(addr, "POST", url, Some("test-token"), Some(&p443)).await;
+    assert_eq!(sp443, 400);
+    let p8443 = serde_json::json!({"confirm":true,"ip":"104.16.1.2","targetDomain":"p.example.com","port":8443}).to_string();
+    let (sp8443, _) = http(addr, "POST", url, Some("test-token"), Some(&p8443)).await;
+    assert_eq!(sp8443, 200);
+
+    // 官方模式拒绝固定连接 IP（不能借插件覆盖官方优选）。
+    store.set_edge_for_test("official", None, None, "officialAuto");
+    let official = serde_json::json!({"confirm":true,"ip":"104.16.1.2","targetDomain":"p.example.com","port":8443}).to_string();
+    let (soff, _) = http(addr, "POST", url, Some("test-token"), Some(&official)).await;
+    assert_eq!(soff, 400);
 }

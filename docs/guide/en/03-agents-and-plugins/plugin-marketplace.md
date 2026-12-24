@@ -15,7 +15,7 @@ You want to inspect installed plugins, browse the official or a third-party mark
 Open **Plugins** (`#plugins`). There are three tabs: **Installed**, **Get plugins**, and **Trust chain**:
 
 - **Installed**: local plugins, versions, runtime state, permissions, and enable/disable/remove actions. Opening a UI or config first shows permission review; upgrades require reviewing permissions again.
-- **Get plugins**: bundled plugin catalog, npm install preview, and the **Plugin marketplace** index section. The bundled catalog contains the three official packages shipped with this build; the market index defaults to the official URL and also accepts a third-party HTTP(S) index.
+- **Get plugins**: bundled plugin catalog, npm install preview, and the **Plugin marketplace** index section. The bundled catalog contains the three official packages shipped with this build; the market index defaults to the official URL and also accepts a third-party HTTP(S) index. **Relay Deploy** (`com.mobihop.relay-deploy`) ships **only as a bundled plugin**: it is filtered out of market indexes and rejected by `install-from-index`. Always install it from **Bundled plugins** to avoid untrusted lookalike packages.
 - **Trust chain**: read-only trusted keys, revoked package hashes, and audit snapshot.
 
 ![Plugin center · Installed](../../../assets/screenshots/en/16-plugins-installed.webp)

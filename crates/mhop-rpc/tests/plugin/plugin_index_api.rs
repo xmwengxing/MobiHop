@@ -146,6 +146,60 @@ fn entry(id: &str, version: &str, hash: &str, file: &str) -> Value {
     })
 }
 
+#[tokio::test]
+async fn bundled_only_plugin_is_filtered_and_remote_install_is_blocked() {
+    let data = unique_dir("bundled-only");
+    let relay_id = "com.mobihop.relay-deploy";
+    let relay_hash = sha256_hex(b"relay-package-placeholder");
+    let other_hash = sha256_hex(b"other-package-placeholder");
+    let files = Arc::new(Mutex::new(HashMap::from([(
+        "/index.json".to_string(),
+        index(vec![
+            entry(relay_id, "0.1.0", &relay_hash, "relay.json"),
+            entry("com.example.other", "1.0.0", &other_hash, "other.json"),
+        ]),
+    )])));
+    let static_addr = spawn_static(files).await;
+    let state = test_state(&data);
+    let api = spawn_api(state).await;
+    let source = format!("http://{static_addr}/index.json");
+    let query = format!("/api/v1/plugin-index?url={}", urlencoding(&source));
+
+    let (status, catalog) = http(api, "GET", &query, Some(TOKEN), None).await;
+    assert_eq!(status, 200, "{catalog}");
+    let ids: Vec<&str> = catalog["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["com.example.other"],
+        "内置专属插件不得作为同名市场条目展示：{catalog}"
+    );
+
+    // 即便旧索引残留且指定不存在的包哈希，也应在拉 npm / 下载前直接明确拒绝。
+    let install = json!({
+        "sourceUrl": source,
+        "pluginId": relay_id,
+        "expectedPackageSha256": relay_hash,
+    });
+    let (status, body) = http(
+        api,
+        "POST",
+        "/api/v1/plugins/install-from-index",
+        Some(TOKEN),
+        Some(&install.to_string()),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body.to_string().contains("内置目录"),
+        "错误信息应指引使用内置目录卡片：{body}"
+    );
+}
+
 type StaticFiles = Arc<Mutex<HashMap<String, Vec<u8>>>>;
 
 async fn spawn_static(files: StaticFiles) -> SocketAddr {

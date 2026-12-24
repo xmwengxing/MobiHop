@@ -39,7 +39,8 @@ mobihop plugin enable com.example.hello --grant-all
 - 插件清单遵循 `docs/mhop-plugin.schema.json` 与示例 `docs/mhop-plugin.*.example.toml`，定义 ID、版本、运行时、权限、平台与入口。
 - 权限必须最小化：只声明真正需要的 Host API 与数据目录；宿主不会仅因为插件声明了权限就自动授予，用户仍需在权限弹窗中审阅。
 - `[config]` 可在 WebUI 渲染配置控件；GUI 快速面板仅渲染枚举类型。敏感值不要写入日志。
-- 插件界面运行在沙箱 iframe 中，消息桥先校验 `event.source` 与 opaque origin，再转发宿主调用；界面不得绕过 Host API 直接访问网络或文件。
+- 插件界面运行在沙箱 iframe 中，消息桥先校验 `event.source` 与 opaque origin，再转发宿主调用；界面不得绕过 Host API 直接访问网络或文件。非只读后台作业若需用户确认，应由宿主确认后换取服务端单次 `approvalId` 票据执行，iframe 自填 `confirm: true` 不代表已获得宿主授权。
+- **`expose_to_agent`（仅 `native-companion`）**：缺省 `true` 以保持兼容；设为 `false` 时，`mcp-bridge` 等智能体工具桥**不会**为该插件拉起 Companion 进程，也**不会**把它的工具注册给 LLM / MCP 客户端（适合 UI 编排或含云端高危写操作的插件，例如官方 `relay-deploy`）。该开关不影响宿主插件界面通过受控的 `native.call` 通道调用 Companion，但插件界面会受各自工具的服务端权限与审批票据约束。打包时必须把 `ui/index.html` 引用的所有静态资源（如 `logic.js`、`style.css`）一并放入包内 `ui/` 目录。
 
 ## 签名、发布与 npm
 

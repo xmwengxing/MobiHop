@@ -18,8 +18,8 @@ Open **Network management → Network profiles** (`#network-profiles`) to see sa
 Profile editing covers:
 
 - **Seeds**: trusted direct peers (address + node ID) for LAN or publicly reachable devices.
-- **Self-hosted relays (UDP/TCP blind relays)**: just an `IP:port`, with token or blind mode.
-- **WSS edge rooms**: official or custom Cloudflare blind relay addresses, optional fixed connect IP, and signaling-only mode.
+- **Self-hosted relays (UDP/TCP blind relays)**: just an `IP:port`, with zero-knowledge blind or token mode. Non-blind admission tokens use the top-level write-only `relay_token` (never echoed in UI; changing it requires a restart).
+- **WSS edge rooms**: official or custom Cloudflare blind relay addresses. Custom mode supports fixed connect IP with `autoDns` / `custom` IP modes; official mode uses the built-in signed official pool and never echoes official domains or IPs. For Cloudflare plan-confirmed deployment, one-click apply, and undo, see the [Relay Deploy plugin](../03-agents-and-plugins/plugin-relay-deploy.md) (it also enforces target domain/port matching for preferred IPs applied to custom edge).
 - **Advanced parameters & monitoring**: path switching policy and cloud monitor reporting.
 
 ## Invites and temporary sessions

@@ -1167,7 +1167,7 @@ pub async fn plugin_ui_rpc(
                 )));
             };
             let tool = tool.to_string();
-            let arguments = match call_args.and_then(|a| a.get("arguments")) {
+            let mut arguments = match call_args.and_then(|a| a.get("arguments")) {
                 None | Some(Value::Null) => json!({}),
                 Some(v) if v.is_object() => v.clone(),
                 Some(_) => {
@@ -1178,6 +1178,71 @@ pub async fn plugin_ui_rpc(
                     )));
                 }
             };
+            // Phase 4：`relay-deploy` 非只读作业与计划执行必须由服务端签发的单次 `approvalId` 票据授权。
+            // iframe 自己写 `confirm:true` 或伪造 `approvalId` 一律无效；票据验证通过即从转发参数中移除票据并盖章 confirm。
+            if plugin.manifest.id == crate::relay_jobs::RELAY_PLUGIN_ID {
+                if tool == "shutdown" {
+                    return Ok(Json(rpc_error(
+                        id_value,
+                        -32602,
+                        "shutdown is reserved for host lifecycle manager",
+                    )));
+                }
+                if crate::relay_jobs::is_host_only_tool(&tool) {
+                    return Ok(Json(rpc_error(
+                        id_value,
+                        -32003,
+                        &format!("host_only_tool: {tool} 只能由宿主经 Bearer 端点调用"),
+                    )));
+                }
+                let needs_ticket = match tool.as_str() {
+                    "job_start" => {
+                        let kind = arguments.get("kind").and_then(Value::as_str).unwrap_or("");
+                        crate::relay_jobs::relay_job_requires_approval(kind)
+                    }
+                    "plan_execute" => true,
+                    "cf_plan" | "plan_get" | "plan_discard" | "job_status" | "job_batch_status"
+                    | "job_cancel" | "job_list" | "deployment_runs" => false,
+                    _ => true,
+                };
+                if needs_ticket {
+                    let presented = arguments
+                        .get("approvalId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .to_string();
+                    if presented.is_empty() {
+                        return Ok(Json(rpc_error(
+                            id_value,
+                            -32006,
+                            "approval_required: relay-deploy 非只读操作需要宿主原生确认后签发的 approvalId（iframe 自填 confirm 无效）",
+                        )));
+                    }
+                    let mut stripped = arguments.clone();
+                    if let Value::Object(m) = &mut stripped {
+                        m.remove("approvalId");
+                    }
+                    if let Err(reason) = state.relay_approvals.consume(
+                        &presented,
+                        &plugin.manifest.id,
+                        &tool,
+                        &stripped,
+                    ) {
+                        return Ok(Json(rpc_error(
+                            id_value,
+                            -32003,
+                            &format!("approval_invalid: {reason}"),
+                        )));
+                    }
+                    if tool == "job_start" {
+                        if let Some(Value::Object(p)) = stripped.get_mut("payload") {
+                            p.insert("confirm".into(), Value::Bool(true));
+                        }
+                    }
+                    arguments = stripped;
+                }
+            }
             let Some(handler) = state.plugins.native_handler() else {
                 return Ok(Json(rpc_error(
                     id_value,
@@ -1257,6 +1322,18 @@ pub async fn plugin_ui_rpc(
                 "relay.apply must be confirmed by the host UI and applied through the core config write path",
             )));
         }
+        "relay.edge_config.get" => {
+            // Phase 5：窄只读边缘摘要（需要 `network.read`）。只有 `custom` 模式回传自建 edgeUrl/固定 IP；
+            // 官方 / off 模式绝不回传官方域名或 IP（即使底层快照字段意外残留也一律清零）。
+            let snap = match state.config_store_handle() {
+                Some(store) => tokio::task::spawn_blocking(move || store.read())
+                    .await
+                    .ok()
+                    .and_then(Result::ok),
+                None => None,
+            };
+            safe_edge_config_view(snap.as_ref())
+        }
         other => {
             return Ok(Json(rpc_error(
                 id_value,
@@ -1277,6 +1354,43 @@ pub async fn plugin_ui_rpc(
     Ok(Json(rpc_ok(id_value, result)))
 }
 
+/// Phase 5：`relay.edge_config.get` 的非秘密安全视图（供插件概览与优选目标预填）。
+pub(crate) fn safe_edge_config_view(snapshot: Option<&crate::config::NodeConfigSnapshot>) -> Value {
+    let mode = snapshot
+        .and_then(|s| s.edge_mode.as_deref())
+        .unwrap_or("off");
+    if mode == "custom" {
+        if let Some(s) = snapshot {
+            if let Some((target_domain, port)) = s
+                .edge_url
+                .as_deref()
+                .and_then(crate::server::edge_target_host_port)
+            {
+                return json!({
+                    "available": true,
+                    "mode": "custom",
+                    "isCustom": true,
+                    "edgeUrl": s.edge_url,
+                    "edgeConnectIp": s.edge_connect_ip,
+                    "edgeConnectIpMode": s.edge_connect_ip_mode,
+                    "targetDomain": target_domain,
+                    "port": port,
+                });
+            }
+        }
+    }
+    json!({
+        "available": snapshot.is_some(),
+        "mode": mode,
+        "isCustom": false,
+        "edgeUrl": null,
+        "edgeConnectIp": null,
+        "edgeConnectIpMode": null,
+        "targetDomain": null,
+        "port": null,
+    })
+}
+
 /// 权限到 Host API 的映射；`None` 表示未知 API，`Some(None)` 表示无需权限。
 fn required_permission(api: &str) -> Option<Option<&'static str>> {
     match api {
@@ -1288,7 +1402,8 @@ fn required_permission(api: &str) -> Option<Option<&'static str>> {
         "network.connection_status.get"
         | "network.connection_status.get_peer"
         | "network.node_discovery.list_peers"
-        | "network.node_discovery.get_peer" => Some(Some("network.read")),
+        | "network.node_discovery.get_peer"
+        | "relay.edge_config.get" => Some(Some("network.read")),
         "device.identity.get_node_id"
         | "device.identity.get_alias"
         | "device.identity.get_virtual_ip" => Some(Some("device.read")),
@@ -2225,8 +2340,100 @@ mod tests {
             required_permission("relay.edge_ip.apply"),
             Some(Some("relay.apply"))
         );
+        assert_eq!(
+            required_permission("relay.edge_config.get"),
+            Some(Some("network.read"))
+        );
         assert_eq!(required_permission("unknown"), None);
         assert!(!Permissions::default().allows("network.read"));
+    }
+
+    fn sample_edge_snapshot(
+        mode: &str,
+        url: Option<&str>,
+        ip: Option<&str>,
+    ) -> crate::config::NodeConfigSnapshot {
+        crate::config::NodeConfigSnapshot {
+            revision: "rev-1".into(),
+            network_name: "test-net".into(),
+            node_alias: None,
+            listen: "0.0.0.0:51820".into(),
+            tcp_listen: None,
+            virtual_ipv4: Some("10.77.0.1/24".into()),
+            virtual_ipv6: None,
+            virtual_ipv4_auto: false,
+            seeds: Vec::new(),
+            relays: Vec::new(),
+            psk_configured: true,
+            relay_token_configured: false,
+            updated_at_ms: Some(1),
+            rollback_available: false,
+            live_apply: None,
+            mtu: 1384,
+            port_mapping: "off".into(),
+            port_mapping_lease_secs: None,
+            port_mapping_gateway: None,
+            unified_tunnel: false,
+            exit_capability: None,
+            exit_fail_mode: None,
+            exit_proxy_endpoint: None,
+            exit_quota_bytes: None,
+            exit_quota_flows: None,
+            exit_node: None,
+            control_endpoint: None,
+            control_enrollment_configured: false,
+            edge_url: url.map(str::to_string),
+            edge_connect_ip: ip.map(str::to_string),
+            edge_mode: Some(mode.into()),
+            edge_connect_ip_mode: Some("autoDns".into()),
+            edge_official_available: true,
+            monitoring_enabled: false,
+            monitoring_endpoint: None,
+            monitoring_token_configured: false,
+            monitoring_interval_secs: 30,
+            static_routes: Vec::new(),
+            advertise_subnets: Vec::new(),
+            gateway_mode: None,
+            gateway_lan_ip: None,
+            gateway_lan_interface: None,
+            dns_upstreams: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn safe_edge_config_view_never_leaks_official_domain_or_ip() {
+        // 故意在官方模式快照中塞入残留字段（毒化输入），验证 Host API 视图仍绝不输出官方域名/IP。
+        let official = sample_edge_snapshot(
+            "official",
+            Some("wss://official-hidden-domain.example"),
+            Some("104.99.99.99"),
+        );
+        let v = safe_edge_config_view(Some(&official));
+        assert_eq!(v["mode"], json!("official"));
+        assert_eq!(v["isCustom"], json!(false));
+        assert!(
+            v["edgeUrl"].is_null() && v["edgeConnectIp"].is_null() && v["targetDomain"].is_null()
+        );
+        let text = v.to_string();
+        assert!(
+            !text.contains("official-hidden-domain"),
+            "官方域名不得泄露：{text}"
+        );
+        assert!(!text.contains("104.99.99.99"), "官方 IP 不得泄露：{text}");
+
+        let custom = sample_edge_snapshot(
+            "custom",
+            Some("wss://custom.example.com:8443"),
+            Some("104.16.2.2"),
+        );
+        let vc = safe_edge_config_view(Some(&custom));
+        assert_eq!(vc["isCustom"], json!(true));
+        assert_eq!(vc["targetDomain"], json!("custom.example.com"));
+        assert_eq!(vc["port"], json!(8443));
+        assert_eq!(vc["edgeConnectIp"], json!("104.16.2.2"));
+
+        let off = safe_edge_config_view(None);
+        assert_eq!(off["available"], json!(false));
     }
 
     #[test]

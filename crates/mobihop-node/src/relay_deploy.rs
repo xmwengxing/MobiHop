@@ -1,188 +1,51 @@
-//! 中继部署（Phase 4 瘦身后）。
+//! 中继部署的 Core 轻量只读视图。
 //!
-//! Phase 2/3 的 Cloudflare 部署、Worker 回滚/删除、账号校验与 88 源优选/压测引擎
-//! 已迁移到官方内置插件 `plugins/relay-deploy/companion`（`com.mobihop.relay-deploy`）。
+//! Cloudflare 部署/回滚/删除、账号校验与优选压测引擎都在官方内置插件
+//! `com.mobihop.relay-deploy` 的 Companion 中；Core 这里只提供：
+//! - 「网络管理 → 固定连接 IP」与「到达点选用」所需的账号摘要/本机实例/优选清单只读查询；
+//! - Gossip 摘要（`snapshot_saved_relays`）；
+//! - `POST /api/v1/relay/deploy/apply` 需要的云监测令牌精确本地查找（`lookup_local_monitor_secret`）。
 //!
-//! Core 只保留**轻量只读视图**，供：
-//! - 「网络管理 → 固定连接 IP」下拉与「中继与到达点」实例选用（`GET /api/v1/relay/registry`、
-//!   `GET /api/v1/relay/edge-ips`）；
-//! - Gossip 摘要（`snapshot_saved_relays`）与 `POST /api/v1/relay/deploy/apply` 的
-//!   云监测令牌本地查找（`lookup_local_monitor_secret`）。
-//!
-//! 数据格式与插件 Companion 完全一致（`<data_dir>/relay-secrets/`）：
-//! `relay-accounts.json`、`relay-registry.json`、`edge-preferred-ips.json`、`*.env`。
-//! 本模块**不发起任何网络请求**，也不修改任何文件。
+//! 数据格式与读写锁契约统一在 `mhop_relay_contract::store`（通过 `mhop_rpc::relay_deploy::store` 引用），
+//! 本模块**不联网、不修改任何文件**，也不反序列化持有明文 `api_token` 字段到 Core 自有结构体。
 
 use std::path::PathBuf;
-use std::sync::Mutex;
 
+use mhop_rpc::relay_deploy::store;
 use mhop_rpc::relay_deploy::{
-    CloudflareAccountSummary, CloudflareZoneSummary, EdgeIpSourceInfo, EdgePreferredIpClearRequest,
+    CloudflareAccountSummary, EdgeIpSourceInfo, EdgePreferredIpClearRequest,
     EdgePreferredIpEntryUpsertRequest, EdgePreferredIpPolicyUpdateRequest,
     EdgePreferredIpProbeRequest, EdgePreferredIpProbeResult, EdgePreferredIpStoreSnapshot,
     RelayDeployControl, RelayDeployError, RelayDeployParseResult, SavedRelayRecord,
 };
-use serde::Deserialize;
 
 /// 本机 `relay-secrets/` 只读视图。
 #[derive(Clone, Debug)]
 pub struct RelayDeployer {
     secret_dir: PathBuf,
-    store_lock: std::sync::Arc<Mutex<()>>,
-}
-
-/// 本机 0600 落盘的 Cloudflare 账号记录（含 API Token，**绝不直接返回给 HTTP**）。
-#[derive(Clone, Debug, Deserialize)]
-struct StoredCfAccount {
-    id: String,
-    label: String,
-    account_id: String,
-    api_token: String,
-    #[serde(default)]
-    zones: Vec<CloudflareZoneSummary>,
-    #[serde(default)]
-    last_synced_at_ms: u64,
-}
-
-impl StoredCfAccount {
-    fn to_summary(&self) -> CloudflareAccountSummary {
-        CloudflareAccountSummary {
-            id: self.id.clone(),
-            label: self.label.clone(),
-            account_id: self.account_id.clone(),
-            account_masked: mask_secret(&self.account_id),
-            token_masked: mask_secret(&self.api_token),
-            zones: self.zones.clone(),
-            last_synced_at_ms: self.last_synced_at_ms,
-        }
-    }
 }
 
 const PLUGIN_HINT: &str =
     "该能力已迁移到官方内置插件「中继部署」（com.mobihop.relay-deploy）：请在 WebUI「插件」安装并启用后使用插件界面";
 
+fn store_err(context: &str, message: String) -> RelayDeployError {
+    RelayDeployError::Internal(format!("{context}：{message}"))
+}
+
 impl RelayDeployer {
     /// 创建只读视图（不创建目录、不联网）。
     pub fn new(secret_dir: PathBuf) -> anyhow::Result<Self> {
-        Ok(Self {
-            secret_dir,
-            store_lock: std::sync::Arc::new(Mutex::new(())),
-        })
+        Ok(Self { secret_dir })
     }
 
-    fn accounts_path(&self) -> PathBuf {
-        self.secret_dir.join("relay-accounts.json")
-    }
-
-    fn registry_path(&self) -> PathBuf {
-        self.secret_dir.join("relay-registry.json")
-    }
-
-    fn edge_store_path(&self) -> PathBuf {
-        self.secret_dir.join("edge-preferred-ips.json")
-    }
-
-    fn load_accounts_unlocked(&self) -> Vec<StoredCfAccount> {
-        let Ok(raw) = std::fs::read_to_string(self.accounts_path()) else {
-            return Vec::new();
-        };
-        serde_json::from_str(&raw).unwrap_or_default()
-    }
-
-    fn load_registry_unlocked(&self) -> Vec<SavedRelayRecord> {
-        let Ok(raw) = std::fs::read_to_string(self.registry_path()) else {
-            return Vec::new();
-        };
-        let mut records: Vec<SavedRelayRecord> = serde_json::from_str(&raw).unwrap_or_default();
-        for rec in &mut records {
-            if rec.kind == "cloudflareEdgeRoom" {
-                rec.monitor_secret_available = self
-                    .find_monitor_secret_unlocked(&rec.addr, rec.worker_name.as_deref())
-                    .is_some();
-            }
-        }
-        records
-    }
-
-    /// 从本机 `secret_dir/*.env` 中查找匹配域名或 Worker 的 `(WORKER_URL, MONITOR_TOKEN)`。
-    fn find_monitor_secret_unlocked(
-        &self,
-        domain: &str,
-        worker_name: Option<&str>,
-    ) -> Option<(String, String)> {
-        let host = domain
-            .trim()
-            .trim_start_matches("wss://")
-            .trim_start_matches("https://")
-            .trim_start_matches("ws://")
-            .trim_start_matches("http://")
-            .split('/')
-            .next()
-            .unwrap_or("")
-            .strip_suffix(":443")
-            .unwrap_or_else(|| {
-                domain
-                    .trim()
-                    .trim_start_matches("wss://")
-                    .trim_start_matches("https://")
-                    .split('/')
-                    .next()
-                    .unwrap_or("")
-            })
-            .to_ascii_lowercase();
-        let entries = std::fs::read_dir(&self.secret_dir).ok()?;
-        let mut fallback: Option<(String, String)> = None;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("env") {
-                continue;
-            }
-            let Ok(content) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            let mut w_name = None;
-            let mut w_url = None;
-            let mut m_token = None;
-            for line in content.lines() {
-                if let Some(v) = line.strip_prefix("WORKER_NAME=") {
-                    w_name = Some(v.trim().to_string());
-                } else if let Some(v) = line.strip_prefix("WORKER_URL=") {
-                    w_url = Some(v.trim().to_string());
-                } else if let Some(v) = line.strip_prefix("MONITOR_TOKEN=") {
-                    m_token = Some(v.trim().to_string());
-                }
-            }
-            let (Some(url), Some(tok)) = (w_url, m_token) else {
-                continue;
-            };
-            if tok.is_empty() || url.is_empty() {
-                continue;
-            }
-            let url_host = url
-                .trim_start_matches("https://")
-                .trim_start_matches("http://")
-                .split('/')
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let domain_match = !host.is_empty() && url_host == host;
-            let worker_match = worker_name
-                .map(|wn| w_name.as_deref() == Some(wn))
-                .unwrap_or(false);
-            if domain_match && (worker_name.is_none() || worker_match) {
-                return Some((url, tok));
-            }
-            if domain_match || worker_match {
-                fallback = Some((url, tok));
-            }
-        }
-        fallback
+    fn load_registry_with_flags(&self) -> Result<Vec<SavedRelayRecord>, RelayDeployError> {
+        store::load_registry(&self.secret_dir).map_err(|e| store_err("读取本机中继注册表失败", e))
     }
 
     /// 供节点侧（如描述符宣告）读取本机已登记的中继记录。
+    /// 文件损坏时返回空切片避免把故障节点的半损台账广播给全网（API 读取路径则明确报错）。
     pub fn snapshot_saved_relays(&self) -> Vec<SavedRelayRecord> {
-        let _guard = self.store_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.load_registry_unlocked()
+        self.load_registry_with_flags().unwrap_or_default()
     }
 }
 
@@ -222,6 +85,8 @@ impl RelayDeployControl for RelayDeployer {
             node_id: None,
             addr: None,
             blind: false,
+            relay_token: None,
+            tcp: None,
             config_snippet: String::new(),
             message: PLUGIN_HINT.into(),
         }
@@ -230,17 +95,16 @@ impl RelayDeployControl for RelayDeployer {
     async fn list_cloudflare_accounts(
         &self,
     ) -> Result<Vec<CloudflareAccountSummary>, RelayDeployError> {
-        let _guard = self.store_lock.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(self
-            .load_accounts_unlocked()
+        let accounts = store::read_accounts(&self.secret_dir)
+            .map_err(|e| store_err("读取本机 Cloudflare 账号库失败", e))?;
+        Ok(accounts
             .iter()
-            .map(StoredCfAccount::to_summary)
+            .map(store::StoredCfAccount::to_summary)
             .collect())
     }
 
     async fn list_saved_relays(&self) -> Result<Vec<SavedRelayRecord>, RelayDeployError> {
-        let _guard = self.store_lock.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(self.load_registry_unlocked())
+        self.load_registry_with_flags()
     }
 
     fn lookup_local_monitor_secret(
@@ -248,8 +112,7 @@ impl RelayDeployControl for RelayDeployer {
         domain: &str,
         worker_name: Option<&str>,
     ) -> Option<(String, String)> {
-        let _guard = self.store_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.find_monitor_secret_unlocked(domain, worker_name)
+        store::find_monitor_secret_in_dir(&self.secret_dir, domain, worker_name)
     }
 
     fn list_edge_ip_sources(&self) -> Vec<EdgeIpSourceInfo> {
@@ -259,11 +122,9 @@ impl RelayDeployControl for RelayDeployer {
     async fn get_edge_preferred_ips(
         &self,
     ) -> Result<EdgePreferredIpStoreSnapshot, RelayDeployError> {
-        let _guard = self.store_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let Ok(raw) = std::fs::read_to_string(self.edge_store_path()) else {
-            return Ok(EdgePreferredIpStoreSnapshot::default());
-        };
-        Ok(serde_json::from_str(&raw).unwrap_or_default())
+        store::read_edge_store(&self.secret_dir.join(store::EDGE_STORE_FILE))
+            .map(|s| s.to_snapshot())
+            .map_err(|e| store_err("读取优选 IP 清单失败", e))
     }
 
     async fn probe_edge_preferred_ips(
@@ -290,6 +151,8 @@ impl RelayDeployControl for RelayDeployer {
     async fn delete_edge_preferred_ip_entry(
         &self,
         _ip: &str,
+        _target_domain: Option<&str>,
+        _port: Option<u16>,
     ) -> Result<EdgePreferredIpStoreSnapshot, RelayDeployError> {
         Err(RelayDeployError::Unavailable(PLUGIN_HINT.into()))
     }
@@ -302,15 +165,9 @@ impl RelayDeployControl for RelayDeployer {
     }
 }
 
-/// 掩码秘密（只留首尾各 4 位）。
+/// 掩码秘密（复用契约唯一实现）。
 pub fn mask_secret(value: &str) -> String {
-    let chars: Vec<char> = value.chars().collect();
-    if chars.len() <= 12 {
-        return "（已隐藏）".to_string();
-    }
-    let head: String = chars[..4].iter().collect();
-    let tail: String = chars[chars.len() - 4..].iter().collect();
-    format!("{head}…{tail}（{len} 位）", len = chars.len())
+    store::mask_secret(value)
 }
 
 #[cfg(test)]
@@ -341,10 +198,8 @@ mod tests {
         assert!(!masked.contains("1234567890"));
     }
 
-    /// 轻量只读视图：读取旧 `relay-secrets/` 数据（账号掩码、注册表、优选清单），
-    /// 不修改任何文件、不联网。
     #[tokio::test]
-    async fn light_view_reads_legacy_relay_secrets() {
+    async fn light_view_reads_legacy_relay_secrets_without_modifying_files() {
         let dir = temp_secret_dir("read");
         std::fs::write(
             dir.join("relay-accounts.json"),
@@ -381,22 +236,23 @@ mod tests {
             json!({
                 "version": 1,
                 "updated_at_ms": 1_700_000_000_000u64,
-                "policy": {"max_entries": 20, "overwrite_rule": "mergeFastest"},
+                "policy": {"maxEntries": 20, "overwriteRule": "mergeFastest"},
                 "entries": [{
                     "ip": "104.16.1.1",
                     "port": 443,
                     "colo": "HKG",
-                    "tcp_ms": 20,
-                    "http_ms": 30,
+                    "tcpMs": 20,
+                    "httpMs": 30,
                     "source": "manual",
                     "pinned": true,
-                    "tested_at_ms": 1_700_000_000_000u64
+                    "testedAtMs": 1_700_000_000_000u64
                 }]
             })
             .to_string(),
         )
         .unwrap();
 
+        let before = std::fs::read_dir(&dir).unwrap().count();
         let view = RelayDeployer::new(dir.clone()).unwrap();
         let accounts = view.list_cloudflare_accounts().await.unwrap();
         assert_eq!(accounts.len(), 1);
@@ -414,12 +270,28 @@ mod tests {
         assert_eq!(store.entries[0].ip, "104.16.1.1");
         assert_eq!(store.policy.max_entries, 20);
 
-        // 只读：文件未被改写。
-        assert!(!dir.join("relay-accounts.json.tmp").exists());
+        let after = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(before, after, "Core 只读视图不得新建或改写任何文件");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 重型写操作在 Core 侧一律明确拒绝（引导使用插件），不伪造成功。
+    #[tokio::test]
+    async fn corrupt_store_returns_error_instead_of_empty_success() {
+        let dir = temp_secret_dir("corrupt");
+        std::fs::write(dir.join("relay-accounts.json"), b"{broken").unwrap();
+        std::fs::write(dir.join("relay-registry.json"), b"[broken").unwrap();
+        std::fs::write(dir.join("edge-preferred-ips.json"), b"").unwrap();
+        let view = RelayDeployer::new(dir.clone()).unwrap();
+        assert!(view.list_cloudflare_accounts().await.is_err());
+        assert!(view.list_saved_relays().await.is_err());
+        assert!(view.get_edge_preferred_ips().await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("relay-accounts.json")).unwrap(),
+            "{broken"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn heavy_operations_are_unavailable_with_plugin_hint() {
         let dir = temp_secret_dir("unavail");
@@ -441,24 +313,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn monitor_secret_lookup_matches_domain_or_worker() {
+    async fn monitor_secret_lookup_requires_exact_domain_not_worker_fallback() {
         let dir = temp_secret_dir("secret");
         std::fs::write(
-            dir.join("mobihop-edge-relay-relay.example.com.env"),
-            "WORKER_NAME=mobihop-edge-relay\nWORKER_URL=https://relay.example.com\nMONITOR_TOKEN=mon-secret-token-xyz\n",
+            dir.join("mobihop-edge-relay-a.example.com.env"),
+            "WORKER_NAME=mobihop-edge-relay\nWORKER_URL=https://a.example.com\nMONITOR_TOKEN=token-for-a\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("mobihop-edge-relay-b.example.com.env"),
+            "WORKER_NAME=mobihop-edge-relay\nWORKER_URL=https://b.example.com\nMONITOR_TOKEN=token-for-b\n",
         )
         .unwrap();
         let view = RelayDeployer::new(dir.clone()).unwrap();
         assert_eq!(
-            view.lookup_local_monitor_secret("wss://relay.example.com:443", None),
+            view.lookup_local_monitor_secret("wss://a.example.com:443", Some("mobihop-edge-relay")),
             Some((
-                "https://relay.example.com".to_string(),
-                "mon-secret-token-xyz".to_string()
+                "https://a.example.com".to_string(),
+                "token-for-a".to_string()
             ))
         );
+        // 同名 Worker 在别的域名下：绝不允许通过 worker_name 跨域 fallback 拿到别的监测台凭据。
         assert!(view
-            .lookup_local_monitor_secret("other.example.com", None)
+            .lookup_local_monitor_secret("other.example.com", Some("mobihop-edge-relay"))
             .is_none());
+
+        // 新版结构化秘密库同样可读。
+        store::upsert_monitor_secret(
+            &dir,
+            store::MonitorSecretRecord {
+                domain: "c.example.com".into(),
+                worker_name: "w-c".into(),
+                account_ref: None,
+                worker_url: "https://c.example.com".into(),
+                monitor_token: "token-for-c-json".into(),
+                monitor_password: String::new(),
+                updated_at_ms: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            view.lookup_local_monitor_secret("https://c.example.com", None)
+                .map(|t| t.1),
+            Some("token-for-c-json".to_string())
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1347,6 +1347,24 @@ export async function handleMockRequest(path: string, init: RequestInit): Promis
       '',
       'gone',
     );
+  // Phase 4：中继部署原生 Companion 作业代理由宿主转发；纯 mock 模式不挂载 Companion。
+  if (clean.startsWith('/api/v1/relay-deploy/')) {
+    const sub = clean.slice('/api/v1/relay-deploy/'.length);
+    if (method === 'POST' && sub === 'approvals') {
+      return {
+        ok: true,
+        approvalId: 'mock-approval-demo',
+        tool: 'job_start',
+        expiresAtMs: Date.now() + 5 * 60 * 1000,
+      };
+    }
+    throw new ApiError(
+      '演示模式未挂载原生 Companion；中继部署作业请在启用 com.mobihop.relay-deploy 插件的在线节点上使用',
+      503,
+      '',
+      'unavailable',
+    );
+  }
   if (clean.startsWith('/api/v1/relay/accounts')) {
     throw relayMoved();
   }
@@ -1533,6 +1551,39 @@ export async function handleMockRequest(path: string, init: RequestInit): Promis
     const rest = clean.slice('/api/v1/relay/edge-ips'.length).replace(/^\//, '');
     if (method === 'GET' && rest === '') {
       return structuredClone(state.edgeIps);
+    }
+    if (method === 'POST' && rest === 'apply') {
+      const body = await parseBody<{ confirm?: boolean; ip?: string; targetDomain?: string; port?: number; expectedRevision?: string }>(init);
+      if (!body?.confirm || !body.ip) throw new ApiError('必须确认并提供 IP（confirm=true）', 400, '', 'bad_request');
+      if (state.nodeConfig.edgeMode !== 'custom' || !state.nodeConfig.edgeUrl) {
+        throw new ApiError('当前不是自建（custom）边缘模式，不能应用固定连接 IP', 400, '', 'bad_request');
+      }
+      const curHost = state.nodeConfig.edgeUrl.replace(/^\w+:\/\//, '').split('/')[0].toLowerCase();
+      const [curDomain, curPortRaw] = curHost.split(':');
+      const curPort = Number(curPortRaw) || 443;
+      const reqPort = body.port ?? 443;
+      if (!body.targetDomain || body.targetDomain.toLowerCase() !== curDomain || reqPort !== curPort) {
+        throw new ApiError('该 IP 的验证目标域名/端口与当前边缘目标不一致，禁止跨域套用', 400, '', 'bad_request');
+      }
+      if (body.expectedRevision && body.expectedRevision !== state.nodeConfig.revision) {
+        throw new ApiError('配置已被其他操作修改（revision 不匹配）', 409, '', 'conflict');
+      }
+      state.nodeConfig = {
+        ...state.nodeConfig,
+        revision: `mock-config-r${state.nodeConfigSeq + 1}`,
+        edgeConnectIp: body.ip,
+        edgeConnectIpMode: 'custom',
+        updatedAtMs: Date.now(),
+      };
+      state.nodeConfigSeq += 1;
+      const applied: RelayEndpointApplyResult = {
+        ok: true,
+        appliedFields: ['edgeConnectIp', 'edgeConnectIpMode'],
+        config: state.nodeConfig,
+        requiresRestart: false,
+        warnings: [],
+      };
+      return applied;
     }
     throw relayMoved();
   }

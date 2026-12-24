@@ -85,6 +85,11 @@
       "default": false,
       "description": "Whether the plugin service can be loaded at OS boot before any user logs in (native-companion only). When true the full-console plugin card shows a 'boot load' switch (default on); plugins without it (e.g. relay deployment) do not."
     },
+    "expose_to_agent": {
+      "type": "boolean",
+      "default": true,
+      "description": "Whether native-companion tools are exposed to agent/MCP tool bridges such as mcp-bridge (native-companion only; defaults to true for compatibility). Set to false for UI-orchestrated or high-risk deployment plugins so mcp-bridge neither spawns a Companion process for them nor registers their tools."
+    },
     "ui": {
       "type": "object",
       "description": "UI extension configuration.",

@@ -34,7 +34,7 @@
     "test:i18n": "node --experimental-strip-types --test scripts/i18n-check.test.mjs",
     "audit:theme-a11y": "node scripts/theme-a11y-audit.mjs",
     "test:browser": "node --experimental-strip-types scripts/interaction-check.mjs",
-    "test:plugin-center": "node --test scripts/plugin-center.test.mjs",
+    "test:plugin-center": "node --experimental-strip-types --test scripts/plugin-center.test.mjs src/views/relayApproval.test.ts",
     "test:sha256": "node --experimental-strip-types src/api/sha256.test.ts",
     "test:remote-agent": "node --experimental-strip-types --test src/api/remoteAgent.test.ts scripts/remote-agent-transport.test.mjs",
     "test:mcp": "node scripts/mcp-conformance.mjs",

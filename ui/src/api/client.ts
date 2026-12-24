@@ -252,6 +252,8 @@ const CONTRACT_ENDPOINTS = [
   '/api/v1/relay/deploy/apply',
   '/api/v1/relay/registry',
   '/api/v1/relay/edge-ips',
+  '/api/v1/relay/edge-ips/apply',
+  '/api/v1/relay-deploy',
   '/api/v1/doctor',
   '/api/v1/wol',
 ];
@@ -1500,6 +1502,46 @@ export function applyRelayEndpoint(
   req: RelayEndpointApplyRequest,
 ): Promise<RelayEndpointApplyResult> {
   return apiPost<RelayEndpointApplyResult>('/api/v1/relay/deploy/apply', req);
+}
+
+/**
+ * 把优选 IP 固定到自建（custom）边缘连接 IP（Core 窄写端点）：
+ * 服务端强制校验目标域名与端口与当前 custom `edgeUrl` 完全一致，跨域套用直接返回 400。
+ */
+export function applyRelayEdgeIp(req: {
+  confirm: boolean;
+  ip: string;
+  targetDomain: string;
+  port: number;
+  expectedRevision?: string;
+}): Promise<RelayEndpointApplyResult> {
+  return apiPost<RelayEndpointApplyResult>('/api/v1/relay/edge-ips/apply', req);
+}
+
+/**
+ * Phase 4：宿主完成原生确认后，为 `job_start`（非只读）或 `plan_execute` 铸造单次 `approvalId`。
+ * 请求必须携带控制面 Bearer Token（由 apiPost 注入）；iframe 自身无 Bearer，无法直接调用。
+ */
+export function mintRelayApproval(body: {
+  tool: 'job_start' | 'plan_execute' | string;
+  arguments: Record<string, unknown>;
+}): Promise<{ ok: boolean; approvalId: string; tool: string; expiresAtMs: number }> {
+  return apiPost('/api/v1/relay-deploy/approvals', body);
+}
+
+/** Phase 4：宿主顶层用 Bearer 单次揭示一次性凭据句柄（仅在用户主动点击查看密码时调用）。 */
+export function revealRelaySecret(
+  handle: string,
+): Promise<{ ok: boolean; kind: string; label?: string | null; secret: unknown }> {
+  return apiPost('/api/v1/relay-deploy/secrets/reveal', { handle });
+}
+
+/** Phase 6：宿主用 Bearer 为精确域名生成本机监测凭据的一次性导出句柄（随后由宿主立即揭示并在顶层展示）。 */
+export function exportRelayMonitorHandle(req: {
+  domain: string;
+  workerName?: string;
+}): Promise<{ secretHandle: string; expiresAtMs?: number; domain?: string; workerName?: string }> {
+  return apiPost('/api/v1/relay-deploy/monitor-export', req);
 }
 
 /** 获取中继实例注册表（已保存账号 + 本机管理实例 + 同网设备共享发现的中继）。 */

@@ -45,19 +45,36 @@ import {
   X,
 } from 'lucide-react';
 import {
+  applyRelayEdgeIp,
   applyRelayEndpoint,
   callPluginHost,
   createPluginUiSession,
+  exportRelayMonitorHandle,
   fetchNodeConfig,
   fetchPlugins,
+  mintRelayApproval,
+  revealRelaySecret,
   saveNodeConfig,
 } from '../api/client';
+import {
+  RELAY_PLUGIN_ID,
+  buildEndpointApplyConfirmCopy,
+  buildRelayUndoSnapshot,
+  checkRelayEdgeIpTargetMatch,
+  classifyRelayNativeCall,
+  extractSecretDisplayFields,
+  normalizeRelayOperationRun,
+  parseRelayUndoSnapshot,
+  validRelayWebuiPage,
+  type RelayUndoSnapshot,
+} from './relayApproval';
 import { configDraft, updateFromDraft } from '../api/nodeConfig';
 import {
   closeRdWindowNative,
   desktopInvokeAvailable,
   openPluginStandaloneWindow,
   openRdWindowNative,
+  openShellWindow,
   openUrlWindowNative,
   openViewerInBrowser,
   resolvePluginWindowMode,
@@ -220,7 +237,7 @@ class CallBudget {
  */
 interface PluginOpenRequest {
   id: string | number;
-  method: 'host.open.viewer' | 'host.open.plugin' | 'host.open.url';
+  method: 'host.open.viewer' | 'host.open.plugin' | 'host.open.url' | 'host.open.webui';
   params: Record<string, unknown>;
 }
 
@@ -230,7 +247,8 @@ function pluginOpenRequest(value: unknown): PluginOpenRequest | null {
   if (
     raw.method !== 'host.open.viewer' &&
     raw.method !== 'host.open.plugin' &&
-    raw.method !== 'host.open.url'
+    raw.method !== 'host.open.url' &&
+    raw.method !== 'host.open.webui'
   ) {
     return null;
   }
@@ -537,12 +555,63 @@ function PluginTrustPanel() {
 }
 
 /** 单个插件 iframe：会话续期、过期恢复与 `plugin.hello` 握手都在这里（WebUI 插件中心与 GUI 插件列表共用）。 */
+const RELAY_UNDO_STORAGE_KEY = 'mhop.relay.undoSnapshot.v1';
+
+function safeSessionStorageGet(key: string): string | null {
+  try {
+    return window.sessionStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeSessionStorageSet(key: string, value: string): void {
+  try {
+    window.sessionStorage.setItem(key, value);
+  } catch {
+    // 隐私模式或配额受限时仅保留内存快照，不影响主流程。
+  }
+}
+
+function safeSessionStorageRemove(key: string): void {
+  try {
+    window.sessionStorage.removeItem(key);
+  } catch {
+    // 忽略存储层异常。
+  }
+}
+
+async function copyTextToClipboard(textValue: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(textValue);
+      return true;
+    }
+  } catch {
+    // 走下方回退复制。
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = textValue;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 export function PluginFrame({
   plugin,
   session,
   onClose,
   onReopen,
   fill = false,
+  surface = 'webui',
 }: {
   plugin: PluginSummary;
   session: PluginUiSession;
@@ -550,6 +619,8 @@ export function PluginFrame({
   onReopen: () => void;
   /** 独立宿主窗整窗模式：iframe 占满剩余高度而不是固定 520px（内嵌面板保持缺省）。 */
   fill?: boolean;
+  /** Phase 6：宿主表面来源（经 host.ready 传给插件；GUI 只渲染只读摘要与跳转）。 */
+  surface?: 'webui' | 'gui' | 'standalone';
 }) {
   const frameRef = useRef<HTMLIFrameElement>(null);
   const [bridgeError, setBridgeError] = useState<string | null>(null);
@@ -572,6 +643,18 @@ export function PluginFrame({
   /** Phase 3：中继配置应用必须由宿主弹原生确认框后再走 Core 唯一写路径。 */
   const { locale } = useI18n();
   const [confirm, confirmDialog] = useConfirm();
+  // Phase 6：秘密只在宿主顶层 Modal 状态中存在；关闭或卸载立即销毁，绝不 postMessage 回 iframe。
+  const [secretModal, setSecretModal] = useState<{
+    title: string;
+    rows: Array<{ label: string; value: string }>;
+    warning: string;
+  } | null>(null);
+  const [copiedSecretKey, setCopiedSecretKey] = useState<string | null>(null);
+  const [undoSnapshot, setUndoSnapshot] = useState<RelayUndoSnapshot | null>(() =>
+    plugin.id === RELAY_PLUGIN_ID
+      ? parseRelayUndoSnapshot(safeSessionStorageGet(RELAY_UNDO_STORAGE_KEY))
+      : null,
+  );
 
   /** 把宿主外观通知给插件（host.theme）；旧插件忽略未知方法，不会因此坏掉。 */
   const postTheme = useCallback(() => {
@@ -617,6 +700,28 @@ export function PluginFrame({
       const params = request.params;
       const text = (value: unknown) => (typeof value === 'string' ? value : '');
       try {
+        if (request.method === 'host.open.webui') {
+          const page = validRelayWebuiPage(params.page);
+          if (!page) {
+            frame.postMessage(rpcErrorResponse(request.id, 'invalid or disallowed webui page'), '*');
+            return;
+          }
+          if (shellInfo()) {
+            // 桌面壳：打开完整控制台窗口到指定页（不把快速面板窗口替换成控制台）。
+            const opened = await openShellWindow('full', page);
+            frame.postMessage(
+              { jsonrpc: '2.0', id: request.id, result: { opened, page } },
+              '*',
+            );
+            return;
+          }
+          frame.postMessage(
+            { jsonrpc: '2.0', id: request.id, result: { opened: true, page } },
+            '*',
+          );
+          window.location.assign(`/#${page}`);
+          return;
+        }
         if (request.method === 'host.open.url') {
           const url = validLoopbackAppUrl(params.url);
           if (!url) {
@@ -774,17 +879,28 @@ export function PluginFrame({
             fail(tPg('pg.frame.relayApplyMissingArgs', undefined, curLocale));
             return;
           }
+          const cfgBefore = await fetchNodeConfig();
+          const copy = buildEndpointApplyConfirmCopy({
+            kind,
+            addr,
+            enableMonitoring: args.enableMonitoring === true,
+            monitoringIntervalSecs:
+              typeof args.monitoringIntervalSecs === 'number' ? args.monitoringIntervalSecs : 30,
+            currentEdgeMode: cfgBefore.edgeMode,
+            locale: curLocale,
+          });
           const ok = await confirm({
-            title: tPg('pg.frame.relayConfirmTitle', undefined, curLocale),
-            message: (
-              <span>
-                {tPg('pg.frame.relayConfirmMsgBefore', undefined, curLocale)}{' '}
-                <code className="font-mono text-cyan-200">{addr}</code> ({kind}){' '}
-                {tPg('pg.frame.relayConfirmMsgAfter', undefined, curLocale)}
-              </span>
-            ),
-            detail: tPg('pg.frame.relayConfirmDetail', undefined, curLocale),
-            confirmText: tPg('pg.frame.relayConfirmOk', undefined, curLocale),
+            title: copy.title,
+            message: <span>{copy.summary}</span>,
+            detail: [
+              copy.detail,
+              text(args.relayToken)
+                ? curLocale === 'zh-CN'
+                  ? '附带的准入令牌走只写存储（不回显明文），修改后需重启节点生效。'
+                  : 'Relay token is write-only and requires restart.'
+                : '',
+            ].filter(Boolean).join(' '),
+            confirmText: copy.confirmText,
             tone: 'danger',
           });
           if (!ok) {
@@ -815,50 +931,167 @@ export function PluginFrame({
                     : {}),
                 }
               : {}),
+            ...(text(args.relayToken) ? { relayToken: text(args.relayToken) } : {}),
+            ...(typeof args.tcp === 'boolean' ? { tcp: args.tcp } : {}),
           });
+          // 仅在写入成功后记录上次非秘密快照（绝不记录任何 Token/密码），供「撤销上次到达点变更」恢复。
+          const undoBefore = buildRelayUndoSnapshot(cfg);
+          safeSessionStorageSet(RELAY_UNDO_STORAGE_KEY, JSON.stringify(undoBefore));
+          setUndoSnapshot(undoBefore);
           bumpRefreshVersion();
           frame.postMessage({ jsonrpc: '2.0', id: request.id, result }, '*');
           return;
         }
-        // relay.edge_ip.apply
+        // relay.edge_ip.apply（Phase 5：Host 侧目标域/端口一致性预检 + Core 窄写端点双层复核）
         const curLocale = readAppliedLocale();
         const ip = text(args.ip);
         if (!ip) {
           fail(tPg('pg.frame.edgeIpMissingArg', undefined, curLocale));
           return;
         }
-        const ok = await confirm({
-          title: tPg('pg.frame.edgeIpConfirmTitle', undefined, curLocale),
+        let targetDomain = text(args.targetDomain).toLowerCase();
+        let targetPort = typeof args.port === 'number' && args.port > 0 ? args.port : 443;
+        const cfg = await fetchNodeConfig();
+        if (!targetDomain) {
+          const fallback = checkRelayEdgeIpTargetMatch('', 443, cfg.edgeMode, cfg.edgeUrl);
+          if (fallback.currentDomain && fallback.currentPort) {
+            targetDomain = fallback.currentDomain;
+            targetPort = fallback.currentPort;
+          } else {
+            fail(
+              curLocale === 'zh-CN'
+                ? '缺少验证目标域名 targetDomain：请先将本机切换到对应的自建边缘域名，或传入验证该 IP 时的域名'
+                : 'Missing targetDomain for edge IP; switch to the matching custom edge domain first',
+            );
+            return;
+          }
+        }
+        const check = checkRelayEdgeIpTargetMatch(
+          targetDomain,
+          targetPort,
+          cfg.edgeMode,
+          cfg.edgeUrl,
+        );
+        if (check.matches) {
+          const ok = await confirm({
+            title: tPg('pg.frame.edgeIpConfirmTitle', undefined, curLocale),
+            message: (
+              <span>
+                {curLocale === 'zh-CN' ? '确认把固定连接 IP ' : 'Pin connect IP '}
+                <code className="font-mono text-cyan-200">{ip}</code>
+                {curLocale === 'zh-CN'
+                  ? ` 应用到自建边缘目标 ${targetDomain}:${targetPort}？`
+                  : ` for custom edge target ${targetDomain}:${targetPort}?`}
+              </span>
+            ),
+            detail:
+              curLocale === 'zh-CN'
+                ? '已核对：该 IP 的验证域名与端口与当前 custom 边缘目标一致。经 Core 固定 IP 窄写端点写入（服务端再次复核目标）。'
+                : tPg('pg.frame.edgeIpConfirmDetail', undefined, curLocale),
+            confirmText: tPg('pg.frame.edgeIpConfirmOk', undefined, curLocale),
+            tone: 'primary',
+          });
+          if (!ok) {
+            fail(tPg('pg.frame.edgeIpCancelled', undefined, curLocale));
+            return;
+          }
+          const applied = await applyRelayEdgeIp({
+            confirm: true,
+            ip,
+            targetDomain,
+            port: targetPort,
+            expectedRevision: cfg.revision,
+          });
+          bumpRefreshVersion();
+          frame.postMessage(
+            {
+              jsonrpc: '2.0',
+              id: request.id,
+              result: {
+                ok: true,
+                edgeConnectIp: applied.config.edgeConnectIp ?? ip,
+                edgeUrl: applied.config.edgeUrl,
+                targetDomain,
+                port: targetPort,
+                switchedTarget: false,
+              },
+            },
+            '*',
+          );
+          return;
+        }
+
+        // 跨域/跨端口或非 custom 模式：绝不静默套用，提供「先切换目标域名再应用」显式两步确认流程。
+        const curDesc = check.currentDomain
+          ? `${check.currentDomain}:${check.currentPort}`
+          : (cfg.edgeMode ?? 'off');
+        const okSwitch = await confirm({
+          title: curLocale === 'zh-CN' ? '目标域名/端口不一致' : 'Target domain/port mismatch',
           message: (
             <span>
-              {tPg('pg.frame.edgeIpConfirmMsgBefore', undefined, curLocale)}{' '}
-              <code className="font-mono text-cyan-200">{ip}</code>
-              {curLocale === 'zh-CN' ? '。' : '.'}
+              {curLocale === 'zh-CN'
+                ? `该 IP（${ip}）是为 ${targetDomain}:${targetPort} 验证的，不能直接套到当前边缘目标（当前：${curDesc}）。是否先切换目标域名再应用？`
+                : `This IP was verified for ${targetDomain}:${targetPort}, not the current edge target (${curDesc}). Switch target first?`}
             </span>
           ),
-          detail: tPg('pg.frame.edgeIpConfirmDetail', undefined, curLocale),
-          confirmText: tPg('pg.frame.edgeIpConfirmOk', undefined, curLocale),
+          detail:
+            curLocale === 'zh-CN'
+              ? `确认后执行两步显式流程：① 通过 Core 到达点接口把自建边缘地址切换为 ${targetDomain}:${targetPort}（原固定 IP 清空）；② 再把 ${ip} 应用为该目标的固定连接 IP。取消则不做任何修改。`
+              : 'Confirming switches custom edge URL first (clears old pinned IP), then pins this IP through Core.',
+          confirmText: curLocale === 'zh-CN' ? '先切换目标域名再应用' : 'Switch target and apply',
           tone: 'danger',
         });
-        if (!ok) {
-          fail(tPg('pg.frame.edgeIpCancelled', undefined, curLocale));
+        if (!okSwitch) {
+          fail(
+            curLocale === 'zh-CN'
+              ? '已取消跨域套用：未修改当前边缘域名与固定 IP'
+              : tPg('pg.frame.edgeIpCancelled', undefined, curLocale),
+          );
           return;
         }
-        const cfg = await fetchNodeConfig();
-        if ((cfg.edgeMode ?? 'off') !== 'custom' || !cfg.edgeUrl?.trim()) {
-          fail(tPg('pg.frame.edgeIpNeedCustom', undefined, curLocale));
-          return;
-        }
-        const next = updateFromDraft({
-          ...configDraft(cfg),
-          edgeMode: 'custom',
-          edgeConnectIpMode: 'custom',
-          edgeConnectIp: ip,
+        const addrToSwitch = targetPort === 443 ? targetDomain : `${targetDomain}:${targetPort}`;
+        await applyRelayEndpoint({
+          confirm: true,
+          kind: 'cloudflareEdgeRoom',
+          addr: addrToSwitch,
+          expectedRevision: cfg.revision,
         });
-        const updated = await saveNodeConfig(next, cfg.revision);
+        const freshCfg = await fetchNodeConfig();
+        const recheck = checkRelayEdgeIpTargetMatch(
+          targetDomain,
+          targetPort,
+          freshCfg.edgeMode,
+          freshCfg.edgeUrl,
+        );
+        if (!recheck.matches) {
+          fail(
+            curLocale === 'zh-CN'
+              ? '目标域名已提交但复核仍不匹配，已停止写入固定 IP'
+              : 'Target mismatch after domain switch; aborted pinning IP',
+          );
+          return;
+        }
+        const switched = await applyRelayEdgeIp({
+          confirm: true,
+          ip,
+          targetDomain,
+          port: targetPort,
+          expectedRevision: freshCfg.revision,
+        });
         bumpRefreshVersion();
         frame.postMessage(
-          { jsonrpc: '2.0', id: request.id, result: { ok: true, edgeConnectIp: updated.edgeConnectIp ?? ip } },
+          {
+            jsonrpc: '2.0',
+            id: request.id,
+            result: {
+              ok: true,
+              edgeConnectIp: switched.config.edgeConnectIp ?? ip,
+              edgeUrl: switched.config.edgeUrl,
+              targetDomain,
+              port: targetPort,
+              switchedTarget: true,
+            },
+          },
           '*',
         );
       } catch (err) {
@@ -866,6 +1099,343 @@ export function PluginFrame({
       }
     },
     [confirm, plugin.grantedPermissions],
+  );
+
+  /**
+   * Phase 4：relay-deploy iframe 的 `native.call` 宿主门。
+   * - 计划执行（plan_execute）：用 `plan_get` 拉取服务端权威非秘密摘要弹一次原生确认；
+   *   确认后铸造绑定精确参数的 `approvalId`，转发 `job_start`（`kind: "plan_execute"`）。
+   * - 非只读 `job_start`：弹一次原生确认（只展示非秘密字段）后铸造 `approvalId` 再转发。
+   * - 只读/状态/计划构建查询直通；宿主专用工具/shutdown/未知工具直接拒绝。
+   */
+  const handleRelayNativeCall = useCallback(
+    async (request: PluginRpcRequest, frame: Window) => {
+      const rawArgs =
+        request.params.args && typeof request.params.args === 'object'
+          ? (request.params.args as Record<string, unknown>)
+          : {};
+      const tool = typeof rawArgs.tool === 'string' ? rawArgs.tool.trim() : '';
+      const decision = classifyRelayNativeCall(tool, rawArgs.arguments);
+      const fail = (message: string) => frame.postMessage(rpcErrorResponse(request.id, message), '*');
+      const curLocale = readAppliedLocale();
+      const isZh = curLocale === 'zh-CN';
+
+      try {
+        if (decision.action === 'deny') {
+          fail(
+            isZh
+              ? `该操作不允许由插件界面直接发起：${decision.reason}`
+              : `Operation not allowed from plugin iframe: ${decision.reason}`,
+          );
+          return;
+        }
+
+        if (decision.action === 'forward') {
+          await forward(
+            {
+              jsonrpc: '2.0',
+              id: request.id,
+              method: 'host.call',
+              params: {
+                api: 'native.call',
+                args: { tool: decision.tool, arguments: decision.arguments },
+              },
+            },
+            frame,
+          );
+          return;
+        }
+
+        if (decision.action === 'plan') {
+          // 权威摘要必须来自 Companion `plan_get`，绝不信任 iframe 自报的摘要文本。
+          const planResp = await callPluginHost(plugin.id, session.session, {
+            jsonrpc: '2.0',
+            id: `host-plan-get-${String(request.id)}`,
+            method: 'host.call',
+            params: {
+              api: 'native.call',
+              args: { tool: 'plan_get', arguments: { planId: decision.planId } },
+            },
+          });
+          if (planResp.error) {
+            fail(planResp.error.message || (isZh ? '计划不存在或已过期' : 'Plan not found or expired'));
+            return;
+          }
+          const planView = (planResp.result ?? {}) as Record<string, unknown>;
+          const summary = (planView.summary && typeof planView.summary === 'object'
+            ? planView.summary
+            : {}) as Record<string, unknown>;
+          const sText = (key: string) => {
+            const val = summary[key];
+            return typeof val === 'string' ? val : val === null || val === undefined ? '' : String(val);
+          };
+          const title = sText('title') || (isZh ? '执行中继部署计划' : 'Execute relay plan');
+          const lines: string[] = [];
+          if (sText('domain')) lines.push((isZh ? '域名：' : 'Domain: ') + sText('domain'));
+          if (sText('workerName')) lines.push((isZh ? 'Worker：' : 'Worker: ') + sText('workerName'));
+          if (sText('targetVersionNumber')) {
+            lines.push((isZh ? '锁定回滚目标版本：' : 'Pinned rollback target version: ') + sText('targetVersionNumber'));
+          }
+          if (sText('accountMasked')) lines.push((isZh ? '目标账号：' : 'Account: ') + sText('accountMasked'));
+          const changes = Array.isArray(summary.estimatedChanges)
+            ? (summary.estimatedChanges as unknown[]).map((x) => String(x))
+            : [];
+          const warnings = Array.isArray(summary.warnings)
+            ? (summary.warnings as unknown[]).map((x) => String(x))
+            : [];
+          const detailParts = [
+            changes.length ? (isZh ? '预计变更：\n- ' : 'Estimated changes:\n- ') + changes.join('\n- ') : '',
+            warnings.length ? (isZh ? '注意事项：\n- ' : 'Warnings:\n- ') + warnings.join('\n- ') : '',
+            summary.overrideExistingOrigin === true
+              ? isZh
+                ? '⚠ 本计划包含显式域名改绑：域名将从其它 Worker 迁移，失败会自动尝试恢复原归属。'
+                : 'Explicit domain move included; compensation restores previous owner on failure.'
+              : '',
+            isZh
+              ? `单次确认有效期至 ${planView.expiresAtMs ? new Date(Number(planView.expiresAtMs)).toLocaleTimeString() : '10 分钟内'}，确认后立即作废。`
+              : 'Single-use approval; plan is consumed immediately upon execution.',
+          ].filter(Boolean);
+
+          const ok = await confirm({
+            title,
+            message: lines.length ? lines.join('\n') : (isZh ? `计划 ${decision.planId}` : `Plan ${decision.planId}`),
+            detail: detailParts.join('\n\n'),
+            confirmText: isZh ? '确认执行' : 'Confirm and run',
+            tone: 'danger',
+          });
+          if (!ok) {
+            // 取消即作废计划，避免预检参数长时间滞留 Companion 内存。
+            void callPluginHost(plugin.id, session.session, {
+              jsonrpc: '2.0',
+              id: `host-plan-discard-${String(request.id)}`,
+              method: 'host.call',
+              params: {
+                api: 'native.call',
+                args: { tool: 'plan_discard', arguments: { planId: decision.planId } },
+              },
+            }).catch(() => {});
+            fail(isZh ? '用户取消了执行，该计划已作废' : 'Cancelled by user; plan discarded');
+            return;
+          }
+
+          const jobArgs = decision.arguments;
+          const minted = await mintRelayApproval({ tool: 'job_start', arguments: jobArgs });
+          await forward(
+            {
+              jsonrpc: '2.0',
+              id: request.id,
+              method: 'host.call',
+              params: {
+                api: 'native.call',
+                args: { tool: 'job_start', arguments: { ...jobArgs, approvalId: minted.approvalId } },
+              },
+            },
+            frame,
+          );
+          return;
+        }
+
+        // decision.action === 'job'：非只读 job_start 一次原生确认 + Bearer 铸造 approvalId。
+        const payload =
+          decision.arguments.payload && typeof decision.arguments.payload === 'object'
+            ? (decision.arguments.payload as Record<string, unknown>)
+            : {};
+        const safeKeys = ['domain', 'workerName', 'publicAddr', 'ip', 'accountRef', 'recordId', 'keepPinned'];
+        const nonSecretLines = safeKeys
+          .filter((k) => payload[k] !== undefined && payload[k] !== null && payload[k] !== '')
+          .map((k) => `${k}: ${String(payload[k])}`);
+        const ok = await confirm({
+          title: isZh ? `确认执行中继管理操作（${decision.kind}）` : `Confirm relay operation (${decision.kind})`,
+          message: nonSecretLines.length
+            ? nonSecretLines.join('\n')
+            : isZh
+              ? `即将执行非只读作业 ${decision.kind}`
+              : `About to run non-read job ${decision.kind}`,
+          detail: isZh
+            ? '该操作会修改 Cloudflare 资源、账号库或本机中继配置记录。确认后宿主将签发一次性票据并立即消费。'
+            : 'This modifies Cloudflare resources, account store, or local relay records. A single-use server ticket will be minted.',
+          confirmText: isZh ? '确认执行' : 'Confirm',
+          tone: decision.kind.includes('delete') || decision.kind.includes('clear') ? 'danger' : 'primary',
+        });
+        if (!ok) {
+          fail(isZh ? '用户取消了操作' : 'Cancelled by user');
+          return;
+        }
+        const cleanArgs = decision.arguments;
+        const minted = await mintRelayApproval({ tool: 'job_start', arguments: cleanArgs });
+        await forward(
+          {
+            jsonrpc: '2.0',
+            id: request.id,
+            method: 'host.call',
+            params: {
+              api: 'native.call',
+              args: { tool: 'job_start', arguments: { ...cleanArgs, approvalId: minted.approvalId } },
+            },
+          },
+          frame,
+        );
+      } catch (err) {
+        fail(errorText(err));
+      }
+    },
+    [confirm, forward, plugin.id, session.session],
+  );
+
+  /** 撤销上次到达点变更：原生确认后经 Core 配置写路径恢复非秘密字段（monitoring_token 未改保持原值）。 */
+  const performUndoLastRelayChange = useCallback(async (): Promise<Record<string, unknown>> => {
+    const isZh = readAppliedLocale() === 'zh-CN';
+    const snap = undoSnapshot;
+    if (!snap) {
+      return { undone: false, reason: 'no_snapshot' };
+    }
+    const ok = await confirm({
+      title: isZh ? '撤销上次到达点变更？' : 'Undo last endpoint change?',
+      message: isZh
+        ? `将恢复到上次写入前的状态：边缘模式 ${snap.edgeMode}，地址 ${snap.edgeUrl || '（无）'}，固定 IP ${snap.edgeConnectIp || '（无）'}，中继 ${snap.relays.length} 条。`
+        : `Restore previous non-secret fields (mode ${snap.edgeMode}, ${snap.edgeUrl || 'none'}, ${snap.relays.length} relays).`,
+      detail: isZh
+        ? '只恢复非秘密配置字段（经 Core 唯一配置写路径）；云监测令牌（monitoring_token）本次不改动，保持原值。'
+        : 'Restores non-secret fields only via Core config write path; monitoring_token is left unchanged.',
+      confirmText: isZh ? '确认撤销' : 'Confirm undo',
+      tone: 'danger',
+    });
+    if (!ok) return { undone: false, cancelled: true };
+
+    const cfg = await fetchNodeConfig();
+    const draft = configDraft(cfg);
+    draft.edgeMode = snap.edgeMode === 'custom' || snap.edgeMode === 'official' ? snap.edgeMode : 'off';
+    draft.edgeUrl = snap.edgeUrl ?? '';
+    draft.edgeConnectIp = snap.edgeConnectIp ?? '';
+    draft.edgeConnectIpMode =
+      snap.edgeConnectIpMode === 'officialAuto'
+        ? 'officialAuto'
+        : snap.edgeConnectIpMode === 'custom'
+          ? 'custom'
+          : 'autoDns';
+    draft.relays = snap.relays.map((r) => ({
+      addr: r.addr,
+      nodeId: r.nodeId,
+      priority: r.priority,
+      blind: r.blind,
+      tcp: r.tcp,
+    }));
+    draft.monitoringEnabled = snap.monitoringEnabled;
+    draft.monitoringEndpoint = snap.monitoringEndpoint;
+    draft.monitoringIntervalSecs = String(snap.monitoringIntervalSecs);
+    draft.monitoringToken = ''; // updateFromDraft 转为 null（后端 None = 保留原 monitoring_token）。
+    const updated = await saveNodeConfig(updateFromDraft(draft), cfg.revision);
+    safeSessionStorageRemove(RELAY_UNDO_STORAGE_KEY);
+    setUndoSnapshot(null);
+    bumpRefreshVersion();
+    return { undone: true, edgeUrl: updated.edgeUrl, monitoringTokenKept: true };
+  }, [confirm, undoSnapshot]);
+
+  /**
+   * Phase 6：relay-deploy 的宿主顶层动作（不走 `/ui/rpc` 通用透传）：
+   * - `relay.secret.reveal` / `relay.monitor.export`：Bearer 揭示秘密 -> **宿主顶层 Modal** 展示；只回执 `{ shown:true }`。
+   * - `relay.operation.run`：原生富摘要确认（计划或单次确认作业），复用票据与确认流程。
+   * - `relay.endpoint.undo`：宿主确认后撤销上次到达点变更。
+   */
+  const handleRelayExtraHostApi = useCallback(
+    async (request: PluginRpcRequest, frame: Window) => {
+      const api = request.params.api;
+      const args =
+        request.params.args && typeof request.params.args === 'object'
+          ? (request.params.args as Record<string, unknown>)
+          : {};
+      const fail = (message: string) =>
+        frame.postMessage(rpcErrorResponse(request.id, message), '*');
+      const isZh = readAppliedLocale() === 'zh-CN';
+      try {
+        if (api === 'relay.endpoint.undo') {
+          if (!plugin.grantedPermissions.includes('relay.apply')) {
+            fail('permission denied: relay.apply');
+            return;
+          }
+          const res = await performUndoLastRelayChange();
+          frame.postMessage({ jsonrpc: '2.0', id: request.id, result: res }, '*');
+          return;
+        }
+        if (!plugin.grantedPermissions.includes('native.rpc')) {
+          fail('permission denied: native.rpc');
+          return;
+        }
+        if (api === 'relay.secret.reveal') {
+          const handle = typeof args.handle === 'string' ? args.handle.trim() : '';
+          if (!handle || handle.length > 128) {
+            fail('invalid or missing secret handle');
+            return;
+          }
+          const data = await revealRelaySecret(handle);
+          const rows = extractSecretDisplayFields(String(data.kind || ''), data.label, data.secret);
+          setCopiedSecretKey(null);
+          setSecretModal({
+            title: isZh ? '凭据已揭示（仅宿主窗口可见）' : 'Credential revealed (host window only)',
+            rows,
+            warning: isZh
+              ? '一次性凭据句柄已消费；明文只在本宿主窗口展示，不会发送给插件 iframe。关闭后请立即在密码管理器中保存。'
+              : 'Single-use handle consumed. Plaintext stays in this host window and is never sent to the plugin iframe.',
+          });
+          // 安全边界：绝不把 data.secret 放进 postMessage 回传 iframe。
+          frame.postMessage(
+            { jsonrpc: '2.0', id: request.id, result: { shown: true, kind: data.kind, label: data.label ?? null } },
+            '*',
+          );
+          return;
+        }
+        if (api === 'relay.monitor.export') {
+          const domain = typeof args.domain === 'string' ? args.domain.trim() : '';
+          if (!domain) {
+            fail(isZh ? '请提供要导出的自定义域名 domain' : 'domain is required');
+            return;
+          }
+          const workerName =
+            typeof args.workerName === 'string' && args.workerName.trim()
+              ? args.workerName.trim()
+              : undefined;
+          const exp = await exportRelayMonitorHandle({ domain, ...(workerName ? { workerName } : {}) });
+          const data = await revealRelaySecret(exp.secretHandle);
+          const rows = extractSecretDisplayFields(String(data.kind || ''), data.label, data.secret);
+          setCopiedSecretKey(null);
+          setSecretModal({
+            title: isZh ? '已存监测凭据导出（仅宿主窗口）' : 'Exported monitor credential (host only)',
+            rows,
+            warning: isZh
+              ? '凭据来自本机受限秘密库；仅在宿主窗口展示，关闭后从内存与 DOM 移除。'
+              : 'Read from local restricted store; removed from memory and DOM when closed.',
+          });
+          frame.postMessage(
+            { jsonrpc: '2.0', id: request.id, result: { shown: true, domain } },
+            '*',
+          );
+          return;
+        }
+        if (api === 'relay.operation.run') {
+          const op = normalizeRelayOperationRun(args);
+          if (op.kind === 'invalid') {
+            fail(op.reason);
+            return;
+          }
+          const synthetic: PluginRpcRequest = {
+            jsonrpc: '2.0',
+            id: request.id,
+            method: 'host.call',
+            params: {
+              api: 'native.call',
+              args:
+                op.kind === 'plan'
+                  ? { tool: 'plan_execute', arguments: { planId: op.planId } }
+                  : { tool: 'job_start', arguments: { kind: op.jobKind, payload: op.payload } },
+            },
+          };
+          await handleRelayNativeCall(synthetic, frame);
+        }
+      } catch (err) {
+        fail(errorText(err));
+      }
+    },
+    [handleRelayNativeCall, performUndoLastRelayChange, plugin.grantedPermissions],
   );
 
   /** 发送 `host.ready`（每个 iframe 只发一次），协议版本与插件声明保持一致。 */
@@ -883,7 +1453,7 @@ export function PluginFrame({
         {
           jsonrpc: '2.0',
           method: 'host.ready',
-          params: { pluginId: plugin.id, protocolVersion },
+          params: { pluginId: plugin.id, protocolVersion, surface },
         },
         '*',
       );
@@ -891,7 +1461,7 @@ export function PluginFrame({
       postTheme();
       postLocale();
     },
-    [plugin.id, postTheme, postLocale],
+    [plugin.id, postTheme, postLocale, surface],
   );
 
   // 宿主切换深/浅色时同步给插件（否则插件界面会与控制台不一致）。
@@ -955,11 +1525,35 @@ export function PluginFrame({
         void handleRelayApply(event.data, frame);
         return;
       }
+      // ⑨ Phase 4：relay-deploy 的 native.call 统一经宿主计划摘要确认 / 票据铸造门。
+      if (plugin.id === RELAY_PLUGIN_ID && event.data.params.api === 'native.call') {
+        void handleRelayNativeCall(event.data, frame);
+        return;
+      }
+      // ⑩ Phase 6：relay-deploy 顶层秘密 Modal / 监测导出揭示 / operation.run 富确认 / 撤销到达点。
+      if (
+        plugin.id === RELAY_PLUGIN_ID &&
+        (event.data.params.api === 'relay.secret.reveal' ||
+          event.data.params.api === 'relay.monitor.export' ||
+          event.data.params.api === 'relay.operation.run' ||
+          event.data.params.api === 'relay.endpoint.undo')
+      ) {
+        void handleRelayExtraHostApi(event.data, frame);
+        return;
+      }
       void forward(event.data, frame);
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [forward, sendReady, handleOpenRequest, handleRelayApply]);
+  }, [
+    forward,
+    sendReady,
+    handleOpenRequest,
+    handleRelayApply,
+    handleRelayNativeCall,
+    handleRelayExtraHostApi,
+    plugin.id,
+  ]);
 
   // 卸载/切插件时吊销 session：面板关掉后 iframe 不应继续占用服务端会话槽。
   useEffect(() => {
@@ -1054,6 +1648,58 @@ export function PluginFrame({
   return (
     <div className={fill ? 'flex h-full min-h-0 flex-col gap-3' : 'space-y-3'}>
       {confirmDialog}
+      {secretModal ? (
+        <Modal
+          open
+          onClose={() => {
+            setSecretModal(null);
+            setCopiedSecretKey(null);
+          }}
+          title={secretModal.title}
+          description={secretModal.warning}
+          closeOnBackdrop={false}
+          footer={
+            <button
+              type="button"
+              className="inline-flex min-h-10 items-center rounded-lg bg-cyan-600 px-4 py-2 text-sm font-medium text-white hover:bg-cyan-500"
+              onClick={() => {
+                setSecretModal(null);
+                setCopiedSecretKey(null);
+              }}
+            >
+              {readAppliedLocale() === 'zh-CN' ? '我已保存并关闭（清除明文）' : 'Done (clear secret)'}
+            </button>
+          }
+        >
+          <div className="space-y-3">
+            {secretModal.rows.map((row) => (
+              <div key={row.label} className="rounded-lg border border-slate-700 bg-slate-950/70 p-3">
+                <div className="mb-1 text-xs text-slate-400">{row.label}</div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <code className="select-all break-all font-mono text-sm text-cyan-100">{row.value}</code>
+                  <button
+                    type="button"
+                    className="min-h-10 shrink-0 rounded-md border border-slate-600 px-3 py-1 text-xs text-slate-200 hover:bg-slate-800"
+                    onClick={() => {
+                      void copyTextToClipboard(row.value).then((ok) => {
+                        if (ok) setCopiedSecretKey(row.label);
+                      });
+                    }}
+                  >
+                    {copiedSecretKey === row.label
+                      ? readAppliedLocale() === 'zh-CN'
+                        ? '已复制'
+                        : 'Copied'
+                      : readAppliedLocale() === 'zh-CN'
+                        ? '复制'
+                        : 'Copy'}
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </Modal>
+      ) : null}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
           <span className="rounded-md bg-gradient-to-r from-cyan-500/20 to-violet-500/20 px-2 py-0.5 font-mono text-xs font-semibold text-cyan-200 ring-1 ring-inset ring-cyan-500/30">
@@ -1061,14 +1707,27 @@ export function PluginFrame({
           </span>
           <span className="truncate font-mono text-[10px] text-slate-500">{plugin.id}</span>
         </div>
-        <button
-          type="button"
-          onClick={onClose}
-          className="inline-flex items-center gap-1 rounded-md border border-slate-700 px-2 py-1 text-xs text-slate-300 hover:bg-slate-800"
-        >
-          <X aria-hidden="true" className="h-3.5 w-3.5" />
-          {tPg('pg.frame.closeUi', undefined, locale)}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {plugin.id === RELAY_PLUGIN_ID && undoSnapshot ? (
+            <button
+              type="button"
+              onClick={() => {
+                void performUndoLastRelayChange().catch((err) => setBridgeError(errorText(err)));
+              }}
+              className="inline-flex min-h-9 items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-xs text-amber-200 hover:bg-amber-500/20"
+            >
+              {readAppliedLocale() === 'zh-CN' ? '撤销上次到达点变更' : 'Undo last endpoint change'}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            onClick={onClose}
+            className="inline-flex items-center gap-1 rounded-md border border-slate-700 px-2 py-1 text-xs text-slate-300 hover:bg-slate-800"
+          >
+            <X aria-hidden="true" className="h-3.5 w-3.5" />
+            {tPg('pg.frame.closeUi', undefined, locale)}
+          </button>
+        </div>
       </div>
 
       <div

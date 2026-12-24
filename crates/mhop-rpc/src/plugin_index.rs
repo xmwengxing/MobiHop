@@ -29,8 +29,16 @@ const MAX_INDEX_BYTES: usize = 4 * 1024 * 1024;
 /// Default official marketplace index (overridable in UI/CLI).
 pub const DEFAULT_MARKET_INDEX_URL: &str =
     "https://raw.githubusercontent.com/xmwengxing/mobihop-plugins/main/index.json";
+/// 只随安装包内置目录分发、不通过远程 npm/市场索引安装的官方插件。
+///
+/// 即使外部旧索引仍残留同名 npm 条目，这里也在展示与安装两端同时拦截，引导用户走内置目录卡片。
+const BUNDLED_ONLY_PLUGIN_IDS: &[&str] = &["com.mobihop.relay-deploy"];
 const MAX_BUNDLE_BYTES: usize = 96 * 1024 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(90);
+
+fn is_bundled_only_plugin(id: &str) -> bool {
+    BUNDLED_ONLY_PLUGIN_IDS.contains(&id)
+}
 
 /// Catalog API and index-backed installation.
 pub fn router() -> Router<Arc<ApiState>> {
@@ -112,6 +120,7 @@ async fn get_index(
     let plugins = index
         .plugins
         .iter()
+        .filter(|entry| !is_bundled_only_plugin(&entry.id))
         .map(|entry| {
             let current = installed.get(&entry.id).map(String::as_str);
             let package_url = if entry.package_url.is_empty() {
@@ -165,6 +174,12 @@ async fn install_from_index(
     authorize(&state, &headers, None)?;
     let request: InstallRequest = serde_json::from_slice(&body)
         .map_err(|e| ApiError::BadRequest(format!("invalid request body: {e}")))?;
+    if is_bundled_only_plugin(&request.plugin_id) {
+        return Err(ApiError::BadRequest(format!(
+            "插件 {} 随安装包内置目录分发，请使用「获取插件」中的内置目录卡片安装，不支持从远程市场索引安装",
+            request.plugin_id
+        )));
+    }
     let lifecycle = require_lifecycle(&state)?;
     let source = parse_source(&request.source_url)?;
     let index = fetch_index(&source).await?;

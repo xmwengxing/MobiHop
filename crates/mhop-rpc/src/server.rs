@@ -69,8 +69,8 @@ use crate::profiles::{
     NetworkProfileCatalog, NetworkProfileCreateRequest,
 };
 use crate::relay_deploy::{
-    RelayDeployControl, RelayDeployError, RelayEndpointApplyRequest, RelayEndpointApplyResult,
-    RelayRegistrySnapshot, SharedRelayInstance,
+    RelayDeployControl, RelayDeployError, RelayEdgeIpApplyRequest, RelayEndpointApplyRequest,
+    RelayEndpointApplyResult, RelayRegistrySnapshot, SharedRelayInstance,
 };
 use crate::system::{
     NodeRuntimeRequest, NodeRuntimeStatus, NodeSystemControl, ServiceActionRequest,
@@ -604,6 +604,8 @@ pub struct ApiState {
     mcp_sessions: mobihop_agent::mcp_http::McpSessions,
     /// Phase 6：插件中心与沙箱 UI 会话。
     pub plugins: PluginUiState,
+    /// Phase 4：
+    pub relay_approvals: crate::relay_jobs::ApprovalTicketStore,
     /// 节点配置文件存储（由节点侧在启动控制 API 前注入）。
     config_store: OnceLock<Arc<dyn NodeConfigStore>>,
     /// 迭代 1：运行状态、系统路径与服务控制（由节点侧注入）。
@@ -781,6 +783,7 @@ impl ApiState {
             mcp_bridge: slot,
             mcp_sessions: mobihop_agent::mcp_http::new_sessions(),
             plugins: PluginUiState::default(),
+            relay_approvals: Default::default(),
             config_store: OnceLock::new(),
             system: OnceLock::new(),
             doctor: OnceLock::new(),
@@ -1242,6 +1245,10 @@ pub fn build_router(state: Arc<ApiState>) -> Router {
         .route("/api/v1/relay/deploy/delete", post(post_relay_deploy_moved))
         .route("/api/v1/relay/deploy/apply", post(post_relay_deploy_apply))
         .route(
+            "/api/v1/relay/edge-ips/apply",
+            post(post_relay_edge_ip_apply),
+        )
+        .route(
             "/api/v1/relay/monitor-secret",
             post(post_relay_deploy_moved),
         )
@@ -1411,6 +1418,7 @@ pub fn build_router(state: Arc<ApiState>) -> Router {
         .route("/api/v1/routes", get(routes).post(add_route))
         .route("/api/v1/routes/{prefix}", delete(delete_route))
         .merge(crate::tunnel::router())
+        .merge(crate::relay_jobs::router())
         .merge(crate::diag_export::router())
         .merge(crate::webhook::router())
         .merge(crate::wol::router());
@@ -2937,54 +2945,7 @@ async fn post_relay_deploy_apply(
     let mut warnings: Vec<String> = Vec::new();
     let mut applied_fields: Vec<String> = Vec::new();
 
-    let mut update = crate::config::NodeConfigUpdate {
-        network_name: current.network_name.clone(),
-        node_alias: current.node_alias.clone(),
-        listen: current.listen.clone(),
-        tcp_listen: current.tcp_listen.clone(),
-        virtual_ipv4: current.virtual_ipv4.clone(),
-        virtual_ipv4_auto: Some(current.virtual_ipv4_auto),
-        virtual_ipv6: current.virtual_ipv6.clone(),
-        seeds: current.seeds.clone(),
-        confirm: true,
-        new_psk: None,
-        mtu: Some(current.mtu),
-        port_mapping: Some(current.port_mapping.as_str().to_string()),
-        port_mapping_lease_secs: current.port_mapping_lease_secs,
-        port_mapping_gateway: current.port_mapping_gateway.clone(),
-        control_endpoint: current.control_endpoint.clone(),
-        control_enrollment_token: None,
-        edge_url: current.edge_url.clone(),
-        edge_connect_ip: current.edge_connect_ip.clone(),
-        edge_mode: Some(match current.edge_mode.as_deref() {
-            Some("official") => "official".into(),
-            Some("custom") => "custom".into(),
-            _ => "off".into(),
-        }),
-        edge_connect_ip_mode: Some(
-            current
-                .edge_connect_ip_mode
-                .clone()
-                .unwrap_or_else(|| "autoDns".into()),
-        ),
-        relays: Some(current.relays.clone()),
-        // P0-6：预设应用不改出口配置；`None` = 保持原值（不能顺手清空）。
-        exit_node: None,
-        exit_capability: None,
-        exit_fail_mode: None,
-        exit_proxy_endpoint: None,
-        exit_quota_bytes: None,
-        exit_quota_flows: None,
-        static_routes: None,
-        advertise_subnets: None,
-        gateway_mode: None,
-        gateway_lan_ip: None,
-        gateway_lan_interface: None,
-        monitoring_enabled: None,
-        monitoring_endpoint: None,
-        monitoring_token: None,
-        monitoring_interval_secs: None,
-    };
+    let mut update = base_config_update_from_snapshot(&current);
 
     match kind.as_str() {
         "cloudflareedgeroom" | "cloudflare" | "edge" => {
@@ -3033,7 +2994,7 @@ async fn post_relay_deploy_apply(
                 node_id: node_id.clone(),
                 priority: 0,
                 blind,
-                tcp: false,
+                tcp: request.tcp.unwrap_or(false),
             };
             let mut relays = update.relays.clone().unwrap_or_default();
             // 同地址不重复添加；地址相同但 NodeId 不同则覆盖（补齐自动发现结果）。
@@ -3041,6 +3002,25 @@ async fn post_relay_deploy_apply(
             relays.push(relay);
             update.relays = Some(relays);
             applied_fields.push("relays".into());
+            if let Some(token) = request
+                .relay_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if blind {
+                    warnings.push(
+                        "该条目为盲中继，已忽略附带的准入令牌字段（盲中继不发送准入令牌）".into(),
+                    );
+                } else {
+                    update.relay_token = Some(token.to_string());
+                    applied_fields.push("relayToken".into());
+                    warnings.push(
+                        "准入令牌已写入受限配置（不回显明文）；运行中的节点需重启后使用该令牌"
+                            .into(),
+                    );
+                }
+            }
             if blind && node_id.is_empty() {
                 warnings.push("盲中继未填 NodeId：节点启动时会自动发现并写入（TOFU 钉扎）".into());
             }
@@ -3069,6 +3049,177 @@ async fn post_relay_deploy_apply(
     Ok(Json(RelayEndpointApplyResult {
         ok: true,
         applied_fields,
+        config: snapshot,
+        requires_restart,
+        warnings,
+    }))
+}
+
+fn base_config_update_from_snapshot(
+    current: &crate::config::NodeConfigSnapshot,
+) -> crate::config::NodeConfigUpdate {
+    crate::config::NodeConfigUpdate {
+        network_name: current.network_name.clone(),
+        node_alias: current.node_alias.clone(),
+        listen: current.listen.clone(),
+        tcp_listen: current.tcp_listen.clone(),
+        virtual_ipv4: current.virtual_ipv4.clone(),
+        virtual_ipv4_auto: Some(current.virtual_ipv4_auto),
+        virtual_ipv6: current.virtual_ipv6.clone(),
+        seeds: current.seeds.clone(),
+        confirm: true,
+        new_psk: None,
+        mtu: Some(current.mtu),
+        port_mapping: Some(current.port_mapping.as_str().to_string()),
+        port_mapping_lease_secs: current.port_mapping_lease_secs,
+        port_mapping_gateway: current.port_mapping_gateway.clone(),
+        control_endpoint: current.control_endpoint.clone(),
+        control_enrollment_token: None,
+        edge_url: current.edge_url.clone(),
+        edge_connect_ip: current.edge_connect_ip.clone(),
+        edge_mode: Some(match current.edge_mode.as_deref() {
+            Some("official") => "official".into(),
+            Some("custom") => "custom".into(),
+            _ => "off".into(),
+        }),
+        edge_connect_ip_mode: Some(
+            current
+                .edge_connect_ip_mode
+                .clone()
+                .unwrap_or_else(|| "autoDns".into()),
+        ),
+        relays: Some(current.relays.clone()),
+        exit_node: None,
+        exit_capability: None,
+        exit_fail_mode: None,
+        exit_proxy_endpoint: None,
+        exit_quota_bytes: None,
+        exit_quota_flows: None,
+        static_routes: None,
+        advertise_subnets: None,
+        gateway_mode: None,
+        gateway_lan_ip: None,
+        gateway_lan_interface: None,
+        monitoring_enabled: None,
+        monitoring_endpoint: None,
+        monitoring_token: None,
+        monitoring_interval_secs: None,
+        relay_token: None,
+    }
+}
+
+/// 从自定义边缘 URL（如 `wss://relay.example.com:8443` 或裸 `relay.example.com`）解析 `(小写域名, 端口)`。
+pub(crate) fn edge_target_host_port(raw: &str) -> Option<(String, u16)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let with_scheme = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("wss://{trimmed}")
+    };
+    let u = reqwest::Url::parse(&with_scheme).ok()?;
+    let host = u.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let port = u.port().unwrap_or(443);
+    Some((host, port))
+}
+
+/// `POST /api/v1/relay/edge-ips/apply`：Core 侧双层校验的固定连接 IP 写入口（Bearer + 域/端口一致）。
+async fn post_relay_edge_ip_apply(
+    State(state): State<Arc<ApiState>>,
+    headers: axum::http::HeaderMap,
+    Json(request): Json<RelayEdgeIpApplyRequest>,
+) -> Result<Json<RelayEndpointApplyResult>, ApiError> {
+    authorize(&state, &headers, None)?;
+    if !request.confirm {
+        return Err(ApiError::BadRequest(
+            "应用固定连接 IP 会改写本机配置，请显式传 confirm=true".into(),
+        ));
+    }
+    let ip: std::net::IpAddr = request
+        .ip
+        .trim()
+        .parse()
+        .map_err(|_| ApiError::BadRequest("ip 必须是合法的 IPv4 或 IPv6 字面地址".into()))?;
+    if !mhop_relay_contract::validate::is_public_ip(ip) {
+        return Err(ApiError::BadRequest(format!(
+            "拒绝把非公网/保留地址 {ip} 设为固定连接 IP"
+        )));
+    }
+    let target_domain =
+        mhop_relay_contract::validate::validate_custom_domain(&request.target_domain)
+            .map_err(ApiError::BadRequest)?;
+    if request.port == 0 {
+        return Err(ApiError::BadRequest("目标端口必须在 1–65535 之间".into()));
+    }
+
+    let store = state.config_store()?;
+    let current = tokio::task::spawn_blocking({
+        let store = store.clone();
+        move || store.read()
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("读取配置失败: {e}")))?
+    .map_err(ApiError::from)?;
+
+    if current.edge_mode.as_deref() != Some("custom") {
+        return Err(ApiError::BadRequest(format!(
+            "当前边缘模式为 {}，不是自建（custom）边缘房间；请先将边缘地址切换到该 IP 验证的目标域名后再应用固定 IP",
+            current.edge_mode.as_deref().unwrap_or("off")
+        )));
+    }
+    let (cur_domain, cur_port) = current
+        .edge_url
+        .as_deref()
+        .and_then(edge_target_host_port)
+        .ok_or_else(|| {
+            ApiError::BadRequest("当前 custom 边缘地址未配置有效域名，无法校验固定 IP 目标".into())
+        })?;
+    if cur_domain != target_domain || cur_port != request.port {
+        return Err(ApiError::BadRequest(format!(
+            "该 IP 是为 {target_domain}:{} 验证的，不能直接套到当前边缘目标 {cur_domain}:{cur_port}（跨域/跨端口误套已拦截）；请先将边缘域名切换为该目标后再应用",
+            request.port
+        )));
+    }
+
+    let expected = request
+        .expected_revision
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(&current.revision)
+        .to_string();
+    if expected != current.revision {
+        return Err(ApiError::Conflict(
+            "配置已被其他操作修改，请刷新后重试".into(),
+        ));
+    }
+
+    let mut update = base_config_update_from_snapshot(&current);
+    update.edge_connect_ip = Some(ip.to_string());
+    update.edge_connect_ip_mode = Some("custom".into());
+    update.edge_mode = Some("custom".into());
+
+    let snapshot = tokio::task::spawn_blocking(move || store.apply(update, &expected))
+        .await
+        .map_err(|e| ApiError::Internal(format!("写配置失败: {e}")))?
+        .map_err(ApiError::from)?;
+    let requires_restart = snapshot
+        .live_apply
+        .as_ref()
+        .map(|info| info.requires_restart)
+        .unwrap_or(false);
+    let mut warnings = Vec::new();
+    if requires_restart {
+        warnings.push("部分字段仍需重启节点后加载".into());
+    }
+    Ok(Json(RelayEndpointApplyResult {
+        ok: true,
+        applied_fields: vec!["edgeConnectIp".into(), "edgeConnectIpMode".into()],
         config: snapshot,
         requires_restart,
         warnings,

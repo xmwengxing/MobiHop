@@ -52,6 +52,11 @@ pub struct PluginManifest {
     /// 仅 `native-companion` 运行时可用；缺省 false（如中继部署不需要，卡片不显示开关）。
     #[serde(default)]
     pub boot_load: bool,
+    /// 是否允许把 Native Companion 工具暴露给智能体 / MCP 工具桥（`mcp-bridge`）。
+    /// 缺省 true 保持其它插件历史兼容；纯界面编排或含云端高危写能力的插件显式设 false，
+    /// 此时 `PluginRuntimeSet` 既不启动 Companion 子进程，也不向 `McpBridge` 注册工具。
+    #[serde(default)]
+    pub expose_to_agent: Option<bool>,
     #[serde(default)]
     pub ui: Option<UiExtension>,
     /// Declarative 运行时配置（仅 `runtime = "declarative"`）。
@@ -571,6 +576,12 @@ impl PluginManifest {
         Ok(manifest)
     }
 
+    /// 是否向智能体 / MCP 工具桥（`mcp-bridge`）暴露 Native Companion 工具。
+    /// 未显式声明 `expose_to_agent` 时默认 true，保持既有 native 插件兼容。
+    pub fn exposes_to_agent(&self) -> bool {
+        self.expose_to_agent.unwrap_or(true)
+    }
+
     /// 校验已解析的 Manifest。
     pub fn validate(&self) -> Result<(), PluginError> {
         if self.manifest_version != MANIFEST_VERSION {
@@ -631,6 +642,11 @@ impl PluginManifest {
         if self.boot_load && self.runtime != Runtime::NativeCompanion {
             return Err(PluginError::ManifestInvalid(
                 "boot_load is only supported for native-companion plugins".into(),
+            ));
+        }
+        if self.expose_to_agent.is_some() && self.runtime != Runtime::NativeCompanion {
+            return Err(PluginError::ManifestInvalid(
+                "expose_to_agent is only supported for native-companion plugins".into(),
             ));
         }
         self.validate_runtime_config()?;
@@ -1151,6 +1167,20 @@ mod tests {
         let manifest = PluginManifest::from_toml_str(text).unwrap();
         assert_eq!(manifest.id, "com.mobihop.relay-deploy");
         assert!(matches!(manifest.runtime, Runtime::NativeCompanion));
+        assert!(
+            !manifest.exposes_to_agent(),
+            "中继部署含云端写/删除能力，不得向 mcp-bridge 智能体工具桥暴露工具"
+        );
+        // Manifest 版本必须与 Companion crate 版本一致（serverInfo 返回 crate 版本）。
+        let companion_cargo = include_str!("../../../plugins/relay-deploy/companion/Cargo.toml");
+        let expected_cargo_line = format!("version = \"{}\"", manifest.version);
+        assert!(
+            companion_cargo
+                .lines()
+                .any(|line| line.trim() == expected_cargo_line),
+            "Companion Cargo.toml version 必须与插件 Manifest {} 一致",
+            manifest.version
+        );
         let ui = manifest.ui.as_ref().expect("ui");
         assert_eq!(ui.window, UiWindowMode::Both);
         assert_eq!(ui.title.as_deref(), Some("中继部署"));
@@ -1272,6 +1302,32 @@ mod tests {
     fn ui_window_mode_rejects_unknown_value() {
         let text = format!("{BASE}\n\n[ui]\nindex = \"ui/index.html\"\nwindow = \"fullscreen\"\n");
         assert!(PluginManifest::from_toml_str(&text).is_err());
+    }
+
+    #[test]
+    fn expose_to_agent_defaults_true_and_is_native_only() {
+        let native_base = "manifest_version = 1\nid = \"com.example.native-flag\"\nname = \"Native Flag\"\nversion = \"1.0.0\"\nplugin_type = \"application-adapter\"\nruntime = \"native-companion\"\nentrypoint = \"bin/test\"\n\n[permissions]\nnative_rpc = true\n";
+        let default_manifest = PluginManifest::from_toml_str(native_base).unwrap();
+        assert!(default_manifest.exposes_to_agent());
+        assert!(default_manifest.expose_to_agent.is_none());
+
+        let disabled = native_base.replacen(
+            "[permissions]",
+            "expose_to_agent = false\n\n[permissions]",
+            1,
+        );
+        let disabled_manifest = PluginManifest::from_toml_str(&disabled).unwrap();
+        assert!(!disabled_manifest.exposes_to_agent());
+
+        // 非 native-companion 插件（BASE 为 declarative）在根表显式声明该字段一律拒绝。
+        for raw in ["expose_to_agent = true", "expose_to_agent = false"] {
+            let text = BASE.replacen("[permissions]", &format!("{raw}\n\n[permissions]"), 1);
+            let err = PluginManifest::from_toml_str(&text).unwrap_err();
+            assert!(
+                err.to_string().contains("expose_to_agent"),
+                "应由根字段运行时限制拒绝而非无关语法错误：{err}"
+            );
+        }
     }
 
     /// 内置 Remote Desktop 插件的 Manifest 必须能解析且声明独立窗 + 配置 schema

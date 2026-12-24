@@ -56,6 +56,7 @@ pub mod policy;
 pub mod presets;
 pub mod profiles;
 pub mod relay_deploy;
+pub mod relay_jobs;
 pub mod server;
 pub mod system;
 pub mod trust_control;

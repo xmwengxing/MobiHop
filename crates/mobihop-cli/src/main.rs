@@ -194,12 +194,12 @@ enum RelayDeployAction {
         #[arg(long)]
         json: bool,
     },
-    /// 把部署输出回填成到达点（解析 `MOBIHOP_RELAY_*` 或 `[[relays]]` 片段）
+    /// 把部署输出回填成到达点（纯本地离线解析 `MOBIHOP_RELAY_*` / JSON 行 / `[[relays]]` 片段，无需节点运行）
     Parse {
         /// 部署输出（缺省从 stdin 读）
         #[arg(long)]
         output: Option<String>,
-        /// 数据目录（默认 ~/.mobihop，用于定位中继部署插件）
+        /// 数据目录（保留兼容参数；纯本地解析不读取它，也不需要控制 Token）
         #[arg(long)]
         data_dir: Option<PathBuf>,
         /// 输出 JSON
@@ -1008,9 +1008,16 @@ async fn mcp_bridge_command(
     let result = match transport {
         McpTransport::Stdio => mobihop_agent::mcp_stdio::run_stdio(&bridge)
             .map_err(|e| anyhow::anyhow!("MCP stdio 服务失败: {e}")),
-        McpTransport::Http => mobihop_agent::run_mcp_http(bridge, &listen)
-            .await
-            .map_err(|e| anyhow::anyhow!("MCP HTTP 服务失败 {listen}: {e}")),
+        McpTransport::Http => {
+            let token = mobihop_agent::load_or_create_http_token(data_dir)?;
+            eprintln!(
+                "MCP HTTP 使用 Bearer 鉴权，Token 文件：{}",
+                mobihop_agent::mcp_http_token_path(data_dir).display()
+            );
+            mobihop_agent::run_mcp_http(bridge, &listen, &token)
+                .await
+                .map_err(|e| anyhow::anyhow!("MCP HTTP 服务失败 {listen}: {e}"))
+        }
     };
     reconciler.abort();
     result
@@ -1532,7 +1539,12 @@ async fn mcp_bridge_with_node(
             }
             McpTransport::Http => {
                 // HTTP 模式：桥接与节点同进程，HTTP 服务阻塞到 Ctrl-C。
-                let res = mobihop_agent::run_mcp_http(bridge.clone(), &listen).await;
+                let token = mobihop_agent::load_or_create_http_token(&plugin_data_dir)?;
+                eprintln!(
+                    "MCP HTTP 使用 Bearer 鉴权，Token 文件：{}",
+                    mobihop_agent::mcp_http_token_path(&plugin_data_dir).display()
+                );
+                let res = mobihop_agent::run_mcp_http(bridge.clone(), &listen, &token).await;
                 node_task.abort();
                 res.map_err(|e| anyhow::anyhow!("MCP HTTP 服务失败 {listen}: {e}"))
             }

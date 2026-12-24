@@ -12,6 +12,8 @@ supported_os = ["windows", "linux", "macos"]
 plugin_type = "application-adapter"
 runtime = "native-companion"
 entrypoint = "bin/native-driver"
+# 缺省会把 Companion 工具注册到 mcp-bridge 智能体工具桥；纯界面编排或含云端高危写操作的插件可显式关闭：
+# expose_to_agent = false
 
 [permissions]
 native_rpc = true

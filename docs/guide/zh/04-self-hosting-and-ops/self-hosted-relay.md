@@ -61,6 +61,21 @@ blind = true
 
 也可以在 WebUI「网络管理 → 网络配置档案 → 编辑档案 → 自建中继 / WSS 边缘房间」填写。Cloudflare Worker 盲中继（WSS 边缘房间）见 [中继部署插件](../03-agents-and-plugins/plugin-relay-deploy.md)。
 
+> **使用令牌（非盲）模式时**：`[[relays]]` 内设置 `blind = false`（可配 `tcp = true` 同时启用 TCP 传输），准入令牌写在**顶层 `relay_token`**（`[[relays]]` 条目不接受 `token` 字段）：
+>
+> ```toml
+> relay_token = "<YOUR_RELAY_TOKEN>"
+>
+> [[relays]]
+> addr  = "203.0.113.10:52018"
+> blind = false
+> tcp   = true
+> ```
+>
+> 通过配置存储 API 更新时，`relay_token` 是只写秘密字段（快照只回 `relayTokenConfigured`），修改后需重启节点生效；传 `null` 可保留原令牌。
+>
+> **使用「中继部署」插件生成脚本时**：插件生成的是自包含 bash 脚本（编译期内嵌 `mobihop-relay.service`），无需在服务器上克隆仓库或存在 `deploy/` 目录；上面第 41 行的 `deploy/mobihop-relay.service` 路径只适用于手头已有仓库检出时的手动部署方式。
+
 ## 验证
 
 ```bash
