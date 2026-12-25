@@ -2165,7 +2165,7 @@ dependencies = [
 
 [[package]]
 name = "mhop-android"
-version = "0.3.0-beta.3"
+version = "0.4.0-beta.1"
 dependencies = [
  "ipnet",
  "jni 0.21.1",
@@ -2189,7 +2189,7 @@ dependencies = [
 
 [[package]]
 name = "mhop-plugin"
-version = "0.3.0-beta.3"
+version = "0.4.0-beta.1"
 dependencies = [
  "base64 0.22.1",
  "blake2 0.10.6",
@@ -2208,7 +2208,7 @@ dependencies = [
 
 [[package]]
 name = "mhop-plugin-host"
-version = "0.3.0-beta.3"
+version = "0.4.0-beta.1"
 dependencies = [
  "base64 0.22.1",
  "mhop-plugin",
@@ -2228,7 +2228,7 @@ dependencies = [
 
 [[package]]
 name = "mhop-plugin-runtime"
-version = "0.3.0-beta.3"
+version = "0.4.0-beta.1"
 dependencies = [
  "axum",
  "futures-util",
@@ -2246,7 +2246,7 @@ dependencies = [
 
 [[package]]
 name = "mhop-relay-contract"
-version = "0.3.0-beta.3"
+version = "0.4.0-beta.1"
 dependencies = [
  "async-trait",
  "serde",
@@ -2258,7 +2258,7 @@ dependencies = [
 
 [[package]]
 name = "mhop-rpc"
-version = "0.3.0-beta.3"
+version = "0.4.0-beta.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2351,7 +2351,7 @@ dependencies = [
 
 [[package]]
 name = "mobihop-agent"
-version = "0.3.0-beta.3"
+version = "0.4.0-beta.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -2376,7 +2376,7 @@ dependencies = [
 
 [[package]]
 name = "mobihop-bundle"
-version = "0.3.0-beta.3"
+version = "0.4.0-beta.1"
 dependencies = [
  "anyhow",
  "mobihop-crypto",
@@ -2389,7 +2389,7 @@ dependencies = [
 
 [[package]]
 name = "mobihop-cli"
-version = "0.3.0-beta.3"
+version = "0.4.0-beta.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2419,7 +2419,7 @@ dependencies = [
 
 [[package]]
 name = "mobihop-control"
-version = "0.3.0-beta.3"
+version = "0.4.0-beta.1"
 dependencies = [
  "anyhow",
  "argon2",
@@ -2446,7 +2446,7 @@ dependencies = [
 
 [[package]]
 name = "mobihop-crypto"
-version = "0.3.0-beta.3"
+version = "0.4.0-beta.1"
 dependencies = [
  "blake3",
  "bytes",
@@ -2464,7 +2464,7 @@ dependencies = [
 
 [[package]]
 name = "mobihop-dataplane"
-version = "0.3.0-beta.3"
+version = "0.4.0-beta.1"
 dependencies = [
  "bytes",
  "criterion",
@@ -2487,7 +2487,7 @@ dependencies = [
 
 [[package]]
 name = "mobihop-host"
-version = "0.3.0-beta.3"
+version = "0.4.0-beta.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -2509,7 +2509,7 @@ dependencies = [
 
 [[package]]
 name = "mobihop-node"
-version = "0.3.0-beta.3"
+version = "0.4.0-beta.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2553,7 +2553,7 @@ dependencies = [
 
 [[package]]
 name = "mobihop-proto"
-version = "0.3.0-beta.3"
+version = "0.4.0-beta.1"
 dependencies = [
  "bytes",
  "criterion",
@@ -2567,7 +2567,7 @@ dependencies = [
 
 [[package]]
 name = "mobihop-relay"
-version = "0.3.0-beta.3"
+version = "0.4.0-beta.1"
 dependencies = [
  "blake3",
  "bytes",
@@ -2586,7 +2586,7 @@ dependencies = [
 
 [[package]]
 name = "mobihop-routing"
-version = "0.3.0-beta.3"
+version = "0.4.0-beta.1"
 dependencies = [
  "arc-swap",
  "blake3",
@@ -2607,7 +2607,7 @@ dependencies = [
 
 [[package]]
 name = "mobihop-transport"
-version = "0.3.0-beta.3"
+version = "0.4.0-beta.1"
 dependencies = [
  "arc-swap",
  "bytes",

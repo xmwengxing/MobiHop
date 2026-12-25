@@ -289,10 +289,10 @@ if [ -f "$NPM_WORKFLOW" ]; then
   else
     bad "$NPM_WORKFLOW 缺少 npm publish --dry-run 校验"
   fi
-  if grep -Fq "npm stage publish --access public" "$NPM_WORKFLOW"; then
-    ok "npm 发布使用 npm stage publish，由维护者 2FA 审批暂存包"
+  if grep -Fq "npm publish --access public --tag \"\$dist_tag\" --provenance" "$NPM_WORKFLOW"; then
+    ok "npm 发布使用单次 npm-release 环境审批后自动执行 npm publish --provenance"
   else
-    bad "$NPM_WORKFLOW 缺少 npm stage publish 暂存发布流程"
+    bad "$NPM_WORKFLOW 缺少 npm publish --access public --tag \"\$dist_tag\" --provenance 发布步骤"
   fi
   if grep -Fq "uses: ./.github/workflows/npm-publish.yml" "$RELEASE_WORKFLOW" 2>/dev/null; then
     ok "release.yml 复用 npm-publish.yml"

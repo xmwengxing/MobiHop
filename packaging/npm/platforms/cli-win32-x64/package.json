@@ -1,6 +1,6 @@
 {
   "name": "@mobihop/cli-win32-x64",
-  "version": "0.3.0-beta.3",
+  "version": "0.4.0-beta.1",
   "description": "Precompiled Windows x64 binary for @mobihop/cli (includes official signed wintun.dll)",
   "author": "xmwengxing",
   "license": "AGPL-3.0-only",

@@ -222,7 +222,7 @@ jobs:
           registry-url: 'https://registry.npmjs.org'
       - name: Upgrade npm for Trusted Publishing / provenance
         run: npm install -g npm@latest
-      - name: Stage npm packages for manual 2FA approval
+      - name: Publish npm packages (single npm-release approval)
         shell: bash
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -238,6 +238,6 @@ jobs:
             exit 1
           fi
           for dir in dist/npm-packages/cli-* dist/npm-packages/mobihop; do
-            echo "== npm stage publish $dir (tag=$dist_tag, provenance) =="
-            (cd "$dir" && npm stage publish --access public --tag "$dist_tag" --provenance)
+            echo "== npm publish $dir (tag=$dist_tag, provenance) =="
+            (cd "$dir" && npm publish --access public --tag "$dist_tag" --provenance)
           done
