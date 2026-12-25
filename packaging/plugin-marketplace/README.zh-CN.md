@@ -7,7 +7,7 @@
 | 插件 | ID | 版本 | 分类 | 运行时 | 平台 | 发布者 | 来源 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | [文件传输](https://github.com/xmwengxing/MobiHop) | `com.mobihop.file-transfer` | 0.6.2 | file-transfer | native-companion | windows, linux, macos | 官方 | npm:@mobihop/plugin-file-transfer |
-| [远程桌面](https://github.com/xmwengxing/MobiHop) | `com.mobihop.remote-desktop` | 0.11.70 | remote-access | native-companion | windows, linux, macos | 官方 | npm:@mobihop/plugin-remote-desktop |
+| [远程桌面](https://github.com/xmwengxing/MobiHop) | `com.mobihop.remote-desktop` | 0.11.73 | remote-access | native-companion | windows, linux, macos | 官方 | npm:@mobihop/plugin-remote-desktop |
 
 ## 安装
 

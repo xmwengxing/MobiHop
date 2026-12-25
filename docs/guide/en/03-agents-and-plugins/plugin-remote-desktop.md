@@ -7,7 +7,7 @@ You want remote desktop sessions or remote input between devices in the mesh wit
 ## Prerequisites
 
 - Target and initiating devices are in the same MobiHop network and can ping each other.
-- A full desktop build with the official bundled **Remote Desktop** plugin (example version `0.11.70`) enabled. The minimal Docker image does not bundle plugins.
+- A full desktop build with the official bundled **Remote Desktop** plugin (example version `0.11.73`) enabled. The minimal Docker image does not bundle plugins.
 - You have reviewed and accepted the permission prompt (typically `native_rpc`, `network_read`, `device_read`) and confirmed the target is attended or authorized.
 
 ## Steps

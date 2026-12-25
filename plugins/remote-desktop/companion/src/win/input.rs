@@ -225,8 +225,10 @@ fn reattach_thread_on_input_desktop(api: &User32InputApi) -> bool {
         return false;
     };
     unsafe {
-        // 最小权限：DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_SWITCHDESKTOP。
-        let desktop = open_input(0, 0, 0x0181);
+        // 必须包含 DESKTOP_JOURNALPLAYBACK(0x0020)（此处与 session.rs 对齐取 DESKTOP_ALL_ACCESS=0x01FF）：
+        // 仅用 0x0181(READOBJECTS|WRITEOBJECTS|SWITCHDESKTOP) 时 SetThreadDesktop 会成功，
+        // 但随后的 SendInput 会稳定返回 0 并报 ERROR_ACCESS_DENIED(5)。
+        let desktop = open_input(0, 0, 0x01FF);
         if desktop == 0 {
             return false;
         }
@@ -1164,16 +1166,31 @@ impl WinInputBackend {
             // 锁屏/UAC/屏保/桌面切换后旧桌面句柄失效，重新附着到当前输入桌面并立即重试一次。
             if reattach_thread_on_input_desktop(a) {
                 sent = unsafe { (a.send_input)(1, &input, std::mem::size_of::<WinInput>() as i32) };
-                crate::log_diag(&format!(
-                    "[rd-host-input] SendInput recovered after desktop re-attach: sent={sent}"
-                ));
+                if sent > 0 {
+                    crate::log_diag(&format!(
+                        "[rd-host-input] SendInput recovered after desktop re-attach: sent={sent}"
+                    ));
+                }
             }
         }
         if sent == 0 {
-            let err = unsafe { windows::Win32::Foundation::GetLastError() };
+            // 必须在调用 log_diag 之前读取 GetLastError，否则写日志文件会覆盖真实 Win32 错误码。
+            let err = unsafe { windows::Win32::Foundation::GetLastError() }.0;
+            static LAST_FAIL_LOG_MS: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let now_ms = crate::session::now_epoch_ms();
+            let prev = LAST_FAIL_LOG_MS.load(Ordering::Relaxed);
+            if now_ms.saturating_sub(prev) >= 2000
+                && LAST_FAIL_LOG_MS
+                    .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                crate::log_diag(&format!(
+                    "[rd-host-input] SendInput failed after desktop re-attach: Win32Error={err}"
+                ));
+            }
             return Err(format!(
-                "SendInput rejected (UIPI / secure desktop), Win32Error={}",
-                err.0
+                "SendInput rejected (UIPI / secure desktop), Win32Error={err}"
             ));
         }
         Ok(())
@@ -1519,5 +1536,45 @@ mod tests {
             pen_flags_for(PointerPhase::Cancel, true),
             (POINTER_FLAG_UP | POINTER_FLAG_CANCELED, false)
         );
+    }
+
+    /// 回归测试：确保 `reattach_thread_on_input_desktop` 申请的桌面权限包含 `SendInput`
+    /// 所需权限（曾因 `0x0181` 缺 `DESKTOP_JOURNALPLAYBACK` 导致每次输入都返回 0）。
+    #[test]
+    fn reattach_desktop_allows_noop_sendinput() {
+        let on_default = crate::win::dxgi::input_desktop_name()
+            .map(|n| n.eq_ignore_ascii_case("default"))
+            .unwrap_or(false);
+        if !on_default {
+            return; // Session 0 或锁屏/无头环境下跳过
+        }
+        let res = std::thread::spawn(|| -> Result<u32, String> {
+            let a = api().ok_or_else(|| "user32 unavailable".to_string())?;
+            if !reattach_thread_on_input_desktop(a) {
+                return Ok(1); // 非交互测试上下文无法 SetThreadDesktop 时不误报
+            }
+            let noop = WinInput {
+                r#type: INPUT_MOUSE,
+                u: InputUnion {
+                    mi: MouseInput {
+                        dx: 0,
+                        dy: 0,
+                        mouse_data: 0,
+                        dw_flags: MOUSEEVENTF_MOVE,
+                        time: 0,
+                        dw_extra_info: 0,
+                    },
+                },
+            };
+            let sent = unsafe { (a.send_input)(1, &noop, std::mem::size_of::<WinInput>() as i32) };
+            if sent == 0 {
+                let err = unsafe { windows::Win32::Foundation::GetLastError() }.0;
+                return Err(format!("SendInput(0,0) failed after reattach: err={err}"));
+            }
+            Ok(sent)
+        })
+        .join()
+        .expect("probe thread panicked");
+        assert_eq!(res.unwrap(), 1);
     }
 }

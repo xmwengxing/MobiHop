@@ -39,7 +39,7 @@
     {
       "id": "com.mobihop.remote-desktop",
       "name": "Remote Desktop",
-      "version": "0.11.70",
+      "version": "0.11.73",
       "description": "Official low-latency remote desktop plugin over the MobiHop mesh, with HDR/AV1/4:4:4 streaming, adaptive bitrate, multi-viewer collaboration, audio, clipboard, shared folders, DSU gamepad/motion and ZakoDisplay support.",
       "publisher": "MobiHop",
       "homepage": "https://github.com/xmwengxing/MobiHop",

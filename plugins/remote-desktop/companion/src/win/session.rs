@@ -33,8 +33,9 @@ use windows::Win32::System::RemoteDesktop::{
     WTS_SESSION_INFOW,
 };
 use windows::Win32::System::Threading::{
-    CreateProcessAsUserW, GetExitCodeProcess, WaitForSingleObject, CREATE_UNICODE_ENVIRONMENT,
-    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
+    CreateProcessAsUserW, GetExitCodeProcess, WaitForSingleObject, CREATE_NO_WINDOW,
+    CREATE_UNICODE_ENVIRONMENT, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
+    STARTUPINFOW,
 };
 
 /// 当前进程是否在 session 0（服务会话）。
@@ -117,7 +118,8 @@ fn find_interactive_session() -> Option<u32> {
 pub fn attach_to_interactive_desktop() -> Result<(), String> {
     use windows::core::PCWSTR;
     use windows::Win32::System::StationsAndDesktops::{
-        OpenDesktopW, OpenWindowStationW, SetProcessWindowStation, SetThreadDesktop,
+        CloseDesktop, CloseWindowStation, OpenDesktopW, OpenWindowStationW,
+        SetProcessWindowStation, SetThreadDesktop,
     };
     // WINSTA_ALL_ACCESS / DESKTOP_ALL_ACCESS 在 windows 0.101 未导出为常量名，用字面值。
     const WINSTA_ALL_ACCESS: u32 = 0x37F;
@@ -126,8 +128,10 @@ pub fn attach_to_interactive_desktop() -> Result<(), String> {
         let station_name: Vec<u16> = "WinSta0".encode_utf16().chain(std::iter::once(0)).collect();
         let station = OpenWindowStationW(PCWSTR(station_name.as_ptr()), false, WINSTA_ALL_ACCESS)
             .map_err(|e| format!("OpenWindowStationW(WinSta0) 失败：{e}"))?;
-        SetProcessWindowStation(station)
-            .map_err(|e| format!("SetProcessWindowStation 失败：{e}"))?;
+        if let Err(e) = SetProcessWindowStation(station) {
+            let _ = CloseWindowStation(station);
+            return Err(format!("SetProcessWindowStation 失败：{e}"));
+        }
         let desktop_name: Vec<u16> = "Default".encode_utf16().chain(std::iter::once(0)).collect();
         let desktop = OpenDesktopW(
             PCWSTR(desktop_name.as_ptr()),
@@ -136,7 +140,10 @@ pub fn attach_to_interactive_desktop() -> Result<(), String> {
             DESKTOP_ALL_ACCESS,
         )
         .map_err(|e| format!("OpenDesktopW(Default) 失败：{e}"))?;
-        SetThreadDesktop(desktop).map_err(|e| format!("SetThreadDesktop 失败：{e}"))?;
+        if let Err(e) = SetThreadDesktop(desktop) {
+            let _ = CloseDesktop(desktop);
+            return Err(format!("SetThreadDesktop 失败：{e}"));
+        }
         Ok(())
     }
 }
@@ -224,6 +231,43 @@ fn set_ui_access_flag(primary: HANDLE, enabled: bool) {
     };
 }
 
+/// 尝试取当前用户**自己已验证的 UAC 高完整性链接令牌**（仅管理员用户存在）。
+/// 普通标准用户无链接令牌，返回 `None` 保持原完整性（绝不强行把普通用户提到 High）。
+/// 通过 `DuplicateTokenEx(..., TokenPrimary, ...)` 保证返回可用主令牌。
+fn linked_elevated_token(token: HANDLE) -> Option<OwnedHandle> {
+    use windows::Win32::Security::{GetTokenInformation, TokenLinkedToken, TOKEN_LINKED_TOKEN};
+    unsafe {
+        let mut linked = TOKEN_LINKED_TOKEN::default();
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenLinkedToken,
+            Some(&mut linked as *mut _ as *mut c_void),
+            std::mem::size_of::<TOKEN_LINKED_TOKEN>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        if !ok || linked.LinkedToken.is_invalid() || linked.LinkedToken.0.is_null() {
+            return None;
+        }
+        let raw_linked = OwnedHandle::from_raw(linked.LinkedToken);
+        let mut primary_raw = HANDLE::default();
+        let dup = DuplicateTokenEx(
+            raw_linked.get(),
+            TOKEN_ALL_ACCESS,
+            None,
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut primary_raw,
+        );
+        if dup.is_ok() && !primary_raw.is_invalid() && !primary_raw.0.is_null() {
+            Some(OwnedHandle::from_raw(primary_raw))
+        } else {
+            None
+        }
+    }
+}
+
 /// UIAccess 镜像必须位于受信任的 Program Files 目录；其他路径不尝试设置该令牌属性。
 fn exe_in_program_files(exe: &std::path::Path) -> bool {
     let exe = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
@@ -239,6 +283,129 @@ fn exe_in_program_files(exe: &std::path::Path) -> bool {
     false
 }
 
+/// RAII 句柄守卫，确保早返回和失败路径都不会泄漏内核句柄。
+struct OwnedHandle(HANDLE);
+
+impl OwnedHandle {
+    fn from_raw(h: HANDLE) -> Self {
+        Self(h)
+    }
+
+    fn get(&self) -> HANDLE {
+        self.0
+    }
+
+    fn into_raw(mut self) -> HANDLE {
+        let h = self.0;
+        self.0 = HANDLE::default();
+        h
+    }
+}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0 .0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// 跨 Session 0 → 交互会话重拉时，必须从父进程保留并覆盖的宿主/插件控制变量。
+/// 用户目录与 PATH 等仍以 `CreateEnvironmentBlock(..., false)` 生成的目标用户环境为准。
+fn should_inherit_parent_env_var(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.starts_with("MHOP_") || upper.starts_with("MRD_")
+}
+
+/// 把 `CreateEnvironmentBlock` 产出的双 NUL 结尾 UTF-16 环境块与父进程控制变量合并。
+/// - 保留目标交互用户的 `USERPROFILE`、`LOCALAPPDATA`、`APPDATA`、`TEMP`、`TMP`、`PATH` 等；
+/// - 忽略大小写覆盖/注入 `overlays`（`MHOP_*`、`MRD_*`）；
+/// - 保留形如 `=C:=C:\Windows` 的盘符当前目录条目；
+/// - 按 MSDN `CREATE_UNICODE_ENVIRONMENT` 要求按名称不区分大小写排序并以双 NUL 结尾。
+fn merge_env_block(base_utf16: &[u16], overlays: &[(String, String)]) -> Vec<u16> {
+    let mut special: Vec<String> = Vec::new();
+    let mut named: std::collections::BTreeMap<String, (String, String)> =
+        std::collections::BTreeMap::new();
+
+    let mut pos = 0;
+    while pos < base_utf16.len() {
+        let end = match base_utf16[pos..].iter().position(|&c| c == 0) {
+            Some(0) => break,
+            Some(rel) => pos + rel,
+            None => base_utf16.len(),
+        };
+        let entry = String::from_utf16_lossy(&base_utf16[pos..end]);
+        pos = end + 1;
+        if entry.starts_with('=') {
+            special.push(entry);
+        } else if let Some((k, v)) = entry.split_once('=') {
+            if !k.is_empty() {
+                named.insert(k.to_uppercase(), (k.to_string(), v.to_string()));
+            }
+        }
+    }
+
+    for (k, v) in overlays {
+        if !k.is_empty() {
+            named.insert(k.to_uppercase(), (k.clone(), v.clone()));
+        }
+    }
+
+    let mut out: Vec<u16> = Vec::new();
+    for entry in special {
+        out.extend(entry.encode_utf16());
+        out.push(0);
+    }
+    for (_, (k, v)) in named {
+        out.extend(k.encode_utf16());
+        out.push(b'=' as u16);
+        out.extend(v.encode_utf16());
+        out.push(0);
+    }
+    if out.is_empty() {
+        out.push(0);
+    }
+    out.push(0);
+    out
+}
+
+/// 从 `CreateEnvironmentBlock` 返回的指针读取双 NUL 结尾 UTF-16 块（带 1 MiB 上界保护）。
+unsafe fn read_env_block(ptr: *const core::ffi::c_void) -> Vec<u16> {
+    const MAX_UNITS: usize = 512 * 1024;
+    if ptr.is_null() {
+        return vec![0, 0];
+    }
+    let base = ptr as *const u16;
+    let mut len = 0usize;
+    while len + 1 < MAX_UNITS {
+        let ch = *base.add(len);
+        if ch == 0 && (len == 0 || *base.add(len - 1) == 0) {
+            len += 1;
+            break;
+        }
+        len += 1;
+    }
+    std::slice::from_raw_parts(base, len).to_vec()
+}
+
+/// 为交互用户会话构造合并后的 Unicode 环境块；失败返回 `None`（回退继承父环境）。
+unsafe fn build_interactive_env_block(primary: HANDLE) -> Option<Vec<u16>> {
+    let mut env_block: *mut core::ffi::c_void = null_mut();
+    let ok = CreateEnvironmentBlock(&mut env_block, Some(primary), false).is_ok()
+        && !env_block.is_null();
+    if !ok {
+        return None;
+    }
+    let base = read_env_block(env_block);
+    let _ = DestroyEnvironmentBlock(env_block);
+    let overlays: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| should_inherit_parent_env_var(k))
+        .collect();
+    Some(merge_env_block(&base, &overlays))
+}
+
 /// 把自己重新拉进交互会话；成功时**本函数不返回**（等子进程结束后以它的退出码退出）。
 pub fn relaunch_in_interactive_session() -> Result<(), String> {
     let session = find_interactive_session().ok_or_else(|| {
@@ -251,60 +418,96 @@ pub fn relaunch_in_interactive_session() -> Result<(), String> {
             format!("WTSQueryUserToken(session={session}) 失败：{e}（需要 SYSTEM/SeTcbPrivilege）")
         })?;
 
-        let mut primary = HANDLE::default();
+        let mut primary_raw = HANDLE::default();
         let dup = DuplicateTokenEx(
             user_token,
             TOKEN_ALL_ACCESS,
             None,
             SecurityImpersonation,
             TokenPrimary,
-            &mut primary,
+            &mut primary_raw,
         );
         let _ = CloseHandle(user_token);
         dup.map_err(|e| format!("DuplicateTokenEx 失败：{e}"))?;
+        let mut primary = OwnedHandle::from_raw(primary_raw);
 
         // RD21.12：WTSQueryUserToken 来的令牌有组处于 deny-only（如登录会话 SID），
         // 带着它拉起的子进程会被交互桌面拒之门外（SetCursorPos/AttachThreadInput
         // ACCESS_DENIED、SendInput 假成功）。复制后把全部分组启用。失败只留痕不中断拉起。
-        if let Err(e) = enable_all_token_groups(primary) {
+        if let Err(e) = enable_all_token_groups(primary.get()) {
             eprintln!("[rd] 启用令牌全部分组失败（注入可能被拒）：{e}");
         }
 
         let exe = std::env::current_exe().map_err(|e| format!("current_exe 失败：{e}"))?;
-        // Phase 3：仅当程序位于受信任 Program Files 目录时尝试设置 UIAccess（可穿透 UAC/任务管理器窗口）；
-        // 失败不阻断启动，降级为普通交互令牌（绝不把普通用户强行提升完整性）。
+        // 优先在受信任 Program Files 目录尝试 UIAccess；
+        // 插件实际安装在 ProgramData 下无法启用 UIAccess 时，回退使用用户自身已有的
+        // UAC 链接高完整性令牌（仅管理员存在），否则 Medium 进程向 High 窗口发 SendInput
+        // 会返回 sent=1 但被 UIPI 静默丢弃。
         let mut ui_access = false;
         if exe_in_program_files(&exe) {
-            match enable_ui_access_token(primary) {
+            match enable_ui_access_token(primary.get()) {
                 Ok(()) => ui_access = true,
-                Err(e) => eprintln!("[rd] 未启用 UIAccess（将降级为普通令牌）：{e}"),
+                Err(e) => eprintln!("[rd] 未启用 UIAccess（将回退链接令牌或普通令牌）：{e}"),
+            }
+        }
+        if !ui_access {
+            if let Some(elevated) = linked_elevated_token(primary.get()) {
+                primary = elevated;
+                if let Err(e) = enable_all_token_groups(primary.get()) {
+                    eprintln!("[rd] 启用链接令牌全部分组失败（注入可能被拒）：{e}");
+                }
             }
         }
 
         // 匿名管道：父写 → 子 stdin；子 stdout → 父 stdout；子 stderr → 父 stderr（独立管道！
         // RD21.14：旧实现把 stderr 与 stdout 合并进同一管道直通父 stdout，任何子进程
         // stderr（含 panic）都会污染 JSON-RPC 流。现分离：stderr 只进服务日志）。
-        let (mut child_in_read, mut child_in_write) = (HANDLE::default(), HANDLE::default());
-        let (mut child_out_read, mut child_out_write) = (HANDLE::default(), HANDLE::default());
-        let (mut child_err_read, mut child_err_write) = (HANDLE::default(), HANDLE::default());
-        CreatePipe(&mut child_in_read, &mut child_in_write, None, 0)
+        let (mut in_r, mut in_w) = (HANDLE::default(), HANDLE::default());
+        CreatePipe(&mut in_r, &mut in_w, None, 0)
             .map_err(|e| format!("CreatePipe(stdin) 失败：{e}"))?;
-        CreatePipe(&mut child_out_read, &mut child_out_write, None, 0)
-            .map_err(|e| format!("CreatePipe(stdout) 失败：{e}"))?;
-        CreatePipe(&mut child_err_read, &mut child_err_write, None, 0)
-            .map_err(|e| format!("CreatePipe(stderr) 失败：{e}"))?;
+        let child_in_read = OwnedHandle::from_raw(in_r);
+        let child_in_write = OwnedHandle::from_raw(in_w);
 
-        // 只有子进程那一端可继承。
-        let _ = SetHandleInformation(child_in_read, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT);
-        let _ = SetHandleInformation(child_out_write, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT);
-        let _ = SetHandleInformation(child_err_write, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT);
+        let (mut out_r, mut out_w) = (HANDLE::default(), HANDLE::default());
+        CreatePipe(&mut out_r, &mut out_w, None, 0)
+            .map_err(|e| format!("CreatePipe(stdout) 失败：{e}"))?;
+        let child_out_read = OwnedHandle::from_raw(out_r);
+        let child_out_write = OwnedHandle::from_raw(out_w);
+
+        let (mut err_r, mut err_w) = (HANDLE::default(), HANDLE::default());
+        CreatePipe(&mut err_r, &mut err_w, None, 0)
+            .map_err(|e| format!("CreatePipe(stderr) 失败：{e}"))?;
+        let child_err_read = OwnedHandle::from_raw(err_r);
+        let child_err_write = OwnedHandle::from_raw(err_w);
+
+        // 只有子进程那一端可继承，父进程三端全部显式清继承位。
         let _ = SetHandleInformation(
-            child_in_write,
+            child_in_read.get(),
+            HANDLE_FLAG_INHERIT.0,
+            HANDLE_FLAG_INHERIT,
+        );
+        let _ = SetHandleInformation(
+            child_out_write.get(),
+            HANDLE_FLAG_INHERIT.0,
+            HANDLE_FLAG_INHERIT,
+        );
+        let _ = SetHandleInformation(
+            child_err_write.get(),
+            HANDLE_FLAG_INHERIT.0,
+            HANDLE_FLAG_INHERIT,
+        );
+        let _ = SetHandleInformation(
+            child_in_write.get(),
             HANDLE_FLAG_INHERIT.0,
             windows::Win32::Foundation::HANDLE_FLAGS(0),
         );
         let _ = SetHandleInformation(
-            child_out_read,
+            child_out_read.get(),
+            HANDLE_FLAG_INHERIT.0,
+            windows::Win32::Foundation::HANDLE_FLAGS(0),
+        );
+        let _ = SetHandleInformation(
+            child_err_read.get(),
             HANDLE_FLAG_INHERIT.0,
             windows::Win32::Foundation::HANDLE_FLAGS(0),
         );
@@ -317,31 +520,24 @@ pub fn relaunch_in_interactive_session() -> Result<(), String> {
             cb: std::mem::size_of::<STARTUPINFOW>() as u32,
             lpDesktop: PWSTR(desktop.as_ptr() as *mut u16),
             dwFlags: STARTF_USESTDHANDLES,
-            hStdInput: child_in_read,
-            hStdOutput: child_out_write,
-            hStdError: child_err_write,
+            hStdInput: child_in_read.get(),
+            hStdOutput: child_out_write.get(),
+            hStdError: child_err_write.get(),
             ..Default::default()
         };
         let mut pi = PROCESS_INFORMATION::default();
-        let mut env_block: *mut core::ffi::c_void = null_mut();
-        let env_ok = CreateEnvironmentBlock(&mut env_block, Some(primary), false).is_ok()
-            && !env_block.is_null();
-        if !env_ok {
-            env_block = null_mut();
-        }
-        let env_arg = if env_ok {
-            Some(env_block as *const _)
-        } else {
-            None
-        };
-        let creation_flags = if env_ok {
-            CREATE_UNICODE_ENVIRONMENT
-        } else {
-            windows::Win32::System::Threading::CREATE_NO_WINDOW
-        };
+        // 基于目标交互用户环境块合并 MHOP_*/MRD_*，确保子进程收到 MHOP_COMPANION=1 等标识。
+        let merged_env = build_interactive_env_block(primary.get());
+        let env_arg = merged_env.as_ref().map(|b| b.as_ptr() as *const _);
+        let creation_flags = CREATE_NO_WINDOW
+            | if merged_env.is_some() {
+                CREATE_UNICODE_ENVIRONMENT
+            } else {
+                PROCESS_CREATION_FLAGS(0)
+            };
 
         let mut created = CreateProcessAsUserW(
-            Some(primary),
+            Some(primary.get()),
             PCWSTR(exe_w.as_ptr()),
             Some(PWSTR(cmdline.as_mut_ptr())),
             None,
@@ -359,35 +555,36 @@ pub fn relaunch_in_interactive_session() -> Result<(), String> {
                 "[rd] UIAccess 令牌启动被拒，回退普通交互令牌重试：{}",
                 created.err().map(|e| e.to_string()).unwrap_or_default()
             );
-            set_ui_access_flag(primary, false);
+            set_ui_access_flag(primary.get(), false);
+            if let Some(elevated) = linked_elevated_token(primary.get()) {
+                primary = elevated;
+                if let Err(e) = enable_all_token_groups(primary.get()) {
+                    eprintln!("[rd] 启用回退链接令牌全部分组失败：{e}");
+                }
+            }
             cmdline = wide(&format!("\"{}\"", exe.to_string_lossy()));
             pi = PROCESS_INFORMATION::default();
             created = CreateProcessAsUserW(
-                Some(primary),
+                Some(primary.get()),
                 PCWSTR(exe_w.as_ptr()),
                 Some(PWSTR(cmdline.as_mut_ptr())),
                 None,
                 None,
                 true,
-                CREATE_UNICODE_ENVIRONMENT,
-                None,
+                creation_flags,
+                env_arg,
                 PCWSTR::null(),
                 &si,
                 &mut pi,
             );
         }
-        if env_ok {
-            let _ = DestroyEnvironmentBlock(env_block);
-        }
-        let _ = CloseHandle(primary);
-        let _ = CloseHandle(child_in_read);
-        let _ = CloseHandle(child_out_write);
-        let _ = CloseHandle(child_err_write);
+        drop(merged_env);
+        drop(primary);
+        drop(child_in_read);
+        drop(child_out_write);
+        drop(child_err_write);
         if let Err(e) = created {
-            // 失败路径同样要释放其余管道端，避免句柄泄漏。
-            let _ = CloseHandle(child_in_write);
-            let _ = CloseHandle(child_out_read);
-            let _ = CloseHandle(child_err_read);
+            // 其余管道端由 OwnedHandle 自动关闭。
             return Err(format!(
                 "CreateProcessAsUserW 失败：{e}（常见原因：插件包目录 ACL 不允许交互用户读取/执行）"
             ));
@@ -416,7 +613,7 @@ pub fn relaunch_in_interactive_session() -> Result<(), String> {
         }
 
         // 父 → 子 stdin。
-        let mut stdin_pipe = std::fs::File::from_raw_handle(child_in_write.0);
+        let mut stdin_pipe = std::fs::File::from_raw_handle(child_in_write.into_raw().0);
         if let Some(dup) = dup_std(GetStdHandle(STD_INPUT_HANDLE).unwrap_or_default()) {
             let mut parent_in = std::fs::File::from_raw_handle(dup.0);
             std::thread::spawn(move || {
@@ -439,7 +636,7 @@ pub fn relaunch_in_interactive_session() -> Result<(), String> {
         }
 
         // 子 stderr → 父 stderr（独立线程，与 JSON-RPC 流完全分离，见上）。
-        let mut child_err = std::fs::File::from_raw_handle(child_err_read.0);
+        let mut child_err = std::fs::File::from_raw_handle(child_err_read.into_raw().0);
         if let Some(dup) = dup_std(GetStdHandle(STD_ERROR_HANDLE).unwrap_or_default()) {
             let mut parent_err = std::fs::File::from_raw_handle(dup.0);
             std::thread::spawn(move || {
@@ -458,7 +655,7 @@ pub fn relaunch_in_interactive_session() -> Result<(), String> {
         }
 
         // 子 stdout → 父 stdout。
-        let mut child_out = std::fs::File::from_raw_handle(child_out_read.0);
+        let mut child_out = std::fs::File::from_raw_handle(child_out_read.into_raw().0);
         if let Some(dup) = dup_std(GetStdHandle(STD_OUTPUT_HANDLE).unwrap_or_default()) {
             let mut parent_out = std::fs::File::from_raw_handle(dup.0);
             let pump = std::thread::spawn(move || {
@@ -522,5 +719,56 @@ mod pick_session_tests {
         assert_eq!(pick_interactive_session(&list), Some(1));
         assert_eq!(pick_interactive_session(&[]), None);
         assert_eq!(pick_interactive_session(&[cand(2, "Console", false)]), None);
+    }
+
+    #[test]
+    fn env_block_merge_preserves_user_env_and_overlays_companion_vars() {
+        use super::{merge_env_block, should_inherit_parent_env_var};
+
+        assert!(should_inherit_parent_env_var("MHOP_COMPANION"));
+        assert!(should_inherit_parent_env_var("mhop_data_dir"));
+        assert!(should_inherit_parent_env_var("MHOP_RD_KNOWN_HOSTS"));
+        assert!(should_inherit_parent_env_var("MRD_DISABLE_HEVC"));
+        assert!(!should_inherit_parent_env_var("USERPROFILE"));
+        assert!(!should_inherit_parent_env_var("PATH"));
+
+        let mut base = Vec::new();
+        for s in [
+            "=C:=C:\\Windows",
+            "USERPROFILE=C:\\Users\\alice",
+            "LOCALAPPDATA=C:\\Users\\alice\\AppData\\Local",
+            "mhop_companion=0",
+        ] {
+            base.extend(s.encode_utf16());
+            base.push(0);
+        }
+        base.push(0);
+
+        let merged = merge_env_block(
+            &base,
+            &[
+                ("MHOP_COMPANION".into(), "1".into()),
+                ("MHOP_PLUGIN_ID".into(), "remote-desktop".into()),
+                ("MRD_DEBUG_PROBE".into(), "1".into()),
+            ],
+        );
+        assert!(merged.ends_with(&[0, 0]), "must be double-NUL terminated");
+        let entries: Vec<String> = merged[..merged.len() - 2]
+            .split(|&c| c == 0)
+            .map(String::from_utf16_lossy)
+            .collect();
+        assert_eq!(
+            entries,
+            vec![
+                "=C:=C:\\Windows",
+                "LOCALAPPDATA=C:\\Users\\alice\\AppData\\Local",
+                "MHOP_COMPANION=1",
+                "MHOP_PLUGIN_ID=remote-desktop",
+                "MRD_DEBUG_PROBE=1",
+                "USERPROFILE=C:\\Users\\alice",
+            ]
+        );
+
+        assert_eq!(merge_env_block(&[0, 0], &[]), vec![0, 0]);
     }
 }

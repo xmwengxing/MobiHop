@@ -226,6 +226,49 @@ impl Drop for WgcCapture {
     }
 }
 
+/// 仅在当前作用域（同一线程）内持有一次 WinRT MTA 初始化引用，杜绝早返回泄漏与跨线程反初始化。
+struct RoInitGuard(bool);
+
+impl RoInitGuard {
+    fn init() -> Self {
+        let ok = unsafe {
+            windows::Win32::System::WinRT::RoInitialize(
+                windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
+            )
+        }
+        .is_ok();
+        Self(ok)
+    }
+}
+
+impl Drop for RoInitGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows::Win32::System::WinRT::RoUninitialize() };
+        }
+    }
+}
+
+/// 跨线程保持进程 MTA 存活：可安全随 `WgcSource` 移到采集线程并在 `Drop` 时释放。
+struct MtaUsageGuard(Option<windows::Win32::System::Com::CO_MTA_USAGE_COOKIE>);
+
+impl MtaUsageGuard {
+    fn acquire() -> Self {
+        let cookie = unsafe { windows::Win32::System::Com::CoIncrementMTAUsage().ok() };
+        Self(cookie)
+    }
+}
+
+impl Drop for MtaUsageGuard {
+    fn drop(&mut self) {
+        if let Some(cookie) = self.0.take() {
+            unsafe {
+                let _ = windows::Win32::System::Com::CoDecrementMTAUsage(cookie);
+            }
+        }
+    }
+}
+
 /// 以 WGC 作为 `FrameSource` 的单窗口共享采集器。
 ///
 /// GPU 路径直接把 WGC 帧拷贝到本设备纹理供编码器读取；CPU 回退路径读回 BGRA8。
@@ -244,7 +287,8 @@ pub struct WgcSource {
     gpu_enabled: bool,
     detector: Option<crate::win::gpu::ChangeDetector>,
     dirty_rect: Option<crate::video::DirtyRect>,
-    ro_initialized: bool,
+    /// 放在最后一个字段：确保所有 WinRT 对象释放后才减少进程 MTA 引用计数。
+    _mta_guard: MtaUsageGuard,
 }
 
 // SAFETY: WGC 捕获对象与 D3D11 设备仅在采集线程内串行使用。
@@ -265,13 +309,11 @@ impl WgcSource {
     }
 
     fn create(window_hwnd: Option<HWND>, title: Option<&str>) -> Result<Self, String> {
-        // WGC 的帧池/会话依赖当前线程已加入 WinRT 公寓；多线程模式允许编码线程直接轮询。
-        let ro_res = unsafe {
-            windows::Win32::System::WinRT::RoInitialize(
-                windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
-            )
-        };
-        let ro_initialized = ro_res.is_ok();
+        // 先获取跨线程 MTA 引用计数，再在创建线程作用域内初始化 WinRT 公寓：
+        // - 任意早返回路径都由 RoInitGuard 在同一线程成对反初始化；
+        // - MtaUsageGuard 随 WgcSource 移动到采集线程，防止公寓提前销毁且无跨线程 RoUninitialize。
+        let mta_guard = MtaUsageGuard::acquire();
+        let _ro = RoInitGuard::init();
         if !is_supported() {
             return Err("Windows Graphics Capture is not supported on this system".into());
         }
@@ -372,7 +414,7 @@ impl WgcSource {
             gpu_enabled: true,
             detector,
             dirty_rect: None,
-            ro_initialized,
+            _mta_guard: mta_guard,
         })
     }
 
@@ -653,12 +695,9 @@ impl crate::video::FrameSource for WgcSource {
 
 impl Drop for WgcSource {
     fn drop(&mut self) {
-        // 先释放 WinRT 捕获对象，再反初始化本线程公寓。
+        // 先释放 WinRT 捕获对象与纹理，随后 `_mta_guard` 字段析构自动减少进程 MTA 引用计数。
         self.capture = None;
         self.targets.clear();
-        if self.ro_initialized {
-            unsafe { windows::Win32::System::WinRT::RoUninitialize() };
-        }
     }
 }
 

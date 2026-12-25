@@ -1,9 +1,9 @@
 [package]
 name = "mobihop-rd-companion"
-version = "0.11.70"
+version = "0.11.73"
 edition = "2021"
 license = "AGPL-3.0-only"
-description = "MobiHop 远程桌面 native companion (v0.11.70: HDR/AV1/4:4:4 streaming, multi-view collaboration, controlled shared folders, native viewer, DSU gamepad/motion, ZakoDisplay and Session 0 service support)"
+description = "MobiHop 远程桌面 native companion (v0.11.73: HDR/AV1/4:4:4 streaming, multi-view collaboration, controlled shared folders, native viewer, DSU gamepad/motion, ZakoDisplay and Session 0 service support)"
 publish = false
 
 [lib]

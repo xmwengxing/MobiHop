@@ -3024,7 +3024,7 @@ export async function handleMockRequest(path: string, init: RequestInit): Promis
         {
           id: 'com.mobihop.remote-desktop',
           name: 'Remote Desktop',
-          version: '0.11.70',
+          version: '0.11.73',
           description: 'Official remote desktop plugin with remote desktop session runtime.',
           publisher: 'MobiHop',
           homepage: 'https://github.com/xmwengxing/MobiHop',
@@ -3078,7 +3078,7 @@ export async function handleMockRequest(path: string, init: RequestInit): Promis
           {
             id: 'com.mobihop.remote-desktop',
             name: '远程桌面',
-            version: '0.11.70',
+            version: '0.11.73',
             description: 'Mock 内置插件：远程桌面（真实安装需构建包）。',
             publisher: 'MobiHop',
             pluginType: 'application-adapter',

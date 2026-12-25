@@ -2902,7 +2902,8 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
     }
     if (!allowControl) return;
     if (isTextEntryActive()) return;
-    ev.preventDefault();
+    const isPasteCombo = (ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.code === "KeyV";
+    if (!isPasteCombo) ev.preventDefault();
     sendJson({ type: "input", events: [{ kind: "key", code: mapKeyCode(ev.code), down: true }] });
   });
   window.addEventListener("keyup", (ev) => {

@@ -770,8 +770,9 @@ mod win_clip {
                 (a.open_input_desktop, a.set_thread_desktop)
             {
                 unsafe {
-                    // 最小权限：读对象 | 写对象 | 切换桌面
-                    let desktop = open_input(0, 0, 0x0181);
+                    // 与 win/input.rs 及 win/session.rs 对齐取 DESKTOP_ALL_ACCESS(0x01FF)，
+                    // 避免共享 tokio 工作线程附着桌面时被 0x0181 降权导致 SendInput 失效。
+                    let desktop = open_input(0, 0, 0x01FF);
                     if desktop != 0 {
                         let _ = set_thread(desktop);
                         // 线程已附着，桌面句柄可立即关闭，避免每次线程重复泄漏 HDESK。

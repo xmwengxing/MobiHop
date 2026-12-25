@@ -80,7 +80,7 @@ impl HdrDisplayInfo {
 
     /// 判断一台显示器是否处于 HDR 模式：严格以 DXGI 色彩空间为准。
     ///
-    /// `DXGI_COLOR_SPACE_*_G2084_*`（12/13/14/15）是 PQ/HDR10，
+    /// `DXGI_COLOR_SPACE_*_G2084_*`（12/13/14/16）是 PQ/HDR10，
     /// `*_GHLG_*`（18/19）是 HLG；10 位面板/高亮度本身不等于 HDR，
     /// 不能用 `bits >= 10 && max_luminance > 100` 猜测（SDR 10bit 屏会被误判）。
     pub fn from_dxgi(color_space: i32, bits_per_color: u32, max_luminance: f32) -> Self {

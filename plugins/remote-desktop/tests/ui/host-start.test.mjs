@@ -330,8 +330,8 @@ test("设置页补齐 Phase 2~4 启动项入口：多端观摩、分辨率跟随
   assert.ok(appJs.includes("args.zakoDisplayMode = zako.value"), "被控启动参数缺少 zakoDisplayMode");
   assert.ok(appJs.includes("liveHost.shared_dir_names"), "设置页未对比运行中共享目录");
   assert.ok(appJs.includes("liveHost.zako_display_mode"), "设置页未对比运行中 ZakoDisplay 模式");
-  assert.ok(manifest.includes('version = "0.11.70"'), "插件版本应统一为 0.11.70");
-  assert.ok(html.includes("v0.11.70") && !html.includes("0.11.69"), "UI 版本号未刷新");
+  assert.ok(manifest.includes('version = "0.11.73"'), "插件版本应统一为 0.11.73");
+  assert.ok(html.includes("v0.11.73") && !html.includes("0.11.72"), "UI 版本号未刷新");
 });
 
 test("共享目录与 ZakoDisplay 设置校验逻辑", () => {
@@ -377,4 +377,21 @@ test("初始画质预设接入主控连接/协助码连接/被控热更新，跟
   assert.ok(viewerHtml.includes("resolutionFollowMode"), "viewer.html 缺少跟随分辨率模式状态");
   assert.ok(viewerHtml.includes("resolutionFollowMode = null"), "选择固定预设时未清除跟随模式");
   assert.ok(viewerHtml.includes("if (resolutionFollowMode)"), "跟随模式下应避免固定预设同时高亮");
+});
+
+test("查看器 Ctrl+V 不拦截原生 paste 事件且面板 IPv6 地址补方括号", () => {
+  const viewerHtml = readFileSync(
+    new URL("../../companion/assets/viewer.html", import.meta.url),
+    "utf8",
+  );
+  const appJs = readFileSync(appJsPath, "utf8");
+  assert.ok(
+    viewerHtml.includes('const isPasteCombo = (ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.code === "KeyV";') &&
+      viewerHtml.includes("if (!isPasteCombo) ev.preventDefault();"),
+    "Ctrl+V/Cmd+V keydown 不得调用 preventDefault，否则原生 paste 剪贴板/文件同步会被浏览器抑制",
+  );
+  assert.ok(
+    appJs.includes('hostLabel.includes(":") && !hostLabel.startsWith("[")'),
+    "IPv6 地址拼接端口时必须加方括号",
+  );
 });

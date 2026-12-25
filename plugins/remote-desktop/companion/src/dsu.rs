@@ -259,10 +259,10 @@ pub fn build_data_packet(
     packet[49] = if pressed(1) { 255 } else { 0 }; // B
     packet[50] = if pressed(0) { 255 } else { 0 }; // A
     packet[51] = if pressed(2) { 255 } else { 0 }; // X
-    packet[52] = if pressed(4) { 255 } else { 0 }; // L1
-    packet[53] = if pressed(5) { 255 } else { 0 }; // R1
-    packet[54] = gamepad.lt; // L2
-    packet[55] = gamepad.rt; // R2
+    packet[52] = if pressed(5) { 255 } else { 0 }; // R1
+    packet[53] = if pressed(4) { 255 } else { 0 }; // L1
+    packet[54] = gamepad.rt; // R2
+    packet[55] = gamepad.lt; // L2
                              // touch[3]（offset 56..68）保持 0。
     let ts = elapsed_us;
     packet[68..72].copy_from_slice(&(ts as u32).to_le_bytes());
@@ -607,12 +607,12 @@ mod tests {
         assert_eq!(packet[41], 0);
         assert_eq!(packet[42], 128);
         assert_eq!(packet[43], 127);
-        // 模拟键字节：Dpad L/D/R/U、Y/B/A/X、L1、R1，再是 L2/R2 模拟量。
+        // 模拟键字节（Cemuhook 线序）：Dpad L/D/R/U、Y/B/A/X、R1、L1，再是 R2/L2 模拟量。
         for (off, byte) in packet[44..54].iter().enumerate() {
             assert_eq!(*byte, 255, "analog button byte {}", 44 + off);
         }
-        assert_eq!(packet[54], 64, "L2 analog");
-        assert_eq!(packet[55], 200, "R2 analog");
+        assert_eq!(packet[54], 200, "R2 analog");
+        assert_eq!(packet[55], 64, "L2 analog");
         let f = |off: usize| f32::from_le_bytes(packet[off..off + 4].try_into().unwrap());
         // 运动单位：加速度 g、角速度 deg/s。
         assert!(approx(f(76), motion.accel[0] / STANDARD_GRAVITY));

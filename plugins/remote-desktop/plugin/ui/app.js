@@ -1,4 +1,4 @@
-/* 远程桌面插件 UI — RD21 (v0.11.70)，独立窗左导航四页重写。
+/* 远程桌面插件 UI — RD21 (v0.11.73)，独立窗左导航四页重写。
  *
  * 1. 回应宿主 plugin.hello / plugin.ping 握手；host.ready 后读配置并自动按设置启被控（D6）；
  * 2. 左导航四页：桌面墙（收藏巡检，单击观看 / 双击控制）、设备（组网列表直控 + 入站会话卡片）、
@@ -712,7 +712,7 @@
       ? "宿主已连接 · 协议 v" + (state.protocol || "?") + (state.nodeRunning ? " · 节点运行中" : " · 节点未运行")
       : "等待宿主握手…";
     $("plugin-version").textContent =
-      "v" + ((state.plugin && state.plugin.version) || "0.11.70") +
+      "v" + ((state.plugin && state.plugin.version) || "0.11.73") +
       (state.plugin ? " · " + (state.plugin.state === "enabled" ? "已启用" : String(state.plugin.state || "")) : "");
     $("local-vip").textContent = state.virtualIp || "—";
     $("inbound-count").textContent = String(inboundSessions().length);
@@ -1460,7 +1460,11 @@
     if (host) {
       $("host-state-text").textContent = "运行中（" + (host.state || "") + "）";
       const portNum = addrIpPort(host.listen_addr).port || String(host.listen_addr || "").split(":").pop();
-      $("host-addr-out").textContent = (state.virtualIp || "本机虚拟IP") + ":" + (portNum || peerPort());
+      const hostLabel = state.virtualIp || "本机虚拟IP";
+      const formattedHost = hostLabel.includes(":") && !hostLabel.startsWith("[")
+        ? "[" + hostLabel + "]"
+        : hostLabel;
+      $("host-addr-out").textContent = formattedHost + ":" + (portNum || peerPort());
       $("host-blocker").textContent = "";
       const pwVisible = Boolean(state.ephemeralHostPassword);
       $("host-pw-out").textContent = pwVisible

@@ -2235,7 +2235,7 @@ impl D3dPresenter {
                     }
                 }
             } else if surface.pixel_format == crate::video::PixelFormat::P010 {
-                // P010：每分量 16 位容器高 10 位有效；解码 PQ 后以 SDR 白电平归一化并输出 8 位。
+                // P010：每分量 16 位容器高 10 位有效；与着色器一致区分 PQ / HLG 后按本机 SDR 白电平归一化。
                 let rd16 = |row: &[u8], off: usize| -> f64 {
                     let v = u16::from_le_bytes([row[off], row[off + 1]]);
                     ((v >> 6) & 0x3FF) as f64
@@ -2250,6 +2250,17 @@ impl D3dPresenter {
                     let p = e.powf(1.0 / m2);
                     (((p - c1).max(0.0)) / (c2 - c3 * p).max(1e-6)).powf(1.0 / m1)
                 };
+                let hlg_inverse = |e: f64| -> f64 {
+                    let e = e.max(0.0);
+                    if e <= 0.5 {
+                        e * e / 3.0
+                    } else {
+                        (((e - 0.55991073) / 0.17883277).exp() + 0.28466892) / 12.0
+                    }
+                };
+                let is_hlg = self.source_hlg;
+                let sdr_white_nits = self.local_hdr.sdr_white_nits.clamp(80.0, 1000.0) as f64;
+                let peak_nits = self.local_hdr.effective_peak_nits().max(80.0) as f64;
                 let uv_base = pitch * desc.Height as usize;
                 for y in 0..h {
                     let yrow = std::slice::from_raw_parts(base.add(y * pitch), pitch);
@@ -2259,19 +2270,28 @@ impl D3dPresenter {
                         let yn = (rd16(yrow, x * 2) - 64.0) / 876.0;
                         let u = (rd16(uv_row, (x / 2) * 4) - 512.0) / 896.0;
                         let v = (rd16(uv_row, (x / 2) * 4 + 2) - 512.0) / 896.0;
-                        let r2020 = yn + 1.4746 * v;
-                        let g2020 = yn - 0.16455312684366 * u - 0.57135312684366 * v;
-                        let b2020 = yn + 1.8814 * u;
-                        let lin = [
-                            pq_eotf(r2020) * 10000.0,
-                            pq_eotf(g2020) * 10000.0,
-                            pq_eotf(b2020) * 10000.0,
-                        ];
-                        // BT.2020 -> BT.709 + 按 203 nits 白电平简单肩部映射。
+                        let r2020 = (yn + 1.4746 * v).clamp(0.0, 1.0);
+                        let g2020 =
+                            (yn - 0.16455312684366 * u - 0.57135312684366 * v).clamp(0.0, 1.0);
+                        let b2020 = (yn + 1.8814 * u).clamp(0.0, 1.0);
+                        let lin = if is_hlg {
+                            [
+                                hlg_inverse(r2020).max(0.0).powf(1.2) * peak_nits,
+                                hlg_inverse(g2020).max(0.0).powf(1.2) * peak_nits,
+                                hlg_inverse(b2020).max(0.0).powf(1.2) * peak_nits,
+                            ]
+                        } else {
+                            [
+                                pq_eotf(r2020) * 10000.0,
+                                pq_eotf(g2020) * 10000.0,
+                                pq_eotf(b2020) * 10000.0,
+                            ]
+                        };
+                        // BT.2020 -> BT.709 + 按本机 SDR 白电平简单肩部映射。
                         let l709 = [
-                            (1.6605 * lin[0] - 0.5876 * lin[1] - 0.0728 * lin[2]) / 203.0,
-                            (-0.1246 * lin[0] + 1.1329 * lin[1] - 0.0083 * lin[2]) / 203.0,
-                            (-0.0182 * lin[0] - 0.1006 * lin[1] + 1.1187 * lin[2]) / 203.0,
+                            (1.6605 * lin[0] - 0.5876 * lin[1] - 0.0728 * lin[2]) / sdr_white_nits,
+                            (-0.1246 * lin[0] + 1.1329 * lin[1] - 0.0083 * lin[2]) / sdr_white_nits,
+                            (-0.0182 * lin[0] - 0.1006 * lin[1] + 1.1187 * lin[2]) / sdr_white_nits,
                         ];
                         let o = (y * w + x) * 3;
                         for (c, val) in l709.iter().enumerate() {

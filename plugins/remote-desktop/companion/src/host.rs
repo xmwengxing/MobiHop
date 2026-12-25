@@ -6832,10 +6832,21 @@ mod tests {
             })
             .await
             .unwrap();
-        let r1 = tokio::time::timeout(Duration::from_secs(2), v.ctrl_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        async fn recv_action_result(
+            rx: &mut tokio::sync::mpsc::Receiver<ControlMsg>,
+        ) -> ControlMsg {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let msg = tokio::time::timeout_at(deadline, rx.recv())
+                    .await
+                    .expect("timed out waiting for ActionResult")
+                    .expect("control channel closed");
+                if matches!(msg, ControlMsg::ActionResult { .. }) {
+                    return msg;
+                }
+            }
+        }
+        let r1 = recv_action_result(&mut v.ctrl_rx).await;
         assert!(matches!(
             r1,
             ControlMsg::ActionResult {
@@ -6847,17 +6858,13 @@ mod tests {
 
         // 2) 授予控制权但未开启 allow_power_actions：仍必须拒绝
         host.set_control_enabled(true);
-        let _ = v.ctrl_rx.recv().await.unwrap(); // PermissionsUpdated
         v.ctrl_tx
             .send(ControlMsg::SystemAction {
                 action: crate::session::SystemActionKind::Restart,
             })
             .await
             .unwrap();
-        let r2 = tokio::time::timeout(Duration::from_secs(2), v.ctrl_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let r2 = recv_action_result(&mut v.ctrl_rx).await;
         assert!(matches!(
             r2,
             ControlMsg::ActionResult {
@@ -8571,7 +8578,7 @@ mod tests {
                 assert_eq!(buf[37] & 0x20, 0x20, "cross/A button bit");
                 assert_eq!(buf[40], 0, "left stick X min");
                 assert_eq!(buf[41], 0, "left stick Y max inverted");
-                assert_eq!(buf[55], 128, "R2 trigger");
+                assert_eq!(buf[54], 128, "R2 trigger");
                 assert_eq!(&buf[24..30], &[0x02, 0x4D, 0x48, 0x00, 0x00, 0x01]);
                 got_data = true;
                 break;
@@ -8597,7 +8604,7 @@ mod tests {
             if n == crate::dsu::DSU_DATA_PACKET_LEN
                 && buf[36] == 0
                 && buf[37] == 0
-                && buf[55] == 0
+                && buf[54] == 0
                 && f(88).abs() < 1e-6
                 && f(80).abs() < 1e-6
             {

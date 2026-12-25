@@ -1,8 +1,8 @@
 manifest_version = 1
 id = "com.mobihop.remote-desktop"
 name = "远程桌面"
-version = "0.11.70"
-description = "MobiHop 官方远程桌面插件（v0.11.70：支持 HDR/AV1/4:4:4 推流、多端只读观摩、受控共享目录与文件互传、剪贴板同步、音频与麦克风、DSU/Cemuhook 体感直连、ZakoDisplay 显示模式，以及 Session 0 服务部署与低延迟优化）。"
+version = "0.11.73"
+description = "MobiHop 官方远程桌面插件（v0.11.73：支持 HDR/AV1/4:4:4 推流、多端只读观摩、受控共享目录与文件互传、剪贴板同步、音频与麦克风、DSU/Cemuhook 体感直连、ZakoDisplay 显示模式，以及 Session 0 服务部署与低延迟优化）。"
 author = "MobiHop"
 license = "AGPL-3.0-only"
 supported_os = ["windows"]
