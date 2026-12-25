@@ -2672,11 +2672,9 @@ function PluginMarketPanel({
                       </p>
                       {entry.signatureKeyId ? (
                         <p className="mt-1 rounded-md border border-emerald-500/20 bg-emerald-500/5 px-2 py-1 text-[11px] leading-relaxed text-emerald-200/90">
-                          {locale === 'zh-CN' ? '首装请核对签名指纹' : tPg('pg.market.firstInstallBefore', undefined, locale)}{' '}
+                          {tPg('pg.market.firstInstallBefore', undefined, locale)}{' '}
                           <span className="font-mono">{entry.signatureKeyId}</span>
                           {tPg('pg.market.firstInstallMid', undefined, locale)}
-                          <span className="font-mono">mobihop plugin trust add</span>
-                          {tPg('pg.market.firstInstallAfter', undefined, locale)}
                         </p>
                       ) : null}
                       {!entry.platformSupported ? (

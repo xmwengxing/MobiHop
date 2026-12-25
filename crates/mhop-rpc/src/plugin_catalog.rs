@@ -1,8 +1,12 @@
 //! Phase 1：安装包携带的内置插件目录。
 //!
-//! 内置目录只是**发现入口**，不是新的信任根：
+//! 内置目录是**发现入口**：除编译期钉死的官方发布公钥（见下方安装信任说明）外，
+//! `catalog.json` 本身不作为其它信任根：
 //! - `catalog.json` 只声明"安装包带了哪些官方包、放在哪个子目录、期望哈希"；
 //! - 安装仍走 [`mhop_plugin::PluginLifecycle`]（Manifest / 包哈希 / 签名 / 依赖 / 权限全部复核）；
+//! - 若包签名公钥等于编译期钉死的官方发布公钥，安装/升级前把该公钥幂等写入本地信任库
+//!   （显式撤销过则不解除并拒绝），随后仍走完整密码学验签与运行期 reconcile 复核；
+//!   非该官方公钥签名的包绝不自动信任，仍按原规则要求先加入信任库；
 //! - 安装后状态是 `installed`，**不自动启用**；启用仍需权限审阅与未签名放行；
 //! - 目录缺失或损坏只让 `catalogAvailable=false`，不影响插件中心的其他功能。
 //!
@@ -455,6 +459,42 @@ fn action_for(installed: Option<&str>, candidate: &str, supported: bool) -> &'st
     }
 }
 
+/// 包 Manifest 签名公钥是否与编译期钉死的官方内置发布公钥完全一致。
+fn manifest_uses_official_bundled_key(manifest: &PluginManifest) -> bool {
+    let Some(raw_pk) = manifest
+        .signature
+        .as_ref()
+        .and_then(|sig| sig.public_key.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let (Some(pinned), Some(candidate)) = (
+        mhop_plugin::parse_public_key(mhop_plugin::OFFICIAL_BUNDLED_PLUGIN_PUBLIC_KEY).ok(),
+        mhop_plugin::parse_public_key(raw_pk).ok(),
+    ) else {
+        return false;
+    };
+    candidate.public_key == pinned.public_key
+}
+
+/// 为内置目录包准备信任判定：仅当包签名公钥与编译期钉死的官方发布公钥完全一致时，
+/// 把该官方公钥写入本地信任库（`TrustStore::ensure_official_bundled_key_trusted`），
+/// 让后续安装/升级与运行期 reconcile 都通过常规 `MinisignVerifier` 密码学复核。
+/// 其它公钥/未签名包不改动信任库，保持原 D4-B / D6 行为。
+fn ensure_official_key_trusted_for_bundled(
+    trust_store: &mhop_plugin::TrustStore,
+    manifest: &PluginManifest,
+) -> Result<(), ApiError> {
+    if !manifest_uses_official_bundled_key(manifest) {
+        return Ok(());
+    }
+    trust_store
+        .ensure_official_bundled_key_trusted()
+        .map_err(|error| ApiError::Forbidden(error.to_string()))
+}
+
 /// 读取安装包携带的内置插件目录。没有目录时返回 `catalogAvailable=false` + 说明。
 pub async fn list_catalog(
     State(state): State<Arc<ApiState>>,
@@ -607,9 +647,24 @@ pub async fn install_bundled(
             "内置目录未记录 {id} 的包哈希；本次安装未校验安装包是否被替换"
         ));
     }
+    // 钉死的官方内置签名密钥按需写入本地信任库；非官方密钥不改动信任库。
+    ensure_official_key_trusted_for_bundled(lifecycle.trust_store(), &package.manifest)?;
     let installed = lifecycle.store().get(&id).map_err(lifecycle_error)?;
     let was_installed = installed.is_some();
     let outcome = match installed {
+        // 钉死官方公钥包此前因信任库缺 key 等原因被热对账标为 revoked（终态，普通 upgrade/repair 拒绝）：
+        // 用户显式点内置卡片安装/升级时走原子恢复性重装（已通过上方哈希比对，随后完整验签，保留配置）。
+        // 非官方公钥包绝不进入此分支。
+        Some(cur)
+            if cur.state == mhop_plugin::PluginState::Revoked
+                && manifest_uses_official_bundled_key(&package.manifest) =>
+        {
+            warnings.push(format!(
+                "内置插件 {id} 此前处于 revoked 撤销状态（原版本 {}）；本次按用户点击用官方内置包恢复重装（保留配置，回到已安装待审阅授权状态）",
+                cur.manifest.version
+            ));
+            lifecycle.reinstall_official(&package.root)
+        }
         None => lifecycle.install_official(&package.root),
         Some(current) if current.manifest.version == entry.version => {
             // 同版本已安装：完整性正常时保持“已安装”冲突；若现有包哈希/manifest
@@ -780,5 +835,35 @@ mod tests {
         // deny_unknown_fields 不能被破坏（真正拼错的字段仍须报错）。
         let bad = camel.replace("\"publisher\": \"MobiHop\",", "\"unexpectedField\": 1,");
         assert!(serde_json::from_str::<CatalogFile>(&bad).is_err());
+    }
+
+    #[test]
+    fn only_pinned_official_public_key_triggers_trust_provisioning() {
+        let root = unique_dir("trust-provision");
+        let trust = mhop_plugin::TrustStore::new(&root);
+
+        let mut other_pk = mhop_plugin::signature::encode_public_key(&[1u8; 8], &[2u8; 32]);
+        assert!(!other_pk.is_empty());
+        let other_toml = format!(
+            "manifest_version = 1\nid = \"com.test.other\"\nname = \"Other\"\nversion = \"1.0.0\"\nplugin_type = \"application-adapter\"\nruntime = \"native-companion\"\nentrypoint = \"bin/demo.exe\"\n\n[signature]\nalgorithm = \"ed25519\"\npublic_key = \"{other_pk}\"\nsignature = \"invalid\"\n"
+        );
+        let other_manifest: PluginManifest = toml::from_str(&other_toml).unwrap();
+        ensure_official_key_trusted_for_bundled(&trust, &other_manifest).unwrap();
+        assert!(
+            trust.load().unwrap().keys().is_empty(),
+            "非官方公钥绝不能自动写入信任库"
+        );
+
+        let official_toml = format!(
+            "manifest_version = 1\nid = \"com.test.official\"\nname = \"Official\"\nversion = \"1.0.0\"\nplugin_type = \"application-adapter\"\nruntime = \"native-companion\"\nentrypoint = \"bin/demo.exe\"\n\n[signature]\nalgorithm = \"ed25519\"\npublic_key = \"{}\"\nsignature = \"placeholder\"\n",
+            mhop_plugin::OFFICIAL_BUNDLED_PLUGIN_PUBLIC_KEY
+        );
+        let official_manifest: PluginManifest = toml::from_str(&official_toml).unwrap();
+        ensure_official_key_trusted_for_bundled(&trust, &official_manifest).unwrap();
+        let keys = trust.load().unwrap();
+        assert_eq!(keys.keys().len(), 1);
+        assert_eq!(keys.keys()[0].key_id, "8304D000B4C801E9");
+        other_pk.clear();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

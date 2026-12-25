@@ -177,6 +177,14 @@ impl PluginLifecycle {
         Ok(self.outcome(plugin))
     }
 
+    /// 内置官方包显式恢复性重装：用于已安装包处于 `revoked` 等无法直接 upgrade/repair 的状态。
+    /// 保留配置文件、完整验签、回到 `installed` 待用户重新审阅权限。
+    pub fn reinstall_official(&self, source: &Path) -> Result<LifecycleOutcome, PluginError> {
+        let verifier = MinisignVerifier::new(&self.trust);
+        let plugin = self.store.reinstall_official(source, &verifier)?;
+        Ok(self.outcome(plugin))
+    }
+
     /// 升级内置插件；保留 `official` 来源。
     pub fn upgrade_official(&self, source: &Path) -> Result<LifecycleOutcome, PluginError> {
         PluginStore::inspect(source)?;

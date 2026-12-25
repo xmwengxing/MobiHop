@@ -393,3 +393,45 @@ async fn staging_style_camel_case_key_id_catalog_loads_lists_and_installs() {
     let _ = std::fs::remove_dir_all(&data);
     let _ = std::fs::remove_dir_all(&bundled);
 }
+
+/// 边界测试：非钉死官方公钥签名的包即使已在 bundled 目录中，处于 `revoked` 状态时
+/// 也不得触发自动恢复（保持原状态机拒绝行为）。
+#[tokio::test]
+async fn revoked_non_official_key_package_is_not_auto_recovered() {
+    let seed = [77u8; 32];
+    let data = unique_dir("non-official-revoked-data");
+    let bundled = unique_dir("non-official-revoked-bundled");
+    write_package(&bundled, std::env::consts::OS);
+    let public = sign_package(&bundled.join("pkg"), &seed);
+    let hash = package_hash(&bundled.join("pkg")).unwrap();
+    write_catalog(&bundled, std::env::consts::OS, Some(&hash));
+
+    mhop_plugin::TrustStore::new(&data)
+        .add_key(&public, "Third Party Dev Key")
+        .unwrap();
+    let addr = spawn_server(state_for(&data, Some(&bundled))).await;
+    let (s1, b1) = http(
+        addr,
+        "POST",
+        &format!("/api/v1/plugins/catalog/{PLUGIN}/install"),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(s1, 200, "trusted non-official key installs normally: {b1}");
+
+    let lifecycle = mhop_plugin::PluginLifecycle::new(&data);
+    lifecycle.store().revoke(PLUGIN).unwrap();
+
+    // 即使签名 key 仍在信任库中，非钉死官方公钥包也不得自动解除 revoked。
+    let (s2, b2) = http(
+        addr,
+        "POST",
+        &format!("/api/v1/plugins/catalog/{PLUGIN}/install"),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(s2, 409, "非钉死官方公钥包不得自动恢复 revoked: {b2}");
+
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&bundled);
+}

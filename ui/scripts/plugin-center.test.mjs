@@ -271,9 +271,11 @@ test('A1：内置目录含三个官方插件（file-transfer / remote-desktop / 
   assert.ok(!view.includes('/api/v1/host/*'), '插件中心不再展示“远程智能体会话页由核心提供”的旧文案');
 });
 
-test('Phase 5（D4-B）：签名指纹首装确认，信任写入口仍只在 CLI', () => {
-  assert.ok(view.includes('首装请核对签名指纹'), '内置卡片必须展示首装指纹确认');
-  assert.ok(view.includes('mobihop plugin trust add'), '必须引导用 CLI 信任公钥');
+test('内置官方包：展示签名指纹并自动校验签名（无需手动 trust add）；第三方索引仍引导 CLI trust add', () => {
+  assert.ok(view.includes('pg.market.firstInstallBefore'), '内置卡片必须展示签名指纹说明');
+  assert.ok(view.includes('pg.market.firstInstallMid'), '内置卡片必须说明自动校验签名');
+  assert.ok(!view.includes('首装请核对签名指纹'), '内置卡片不再要求首装手动 trust add');
+  assert.ok(!view.includes('mobihop plugin trust add'), '内置卡片不再内嵌手动 trust add 命令');
   assert.ok(view.includes('entry.signatureKeyId'), '必须渲染签名公钥指纹');
   const staging = read('../tools/stage-bundled-plugins.ps1');
   assert.ok(staging.includes('SigningKey') && staging.includes('plugin sign'), 'staging 必须支持可选签名');

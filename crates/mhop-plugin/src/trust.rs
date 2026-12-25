@@ -29,6 +29,11 @@ use crate::store::TrustLevel;
 pub const TRUST_FILE: &str = "trusted-keys.json";
 const TRUST_VERSION: u32 = 1;
 
+/// MobiHop 官方内置插件发布公钥（编译期钉死的一手信任根；私钥只在发布签名环境，绝不入库）。
+/// 对应 key id：`8304D000B4C801E9`。
+pub const OFFICIAL_BUNDLED_PLUGIN_PUBLIC_KEY: &str =
+    "RWSDBNAAtMgB6YME0AC0yAHpMu2NisYgGLzCbN34ZweWo1mKfb6dRT6G";
+
 /// 一把被显式信任的公钥。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TrustedKey {
@@ -182,6 +187,41 @@ impl TrustStore {
             };
             registry.keys.push(key.clone());
             Ok(key)
+        })
+    }
+
+    /// 确保编译期钉死的官方内置插件发布公钥在本地信任库中（用于安装包自带内置目录的安装/升级）。
+    ///
+    /// 安全约束：
+    /// - 只写入 [`OFFICIAL_BUNDLED_PLUGIN_PUBLIC_KEY`] 这一把公钥，绝不自动信任任意其它密钥；
+    /// - 若管理员曾显式 `revoke_key` 撤销过它（`revoked == true`），**不**自动解除撤销，返回
+    ///   [`PluginError::RevokedKey`] 让上层拒绝安装/启用；
+    /// - 已存在且未撤销则原样保留（不覆盖用户自定义备注）。
+    pub fn ensure_official_bundled_key_trusted(&self) -> Result<(), PluginError> {
+        let record = parse_public_key(OFFICIAL_BUNDLED_PLUGIN_PUBLIC_KEY)?;
+        let key_id = key_id_hex(&record.key_id);
+        let public_key = signature::encode_public_key(&record.key_id, &record.public_key);
+        self.mutate(|registry| {
+            if let Some(existing) = registry.keys.iter_mut().find(|k| k.key_id == key_id) {
+                if existing.public_key != public_key {
+                    return Err(PluginError::SignatureInvalid(format!(
+                        "key id {key_id} public key mismatch with pinned official key"
+                    )));
+                }
+                if existing.revoked {
+                    return Err(PluginError::RevokedKey(key_id.clone()));
+                }
+                return Ok(());
+            }
+            registry.keys.push(TrustedKey {
+                key_id: key_id.clone(),
+                public_key: public_key.clone(),
+                name: "MobiHop Official Bundled Release".to_string(),
+                added_at_ms: now_ms(),
+                revoked: false,
+                revoked_at_ms: 0,
+            });
+            Ok(())
         })
     }
 
@@ -377,4 +417,52 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_trust_store(tag: &str) -> (PathBuf, TrustStore) {
+        let dir = std::env::temp_dir().join(format!("mh-trust-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = TrustStore::new(&dir);
+        (dir, store)
+    }
+
+    #[test]
+    fn pinned_official_key_id_matches_expected_constant() {
+        let record = parse_public_key(OFFICIAL_BUNDLED_PLUGIN_PUBLIC_KEY).unwrap();
+        assert_eq!(key_id_hex(&record.key_id), "8304D000B4C801E9");
+    }
+
+    #[test]
+    fn ensure_official_key_trusted_is_idempotent_and_preserves_revocation() {
+        let (dir, trust) = temp_trust_store("official");
+        assert!(trust.load().unwrap().keys().is_empty());
+
+        trust.ensure_official_bundled_key_trusted().unwrap();
+        let keys = trust.load().unwrap();
+        assert_eq!(keys.keys().len(), 1);
+        assert_eq!(keys.keys()[0].key_id, "8304D000B4C801E9");
+        assert!(!keys.keys()[0].revoked);
+
+        // 自定义备注不被覆盖、不重复添加。
+        trust
+            .add_key(OFFICIAL_BUNDLED_PLUGIN_PUBLIC_KEY, "Custom Label")
+            .unwrap();
+        trust.ensure_official_bundled_key_trusted().unwrap();
+        let again = trust.load().unwrap();
+        assert_eq!(again.keys().len(), 1);
+        assert_eq!(again.keys()[0].name, "Custom Label");
+
+        // 显式撤销后绝不静默解除撤销。
+        trust.revoke_key("8304D000B4C801E9").unwrap();
+        let err = trust.ensure_official_bundled_key_trusted().unwrap_err();
+        assert!(matches!(err, PluginError::RevokedKey(_)), "{err:?}");
+        assert!(trust.load().unwrap().keys()[0].revoked);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

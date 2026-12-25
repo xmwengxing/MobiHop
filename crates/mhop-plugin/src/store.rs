@@ -889,6 +889,104 @@ impl PluginStore {
         Ok(updated)
     }
 
+    /// 内置官方包的显式恢复性重装：用于已安装包处于 `revoked` 等无法走普通 upgrade / repair 的状态。
+    ///
+    /// 与 `repair_official` 一样原子暂存 + 备份原目录、**保留磁盘配置文件**、失败自动回滚原目录；
+    /// 但不限同版本：跨版本时把旧版本记入 `history`，提交后回到 `installed` 并清空旧授权，
+    /// 由用户重新审阅权限后再启用。
+    pub fn reinstall_official(
+        &self,
+        source: &Path,
+        verifier: &dyn SignatureVerifier,
+    ) -> Result<InstalledPlugin, PluginError> {
+        let source = source_root(source)?;
+        let manifest = read_manifest(&source)?;
+        validate_package(&source, &manifest)?;
+
+        let _lock = self.lock_registry()?;
+        let mut registry = self.load_registry()?;
+        let existing = registry
+            .plugins
+            .get(&manifest.id)
+            .cloned()
+            .ok_or_else(|| PluginError::NotFound(manifest.id.clone()))?;
+        self.check_dependency_cycle(&registry, &manifest)?;
+
+        let old_version = existing.manifest.version.clone();
+        let previous_hash = package::package_hash(&self.package_dir(&manifest.id, &old_version))
+            .unwrap_or_default();
+        let target = self.package_dir(&manifest.id, &manifest.version);
+        let backup = target.with_file_name(format!(
+            "{}.reinstall-backup-{}",
+            manifest.version,
+            now_ms()
+        ));
+        let had_target = target.exists();
+        if had_target {
+            std::fs::rename(&target, &backup).map_err(|e| PluginError::io(target.clone(), e))?;
+        }
+
+        let staged = self.stage_package(&source, &manifest);
+        let (target, package_hash) = match staged {
+            Ok(value) => value,
+            Err(error) => {
+                if had_target {
+                    let _ = std::fs::rename(&backup, &target);
+                }
+                return Err(error);
+            }
+        };
+        let trust = match verifier.verify(&manifest, &package_hash) {
+            Ok(trust) => trust,
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&target);
+                if had_target {
+                    let _ = std::fs::rename(&backup, &target);
+                }
+                return Err(error);
+            }
+        };
+        if trust == TrustLevel::Signed && manifest.is_unsigned() {
+            let _ = std::fs::remove_dir_all(&target);
+            if had_target {
+                let _ = std::fs::rename(&backup, &target);
+            }
+            return Err(PluginError::SignatureRejected(manifest.id.clone()));
+        }
+
+        let mut updated = existing;
+        if old_version != manifest.version {
+            updated.history.push(InstalledVersion {
+                manifest: updated.manifest.clone(),
+                package_hash: previous_hash,
+                trust: updated.trust,
+                installed_at_ms: updated.installed_at_ms,
+            });
+        }
+        updated.manifest = manifest.clone();
+        updated.state = PluginState::Installed;
+        updated.granted = Permissions::default();
+        updated.trust = trust;
+        updated.package_hash = package_hash;
+        updated.origin = PluginOrigin::Official;
+        updated.installed_at_ms = now_ms();
+        registry
+            .plugins
+            .insert(manifest.id.clone(), updated.clone());
+        if let Err(error) = self.save_registry(&registry) {
+            let _ = std::fs::remove_dir_all(&target);
+            if had_target {
+                let _ = std::fs::rename(&backup, &target);
+            }
+            return Err(error);
+        }
+        if had_target {
+            let _ = std::fs::remove_dir_all(&backup);
+        }
+        self.audit("reinstall", &manifest, PluginState::Installed, trust)?;
+        Ok(updated)
+    }
+
     /// 回滚到最近一个历史版本；先验证旧包完整性，再切换 registry。
     pub fn rollback(&self, id: &str) -> Result<InstalledPlugin, PluginError> {
         let _lock = self.lock_registry()?;
@@ -1547,6 +1645,50 @@ mod tests {
         std::fs::write(root.join(MANIFEST_FILE), manifest).unwrap();
         std::fs::write(root.join("plugin.wasm"), b"\0asm").unwrap();
         root
+    }
+
+    #[test]
+    fn reinstall_official_recovers_revoked_state_and_preserves_config() {
+        let dir = temp_dir("reinstall-official");
+        let source_v1 = write_config_plugin(&dir, "src-v1", "com.example.reinstall", "1.0.0", 1);
+        let source_v2 = write_config_plugin(&dir, "src-v2", "com.example.reinstall", "1.0.1", 1);
+        let store = PluginStore::new(&dir);
+        store.install(&source_v1).unwrap();
+
+        let mut vals = BTreeMap::new();
+        vals.insert(
+            "mode".to_string(),
+            serde_json::Value::String("safe".to_string()),
+        );
+        store.write_config("com.example.reinstall", &vals).unwrap();
+
+        store.revoke("com.example.reinstall").unwrap();
+        assert_eq!(
+            store.get("com.example.reinstall").unwrap().unwrap().state,
+            PluginState::Revoked
+        );
+        assert!(store.write_config("com.example.reinstall", &vals).is_err());
+
+        let verifier = crate::signature::UnverifiedVerifier;
+        let restored = store.reinstall_official(&source_v1, &verifier).unwrap();
+        assert_eq!(restored.state, PluginState::Installed);
+        assert_eq!(restored.manifest.version, "1.0.0");
+        assert_eq!(
+            store
+                .read_config("com.example.reinstall")
+                .unwrap()
+                .values
+                .get("mode"),
+            Some(&serde_json::Value::String("safe".to_string())),
+            "同版本恢复必须保留磁盘配置"
+        );
+
+        store.revoke("com.example.reinstall").unwrap();
+        let upgraded = store.reinstall_official(&source_v2, &verifier).unwrap();
+        assert_eq!(upgraded.manifest.version, "1.0.1");
+        assert_eq!(upgraded.state, PluginState::Installed);
+        assert_eq!(upgraded.history.len(), 1);
+        assert_eq!(upgraded.history[0].manifest.version, "1.0.0");
     }
 
     #[test]

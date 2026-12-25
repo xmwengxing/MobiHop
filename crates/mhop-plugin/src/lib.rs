@@ -39,4 +39,7 @@ pub use store::{
     InstalledPlugin, InstalledVersion, NpmSource, PluginIdentity, PluginOrigin, PluginState,
     PluginStore, TrustLevel,
 };
-pub use trust::{MinisignVerifier, RevokedPackage, TrustRegistryView, TrustStore, TrustedKey};
+pub use trust::{
+    MinisignVerifier, RevokedPackage, TrustRegistryView, TrustStore, TrustedKey,
+    OFFICIAL_BUNDLED_PLUGIN_PUBLIC_KEY,
+};
