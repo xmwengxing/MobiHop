@@ -133,7 +133,7 @@ fn profile_edge_mode(edge_mode: Option<&str>, edge_url: Option<&str>) -> Option<
         .map(|_| EdgeMode::Custom)
 }
 
-/// 硬切校验：请求中的边缘模式 / 固定连接 IP 模式若含已下线的 `official` / `official_auto` 明确报错。
+/// 校验创建 / 更新请求中的边缘模式 / 固定连接 IP 模式（明确的 `official` 新请求仍报错拒绝）。
 fn ensure_request_profile_edge_supported(
     edge_mode: Option<&str>,
     edge_connect_ip_mode: Option<&str>,
@@ -158,12 +158,62 @@ fn ensure_request_profile_edge_supported(
     Ok(())
 }
 
-/// 硬切校验：档案文件中残留的 `official` / `official_auto` 在更新或激活前明确报错。
-fn ensure_stored_profile_edge_supported(profile: &StoredProfile) -> Result<(), ConfigStoreError> {
-    ensure_request_profile_edge_supported(
-        profile.edge_mode.as_deref(),
-        profile.edge_connect_ip_mode.as_deref(),
-    )
+/// 归一 `network-profiles.json` 中旧版本残留的 `official` / `official_auto` 档案字段。
+///
+/// 档案存储位于 `%PROGRAMDATA%\\MobiHop`，卸载与重装都不会删除它。若在 `update_profile`
+/// 应用新请求**之前**对旧残留值硬报错，用户即使在档案里手填全新的自建 WSS 地址也会一直被
+/// 旧值挡死（报错 `请求非法: 官方默认边缘线路...`）。因此在读取、保存、更新、激活时统一
+/// 先归一旧残留，让用户的正常修改正常生效；写盘后磁盘档案不再含 `official`。
+fn normalize_legacy_profile_edge(profile: &mut StoredProfile) -> bool {
+    let mut changed = false;
+    let mode_official = profile
+        .edge_mode
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|m| m.eq_ignore_ascii_case("official"));
+    if mode_official {
+        let has_url = profile
+            .edge_url
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|u| !u.is_empty());
+        if has_url {
+            profile.edge_mode = Some(EdgeMode::Custom.as_str().to_string());
+        } else {
+            // 原官方域名来自已删除的内置常量、档案中没有地址：干净回到关闭（off）。
+            profile.edge_mode = None;
+            profile.edge_url = None;
+            profile.edge_connect_ip = None;
+            profile.edge_connect_ip_mode = None;
+        }
+        changed = true;
+    }
+
+    let ip_official = profile
+        .edge_connect_ip_mode
+        .as_deref()
+        .map(str::trim)
+        .map(|raw| {
+            raw.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_lowercase())
+                .collect::<String>()
+        })
+        .is_some_and(|norm| norm == "officialauto");
+    if ip_official {
+        let has_ip = profile
+            .edge_connect_ip
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|ip| !ip.is_empty());
+        profile.edge_connect_ip_mode = Some(if has_ip {
+            EdgeConnectIpMode::Custom.as_str().to_string()
+        } else {
+            EdgeConnectIpMode::AutoDns.as_str().to_string()
+        });
+        changed = true;
+    }
+    changed
 }
 /// 配置中的边缘模式（缺省按 `url` 非空推 `custom`）。
 fn config_edge_mode(config: &Config) -> Option<EdgeMode> {
@@ -260,10 +310,15 @@ impl ProfileStore {
             )));
         }
         // v1 → v2：新字段都有默认值，读入后在内存里就地升级，下次保存即写成 v2。
-        Ok(ProfileFile {
+        // 同时归一旧档案里残留的 official / official_auto，避免阻断后续编辑/激活。
+        let mut file = ProfileFile {
             version: FILE_VERSION,
             ..file
-        })
+        };
+        for p in &mut file.profiles {
+            normalize_legacy_profile_edge(p);
+        }
+        Ok(file)
     }
 
     /// 原子写入（临时文件 + rename + 目录 fsync，Unix 下 0600）。
@@ -271,7 +326,12 @@ impl ProfileStore {
     /// 复用 `config_store::atomic_write`：临时文件名带 PID + 纳秒后缀，不会与
     /// 崩溃残留或并发写者撞名；目录 fsync 保证重命名在掉电后仍可见。
     pub fn save(&self, file: &ProfileFile) -> Result<(), ConfigStoreError> {
-        let json = serde_json::to_vec_pretty(file)
+        // 落盘前清掉所有档案中残留的退役字段，确保磁盘 JSON 不再含 official。
+        let mut clean = file.clone();
+        for p in &mut clean.profiles {
+            normalize_legacy_profile_edge(p);
+        }
+        let json = serde_json::to_vec_pretty(&clean)
             .map_err(|_| ConfigStoreError::Internal("序列化档案失败".into()))?;
         crate::config_store::atomic_write(&self.path, &json)
             .map_err(|e| ConfigStoreError::Unavailable(format!("写入网络配置档案失败: {e}")))
@@ -910,7 +970,8 @@ pub fn update_profile(
         .iter()
         .position(|p| p.id == id)
         .ok_or_else(|| ConfigStoreError::NotFound(format!("网络配置档案 {id} 不存在")))?;
-    ensure_stored_profile_edge_supported(&file.profiles[index])?;
+    // 先归一磁盘里旧版本残留的 official / official_auto，再应用用户本次的新请求。
+    normalize_legacy_profile_edge(&mut file.profiles[index]);
     ensure_request_profile_edge_supported(
         request.edge_mode.as_deref(),
         request.edge_connect_ip_mode.as_deref(),
@@ -1166,7 +1227,9 @@ pub fn activate_candidate(
     current_text: &str,
     profile: &StoredProfile,
 ) -> Result<String, ConfigStoreError> {
-    ensure_stored_profile_edge_supported(profile)?;
+    let mut normalized = profile.clone();
+    normalize_legacy_profile_edge(&mut normalized);
+    let profile = &normalized;
     let mut value: Value = toml::from_str(current_text)
         .map_err(|_| ConfigStoreError::Unavailable("当前配置文件不是合法 TOML".into()))?;
     let table = value
@@ -2359,7 +2422,7 @@ blind = true
     }
 
     #[test]
-    fn official_edge_mode_requests_and_stored_profiles_are_rejected() {
+    fn official_profile_requests_rejected_but_stored_legacy_cleaned_on_use() {
         let mut file = ProfileFile::default();
         let mut req = request("遗留官方边缘网");
         req.network_name = Some("legacy-official-mesh".into());
@@ -2379,14 +2442,40 @@ blind = true
         let mut poisoned = created.clone();
         poisoned.edge_mode = Some("official".into());
         poisoned.edge_url = None;
+        poisoned.edge_connect_ip_mode = Some("official_auto".into());
         let base = "network_name = \"old\"\npsk = \"p\"\nlisten = \"0.0.0.0:51820\"\nvirtual_ipv4 = \"10.77.1.1/24\"\n";
-        let aerr = activate_candidate(base, &poisoned).unwrap_err();
-        assert!(aerr.to_string().contains("已下线"), "{aerr}");
+        // 磁盘残留 official：激活时自动清理为 off 而不是报错阻断。
+        let a_text =
+            activate_candidate(base, &poisoned).expect("存量 official 档案应归一为 off 后正常激活");
+        let a_cfg: Config = toml::from_str(&a_text).unwrap();
+        assert!(
+            a_cfg.edge.is_none(),
+            "无自建 url 的旧官方档案激活后应关闭 edge: {a_text}"
+        );
 
+        // 存量 official_auto（有固定 IP）激活时归一为 custom 保住 IP。
         let mut poisoned_ip = created.clone();
         poisoned_ip.edge_connect_ip_mode = Some("official_auto".into());
-        let aerr2 = activate_candidate(base, &poisoned_ip).unwrap_err();
-        assert!(aerr2.to_string().contains("已下线"), "{aerr2}");
+        poisoned_ip.edge_connect_ip = Some("104.16.1.1".into());
+        let b_text =
+            activate_candidate(base, &poisoned_ip).expect("official_auto 应归一后正常激活");
+        let b_cfg: Config = toml::from_str(&b_text).unwrap();
+        assert_eq!(
+            b_cfg
+                .edge
+                .as_ref()
+                .and_then(|e| e.connect_ip_mode.as_deref()),
+            Some("custom")
+        );
+        assert_eq!(
+            b_cfg
+                .edge
+                .as_ref()
+                .and_then(|e| e.connect_ip)
+                .map(|ip| ip.to_string())
+                .as_deref(),
+            Some("104.16.1.1")
+        );
 
         // 更新请求携带 official 也必须拒绝。
         file.profiles[0] = created.clone();
@@ -2398,16 +2487,18 @@ blind = true
         let uerr = update_profile(&mut file, None, &[], &created.id, &up).unwrap_err();
         assert!(uerr.to_string().contains("已下线"), "{uerr}");
 
-        // 磁盘档案残留 official 时，即使只改名字也必须报错拒绝更新。
+        // 磁盘档案残留 official 时，用户改名或直接手填新地址都必须正常成功并清掉旧值。
         file.profiles[0].edge_mode = Some("official".into());
         let up_name = NetworkProfileUpdateRequest {
             confirm: true,
             name: Some("只改名字".into()),
             ..Default::default()
         };
-        let uerr2 = update_profile(&mut file, None, &[], &created.id, &up_name).unwrap_err();
-        assert!(uerr2.to_string().contains("已下线"), "{uerr2}");
+        let (u_ok, _) = update_profile(&mut file, None, &[], &created.id, &up_name)
+            .expect("存量 official 不得阻断正常更新");
+        assert!(u_ok.edge_mode.as_deref() != Some("official"));
     }
+
     #[test]
     fn legacy_profile_without_mode_infers_custom_from_edge_url() {
         let file = ProfileFile {

@@ -4831,6 +4831,69 @@ ws_fingerprint = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
         assert!(!fs::read_to_string(store.path()).unwrap().contains("[edge]"));
     }
 
+    /// 回归：磁盘 `network-profiles.json` 残留旧版 `edge_mode="official"` 时，
+    /// 用户在档案编辑里手填新的自建 WSS 地址保存必须成功，不能被旧值报 `official` 错误。
+    #[test]
+    fn manual_edge_url_update_succeeds_over_legacy_official_stored_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mobihop.toml");
+        let prof_path = dir.path().join("network-profiles.json");
+        fs::write(&path, sample()).unwrap();
+        let store = FileConfigStore::new(&path)
+            .with_profiles_path(&prof_path)
+            .with_host_subnets(Vec::new());
+        let cat = store.profiles().unwrap();
+        let pid = cat.profiles[0].id.clone();
+        assert!(prof_path.exists(), "补登记后档案文件已落盘");
+
+        // 模拟旧版本写入过官方模式的存量档案 JSON（卸载/重装不删除此文件）。
+        let mut raw: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&prof_path).unwrap()).unwrap();
+        raw["profiles"][0]["edge_mode"] = serde_json::Value::String("official".into());
+        raw["profiles"][0]["edge_connect_ip_mode"] =
+            serde_json::Value::String("official_auto".into());
+        raw["profiles"][0]["edge_url"] = serde_json::Value::Null;
+        raw["profiles"][0]["edge_connect_ip"] = serde_json::Value::Null;
+        fs::write(&prof_path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+
+        // 用户手填新的 WSS 边缘地址保存。
+        let res = store
+            .update_profile(
+                &pid,
+                &NetworkProfileUpdateRequest {
+                    confirm: true,
+                    edge_mode: Some("custom".into()),
+                    edge_url: Some("wss://manual-wss.example.com".into()),
+                    edge_connect_ip_mode: Some("autoDns".into()),
+                    edge_connect_ip: Some(String::new()),
+                    ..Default::default()
+                },
+            )
+            .expect("旧档案残留 official 绝不能阻断用户手填新地址");
+        assert_eq!(res.profile.edge_mode.as_deref(), Some("custom"));
+        assert!(
+            res.profile
+                .edge_url
+                .as_deref()
+                .is_some_and(|u| u.contains("manual-wss.example.com")),
+            "{:?}",
+            res.profile.edge_url
+        );
+
+        // 磁盘 network-profiles.json 已被彻底清掉 official 残留。
+        let on_disk = fs::read_to_string(&prof_path).unwrap();
+        assert!(
+            !on_disk.contains("official"),
+            "磁盘档案不得再含 official: {on_disk}"
+        );
+
+        // node.toml 同步写入的也是合法 custom 配置，可被 Config::load 正常加载。
+        let cfg = Config::load(&path).expect("同步后的 node.toml 必须可被 Config::load 加载");
+        let edge = cfg.edge.expect("edge 段已写入");
+        assert_eq!(edge.mode.as_deref(), Some("custom"));
+        assert!(edge.url.contains("manual-wss.example.com"), "{}", edge.url);
+    }
+
     #[test]
     fn retired_official_validation_rejected_and_custom_rules_kept() {
         let (_dir, store) = store();
