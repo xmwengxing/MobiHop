@@ -59,6 +59,50 @@ const XBUTTON2: u32 = 0x0002;
 
 const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
 const KEYEVENTF_KEYUP: u32 = 0x0002;
+const KEYEVENTF_UNICODE: u32 = 0x0004;
+/// 单次 Unicode 文本注入的 UTF-16 码元上限（防止异常大文本长时间占用输入队列）。
+const MAX_UNICODE_TEXT_UNITS: usize = 4096;
+
+/// 把 UTF-8 文本编码为 `KEYEVENTF_UNICODE` 的 `SendInput` 事件序列。
+/// 代理对（如 emoji）按高/低代理连续按下再成对抬起，避免目标应用只看到半个代理码元。
+fn unicode_text_inputs(text: &str) -> Vec<WinInput> {
+    let make_key = |unit: u16, up: bool| WinInput {
+        r#type: INPUT_KEYBOARD,
+        u: InputUnion {
+            ki: KeybdInput {
+                w_vk: 0,
+                w_scan: unit,
+                dw_flags: if up {
+                    KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+                } else {
+                    KEYEVENTF_UNICODE
+                },
+                time: 0,
+                dw_extra_info: 0,
+            },
+        },
+    };
+    let mut inputs = Vec::new();
+    let mut units_used = 0usize;
+    let mut buf = [0u16; 2];
+    for ch in text.chars() {
+        if ch == '\0' {
+            continue;
+        }
+        let encoded = ch.encode_utf16(&mut buf);
+        if units_used + encoded.len() > MAX_UNICODE_TEXT_UNITS {
+            break;
+        }
+        units_used += encoded.len();
+        for &u in encoded.iter() {
+            inputs.push(make_key(u, false));
+        }
+        for &u in encoded.iter() {
+            inputs.push(make_key(u, true));
+        }
+    }
+    inputs
+}
 
 /// 构造一次绝对坐标鼠标移动输入（虚拟桌面坐标，0..65535）。
 ///
@@ -208,16 +252,31 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+/// 判断当前进程是否允许附着到指定的输入桌面：
+/// - 普通用户令牌：仅允许 `Default`（避免锁屏期间被切进安全桌面后解锁失效）；
+/// - `SYSTEM` 控制台代理：允许在 `Default` 与 `Winlogon`（登录/锁屏/UAC 桌面）间动态切换。
+fn should_attach_input_desktop(input_name: &str, can_access_secure_desktop: bool) -> bool {
+    input_name.eq_ignore_ascii_case("default")
+        || (can_access_secure_desktop && input_name.eq_ignore_ascii_case("winlogon"))
+}
+
+/// 供采集线程在 `SYSTEM` 模式下同步附着到当前允许的输入桌面（`Default` 或 `Winlogon`）。
+pub fn ensure_capture_thread_desktop() {
+    if !crate::win::session::current_process_is_system() {
+        return;
+    }
+    if let Some(a) = api() {
+        ensure_thread_on_input_desktop(a);
+    }
+}
+
 /// 强制重新附着当前线程到最新活跃输入桌面（释放旧桌面句柄，防止锁屏/UAC/息屏后输入永久失效）。
-///
-/// 只在当前输入桌面是 `Default` 时附着：锁屏 / UAC / 屏保期间输入桌面是 Winlogon 等安全桌面，
-/// 此时若把工作线程切到安全桌面，解锁后 `SendInput` 会「成功」投递到非活跃桌面（返回值非 0），
-/// 不会触发失败重附着，造成画面已恢复但键鼠永久失效。
 fn reattach_thread_on_input_desktop(api: &User32InputApi) -> bool {
-    let on_default = crate::win::dxgi::input_desktop_name()
-        .map(|name| name.eq_ignore_ascii_case("default"))
-        .unwrap_or(false);
-    if !on_default {
+    let can_secure = crate::win::session::current_process_is_system();
+    let Some(input_name) = crate::win::dxgi::input_desktop_name() else {
+        return false;
+    };
+    if !should_attach_input_desktop(&input_name, can_secure) {
         return false;
     }
     let (Some(open_input), Some(set_thread)) = (api.open_input_desktop, api.set_thread_desktop)
@@ -252,9 +311,9 @@ fn reattach_thread_on_input_desktop(api: &User32InputApi) -> bool {
     }
 }
 
-/// 把当前（工作）线程附着到输入桌面。首次调用附着；之后每 2 秒自检一次线程桌面
-/// 是否仍与当前输入桌面一致（例如锁屏期间被剪贴板路径切到 Winlogon 桌面后，解锁即拉回
-/// Default），注入失败时仍由调用方立即触发重附着。
+/// 把当前（工作）线程附着到输入桌面。首次调用附着；之后每 250ms 自检一次线程桌面
+/// 是否仍与当前输入桌面一致（支持 `SYSTEM` 在 `Winlogon` ↔ `Default` 间快速切换），
+/// 注入失败时仍由调用方立即触发重附着。
 fn ensure_thread_on_input_desktop(api: &User32InputApi) {
     let already = THREAD_DESKTOP.with(|slot| slot.borrow().handle != 0);
     if !already {
@@ -265,7 +324,7 @@ fn ensure_thread_on_input_desktop(api: &User32InputApi) {
         let now = std::time::Instant::now();
         let due = last
             .get()
-            .is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_secs(2));
+            .is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_millis(250));
         if due {
             last.set(Some(now));
         }
@@ -274,19 +333,19 @@ fn ensure_thread_on_input_desktop(api: &User32InputApi) {
     if !due {
         return;
     }
-    let on_default = crate::win::dxgi::input_desktop_name()
-        .map(|name| name.eq_ignore_ascii_case("default"))
-        .unwrap_or(false);
-    if !on_default {
+    let can_secure = crate::win::session::current_process_is_system();
+    let Some(input_name) = crate::win::dxgi::input_desktop_name() else {
+        return;
+    };
+    if !should_attach_input_desktop(&input_name, can_secure) {
         return;
     }
-    let thread_on_default = crate::win::dxgi::thread_desktop_name()
-        .map(|name| name.eq_ignore_ascii_case("default"))
-        .unwrap_or(false);
-    if !thread_on_default && reattach_thread_on_input_desktop(api) {
-        crate::log_diag(
-            "[rd-host-input] thread re-attached to Default desktop after desktop switch",
-        );
+    let thread_matches = crate::win::dxgi::thread_desktop_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case(&input_name));
+    if !thread_matches && reattach_thread_on_input_desktop(api) {
+        crate::log_diag(&format!(
+            "[rd-host-input] thread re-attached to {input_name} desktop after desktop switch"
+        ));
     }
 }
 
@@ -455,6 +514,10 @@ unsafe extern "system" fn collect_monitor_rect(
 /// 在 PER_MONITOR_AWARE_V2 上下文下通过 `EnumDisplayMonitors` 枚举 Windows 真实虚拟桌面的
 /// 全部活动显示器物理矩形（包含 DXGI 未枚举到的副屏/扩展坞/虚拟屏）。
 pub(crate) fn enum_win32_monitor_rects() -> Vec<(i32, i32, u32, u32)> {
+    enum_win32_monitor_rects_inner(false)
+}
+
+fn enum_win32_monitor_rects_inner(log_details: bool) -> Vec<(i32, i32, u32, u32)> {
     let Some(a) = api() else {
         return Vec::new();
     };
@@ -472,16 +535,18 @@ pub(crate) fn enum_win32_monitor_rects() -> Vec<(i32, i32, u32, u32)> {
             (&mut rects as *mut Vec<(i32, i32, u32, u32)>) as isize,
         );
     }
-    if let Some(sm) = a.get_system_metrics {
-        unsafe {
-            let sm_x = sm(76); // SM_XVIRTUALSCREEN
-            let sm_y = sm(77); // SM_YVIRTUALSCREEN
-            let sm_w = sm(78); // SM_CXVIRTUALSCREEN
-            let sm_h = sm(79); // SM_CYVIRTUALSCREEN
-            let sm_n = sm(80); // SM_CMONITORS
-            crate::log_diag(&format!(
-                "[rd-host-input] sm_monitors={sm_n} sm_virtual=({sm_x},{sm_y},{sm_w}x{sm_h})"
-            ));
+    if log_details {
+        if let Some(sm) = a.get_system_metrics {
+            unsafe {
+                let sm_x = sm(76); // SM_XVIRTUALSCREEN
+                let sm_y = sm(77); // SM_YVIRTUALSCREEN
+                let sm_w = sm(78); // SM_CXVIRTUALSCREEN
+                let sm_h = sm(79); // SM_CYVIRTUALSCREEN
+                let sm_n = sm(80); // SM_CMONITORS
+                crate::log_diag(&format!(
+                    "[rd-host-input] sm_monitors={sm_n} sm_virtual=({sm_x},{sm_y},{sm_w}x{sm_h})"
+                ));
+            }
         }
     }
     if let (Some(f), Some(prev)) = (a.set_thread_dpi_ctx, prev_dpi) {
@@ -544,29 +609,39 @@ fn bounds_cover_display(bounds: (i32, i32, u32, u32), display: (i32, i32, u32, u
 ///   桌面的虚拟/停用显示器，若直接求并集会让虚拟桌面宽高偏大，SendInput 归一化坐标被压缩，
 ///   表现为远端响应位置整体偏左上（上方最明显）。
 fn geometry_for_displays(displays: &[DisplayInfo], info: &DisplayInfo) -> DisplayGeometry {
+    geometry_for_displays_inner(displays, info, true)
+}
+
+fn geometry_for_displays_inner(
+    displays: &[DisplayInfo],
+    info: &DisplayInfo,
+    log_details: bool,
+) -> DisplayGeometry {
     let target = (info.x, info.y, info.width.max(1), info.height.max(1));
     let mut rects: Vec<(i32, i32, u32, u32)> = displays
         .iter()
         .map(|d| (d.x, d.y, d.width, d.height))
         .collect();
     let dxgi_bounds = DisplayGeometry::virtual_bounds(&rects);
-    let win32_rects = enum_win32_monitor_rects();
+    let win32_rects = enum_win32_monitor_rects_inner(log_details);
     if !win32_rects.is_empty() {
         let win32_bounds = DisplayGeometry::virtual_bounds(&win32_rects);
         // 仅当 Win32 枚举的物理总范围不少于 DXGI 范围时采用（排除 DPI 虚拟化缩小）。
         if win32_bounds.2 >= dxgi_bounds.2 && win32_bounds.3 >= dxgi_bounds.3 {
-            crate::log_diag(&format!(
-                "[rd-host-input] win32_monitors={} bounds=({},{},{}x{})",
-                win32_rects
-                    .iter()
-                    .map(|(x, y, w, h)| format!("({x},{y},{w}x{h})"))
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                win32_bounds.0,
-                win32_bounds.1,
-                win32_bounds.2,
-                win32_bounds.3
-            ));
+            if log_details {
+                crate::log_diag(&format!(
+                    "[rd-host-input] win32_monitors={} bounds=({},{},{}x{})",
+                    win32_rects
+                        .iter()
+                        .map(|(x, y, w, h)| format!("({x},{y},{w}x{h})"))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    win32_bounds.0,
+                    win32_bounds.1,
+                    win32_bounds.2,
+                    win32_bounds.3
+                ));
+            }
             rects.extend(win32_rects);
         }
     }
@@ -588,12 +663,14 @@ fn geometry_for_displays(displays: &[DisplayInfo], info: &DisplayInfo) -> Displa
         Some(b) if bounds_cover_display(b, target) => b,
         _ => union_bounds,
     };
-    if let Some(b) = live_bounds {
-        if b != union_bounds {
-            crate::log_diag(&format!(
-                "[rd-host-input] virtual bounds mismatch: live=({},{},{}x{}) union=({},{},{}x{}) -> use live",
-                b.0, b.1, b.2, b.3, union_bounds.0, union_bounds.1, union_bounds.2, union_bounds.3
-            ));
+    if log_details {
+        if let Some(b) = live_bounds {
+            if b != union_bounds {
+                crate::log_diag(&format!(
+                    "[rd-host-input] virtual bounds mismatch: live=({},{},{}x{}) union=({},{},{}x{}) -> use live",
+                    b.0, b.1, b.2, b.3, union_bounds.0, union_bounds.1, union_bounds.2, union_bounds.3
+                ));
+            }
         }
     }
     DisplayGeometry::for_display_in_virtual(target, bounds)
@@ -713,10 +790,13 @@ impl WinInputBackend {
         let switched = idx != self.active_index;
         let layout_changed =
             matches!((self.last_layout, sig), (Some(old), Some(new)) if old != new);
-        let periodic = self.last_refresh_at.elapsed() >= Duration::from_secs(2);
+        // 布局签名（SM_*VIRTUALSCREEN + SM_CMONITORS）已覆盖分辨率/缩放/显示器增删，
+        // 仅作 15s 低频兜底复核多屏并集不变的重排，避免每 2s 同步跑 dxgi::list_displays()（~100ms）卡住输入。
+        let periodic = self.last_refresh_at.elapsed() >= Duration::from_secs(15);
         if !switched && !layout_changed && !periodic {
             return;
         }
+        let log_details = switched || layout_changed;
         self.last_refresh_at = Instant::now();
         if let Some(s) = sig {
             self.last_layout = Some(s);
@@ -777,7 +857,7 @@ impl WinInputBackend {
             }
         }
         let Some(info) = info else { return };
-        let geometry = geometry_for_displays(&self.displays, &info);
+        let geometry = geometry_for_displays_inner(&self.displays, &info, log_details);
         let changed = geometry.x != prev.x
             || geometry.y != prev.y
             || geometry.width != prev.width
@@ -1159,13 +1239,33 @@ impl WinInputBackend {
     }
 
     fn send(&self, input: WinInput) -> Result<(), String> {
+        self.send_batch(std::slice::from_ref(&input))
+    }
+
+    fn send_batch(&self, inputs: &[WinInput]) -> Result<(), String> {
+        if inputs.is_empty() {
+            return Ok(());
+        }
         let a = api().ok_or_else(|| "user32.dll SendInput unavailable".to_string())?;
         ensure_thread_on_input_desktop(a);
-        let mut sent = unsafe { (a.send_input)(1, &input, std::mem::size_of::<WinInput>() as i32) };
+        let count = inputs.len() as u32;
+        let mut sent = unsafe {
+            (a.send_input)(
+                count,
+                inputs.as_ptr(),
+                std::mem::size_of::<WinInput>() as i32,
+            )
+        };
         if sent == 0 {
             // 锁屏/UAC/屏保/桌面切换后旧桌面句柄失效，重新附着到当前输入桌面并立即重试一次。
             if reattach_thread_on_input_desktop(a) {
-                sent = unsafe { (a.send_input)(1, &input, std::mem::size_of::<WinInput>() as i32) };
+                sent = unsafe {
+                    (a.send_input)(
+                        count,
+                        inputs.as_ptr(),
+                        std::mem::size_of::<WinInput>() as i32,
+                    )
+                };
                 if sent > 0 {
                     crate::log_diag(&format!(
                         "[rd-host-input] SendInput recovered after desktop re-attach: sent={sent}"
@@ -1383,6 +1483,44 @@ impl InputBackend for WinInputBackend {
                 *tilt_y,
             ),
             InputEvent::Key { code, down } => {
+                // 仅在 SYSTEM 登录代理模式下拦截远端 Ctrl+Alt+Delete 并走 SendSAS；
+                // 使用 4 位独立修饰键掩码避免左右键交替抬起时提前清零。
+                static SAS_MOD_MASK: std::sync::atomic::AtomicU8 =
+                    std::sync::atomic::AtomicU8::new(0);
+                let mod_bit = match code.as_str() {
+                    "ControlLeft" => Some(0x01u8),
+                    "ControlRight" => Some(0x02u8),
+                    "AltLeft" => Some(0x04u8),
+                    "AltRight" => Some(0x08u8),
+                    _ => None,
+                };
+                if let Some(bit) = mod_bit {
+                    if *down {
+                        SAS_MOD_MASK.fetch_or(bit, Ordering::Relaxed);
+                    } else {
+                        SAS_MOD_MASK.fetch_and(!bit, Ordering::Relaxed);
+                    }
+                }
+                let mods = SAS_MOD_MASK.load(Ordering::Relaxed);
+                let ctrl_held = (mods & 0x03) != 0;
+                let alt_held = (mods & 0x0C) != 0;
+                if *down
+                    && code == "Delete"
+                    && ctrl_held
+                    && alt_held
+                    && crate::win::session::current_process_is_system()
+                {
+                    return match crate::win::session::send_sas() {
+                        Ok(()) => {
+                            crate::log_diag("[rd-host-input] SendSAS dispatched");
+                            Ok(())
+                        }
+                        Err(e) => {
+                            crate::log_diag(&format!("[rd-host-input] SendSAS failed: {e}"));
+                            Err(e)
+                        }
+                    };
+                }
                 let Some((vk, extended)) = dom_code_to_vk(code) else {
                     return Ok(()); // 未知键静默忽略，不中断会话
                 };
@@ -1410,6 +1548,10 @@ impl InputBackend for WinInputBackend {
                     },
                 })
             }
+            InputEvent::Text { text } => {
+                let inputs = unicode_text_inputs(text);
+                self.send_batch(&inputs)
+            }
         }
     }
 }
@@ -1432,6 +1574,38 @@ impl Drop for WinInputBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unicode_text_inputs_builds_bmp_and_surrogate_pair_key_events() {
+        let inputs = unicode_text_inputs("中\0😀");
+        // "中" -> 1 个 UTF-16 码元 (down+up = 2)；"\0" 跳过；"😀" -> 2 个代理码元 (2 down + 2 up = 4)
+        assert_eq!(inputs.len(), 6);
+        let k0 = unsafe { inputs[0].u.ki };
+        let k1 = unsafe { inputs[1].u.ki };
+        assert_eq!(k0.w_vk, 0);
+        assert_eq!(k0.w_scan, '中' as u16);
+        assert_eq!(k0.dw_flags, KEYEVENTF_UNICODE);
+        assert_eq!(k1.w_scan, '中' as u16);
+        assert_eq!(k1.dw_flags, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP);
+
+        let hi_down = unsafe { inputs[2].u.ki };
+        let lo_down = unsafe { inputs[3].u.ki };
+        let hi_up = unsafe { inputs[4].u.ki };
+        let lo_up = unsafe { inputs[5].u.ki };
+        assert_eq!((hi_down.w_scan, lo_down.w_scan), (0xD83D, 0xDE00));
+        assert_eq!(
+            (hi_down.dw_flags, lo_down.dw_flags),
+            (KEYEVENTF_UNICODE, KEYEVENTF_UNICODE)
+        );
+        assert_eq!((hi_up.w_scan, lo_up.w_scan), (0xD83D, 0xDE00));
+        assert_eq!(
+            (hi_up.dw_flags, lo_up.dw_flags),
+            (
+                KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+            )
+        );
+    }
 
     #[test]
     fn absolute_move_input_uses_virtual_desktop_sendinput_flags() {
@@ -1536,6 +1710,16 @@ mod tests {
             pen_flags_for(PointerPhase::Cancel, true),
             (POINTER_FLAG_UP | POINTER_FLAG_CANCELED, false)
         );
+    }
+
+    #[test]
+    fn should_attach_input_desktop_gates_winlogon_to_system() {
+        assert!(should_attach_input_desktop("Default", false));
+        assert!(should_attach_input_desktop("default", true));
+        assert!(!should_attach_input_desktop("Winlogon", false));
+        assert!(should_attach_input_desktop("Winlogon", true));
+        assert!(should_attach_input_desktop("winlogon", true));
+        assert!(!should_attach_input_desktop("Screen-saver", true));
     }
 
     /// 回归测试：确保 `reattach_thread_on_input_desktop` 申请的桌面权限包含 `SendInput`

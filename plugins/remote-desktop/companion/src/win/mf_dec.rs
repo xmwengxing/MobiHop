@@ -173,10 +173,10 @@ impl MfH264Decoder {
     ) -> Result<Self, String> {
         let transform: IMFTransform =
             unsafe { activate.ActivateObject() }.map_err(|e| format!("ActivateObject: {e}"))?;
-        if std::env::var_os("MRD_DEBUG_PROBE").is_some() {
+        let friendly_name = {
             let mut buf = PWSTR::null();
             let mut len = 0u32;
-            let name = unsafe {
+            unsafe {
                 activate
                     .GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut buf, &mut len)
                     .ok()
@@ -189,9 +189,11 @@ impl MfH264Decoder {
                         s
                     })
                     .unwrap_or_default()
-            };
+            }
+        };
+        if std::env::var_os("MRD_DEBUG_PROBE").is_some() {
             eprintln!(
-                "[rd-dec] candidate={name} codec={} requested={}",
+                "[rd-dec] candidate={friendly_name} codec={} requested={}",
                 codec.as_str(),
                 pixel_format.as_str()
             );
@@ -288,6 +290,15 @@ impl MfH264Decoder {
         }
 
         let runtime = MfRuntime::init().map_err(|e| format!("mf_init_clone: {e}"))?;
+        crate::log_diag(&format!(
+            "[rd-dec] opened name={friendly_name} codec={} fmt={} out={}x{} vis={}x{} provides_samples={provides_samples}",
+            codec.as_str(),
+            pixel_format.as_str(),
+            out_w,
+            out_h,
+            vis_w,
+            vis_h
+        ));
         Ok(Self {
             _runtime: runtime,
             codec,
@@ -639,10 +650,11 @@ pub fn probe_hevc_hardware_decode_verified() -> bool {
         }
         let Ok(mut decoder) = MfH264Decoder::open_with_codec(&device, VideoCodec::Hevc, 640, 360)
         else {
+            crate::log_diag("[rd-dec] probe hevc_hw=false reason=no_hw_decoder");
             return false;
         };
-        // 若本机同时具备 HEVC 硬件编码器，用真实 HEVC 样帧跑一次真解码闭环校验；
-        // 否则仅确认 D3D11_AWARE 的 HEVC 解码器成功激活并协商 NV12 输出（允许纯硬解设备作为 Viewer）。
+        // 严格要求用真实 HEVC 样帧跑通硬件 D3D11 解码闭环；
+        // 缺少硬件 HEVC 编码器无法完成样帧实测时宁可回落 H.264，也不得盲目放行老核显/混合软解。
         let cfg = EncoderConfig {
             width: 640,
             height: 360,
@@ -656,37 +668,56 @@ pub fn probe_hevc_hardware_decode_verified() -> bool {
             sdr_white_nits: 80.0,
             max_display_nits: 1000.0,
         };
-        if let Ok(mut enc) = crate::win::mf::open_encoder(&cfg) {
-            let blank = vec![16u8; PixelFormat::Nv12.frame_len(640, 360)];
-            for i in 0..4i64 {
-                if let Ok(frames) = enc.encode(&blank, i * 333_333) {
-                    for f in frames {
-                        if let Ok(surfaces) = decoder.decode(&f.data, f.pts_100ns) {
-                            if surfaces.iter().any(|s| s.hw_d3d11) {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-            if let Ok(frames) = enc.flush() {
+        let Ok(mut enc) = crate::win::mf::open_encoder(&cfg) else {
+            crate::log_diag("[rd-dec] probe hevc_hw=false reason=no_hw_encoder_for_sample_verify");
+            return false;
+        };
+        let blank = vec![16u8; PixelFormat::Nv12.frame_len(640, 360)];
+        for i in 0..4i64 {
+            if let Ok(frames) = enc.encode(&blank, i * 333_333) {
                 for f in frames {
                     if let Ok(surfaces) = decoder.decode(&f.data, f.pts_100ns) {
                         if surfaces.iter().any(|s| s.hw_d3d11) {
+                            crate::log_diag("[rd-dec] probe hevc_hw=true reason=sample_decoded");
                             return true;
                         }
                     }
                 }
             }
-            if let Ok(surfaces) = decoder.drain() {
-                if surfaces.iter().any(|s| s.hw_d3d11) {
-                    return true;
+        }
+        if let Ok(frames) = enc.flush() {
+            for f in frames {
+                if let Ok(surfaces) = decoder.decode(&f.data, f.pts_100ns) {
+                    if surfaces.iter().any(|s| s.hw_d3d11) {
+                        crate::log_diag("[rd-dec] probe hevc_hw=true reason=sample_decoded_flush");
+                        return true;
+                    }
                 }
             }
-            return false;
         }
-        true
+        if let Ok(surfaces) = decoder.drain() {
+            if surfaces.iter().any(|s| s.hw_d3d11) {
+                crate::log_diag("[rd-dec] probe hevc_hw=true reason=sample_decoded_drain");
+                return true;
+            }
+        }
+        crate::log_diag("[rd-dec] probe hevc_hw=false reason=sample_decode_no_hw_surface");
+        false
     })
+}
+
+fn decoder_enum_flags(codec: VideoCodec) -> Vec<MFT_ENUM_FLAG> {
+    match codec {
+        // HEVC / AV1 只允许真硬件 MFT：混入 SYNCMFT 会把软解/混合 MFT 当成硬解，在老核显上引发崩溃或卡顿。
+        VideoCodec::Hevc | VideoCodec::Av1 => {
+            vec![MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER]
+        }
+        // H.264 保留基线兜底，确保软解环境仍可建立会话。
+        VideoCodec::H264 => vec![
+            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+            MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+        ],
+    }
 }
 
 fn enumerate_decoders(
@@ -711,10 +742,7 @@ fn enumerate_decoders(
     };
 
     let mut out = Vec::new();
-    for flags in [
-        MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
-        MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
-    ] {
+    for flags in decoder_enum_flags(codec) {
         out.extend(enum_decoders_with_flags(flags, &input, &output)?);
     }
     Ok(out)
@@ -865,6 +893,15 @@ mod tests {
         D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC,
     };
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    #[test]
+    fn decoder_enum_flags_restricts_hevc_and_av1_to_hardware() {
+        let hw = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
+        let sw = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
+        assert_eq!(decoder_enum_flags(VideoCodec::Hevc), vec![hw]);
+        assert_eq!(decoder_enum_flags(VideoCodec::Av1), vec![hw]);
+        assert_eq!(decoder_enum_flags(VideoCodec::H264), vec![hw, sw]);
+    }
 
     #[test]
     #[ignore = "requires a D3D11 GPU and Windows Media Foundation H.264 HW encoder + decoder"]

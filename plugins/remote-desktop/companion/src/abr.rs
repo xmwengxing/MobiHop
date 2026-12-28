@@ -816,10 +816,12 @@ impl AdaptiveController {
                     self.last_change = now;
                     return Some(after);
                 }
-            } else if excess >= 100 {
+            } else if excess >= 100 || qd >= 250 {
+                // 持续高排队延迟会把 20 窗 min 基线整体抬高，使 excess 归零；
+                // 对超出互动预算（250ms）的绝对排队延迟必须持续视为拥塞，防止 ABR 误升码率。
                 delay_elevated = true;
                 self.fps_good = 0;
-            } else if excess < 50 {
+            } else if excess < 50 && qd < 120 {
                 delay_healthy = true;
             }
         }
@@ -1020,7 +1022,7 @@ impl AdaptiveController {
                     self.last_change = now;
                     return Some(after);
                 }
-            } else if excess >= 150 {
+            } else if excess >= 150 || qd >= 250 {
                 self.fps_bad = (self.fps_bad + 1).min(3);
                 self.fps_good = 0;
                 if self.fps_bad >= 3 {
@@ -1030,7 +1032,7 @@ impl AdaptiveController {
                         delay_fps_cut = true;
                     }
                 }
-            } else if excess < 50 {
+            } else if excess < 50 && qd < 120 {
                 self.fps_bad = 0;
                 self.fps_good = (self.fps_good + 1).min(3);
                 if self.fps_good >= 2 && self.fps_cap < self.ladder[self.best_index].fps {
@@ -1747,6 +1749,36 @@ mod tests {
                 max_bitrate_bps, ..
             } => assert!(max_bitrate_bps >= 8_000_000),
             other => panic!("foreground must not be blocked by wall previews: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sustained_high_queue_delay_stays_elevated_and_reduces_bitrate() {
+        for cfg in [AdaptiveConfig::phase_b(), AdaptiveConfig::default()] {
+            let mut c = AdaptiveController::for_target(1920, 1080, 60, cfg);
+            let before = c.current().bitrate_bps;
+            let t0 = Instant::now();
+            let mut reduced = false;
+            // 连续 25 拍（> 20 窗基线长度）保持 350ms 排队延迟：旧实现 min 基线滑到 350ms 后
+            // excess 归零会误判健康并升码率；修复后仍须识别为拥塞并降码。
+            for i in 0..25 {
+                let s = Signals {
+                    rtt_ms: Some(6),
+                    queue_delay_ms: Some(350),
+                    ..Default::default()
+                };
+                if let Some(next) = c.on_signals(&s, t0 + Duration::from_millis(i * 300)) {
+                    if next.bitrate_bps < before {
+                        reduced = true;
+                    }
+                }
+            }
+            assert!(
+                reduced,
+                "sustained 350ms queue delay must reduce bitrate ({:?})",
+                cfg.policy
+            );
+            assert!(c.current().bitrate_bps < before);
         }
     }
 }

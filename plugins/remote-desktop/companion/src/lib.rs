@@ -129,6 +129,7 @@ pub fn log_diag(msg: &str) {
         ring.push_back(line.clone());
     }
     static LOG_PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let mut wrote_to_file = false;
     if let Some(path) = LOG_PATH.get_or_init(companion_log_path).as_ref() {
         if let Ok(meta) = std::fs::metadata(path) {
             if meta.len() > 4 * 1024 * 1024 {
@@ -142,10 +143,15 @@ pub fn log_diag(msg: &str) {
             .append(true)
             .open(path)
         {
-            let _ = writeln!(f, "{line}");
+            if writeln!(f, "{line}").is_ok() {
+                wrote_to_file = true;
+            }
         }
     }
-    eprintln!("{line}");
+    // Windows 下 stderr 已重定向到同一份 rd-companion.log；写盘成功时不再重复 eprintln!。
+    if !wrote_to_file {
+        eprintln!("{line}");
+    }
 }
 
 pub fn recent_diag_logs() -> Vec<String> {
@@ -2169,6 +2175,10 @@ impl Companion {
         // 服务会话（session 0）里采集不可用，面板必须显示真实原因，
         // 不能显示成「已开启本机被控」。
         let host_start_blocker = Self::host_start_blocker();
+        #[cfg(windows)]
+        let session_info = crate::win::session::session_status_snapshot();
+        #[cfg(not(windows))]
+        let session_info = Value::Null;
         json!({
             "ok": true,
             "phase": PHASE,
@@ -2195,6 +2205,8 @@ impl Companion {
             "hostStartBlocker": host_start_blocker
                 .map(|(code, message)| json!({"code": code, "message": message}))
                 .unwrap_or(Value::Null),
+            // 当前会话与桌面状态（供 UI 识别断开会话 Disc / Winlogon 登录代理态）。
+            "sessionInfo": session_info,
             // 旧 UI 只认单个 viewer：保留顶层 viewer 指向第一条活跃会话。
             "viewer": self.viewers.first().map(|v| v.snapshot()),
             "viewers": self.viewers.iter().map(|v| v.snapshot()).collect::<Vec<_>>(),

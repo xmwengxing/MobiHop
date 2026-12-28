@@ -2201,9 +2201,12 @@ async fn run_native_session(
     let mut clip_pull: Option<NativeClipPull> = None;
     let mut last_pull_seq = 0u64;
     let mut suppress_local_clip_offer_once = false;
+    let mut logged_first_cursor = false;
+    let session_exit_reason;
 
     loop {
         if stop.load(Ordering::Relaxed) {
+            session_exit_reason = "stop_flag";
             break;
         }
         {
@@ -2262,6 +2265,7 @@ async fn run_native_session(
         tokio::select! {
             _ = stop_poll.tick() => {
                 if stop.load(Ordering::Relaxed) {
+                    session_exit_reason = "stop_flag_poll";
                     break;
                 }
                 // 如果远端内容刚刚写入本机剪贴板，下一次轮询只刷新基线，不回推清单。
@@ -2403,7 +2407,10 @@ async fn run_native_session(
                 }
             }
             v = video_rx.recv() => {
-                let Some(frame) = v else { break; };
+                let Some(frame) = v else {
+                    session_exit_reason = "video_rx_closed";
+                    break;
+                };
                 let stale = !frame.keyframe
                     && last_delivered_id.is_some_and(|last| {
                         let d = last.wrapping_sub(frame.frame_id);
@@ -2445,7 +2452,10 @@ async fn run_native_session(
                 native.push_frame(frame);
             }
             c = ctrl_rx.recv() => {
-                let Some(msg) = c else { break; };
+                let Some(msg) = c else {
+                    session_exit_reason = "ctrl_rx_closed";
+                    break;
+                };
                 match msg {
                     ControlMsg::Pong { sent_ms, .. } => {
                         last_pong = tokio::time::Instant::now();
@@ -3045,14 +3055,22 @@ async fn run_native_session(
                             if audio_tx.is_none() {
                                 let (tx, rx) =
                                     std::sync::mpsc::sync_channel::<crate::audio::AudioPacket>(16);
-                                if crate::win::audio::spawn_audio_player_with_control(
+                                match crate::win::audio::spawn_audio_player_with_control(
                                     stop.clone(),
                                     rx,
                                     Some(metrics.audio_control.clone()),
-                                )
-                                .is_ok()
-                                {
-                                    audio_tx = Some(tx);
+                                ) {
+                                    Ok(_) => {
+                                        crate::log_diag(&format!(
+                                            "[rd-viewer] audio player started codec={codec}"
+                                        ));
+                                        audio_tx = Some(tx);
+                                    }
+                                    Err(e) => {
+                                        crate::log_diag(&format!(
+                                            "[rd-viewer] audio player start failed: {e}"
+                                        ));
+                                    }
                                 }
                             }
                             if let Some(tx) = &audio_tx {
@@ -3074,6 +3092,13 @@ async fn run_native_session(
                                 .decode(b64.as_bytes())
                                 .ok()
                         });
+                        if !logged_first_cursor {
+                            logged_first_cursor = true;
+                            crate::log_diag(&format!(
+                                "[rd-viewer] first cursor shape visible={visible} size={width}x{height} has_rgba={}",
+                                rgba.is_some()
+                            ));
+                        }
                         native.push_cursor_shape(crate::video::CursorShapeUpdate {
                             visible,
                             shape_hash,
@@ -3084,7 +3109,10 @@ async fn run_native_session(
                             rgba,
                         });
                     }
-                    ControlMsg::Stop { .. } => break,
+                    ControlMsg::Stop { .. } => {
+                        session_exit_reason = "remote_control_stop";
+                        break;
+                    }
                     _ => {}
                 }
             }
@@ -3103,6 +3131,7 @@ async fn run_native_session(
                     Ordering::Relaxed,
                 );
                 if last_pong.elapsed() >= Duration::from_secs(30) {
+                    session_exit_reason = "pong_timeout_30s";
                     break;
                 }
                 if last_delivered_id.is_none() && started.elapsed() >= Duration::from_secs(2) {
@@ -3138,6 +3167,11 @@ async fn run_native_session(
             .await;
         }
     }
+    crate::log_diag(&format!(
+        "[rd-viewer] native session ended reason={session_exit_reason} frames={} bytes={}",
+        stats.frames_received.load(Ordering::Relaxed),
+        stats.bytes_received.load(Ordering::Relaxed)
+    ));
     let _ = release_inputs(&ctrl_tx).await;
     stop.store(true, Ordering::SeqCst);
     stats.connected.store(false, Ordering::SeqCst);

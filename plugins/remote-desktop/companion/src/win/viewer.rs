@@ -80,7 +80,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HCURSOR, HICON, HMENU, HWND_TOP, HWND_TOPMOST, ICONINFO, IDC_ARROW, KBDLLHOOKSTRUCT, LWA_ALPHA,
     MB_YESNO, MINMAXINFO, MSG, PM_NOREMOVE, PM_REMOVE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOOWNERZORDER, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    WH_KEYBOARD_LL, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND,
+    WH_KEYBOARD_LL, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND,
     WM_CTLCOLORSTATIC, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DRAWITEM, WM_DROPFILES,
     WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HSCROLL, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL,
@@ -102,6 +102,27 @@ use crate::win::viewer_ui::{
 
 /// WM_MOUSELEAVE（0x02A3）在 windows 0.101 的 WindowsAndMessaging 模块未导出常量，手边定义。
 const WM_MOUSELEAVE: u32 = 0x02A3;
+/// Win32 输入法组合中占位虚拟键码（中文输入法拼写阶段 WM_KEYDOWN 会报告该值）。
+const VK_PROCESSKEY: u16 = 0xE5;
+
+/// 从 `WM_CHAR` 的 UTF-16 码元中提取需走 `InputEvent::Text` 转发的非 ASCII/IME 字符（含代理对重组）。
+/// ASCII 字符（`< 0x80`）仍由 `WM_KEYDOWN`/`WM_KEYUP` 路径处理，避免双输入或破坏组合键。
+fn decode_ime_utf16_unit(unit: u16, high_surrogate: &mut Option<u16>) -> Option<String> {
+    if (0xD800..=0xDBFF).contains(&unit) {
+        *high_surrogate = Some(unit);
+        return None;
+    }
+    if (0xDC00..=0xDFFF).contains(&unit) {
+        let hi = high_surrogate.take()?;
+        return String::from_utf16(&[hi, unit]).ok();
+    }
+    *high_surrogate = None;
+    if unit >= 0x80 {
+        String::from_utf16(&[unit]).ok()
+    } else {
+        None
+    }
+}
 /// Wave 4：RAWMOUSE.usFlags 的 MOUSE_MOVE_ABSOLUTE 位（远程桌面/数位板等绝对坐标设备会置位）。
 const MOUSE_MOVE_ABSOLUTE_BIT: u16 = 0x0001;
 const WM_APP_FRAME: u32 = WM_APP + 1;
@@ -1588,6 +1609,19 @@ impl D3dPresenter {
             .map_err(|e| format!("cast IDXGIDevice: {e}"))?;
         let adapter = unsafe { dxgi_device.GetAdapter() }
             .map_err(|e| format!("IDXGIDevice::GetAdapter: {e}"))?;
+        let adapter_desc = unsafe { adapter.GetDesc() }.ok();
+        let adapter_info = adapter_desc
+            .as_ref()
+            .map(|d| {
+                let end = d
+                    .Description
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(d.Description.len());
+                let name = String::from_utf16_lossy(&d.Description[..end]);
+                format!("{name} (vid=0x{:04x} did=0x{:04x})", d.VendorId, d.DeviceId)
+            })
+            .unwrap_or_else(|| "unknown".into());
         let factory: IDXGIFactory2 = unsafe { adapter.GetParent() }
             .map_err(|e| format!("IDXGIAdapter::GetParent(IDXGIFactory2): {e}"))?;
 
@@ -1610,6 +1644,9 @@ impl D3dPresenter {
 
         // 默认启用 ALLOW_TEARING 消除 VSync 帧等待延迟（设 MRD_NATIVE_VSYNC=1 可显式开启垂直同步）。
         let tearing_enabled = allow_tearing && std::env::var_os("MRD_NATIVE_VSYNC").is_none();
+        crate::log_diag(&format!(
+            "[rd-viewer] d3d11 presenter init adapter={adapter_info} swap={w}x{h} hdr={hdr_mode:?} allow_tearing={allow_tearing} tearing={tearing_enabled}"
+        ));
 
         let mut swap_flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32;
         if allow_tearing {
@@ -2656,6 +2693,8 @@ struct WindowState {
     file_ver_seen: u64,
     /// 运行态（不落盘）
     mouse_rel: bool,
+    /// IME UTF-16 代理对高代理暂存（如中文输入法上屏 emoji 拆成两条 WM_CHAR）。
+    ime_high_surrogate: Option<u16>,
     /// Wave 4：Esc 退出相对鼠标时吞掉配对的 WM_KEYUP，避免把 Esc 抬起泄漏到远端。
     suppress_escape_up: bool,
     recording_combo: bool,
@@ -4477,10 +4516,27 @@ fn run_viewer_thread(
             let mut device_recoveries = 0u32;
             let mut consecutive_present_errs = 0u32;
             let mut last_presented_fmt: Option<crate::video::PixelFormat> = None;
+            let mut last_slow_render_log_ms = 0u64;
             let mut seen_reset_seq = render_queue.reset_seq();
+            let render_exit_reason;
+            crate::log_diag(&format!(
+                "[rd-viewer] render started codec={} fmt={} init={}x{} hdr_active={} local_hdr={} presenter_hdr={}",
+                render_codec.as_str(),
+                decoder_fmt.as_str(),
+                render_init_w,
+                render_init_h,
+                render_init_hdr,
+                local_hdr.is_hdr,
+                presenter_hdr_mode.is_some()
+            ));
 
             loop {
-                if render_stop.load(Ordering::Relaxed) || render_host_dead.load(Ordering::Relaxed) {
+                if render_stop.load(Ordering::Relaxed) {
+                    render_exit_reason = "stop_flag";
+                    break;
+                }
+                if render_host_dead.load(Ordering::Relaxed) {
+                    render_exit_reason = "host_dead";
                     break;
                 }
                 let shared_hdr = *render_shared_t.local_hdr.lock().unwrap();
@@ -4593,7 +4649,8 @@ fn run_viewer_thread(
                                     crate::log_diag(&format!(
                                         "[rd-viewer] restore presenter failed: {restore_err}"
                                     ));
-                                    return;
+                                    render_exit_reason = "fmt_switch_restore_failed";
+                                    break;
                                 }
                             }
                         }
@@ -4616,6 +4673,7 @@ fn run_viewer_thread(
                 }
                 if batch.is_empty() {
                     if closed {
+                        render_exit_reason = "queue_closed";
                         break;
                     }
                     if fps_window_start.elapsed() >= Duration::from_secs(1) {
@@ -4643,10 +4701,34 @@ fn run_viewer_thread(
                         .decode(&frame.data, frame.pts_us as i64 * 10)
                     {
                         Ok(surfaces) => {
-                            decode_win.record_ms(t0.elapsed().as_secs_f64() * 1000.0);
-                            render_shared_t
+                            let decode_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            decode_win.record_ms(decode_ms);
+                            if decode_ms >= 80.0 {
+                                let now_log = crate::session::now_epoch_ms();
+                                if now_log.saturating_sub(last_slow_render_log_ms) >= 2000 {
+                                    last_slow_render_log_ms = now_log;
+                                    crate::log_diag(&format!(
+                                        "[rd-viewer] slow_decode ms={decode_ms:.1} batch={total} codec={} fmt={:?}",
+                                        render_codec.as_str(),
+                                        decoder_fmt
+                                    ));
+                                }
+                            }
+                            let prev_decoded = render_shared_t
                                 .decoded_total
                                 .fetch_add(surfaces.len() as u64, Ordering::Relaxed);
+                            if prev_decoded == 0 && !surfaces.is_empty() {
+                                if let Some(first) = surfaces.first() {
+                                    crate::log_diag(&format!(
+                                        "[rd-viewer] first frame decoded surf={}x{} fmt={} codec={} hw={} decode_ms={decode_ms:.1}",
+                                        first.width,
+                                        first.height,
+                                        first.pixel_format.as_str(),
+                                        render_codec.as_str(),
+                                        first.hw_d3d11
+                                    ));
+                                }
+                            }
                             if frame.keyframe {
                                 render_shared_t
                                     .keyframes_total
@@ -4715,8 +4797,28 @@ fn run_viewer_thread(
                         .present_surface(&surface, aw, ah, plan)
                     {
                         Ok(present_ms) => {
+                            if present_ms >= 80.0 {
+                                let now_log = crate::session::now_epoch_ms();
+                                if now_log.saturating_sub(last_slow_render_log_ms) >= 2000 {
+                                    last_slow_render_log_ms = now_log;
+                                    crate::log_diag(&format!(
+                                        "[rd-viewer] slow_present ms={present_ms:.1} surf={}x{} area={}x{}",
+                                        surface.width, surface.height, aw, ah
+                                    ));
+                                }
+                            }
                             consecutive_present_errs = 0;
-                            if last_presented_fmt != Some(surface.pixel_format)
+                            if last_presented_fmt.is_none() {
+                                crate::log_diag(&format!(
+                                    "[rd-viewer] first frame presented ms={present_ms:.1} fmt={} codec={} surf={}x{} area={}x{}",
+                                    surface.pixel_format.as_str(),
+                                    render_codec.as_str(),
+                                    surface.width,
+                                    surface.height,
+                                    aw,
+                                    ah
+                                ));
+                            } else if last_presented_fmt != Some(surface.pixel_format)
                                 && std::env::var_os("MRD_DEBUG_PROBE").is_some()
                             {
                                 crate::log_diag(&format!(
@@ -4783,10 +4885,12 @@ fn run_viewer_thread(
                                     decoder_opt = Some(new_decoder);
                                     let _ = render_ctrl_tx.try_send(ControlMsg::RequestKeyframe);
                                 } else {
+                                    render_exit_reason = "device_lost_decoder_reopen_failed";
                                     render_stop.store(true, Ordering::SeqCst);
                                     break;
                                 }
                             } else {
+                                render_exit_reason = "device_lost_presenter_reopen_failed";
                                 render_stop.store(true, Ordering::SeqCst);
                                 break;
                             }
@@ -4798,6 +4902,7 @@ fn run_viewer_thread(
                                 surface.width, surface.height, aw, ah
                             ));
                             if consecutive_present_errs >= 15 {
+                                render_exit_reason = "present_error_limit";
                                 render_stop.store(true, Ordering::SeqCst);
                                 break;
                             }
@@ -4815,6 +4920,11 @@ fn run_viewer_thread(
                     fps_window_start = Instant::now();
                 }
             }
+            crate::log_diag(&format!(
+                "[rd-viewer] render exited reason={render_exit_reason} decoded={} keyframes={}",
+                render_shared_t.decoded_total.load(Ordering::Relaxed),
+                render_shared_t.keyframes_total.load(Ordering::Relaxed)
+            ));
             drop(decoder_opt);
             drop(presenter_opt);
             let _ = render_done_tx.send(());
@@ -4997,6 +5107,7 @@ fn run_viewer_thread(
         file_listbox: None,
         file_ver_seen: 0,
         mouse_rel: false,
+        ime_high_surrogate: None,
         suppress_escape_up: false,
         recording_combo: false,
         privacy_mode: 0,
@@ -5071,8 +5182,16 @@ fn run_viewer_thread(
         .set_volume(state.settings.audio_vol);
     state.metrics.audio_control.set_muted(false);
     // 进程级单键盘钩子：窗口只登记自己的槽位，RAII 守卫在窗口退出/展开时自动注销。
-    state.hook_guard =
-        KeyboardHookGuard::register(hwnd, state.settings.capture_hotkeys && state.can_control());
+    let capture_init = state.settings.capture_hotkeys && state.can_control();
+    state.hook_guard = KeyboardHookGuard::register(hwnd, capture_init);
+    crate::log_diag(&format!(
+        "[rd-viewer] ui opened {}x{} codec={} kbd_hook={} capture={}",
+        client_w,
+        client_h,
+        state.codec.as_str(),
+        state.hook_guard.is_some(),
+        capture_init
+    ));
 
     // Wave 5：HDR 仅由后台线程在启动（渲染线程一次）及 WM_MOVE / WM_DISPLAYCHANGE 时查询；
     // 连续拖动时合并请求并等待 80ms 停顿，避免每帧/每秒枚举 DXGI 与 DisplayConfig。
@@ -5108,11 +5227,13 @@ fn run_viewer_thread(
 
     let mut ui_refresh_start = Instant::now();
     let mut msg = MSG::default();
+    let loop_exit_reason;
 
     'msg_loop: loop {
         // 先排空当前窗口消息，保证鼠标/键盘/缩放零阻塞实时响应
         while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
             if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
+                loop_exit_reason = "WM_QUIT";
                 break 'msg_loop;
             }
             if msg.message == WM_APP_HOOK_KEY {
@@ -5140,6 +5261,7 @@ fn run_viewer_thread(
                 continue;
             }
             if msg.message == WM_APP_STOP {
+                loop_exit_reason = "WM_APP_STOP";
                 state.stop.store(true, Ordering::SeqCst);
                 state.host_dead.store(true, Ordering::SeqCst);
                 unsafe {
@@ -5206,6 +5328,11 @@ fn run_viewer_thread(
         }
 
         if state.stop.load(Ordering::Relaxed) || state.host_dead.load(Ordering::Relaxed) {
+            loop_exit_reason = if state.stop.load(Ordering::Relaxed) {
+                "stop_flag"
+            } else {
+                "host_dead"
+            };
             // 先隐藏窗口并退出消息循环，等独立渲染线程安全释放 SwapChain 后再 DestroyWindow，
             // 彻底杜绝 DXGI Present 与 DestroyWindow 互相死锁导致关窗后再也连不上。
             unsafe {
@@ -5283,7 +5410,10 @@ fn run_viewer_thread(
         });
     }
     state.metrics.active_windows.fetch_sub(1, Ordering::SeqCst);
-    crate::log_diag("[rd-viewer] native viewer closed cleanly");
+    crate::log_diag(&format!(
+        "[rd-viewer] native viewer closed cleanly reason={loop_exit_reason} closed_sent={}",
+        state.closed_sent
+    ));
 }
 
 /// 通用自绘按钮（深色主题）：常态深板、悬停/按下提亮、禁用灰字。
@@ -5364,6 +5494,53 @@ unsafe extern "system" fn video_wnd_proc(
         Ok(p) => p,
         Err(_) => return DefWindowProcW(hwnd, msg, wparam, lparam),
     };
+    // WM_SETFOCUS 只转发焦点到父窗口，无需借用 WindowState（避免与 viewer_wnd_proc 重入产生别名 &mut）。
+    if msg == WM_SETFOCUS {
+        let _ = SetFocus(Some(parent));
+        return LRESULT(0);
+    }
+    // 鼠标按下会同步调用 SetFocus(Some(parent)) 触发父窗口 WM_KILLFOCUS/WM_SETFOCUS/WM_ACTIVATE，
+    // 必须在调用前释放 &mut WindowState，并在返回后重新读取 GWLP_USERDATA，消除别名 UB。
+    if matches!(
+        msg,
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+    ) {
+        let lp = lparam.0;
+        let x = (lp & 0xFFFF) as i16 as i32;
+        let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+        if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN) {
+            let ptr = GetWindowLongPtrW(parent, GWLP_USERDATA) as *mut WindowState;
+            if !ptr.is_null() {
+                let state = &mut *ptr;
+                state.close_dropdown();
+            }
+        }
+        let _ = SetFocus(Some(parent));
+        let ptr = GetWindowLongPtrW(parent, GWLP_USERDATA) as *mut WindowState;
+        if ptr.is_null() {
+            return LRESULT(if msg == WM_XBUTTONDOWN { 1 } else { 0 });
+        }
+        let state = &mut *ptr;
+        if !state.mouse_rel {
+            state.pending_move = None;
+            state.send_move_at(x, y);
+        }
+        let button = match msg {
+            WM_LBUTTONDOWN => MouseButton::Left,
+            WM_RBUTTONDOWN => MouseButton::Right,
+            WM_MBUTTONDOWN => MouseButton::Middle,
+            _ => {
+                let xbtn = ((wparam.0 >> 16) & 0xFFFF) as u16;
+                if xbtn == 1 {
+                    MouseButton::Back
+                } else {
+                    MouseButton::Forward
+                }
+            }
+        };
+        state.send_input(InputEvent::MouseButton { button, down: true });
+        return LRESULT(if msg == WM_XBUTTONDOWN { 1 } else { 0 });
+    }
     let ptr = GetWindowLongPtrW(parent, GWLP_USERDATA) as *mut WindowState;
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -5471,11 +5648,6 @@ unsafe extern "system" fn video_wnd_proc(
             }
             LRESULT(1)
         }
-        WM_SETFOCUS => {
-            // 键盘统一收归父窗口（F11 消息泵拦截 + 按键转发都在父窗口路径）。
-            let _ = SetFocus(Some(parent));
-            LRESULT(0)
-        }
         WM_MOUSEMOVE => {
             // 全屏边缘激活（与网页版逻辑对齐）：触顶立即浮现，离开顶区
             // 延迟 450ms 收起（面板开着或关掉自动隐藏时不收起）。
@@ -5513,58 +5685,28 @@ unsafe extern "system" fn video_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_LBUTTONDOWN | WM_LBUTTONUP => {
-            if msg == WM_LBUTTONDOWN {
-                state.close_dropdown();
-                let _ = SetFocus(Some(parent));
-                if !state.mouse_rel {
-                    state.pending_move = None;
-                    state.send_move_at(x, y);
-                }
-            }
+        WM_LBUTTONUP => {
             state.send_input(InputEvent::MouseButton {
                 button: MouseButton::Left,
-                down: msg == WM_LBUTTONDOWN,
+                down: false,
             });
             LRESULT(0)
         }
-        WM_RBUTTONDOWN | WM_RBUTTONUP => {
-            if msg == WM_RBUTTONDOWN {
-                state.close_dropdown();
-                let _ = SetFocus(Some(parent));
-                if !state.mouse_rel {
-                    state.pending_move = None;
-                    state.send_move_at(x, y);
-                }
-            }
+        WM_RBUTTONUP => {
             state.send_input(InputEvent::MouseButton {
                 button: MouseButton::Right,
-                down: msg == WM_RBUTTONDOWN,
+                down: false,
             });
             LRESULT(0)
         }
-        WM_MBUTTONDOWN | WM_MBUTTONUP => {
-            if msg == WM_MBUTTONDOWN {
-                let _ = SetFocus(Some(parent));
-                if !state.mouse_rel {
-                    state.pending_move = None;
-                    state.send_move_at(x, y);
-                }
-            }
+        WM_MBUTTONUP => {
             state.send_input(InputEvent::MouseButton {
                 button: MouseButton::Middle,
-                down: msg == WM_MBUTTONDOWN,
+                down: false,
             });
             LRESULT(0)
         }
-        WM_XBUTTONDOWN | WM_XBUTTONUP => {
-            if msg == WM_XBUTTONDOWN {
-                let _ = SetFocus(Some(parent));
-                if !state.mouse_rel {
-                    state.pending_move = None;
-                    state.send_move_at(x, y);
-                }
-            }
+        WM_XBUTTONUP => {
             let xbtn = ((wparam.0 >> 16) & 0xFFFF) as u16;
             let button = if xbtn == 1 {
                 MouseButton::Back
@@ -5573,7 +5715,7 @@ unsafe extern "system" fn video_wnd_proc(
             };
             state.send_input(InputEvent::MouseButton {
                 button,
-                down: msg == WM_XBUTTONDOWN,
+                down: false,
             });
             LRESULT(1)
         }
@@ -6774,8 +6916,21 @@ unsafe extern "system" fn viewer_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_CHAR => {
+            if !state.recording_combo {
+                let unit = (wparam.0 & 0xFFFF) as u16;
+                if let Some(text) = decode_ime_utf16_unit(unit, &mut state.ime_high_surrogate) {
+                    state.send_input(InputEvent::Text { text });
+                }
+            }
+            LRESULT(0)
+        }
         WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
             let vk = (wparam.0 & 0xFFFF) as u16;
+            // 输入法拼写期占位键码（VK_PROCESSKEY）：交由 DefWindowProcW/IME 完成上屏并产生 WM_CHAR。
+            if vk == VK_PROCESSKEY {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
             let scan_code = ((lparam.0 >> 16) & 0xFF) as u16;
             let extended = ((lparam.0 >> 24) & 1) != 0;
             // P1-12：相对鼠标（游戏）模式按 Esc 立即退出并恢复绝对鼠标与本地光标。
@@ -7109,6 +7264,7 @@ unsafe extern "system" fn viewer_wnd_proc(
         }
         WM_APP_FRAME => LRESULT(0),
         WM_CLOSE => {
+            crate::log_diag("[rd-viewer] WM_CLOSE received");
             state.stop_mic_and_notify();
             state.release_all();
             let _ = ClipCursor(None);
@@ -7306,6 +7462,34 @@ mod tests {
                 "host dom_code_to_vk must accept {code}"
             );
         }
+    }
+
+    #[test]
+    fn decode_ime_utf16_unit_forwards_cjk_and_surrogate_pairs_only() {
+        let mut high = None;
+        // ASCII 仍走 WM_KEYDOWN/WM_KEYUP
+        assert_eq!(decode_ime_utf16_unit('a' as u16, &mut high), None);
+        assert_eq!(decode_ime_utf16_unit('\r' as u16, &mut high), None);
+        assert_eq!(high, None);
+        // 中文与全角标点立即产出
+        assert_eq!(
+            decode_ime_utf16_unit('中' as u16, &mut high),
+            Some("中".to_string())
+        );
+        assert_eq!(
+            decode_ime_utf16_unit('，' as u16, &mut high),
+            Some("，".to_string())
+        );
+        // emoji 代理对：高代理暂存，低代理重组
+        assert_eq!(decode_ime_utf16_unit(0xD83D, &mut high), None);
+        assert_eq!(high, Some(0xD83D));
+        assert_eq!(
+            decode_ime_utf16_unit(0xDE00, &mut high),
+            Some("😀".to_string())
+        );
+        assert_eq!(high, None);
+        // 孤立低代理忽略
+        assert_eq!(decode_ime_utf16_unit(0xDE00, &mut high), None);
     }
 
     #[test]

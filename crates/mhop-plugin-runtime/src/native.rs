@@ -522,6 +522,7 @@ impl NativeCompanion {
             .take()
             .ok_or_else(|| RuntimeError::Protocol("companion stderr unavailable".into()))?;
         let (tx, responses) = mpsc::channel();
+        let plugin_id_for_reader = plugin.manifest().id.clone();
         let reader = std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             loop {
@@ -531,7 +532,15 @@ impl NativeCompanion {
                             return;
                         }
                     }
-                    _ => return,
+                    Ok(None) => return,
+                    Err(error) => {
+                        tracing::warn!(
+                            plugin_id = %plugin_id_for_reader,
+                            error = %error,
+                            "native companion stdout reader stopped on error"
+                        );
+                        return;
+                    }
                 }
             }
         });
@@ -633,12 +642,47 @@ impl NativeCompanion {
         self.timeout = timeout;
     }
 
+    /// 非阻塞读取子进程当前退出状态与 stderr 尾部摘要（供上层日志排查无声退出/重启）。
+    pub(crate) fn last_exit_summary(&mut self) -> String {
+        let status = match self.child.try_wait() {
+            Ok(Some(status)) => status.to_string(),
+            Ok(None) => "still_running".to_string(),
+            Err(e) => format!("wait_err:{e}"),
+        };
+        let stderr = self.stderr_tail.text();
+        let stderr_trimmed = if stderr.len() > 512 {
+            let start = stderr.len() - 512;
+            let mut idx = start;
+            while idx < stderr.len() && !stderr.is_char_boundary(idx) {
+                idx += 1;
+            }
+            &stderr[idx..]
+        } else {
+            stderr.as_str()
+        };
+        let pid = self.child.id();
+        if stderr_trimmed.is_empty() {
+            format!("pid={pid} status={status}")
+        } else {
+            format!("pid={pid} status={status} stderr={stderr_trimmed}")
+        }
+    }
+
     /// 标记进程不可用并立即终止回收。
     ///
     /// 协议损坏（非法 JSON / 过多不匹配响应）、请求写入失败或超时之后，对端
     /// 已无法继续按行 JSON-RPC 协作：只把 `alive` 置 false 而不杀进程，子进程
-    /// 会以孤儿身份一直驻留到插件被重载/卸载。这里统一终止并 `wait` 回收。
-    fn terminate(&mut self) {
+    /// 会以孤儿身份一直驻留到插件被重载/卸载。这里统一终止并 `wait` 回收，
+    /// 并在 kill 前记录原因与 stderr 尾部，避免无声杀进程难以归因。
+    fn terminate(&mut self, reason: &str) {
+        let stderr = self.stderr_tail.text();
+        tracing::warn!(
+            plugin_id = %self.plugin.manifest().id,
+            pid = self.child.id(),
+            reason,
+            stderr_tail = %stderr,
+            "terminating native companion process tree"
+        );
         self.alive = false;
         kill_tree(&mut self.child);
         let _ = self.child.wait();
@@ -648,11 +692,17 @@ impl NativeCompanion {
         if !self.alive {
             return Err(RuntimeError::ProcessExited);
         }
+        let tool_name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         // 撤销/停用后 Companion 不得继续代执行：先复核授权，再终止进程。
         if let Err(error) = self.plugin.revalidate() {
-            self.terminate();
+            self.terminate(&format!("revalidate_failed: {error}"));
             return Err(error);
         }
+        let started = Instant::now();
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         let request = json!({
@@ -665,20 +715,27 @@ impl NativeCompanion {
             .map_err(|e| RuntimeError::Protocol(format!("serialize request: {e}")))?;
         line.push(b'\n');
         if let Err(error) = self.stdin.write_all(&line).and_then(|_| self.stdin.flush()) {
-            self.terminate();
+            self.terminate(&format!(
+                "stdin_write_failed method={method} tool={tool_name} elapsed_ms={} err={error}",
+                started.elapsed().as_millis()
+            ));
             return Err(error.into());
         }
 
         // 绝对截止：旧实现每收到一行不匹配响应就用完整 timeout 重新等待，
         // 对端只要持续输出无关行（日志误入 stdout、洪泛通知）就能把请求无限拖住，
         // 上层槽位锁被一直占着，控制面状态查询跟着卡死。现在整次请求共用一个截止点。
-        let deadline = Instant::now() + self.timeout;
+        let deadline = started + self.timeout;
         let mut unmatched: u32 = 0;
         loop {
             let remaining = match deadline.checked_duration_since(Instant::now()) {
                 Some(remaining) if !remaining.is_zero() => remaining,
                 _ => {
-                    self.terminate();
+                    self.terminate(&format!(
+                        "timeout method={method} tool={tool_name} timeout_ms={} elapsed_ms={}",
+                        self.timeout.as_millis(),
+                        started.elapsed().as_millis()
+                    ));
                     return Err(RuntimeError::Timeout);
                 }
             };
@@ -687,11 +744,24 @@ impl NativeCompanion {
                 Err(RecvTimeoutError::Timeout) => {
                     // 超时后不能把进程留在后台：后续响应无法与请求匹配，
                     // 进程会一直驻留。直接终止并回收（停止子进程泄漏）。
-                    self.terminate();
+                    self.terminate(&format!(
+                        "timeout method={method} tool={tool_name} timeout_ms={} elapsed_ms={}",
+                        self.timeout.as_millis(),
+                        started.elapsed().as_millis()
+                    ));
                     return Err(RuntimeError::Timeout);
                 }
                 Err(RecvTimeoutError::Disconnected) => {
                     self.alive = false;
+                    let summary = self.last_exit_summary();
+                    tracing::warn!(
+                        plugin_id = %self.plugin.manifest().id,
+                        method,
+                        tool = %tool_name,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        exit = %summary,
+                        "native companion stdout disconnected during request"
+                    );
                     return Err(RuntimeError::ProcessExited);
                 }
             };
@@ -700,7 +770,9 @@ impl NativeCompanion {
                 Err(e) => {
                     // 协议已损坏：立即终止回收，不能留一个还在跑但对所有请求
                     // 都只会报 ProcessExited 的子进程。
-                    self.terminate();
+                    self.terminate(&format!(
+                        "invalid_json method={method} tool={tool_name} err={e}"
+                    ));
                     return Err(RuntimeError::Protocol(format!(
                         "companion sent invalid JSON: {e}"
                     )));
@@ -710,7 +782,9 @@ impl NativeCompanion {
                 // 过期响应或对端主动通知；继续等待匹配 id（有上限，见 MAX_UNMATCHED_LINES）。
                 unmatched = unmatched.saturating_add(1);
                 if unmatched > MAX_UNMATCHED_LINES {
-                    self.terminate();
+                    self.terminate(&format!(
+                        "too_many_unmatched method={method} tool={tool_name} count={unmatched}"
+                    ));
                     return Err(RuntimeError::Protocol(format!(
                         "companion sent too many ({unmatched}) unmatched responses"
                     )));

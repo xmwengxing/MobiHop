@@ -2867,6 +2867,19 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
     const a = document.activeElement;
     return Boolean(a && (a.tagName === "INPUT" || a.tagName === "TEXTAREA" || a.isContentEditable));
   };
+  let imeComposing = false;
+  window.addEventListener("compositionstart", () => {
+    if (!allowControl || recordingCombo || isTextEntryActive()) return;
+    imeComposing = true;
+  });
+  window.addEventListener("compositionend", (ev) => {
+    const wasComposing = imeComposing;
+    imeComposing = false;
+    if (!allowControl || recordingCombo || isTextEntryActive()) return;
+    if (ev.data && (wasComposing || ev.data.length > 0)) {
+      sendJson({ type: "input", events: [{ kind: "text", text: ev.data }] });
+    }
+  });
   window.addEventListener("keydown", (ev) => {
     // 直接转发 Ctrl+V 给远端；文本同步由 paste 事件统一完成，避免重复。
     // F11 切全屏：必须在录制/权限守卫之前拦截——Tauri WebView2 里 F11 默认无动作，
@@ -2902,6 +2915,7 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
     }
     if (!allowControl) return;
     if (isTextEntryActive()) return;
+    if (ev.isComposing || imeComposing || ev.keyCode === 229 || ev.key === "Process") return;
     const isPasteCombo = (ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.code === "KeyV";
     if (!isPasteCombo) ev.preventDefault();
     sendJson({ type: "input", events: [{ kind: "key", code: mapKeyCode(ev.code), down: true }] });
@@ -2911,6 +2925,7 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
     if (recordingCombo) return;
     if (!allowControl) return;
     if (isTextEntryActive()) return;
+    if (ev.isComposing || imeComposing || ev.keyCode === 229 || ev.key === "Process") return;
     ev.preventDefault();
     sendJson({ type: "input", events: [{ kind: "key", code: mapKeyCode(ev.code), down: false }] });
   });

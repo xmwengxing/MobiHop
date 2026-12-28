@@ -20,8 +20,9 @@ use std::ptr::null_mut;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
 use windows::Win32::Security::{
-    DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TokenPrimary, TokenUIAccess,
-    TOKEN_ALL_ACCESS,
+    DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TokenPrimary, TokenSessionId,
+    TokenUIAccess, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ALL_ACCESS, TOKEN_DUPLICATE,
+    TOKEN_QUERY,
 };
 use windows::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
@@ -29,13 +30,13 @@ use windows::Win32::System::Console::{
 use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::RemoteDesktop::{
-    WTSActive, WTSEnumerateSessionsW, WTSFreeMemory, WTSQueryUserToken, WTS_CURRENT_SERVER_HANDLE,
-    WTS_SESSION_INFOW,
+    WTSActive, WTSDisconnected, WTSEnumerateSessionsW, WTSFreeMemory, WTSQueryUserToken,
+    WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW,
 };
 use windows::Win32::System::Threading::{
-    CreateProcessAsUserW, GetExitCodeProcess, WaitForSingleObject, CREATE_NO_WINDOW,
-    CREATE_UNICODE_ENVIRONMENT, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
-    STARTUPINFOW,
+    CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken,
+    TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT,
+    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
 };
 
 /// 当前进程是否在 session 0（服务会话）。
@@ -47,42 +48,113 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// 会话选择（纯逻辑，便于单测）：优先物理控制台会话（winsta 名为 `Console`），
-/// 其次任意 `WTSActive` 且令牌可取的会话。
-///
-/// 真机教训：枚举顺序选到 session 1（另一个仍 Active 的会话）时，
-/// DXGI 采集与 SendInput 都落在那个会话的桌面里，用户在控制台会话（session 2）
-/// 前操作完全看不到反应、远程画面也只剩保活帧。
-fn pick_interactive_session(candidates: &[(u32, String, bool)]) -> Option<u32> {
-    // 第一遍：Console 会话（物理显示器前的主登录会话）。
-    for (id, name, token_ok) in candidates {
-        if *token_ok && name.eq_ignore_ascii_case("Console") {
-            return Some(*id);
-        }
+/// 当前物理控制台会话 ID（过滤 0 与 0xFFFFFFFF 无效值）。
+pub fn active_console_session_id() -> Option<u32> {
+    extern "system" {
+        fn WTSGetActiveConsoleSessionId() -> u32;
     }
-    // 第二遍：任意 Active 且令牌可取的会话。
-    candidates
-        .iter()
-        .find(|(_, _, token_ok)| *token_ok)
-        .map(|(id, _, _)| *id)
+    let sid = unsafe { WTSGetActiveConsoleSessionId() };
+    (sid != 0 && sid != u32::MAX).then_some(sid)
 }
 
-/// 找一个可用的交互会话 ID：`WTSActive` 且 `WTSQueryUserToken`，能成功（有已登录用户）。
-/// 选择策略见 `pick_interactive_session`：优先 Console 会话。
-fn find_interactive_session() -> Option<u32> {
+/// 当前进程是否以 `LocalSystem`（SID `S-1-5-18`）运行（进程内缓存）。
+pub fn current_process_is_system() -> bool {
+    static IS_SYSTEM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS_SYSTEM.get_or_init(|| unsafe {
+        use windows::Win32::Foundation::LocalFree;
+        use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+        use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_USER};
+
+        let mut token_raw = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token_raw).is_err() {
+            return false;
+        }
+        let token = OwnedHandle::from_raw(token_raw);
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token.get(), TokenUser, None, 0, &mut needed);
+        if needed < std::mem::size_of::<TOKEN_USER>() as u32 {
+            return false;
+        }
+        let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+        let mut out_len = needed;
+        if GetTokenInformation(
+            token.get(),
+            TokenUser,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            needed,
+            &mut out_len,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let user = std::ptr::read_unaligned(buf.as_ptr() as *const TOKEN_USER);
+        let mut sid_str = PWSTR::null();
+        if ConvertSidToStringSidW(user.User.Sid, &mut sid_str).is_err() || sid_str.is_null() {
+            return false;
+        }
+        let text = sid_str.to_string().unwrap_or_default();
+        let _ = LocalFree(Some(windows::Win32::Foundation::HLOCAL(
+            sid_str.0 as *mut c_void,
+        )));
+        text == "S-1-5-18"
+    })
+}
+
+/// 跨 Session 0 重拉起目标：优先已登录交互用户会话（最小权限），
+/// 无已登录活跃会话且物理控制台处于锁屏/登录界面时回退为 `SYSTEM` 控制台代理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchTarget {
+    UserSession(u32),
+    SystemConsole(u32),
+}
+
+fn pick_launch_target(
+    candidates: &[(u32, String, bool)],
+    active_console_sid: Option<u32>,
+) -> Option<LaunchTarget> {
+    // 1) 优先物理控制台上已登录的交互用户（最小权限原则）。
+    for (id, name, token_ok) in candidates {
+        if *token_ok && name.eq_ignore_ascii_case("Console") {
+            return Some(LaunchTarget::UserSession(*id));
+        }
+    }
+    // 2) 其次任意已登录且活跃的会话（如活跃 RDP），避免抢占正在使用的远程桌面。
+    if let Some((id, _, _)) = candidates.iter().find(|(_, _, token_ok)| *token_ok) {
+        return Some(LaunchTarget::UserSession(*id));
+    }
+    // 3) 物理控制台处于锁屏 / LogonUI / 注销态（无可用用户令牌）时，
+    //    以 SYSTEM 令牌拉起控制台代理进入 Winlogon 桌面供远端输入登录密码。
+    active_console_sid
+        .filter(|&sid| sid != 0 && sid != u32::MAX)
+        .map(LaunchTarget::SystemConsole)
+}
+
+/// 会话选择（保留给单测及只读兼容）：仅挑选存在可用用户令牌的活跃会话。
+#[cfg(test)]
+fn pick_interactive_session(candidates: &[(u32, String, bool)]) -> Option<u32> {
+    match pick_launch_target(candidates, None) {
+        Some(LaunchTarget::UserSession(id)) => Some(id),
+        _ => None,
+    }
+}
+
+/// 找一个重拉起目标：已登录活跃会话优先，否则在物理控制台处于登录界面时选 `SystemConsole`。
+fn find_launch_target() -> Option<LaunchTarget> {
+    let active_console = active_console_session_id();
     unsafe {
         let mut info: *mut WTS_SESSION_INFOW = null_mut();
         let mut count: u32 = 0;
         if WTSEnumerateSessionsW(Some(WTS_CURRENT_SERVER_HANDLE), 0, 1, &mut info, &mut count)
             .is_err()
         {
-            return None;
+            return active_console.map(LaunchTarget::SystemConsole);
         }
         if info.is_null() || count == 0 {
             if !info.is_null() {
                 WTSFreeMemory(info as *mut c_void);
             }
-            return None;
+            return active_console.map(LaunchTarget::SystemConsole);
         }
         let sessions = std::slice::from_raw_parts(info, count as usize);
         let mut candidates: Vec<(u32, String, bool)> = Vec::with_capacity(sessions.len());
@@ -90,7 +162,7 @@ fn find_interactive_session() -> Option<u32> {
             if s.State != WTSActive {
                 continue;
             }
-            // 令牌取得到才算真的登录了（console 锁屏界面取不到）。
+            // 令牌取得到才算真的登录了（console 锁屏/LogonUI 界面取不到）。
             let mut token = HANDLE::default();
             let token_ok = WTSQueryUserToken(s.SessionId, &mut token).is_ok();
             if token_ok {
@@ -104,21 +176,139 @@ fn find_interactive_session() -> Option<u32> {
             candidates.push((s.SessionId, name, token_ok));
         }
         WTSFreeMemory(info as *mut c_void);
-        pick_interactive_session(&candidates)
+        pick_launch_target(&candidates, active_console)
     }
 }
 
-/// 把当前进程显式绑到交互窗口站 `WinSta0` 与 `Default` 桌面（RD21.11）。
+/// 以当前 Session 0 `LocalSystem` 令牌复制一个指向目标控制台会话的主令牌。
+fn create_system_console_token(session_id: u32) -> Result<OwnedHandle, String> {
+    if !current_process_is_system() {
+        return Err("当前服务进程不是 LocalSystem（S-1-5-18），无法拉起 Winlogon 登录代理".into());
+    }
+    unsafe {
+        let mut self_tok_raw = HANDLE::default();
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID,
+            &mut self_tok_raw,
+        )
+        .map_err(|e| format!("OpenProcessToken(SYSTEM) 失败：{e}"))?;
+        let self_tok = OwnedHandle::from_raw(self_tok_raw);
+        let mut primary_raw = HANDLE::default();
+        DuplicateTokenEx(
+            self_tok.get(),
+            TOKEN_ALL_ACCESS,
+            None,
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut primary_raw,
+        )
+        .map_err(|e| format!("DuplicateTokenEx(SYSTEM) 失败：{e}"))?;
+        let primary = OwnedHandle::from_raw(primary_raw);
+        SetTokenInformation(
+            primary.get(),
+            TokenSessionId,
+            &session_id as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .map_err(|e| format!("SetTokenInformation(TokenSessionId={session_id}) 失败：{e}"))?;
+        Ok(primary)
+    }
+}
+
+/// 在 `SYSTEM` 身份下触发安全注意序列（`Ctrl+Alt+Del` / SAS）。
+/// 依赖系统 `SoftwareSASGeneration` 策略；失败安全返回错误，不修改注册表。
+pub fn send_sas() -> Result<(), String> {
+    if !current_process_is_system() {
+        return Err("send_sas requires LocalSystem process".into());
+    }
+    use windows::core::{s, w};
+    use windows::Win32::Foundation::FreeLibrary;
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    type SendSasFn = unsafe extern "system" fn(i32);
+    unsafe {
+        let module =
+            LoadLibraryW(w!("sas.dll")).map_err(|e| format!("LoadLibraryW(sas.dll): {e}"))?;
+        let sym = GetProcAddress(module, s!("SendSAS"));
+        if let Some(proc_ptr) = sym {
+            let func: SendSasFn = std::mem::transmute(proc_ptr);
+            func(0);
+            let _ = FreeLibrary(module);
+            Ok(())
+        } else {
+            let _ = FreeLibrary(module);
+            Err("SendSAS symbol unavailable in sas.dll".into())
+        }
+    }
+}
+
+/// 上报当前伴生进程所在会话与桌面状态（只读，供 `desktop_status` 与 UI 提示断开/锁屏状态）。
+pub fn session_status_snapshot() -> serde_json::Value {
+    let session_id = crate::win::dxgi::current_session_id();
+    let active_console = active_console_session_id();
+    let input_desktop = crate::win::dxgi::input_desktop_name();
+    let is_system = current_process_is_system();
+
+    let mut wts_state: Option<String> = None;
+    if session_id != u32::MAX {
+        unsafe {
+            let mut info: *mut WTS_SESSION_INFOW = null_mut();
+            let mut count: u32 = 0;
+            if WTSEnumerateSessionsW(Some(WTS_CURRENT_SERVER_HANDLE), 0, 1, &mut info, &mut count)
+                .is_ok()
+                && !info.is_null()
+            {
+                let sessions = std::slice::from_raw_parts(info, count as usize);
+                if let Some(cur) = sessions.iter().find(|s| s.SessionId == session_id) {
+                    wts_state = Some(if cur.State == WTSActive {
+                        "active".to_string()
+                    } else if cur.State == WTSDisconnected {
+                        "disconnected".to_string()
+                    } else {
+                        "other".to_string()
+                    });
+                }
+                WTSFreeMemory(info as *mut c_void);
+            }
+        }
+    }
+
+    let state = if session_id == 0 {
+        "service"
+    } else if wts_state.as_deref() == Some("disconnected") {
+        "disconnected"
+    } else if input_desktop
+        .as_deref()
+        .is_some_and(|n| n.eq_ignore_ascii_case("winlogon"))
+    {
+        "console_logonui"
+    } else if wts_state.as_deref() == Some("active") {
+        "active"
+    } else {
+        "unknown"
+    };
+
+    serde_json::json!({
+        "sessionId": (session_id != u32::MAX).then_some(session_id),
+        "activeConsoleSessionId": active_console,
+        "state": state,
+        "inputDesktop": input_desktop,
+        "isSystem": is_system,
+        "canCaptureSecureDesktop": is_system,
+    })
+}
+
+/// 把当前进程显式绑到交互窗口站 `WinSta0` 与目标桌面（RD21.11）。
 ///
-/// 背景：从 session 0 服务经 `CreateProcessAsUserW` 拉起的子进程，其进程窗口站
-/// 可能不是会话的 `WinSta0`（真机证据：SendInput 返回成功却落不到用户看的桌面，
-/// 画面纹丝不动）。在子进程入口主动 `SetProcessWindowStation` + `SetThreadDesktop`
-/// 后，新建的 tokio 工作线程继承同一窗口站，注入才落到可见桌面。
+/// - 普通用户令牌：绑定 `Default` 桌面；
+/// - `SYSTEM` 控制台代理：优先通过 `OpenInputDesktop` 附着当前活跃输入桌面（含 `Winlogon` 登录/锁屏桌面），
+///   失败再回退 `Default`。
+///
 /// 只应在非 session 0（已重拉起的自己）时调用；失败返回 Err 由调用方留痕，不中断主流程。
 pub fn attach_to_interactive_desktop() -> Result<(), String> {
     use windows::core::PCWSTR;
     use windows::Win32::System::StationsAndDesktops::{
-        CloseDesktop, CloseWindowStation, OpenDesktopW, OpenWindowStationW,
+        CloseDesktop, CloseWindowStation, OpenDesktopW, OpenInputDesktop, OpenWindowStationW,
         SetProcessWindowStation, SetThreadDesktop,
     };
     // WINSTA_ALL_ACCESS / DESKTOP_ALL_ACCESS 在 windows 0.101 未导出为常量名，用字面值。
@@ -132,14 +322,36 @@ pub fn attach_to_interactive_desktop() -> Result<(), String> {
             let _ = CloseWindowStation(station);
             return Err(format!("SetProcessWindowStation 失败：{e}"));
         }
-        let desktop_name: Vec<u16> = "Default".encode_utf16().chain(std::iter::once(0)).collect();
-        let desktop = OpenDesktopW(
-            PCWSTR(desktop_name.as_ptr()),
-            windows::Win32::System::StationsAndDesktops::DESKTOP_CONTROL_FLAGS(0),
-            false,
-            DESKTOP_ALL_ACCESS,
-        )
-        .map_err(|e| format!("OpenDesktopW(Default) 失败：{e}"))?;
+        let desktop = if current_process_is_system() {
+            OpenInputDesktop(
+                windows::Win32::System::StationsAndDesktops::DESKTOP_CONTROL_FLAGS(0),
+                false,
+                windows::Win32::System::StationsAndDesktops::DESKTOP_ACCESS_FLAGS(
+                    DESKTOP_ALL_ACCESS,
+                ),
+            )
+            .or_else(|_| {
+                let default_name: Vec<u16> =
+                    "Default".encode_utf16().chain(std::iter::once(0)).collect();
+                OpenDesktopW(
+                    PCWSTR(default_name.as_ptr()),
+                    windows::Win32::System::StationsAndDesktops::DESKTOP_CONTROL_FLAGS(0),
+                    false,
+                    DESKTOP_ALL_ACCESS,
+                )
+            })
+            .map_err(|e| format!("OpenInputDesktop/OpenDesktopW 失败：{e}"))?
+        } else {
+            let desktop_name: Vec<u16> =
+                "Default".encode_utf16().chain(std::iter::once(0)).collect();
+            OpenDesktopW(
+                PCWSTR(desktop_name.as_ptr()),
+                windows::Win32::System::StationsAndDesktops::DESKTOP_CONTROL_FLAGS(0),
+                false,
+                DESKTOP_ALL_ACCESS,
+            )
+            .map_err(|e| format!("OpenDesktopW(Default) 失败：{e}"))?
+        };
         if let Err(e) = SetThreadDesktop(desktop) {
             let _ = CloseDesktop(desktop);
             return Err(format!("SetThreadDesktop 失败：{e}"));
@@ -406,58 +618,76 @@ unsafe fn build_interactive_env_block(primary: HANDLE) -> Option<Vec<u16>> {
     Some(merge_env_block(&base, &overlays))
 }
 
-/// 把自己重新拉进交互会话；成功时**本函数不返回**（等子进程结束后以它的退出码退出）。
+/// 把自己重新拉进交互会话（或在物理控制台处于登录/锁屏态时以 `SYSTEM` 令牌拉起 Winlogon 登录代理）；
+/// 成功时**本函数不返回**（等子进程结束后以它的退出码退出）。
 pub fn relaunch_in_interactive_session() -> Result<(), String> {
-    let session = find_interactive_session().ok_or_else(|| {
-        "没有找到已登录的交互会话（全部会话都不是 WTSActive 或无用户）".to_string()
-    })?;
+    let target = find_launch_target()
+        .ok_or_else(|| "没有找到已登录的交互会话，也没有可用的物理控制台会话".to_string())?;
 
     unsafe {
-        let mut user_token = HANDLE::default();
-        WTSQueryUserToken(session, &mut user_token).map_err(|e| {
-            format!("WTSQueryUserToken(session={session}) 失败：{e}（需要 SYSTEM/SeTcbPrivilege）")
-        })?;
+        let (mut primary, ui_access, is_system_console, session_id) = match target {
+            LaunchTarget::UserSession(session) => {
+                let mut user_token = HANDLE::default();
+                WTSQueryUserToken(session, &mut user_token).map_err(|e| {
+                    format!(
+                        "WTSQueryUserToken(session={session}) 失败：{e}（需要 SYSTEM/SeTcbPrivilege）"
+                    )
+                })?;
 
-        let mut primary_raw = HANDLE::default();
-        let dup = DuplicateTokenEx(
-            user_token,
-            TOKEN_ALL_ACCESS,
-            None,
-            SecurityImpersonation,
-            TokenPrimary,
-            &mut primary_raw,
-        );
-        let _ = CloseHandle(user_token);
-        dup.map_err(|e| format!("DuplicateTokenEx 失败：{e}"))?;
-        let mut primary = OwnedHandle::from_raw(primary_raw);
+                let mut primary_raw = HANDLE::default();
+                let dup = DuplicateTokenEx(
+                    user_token,
+                    TOKEN_ALL_ACCESS,
+                    None,
+                    SecurityImpersonation,
+                    TokenPrimary,
+                    &mut primary_raw,
+                );
+                let _ = CloseHandle(user_token);
+                dup.map_err(|e| format!("DuplicateTokenEx 失败：{e}"))?;
+                let mut primary = OwnedHandle::from_raw(primary_raw);
 
-        // RD21.12：WTSQueryUserToken 来的令牌有组处于 deny-only（如登录会话 SID），
-        // 带着它拉起的子进程会被交互桌面拒之门外（SetCursorPos/AttachThreadInput
-        // ACCESS_DENIED、SendInput 假成功）。复制后把全部分组启用。失败只留痕不中断拉起。
-        if let Err(e) = enable_all_token_groups(primary.get()) {
-            eprintln!("[rd] 启用令牌全部分组失败（注入可能被拒）：{e}");
-        }
+                // RD21.12：WTSQueryUserToken 来的令牌有组处于 deny-only（如登录会话 SID），
+                // 带着它拉起的子进程会被交互桌面拒之门外（SetCursorPos/AttachThreadInput
+                // ACCESS_DENIED、SendInput 假成功）。复制后把全部分组启用。失败只留痕不中断拉起。
+                if let Err(e) = enable_all_token_groups(primary.get()) {
+                    eprintln!("[rd] 启用令牌全部分组失败（注入可能被拒）：{e}");
+                }
+
+                let exe = std::env::current_exe().map_err(|e| format!("current_exe 失败：{e}"))?;
+                // 优先在受信任 Program Files 目录尝试 UIAccess；
+                // 插件实际安装在 ProgramData 下无法启用 UIAccess 时，回退使用用户自身已有的
+                // UAC 链接高完整性令牌（仅管理员存在），否则 Medium 进程向 High 窗口发 SendInput
+                // 会返回 sent=1 但被 UIPI 静默丢弃。
+                let mut ui_access = false;
+                if exe_in_program_files(&exe) {
+                    match enable_ui_access_token(primary.get()) {
+                        Ok(()) => ui_access = true,
+                        Err(e) => {
+                            eprintln!("[rd] 未启用 UIAccess（将回退链接令牌或普通令牌）：{e}")
+                        }
+                    }
+                }
+                if !ui_access {
+                    if let Some(elevated) = linked_elevated_token(primary.get()) {
+                        primary = elevated;
+                        if let Err(e) = enable_all_token_groups(primary.get()) {
+                            eprintln!("[rd] 启用链接令牌全部分组失败（注入可能被拒）：{e}");
+                        }
+                    }
+                }
+                (primary, ui_access, false, session)
+            }
+            LaunchTarget::SystemConsole(session) => {
+                let primary = create_system_console_token(session)?;
+                eprintln!(
+                    "[rd] 物理控制台无已登录用户令牌，改以 SYSTEM 拉起 Winlogon 登录代理 session={session}"
+                );
+                (primary, false, true, session)
+            }
+        };
 
         let exe = std::env::current_exe().map_err(|e| format!("current_exe 失败：{e}"))?;
-        // 优先在受信任 Program Files 目录尝试 UIAccess；
-        // 插件实际安装在 ProgramData 下无法启用 UIAccess 时，回退使用用户自身已有的
-        // UAC 链接高完整性令牌（仅管理员存在），否则 Medium 进程向 High 窗口发 SendInput
-        // 会返回 sent=1 但被 UIPI 静默丢弃。
-        let mut ui_access = false;
-        if exe_in_program_files(&exe) {
-            match enable_ui_access_token(primary.get()) {
-                Ok(()) => ui_access = true,
-                Err(e) => eprintln!("[rd] 未启用 UIAccess（将回退链接令牌或普通令牌）：{e}"),
-            }
-        }
-        if !ui_access {
-            if let Some(elevated) = linked_elevated_token(primary.get()) {
-                primary = elevated;
-                if let Err(e) = enable_all_token_groups(primary.get()) {
-                    eprintln!("[rd] 启用链接令牌全部分组失败（注入可能被拒）：{e}");
-                }
-            }
-        }
 
         // 匿名管道：父写 → 子 stdin；子 stdout → 父 stdout；子 stderr → 父 stderr（独立管道！
         // RD21.14：旧实现把 stderr 与 stdout 合并进同一管道直通父 stdout，任何子进程
@@ -515,8 +745,12 @@ pub fn relaunch_in_interactive_session() -> Result<(), String> {
         let exe_w = wide(&exe.to_string_lossy());
         let mut cmdline = wide(&format!("\"{}\"", exe.to_string_lossy()));
 
-        let desktop = wide("winsta0\\default");
-        let si = STARTUPINFOW {
+        let desktop = wide(if is_system_console {
+            "winsta0\\winlogon"
+        } else {
+            "winsta0\\default"
+        });
+        let mut si = STARTUPINFOW {
             cb: std::mem::size_of::<STARTUPINFOW>() as u32,
             lpDesktop: PWSTR(desktop.as_ptr() as *mut u16),
             dwFlags: STARTF_USESTDHANDLES,
@@ -549,6 +783,26 @@ pub fn relaunch_in_interactive_session() -> Result<(), String> {
             &si,
             &mut pi,
         );
+        if created.is_err() && is_system_console {
+            // 部分系统启动瞬间尚未暴露 winlogon 桌面句柄：回退 winsta0\default，子进程运行期再动态切换。
+            let fallback_desktop = wide("winsta0\\default");
+            si.lpDesktop = PWSTR(fallback_desktop.as_ptr() as *mut u16);
+            cmdline = wide(&format!("\"{}\"", exe.to_string_lossy()));
+            pi = PROCESS_INFORMATION::default();
+            created = CreateProcessAsUserW(
+                Some(primary.get()),
+                PCWSTR(exe_w.as_ptr()),
+                Some(PWSTR(cmdline.as_mut_ptr())),
+                None,
+                None,
+                true,
+                creation_flags,
+                env_arg,
+                PCWSTR::null(),
+                &si,
+                &mut pi,
+            );
+        }
         if created.is_err() && ui_access {
             // UIAccess 令牌对镜像签名/路径有额外要求；创建失败时取消该属性并重试一次普通令牌。
             eprintln!(
@@ -654,6 +908,35 @@ pub fn relaunch_in_interactive_session() -> Result<(), String> {
             });
         }
 
+        // 若是以 SYSTEM 控制台登录代理模式启动：监控物理控制台会话切换
+        // （例如用户在 Session 2 的 LogonUI 输入密码后切回既有的 Session 1），
+        // 一旦控制台切走即退出代理，交由宿主自动按新会话重新拉起。
+        let watch_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watch_handle = if is_system_console {
+            let done_t = watch_done.clone();
+            let child_proc_raw = pi.hProcess.0 as usize;
+            Some(std::thread::spawn(move || {
+                while !done_t.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    if done_t.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    if let Some(now_sid) = active_console_session_id() {
+                        if now_sid != session_id {
+                            eprintln!(
+                                "[rd] 物理控制台会话切换 old={session_id} new={now_sid}，终止旧 Winlogon 代理以重拉"
+                            );
+                            let h = HANDLE(child_proc_raw as *mut c_void);
+                            let _ = TerminateProcess(h, 0);
+                            break;
+                        }
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+
         // 子 stdout → 父 stdout。
         let mut child_out = std::fs::File::from_raw_handle(child_out_read.into_raw().0);
         if let Some(dup) = dup_std(GetStdHandle(STD_OUTPUT_HANDLE).unwrap_or_default()) {
@@ -676,6 +959,10 @@ pub fn relaunch_in_interactive_session() -> Result<(), String> {
                 }
             });
             let _ = WaitForSingleObject(pi.hProcess, u32::MAX);
+            watch_done.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(h) = watch_handle {
+                let _ = h.join();
+            }
             let mut code: u32 = 0;
             let _ = GetExitCodeProcess(pi.hProcess, &mut code);
             let _ = pump.join();
@@ -684,6 +971,10 @@ pub fn relaunch_in_interactive_session() -> Result<(), String> {
             std::process::exit(code as i32);
         }
         let _ = WaitForSingleObject(pi.hProcess, u32::MAX);
+        watch_done.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(h) = watch_handle {
+            let _ = h.join();
+        }
         let _ = CloseHandle(pi.hProcess);
         let _ = CloseHandle(pi.hThread);
         Ok(())
@@ -719,6 +1010,39 @@ mod pick_session_tests {
         assert_eq!(pick_interactive_session(&list), Some(1));
         assert_eq!(pick_interactive_session(&[]), None);
         assert_eq!(pick_interactive_session(&[cand(2, "Console", false)]), None);
+    }
+
+    #[test]
+    fn pick_launch_target_uses_system_console_only_when_no_user_session_available() {
+        use super::{pick_launch_target, LaunchTarget};
+
+        // 1) 控制台已登录 ⇒ 仍走最小权限 UserSession。
+        let logged_in = vec![cand(1, "RDP-Tcp#0", true), cand(2, "Console", true)];
+        assert_eq!(
+            pick_launch_target(&logged_in, Some(2)),
+            Some(LaunchTarget::UserSession(2))
+        );
+        // 2) 控制台锁屏/LogonUI 但仍有活跃 RDP ⇒ 不抢占活跃 RDP。
+        let active_rdp = vec![cand(2, "Console", false), cand(1, "RDP-Tcp#0", true)];
+        assert_eq!(
+            pick_launch_target(&active_rdp, Some(2)),
+            Some(LaunchTarget::UserSession(1))
+        );
+        // 3) 物理控制台处于 LogonUI（无任何可取令牌的活跃会话，包括 Session 1 已 Disc 的场景）
+        //    ⇒ 以 SYSTEM 控制台代理进入 Winlogon。
+        let logon_only = vec![cand(2, "Console", false)];
+        assert_eq!(
+            pick_launch_target(&logon_only, Some(2)),
+            Some(LaunchTarget::SystemConsole(2))
+        );
+        assert_eq!(
+            pick_launch_target(&[], Some(2)),
+            Some(LaunchTarget::SystemConsole(2))
+        );
+        // 4) 无效控制台会话 ID（0 或 u32::MAX）绝不误拉进 session 0。
+        assert_eq!(pick_launch_target(&[], Some(0)), None);
+        assert_eq!(pick_launch_target(&[], Some(u32::MAX)), None);
+        assert_eq!(pick_launch_target(&[], None), None);
     }
 
     #[test]

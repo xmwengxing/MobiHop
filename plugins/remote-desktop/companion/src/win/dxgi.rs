@@ -727,6 +727,9 @@ impl Capturer {
         if is_session_zero() {
             return Err(CaptureError::NotInteractiveSession);
         }
+        // SYSTEM 登录代理模式下，先让采集线程附着到当前输入桌面（Default 或 Winlogon），
+        // 再创建 D3D 设备与 DuplicateOutput，否则在锁屏/登录界面会被拒。
+        crate::win::input::ensure_capture_thread_desktop();
         let raw = enumerate_raw()?
             .into_iter()
             .find(|r| r.info.index == display_index)
@@ -861,8 +864,17 @@ impl Capturer {
                 return Ok(FrameStatus::Unchanged);
             }
             Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
-                // 锁屏 / UAC 时会反复 ACCESS_LOST：区分出来，别让上层以为只是分辨率变化。
+                // 锁屏 / UAC 时会反复 ACCESS_LOST：普通令牌上报 SecureDesktop，
+                // SYSTEM 代理可直接重绑 Winlogon/Default 桌面并重建采集源。
+                let is_system = crate::win::session::current_process_is_system();
                 return Err(match input_desktop_name() {
+                    Some(name)
+                        if is_system
+                            && (name.eq_ignore_ascii_case("winlogon")
+                                || name.eq_ignore_ascii_case("default")) =>
+                    {
+                        CaptureError::AccessLost
+                    }
                     Some(name) if !name.eq_ignore_ascii_case("default") => {
                         CaptureError::SecureDesktop(name)
                     }

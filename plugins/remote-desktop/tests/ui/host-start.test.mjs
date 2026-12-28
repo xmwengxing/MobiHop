@@ -330,8 +330,12 @@ test("设置页补齐 Phase 2~4 启动项入口：多端观摩、分辨率跟随
   assert.ok(appJs.includes("args.zakoDisplayMode = zako.value"), "被控启动参数缺少 zakoDisplayMode");
   assert.ok(appJs.includes("liveHost.shared_dir_names"), "设置页未对比运行中共享目录");
   assert.ok(appJs.includes("liveHost.zako_display_mode"), "设置页未对比运行中 ZakoDisplay 模式");
-  assert.ok(manifest.includes('version = "0.11.73"'), "插件版本应统一为 0.11.73");
-  assert.ok(html.includes("v0.11.73") && !html.includes("0.11.72"), "UI 版本号未刷新");
+  assert.ok(manifest.includes('version = "0.11.77"'), "插件版本应统一为 0.11.77");
+  assert.ok(html.includes("v0.11.77") && !html.includes("0.11.76"), "UI 版本号未刷新");
+  assert.ok(
+    appJs.includes("sessionInfo") && appJs.includes("console_logonui") && appJs.includes("Winlogon"),
+    "UI 应展示会话断开与 Winlogon 登录桌面状态提示",
+  );
 });
 
 test("共享目录与 ZakoDisplay 设置校验逻辑", () => {
@@ -393,5 +397,22 @@ test("查看器 Ctrl+V 不拦截原生 paste 事件且面板 IPv6 地址补方�
   assert.ok(
     appJs.includes('hostLabel.includes(":") && !hostLabel.startsWith("[")'),
     "IPv6 地址拼接端口时必须加方括号",
+  );
+});
+
+test("浏览器查看器监听 IME compositionend 并跳过组合态原始按键", () => {
+  const viewerHtml = readFileSync(
+    new URL("../../companion/assets/viewer.html", import.meta.url),
+    "utf8",
+  );
+  assert.ok(
+    viewerHtml.includes('addEventListener("compositionstart"') &&
+      viewerHtml.includes('addEventListener("compositionend"') &&
+      viewerHtml.includes('{ kind: "text", text: ev.data }'),
+    "viewer.html 缺少 IME composition 事件到 kind=text 的转发",
+  );
+  assert.ok(
+    viewerHtml.includes('ev.isComposing || imeComposing || ev.keyCode === 229 || ev.key === "Process"'),
+    "viewer.html keydown/keyup 未跳过 IME 组合态键码",
   );
 });

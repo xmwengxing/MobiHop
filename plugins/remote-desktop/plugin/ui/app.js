@@ -1,4 +1,4 @@
-/* 远程桌面插件 UI — RD21 (v0.11.73)，独立窗左导航四页重写。
+/* 远程桌面插件 UI — RD21 (v0.11.77)，独立窗左导航四页重写。
  *
  * 1. 回应宿主 plugin.hello / plugin.ping 握手；host.ready 后读配置并自动按设置启被控（D6）；
  * 2. 左导航四页：桌面墙（收藏巡检，单击观看 / 双击控制）、设备（组网列表直控 + 入站会话卡片）、
@@ -712,7 +712,7 @@
       ? "宿主已连接 · 协议 v" + (state.protocol || "?") + (state.nodeRunning ? " · 节点运行中" : " · 节点未运行")
       : "等待宿主握手…";
     $("plugin-version").textContent =
-      "v" + ((state.plugin && state.plugin.version) || "0.11.73") +
+      "v" + ((state.plugin && state.plugin.version) || "0.11.77") +
       (state.plugin ? " · " + (state.plugin.state === "enabled" ? "已启用" : String(state.plugin.state || "")) : "");
     $("local-vip").textContent = state.virtualIp || "—";
     $("inbound-count").textContent = String(inboundSessions().length);
@@ -722,9 +722,24 @@
       setDot("host-dot", "off");
       $("companion-hint").textContent = "宿主浏览器无 native.call：只能查看设备列表";
     } else if (host) {
-      $("host-state").textContent = "运行中";
-      setDot("host-dot", "ok");
-      $("companion-hint").textContent = "监听 " + (host.listen_addr || "");
+      const si = state.companion && state.companion.sessionInfo;
+      if (si && si.state === "disconnected") {
+        $("host-state").textContent = "会话断开";
+        setDot("host-dot", "wait");
+        $("companion-hint").textContent =
+          "当前会话已断开（Disc），无法采集桌面帧；请在本机解锁/切回物理控制台（或管理员执行 tscon " +
+          (si.sessionId ?? "<会话ID>") + " /dest:console）";
+      } else if (si && si.state === "console_logonui") {
+        $("host-state").textContent = si.canCaptureSecureDesktop ? "登录桌面" : "锁屏受限";
+        setDot("host-dot", si.canCaptureSecureDesktop ? "ok" : "wait");
+        $("companion-hint").textContent = si.canCaptureSecureDesktop
+          ? "已接入 Winlogon 登录桌面，可远程输入登录密码"
+          : "当前停留在锁屏/安全桌面（普通用户权限无法采集，需从系统服务以 SYSTEM 拉起）";
+      } else {
+        $("host-state").textContent = "运行中";
+        setDot("host-dot", "ok");
+        $("companion-hint").textContent = "监听 " + (host.listen_addr || "");
+      }
     } else if (blocker && blocker.code) {
       $("host-state").textContent = "无法开启";
       setDot("host-dot", "off");

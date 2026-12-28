@@ -2828,6 +2828,7 @@ async fn run_streaming_session(
         let shared = shared.clone();
         let ctrls = controls.clone();
         let drops = dropped_frames.clone();
+        let drops_sink = drops.clone();
         // RD21.14：sink 丢帧触发关键帧的共享限频时间戳（ms），与会话循环的限频各自独立兜底。
         let kf_last_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let kf_last_sink = kf_last_ms.clone();
@@ -2862,7 +2863,7 @@ async fn run_streaming_session(
                         }
                         if sink_awaiting_kf {
                             if !enc_frame.keyframe {
-                                drops.fetch_add(1, Ordering::Relaxed);
+                                drops_sink.fetch_add(1, Ordering::Relaxed);
                                 return Ok(());
                             }
                             sink_awaiting_kf = false;
@@ -2886,7 +2887,7 @@ async fn run_streaming_session(
                             shared_sink.frames_sent.fetch_add(1, Ordering::Relaxed);
                             shared_sink.bytes_sent.fetch_add(bytes, Ordering::Relaxed);
                         } else {
-                            drops.fetch_add(1, Ordering::Relaxed);
+                            drops_sink.fetch_add(1, Ordering::Relaxed);
                             // 丢帧即断参考链：阻断同 GOP 后续孤立 P 帧并尽快补关键帧（限频 120ms）。
                             sink_awaiting_kf = true;
                             let now_ms = std::time::SystemTime::now()
@@ -2923,13 +2924,14 @@ async fn run_streaming_session(
                             frames_sent: Some(stats.encoded_frames),
                             bytes_sent: Some(stats.encoded_bytes),
                             reason: Some(format!(
-                                "enc={} kind={} fresh={} repeated={} skipped={} qdrop={} avg_ms={:.2} p95_ms={:.2} lat_avg_ms={:.2}",
+                                "enc={} kind={} fresh={} repeated={} skipped={} qdrop={} sink_drop={} avg_ms={:.2} p95_ms={:.2} lat_avg_ms={:.2}",
                                 stats.encoder_name,
                                 stats.encoder_kind,
                                 stats.captured_fresh,
                                 stats.captured_repeated,
                                 stats.skipped_idle,
                                 stats.queue_dropped,
+                                drops.load(Ordering::Relaxed),
                                 stats.encode_call_avg_ms,
                                 stats.encode_call_p95_ms,
                                 stats.pipeline_latency_avg_ms
@@ -3043,6 +3045,8 @@ async fn run_streaming_session(
     let mut clip_deduper = crate::clipboard::ClipboardDeduper::new();
     let mut image_clip_deduper = crate::clipboard::ImageClipboardDeduper::new();
     let mut last_clip_fp: Option<String> = None;
+    let mut last_clip_seq: Option<u32> = crate::clipboard::clipboard_sequence_number();
+    let mut last_abr_diag_ms = 0u64;
     // Phase 3：延迟拉取式剪贴板——复制只发清单，拉取时再按块传输。
     let mut outgoing_clip_offer: Option<Arc<crate::clipboard_offer::LocalClipboardOffer>> = None;
     let mut viewer_clip_offer: Option<crate::clipboard_offer::ClipboardOffer> = None;
@@ -3173,6 +3177,14 @@ async fn run_streaming_session(
             _ = clip_poll.tick() => {
                 // P0-2：仅观看（无控制权）会话绝不自动推送宿主机剪贴板文本或收件箱文件。
                 if session_control.load(Ordering::Acquire) {
+                // 先查无锁 GetClipboardSequenceNumber()：未变化时直接跳过 3 次 blocking 剪贴板读取，
+                // 避免每 600ms 锁定剪贴板或因大图/网络路径拖住 ctrl_rx 输入循环。
+                let clip_seq = crate::clipboard::clipboard_sequence_number();
+                if clip_seq.is_some() && clip_seq == last_clip_seq {
+                    continue;
+                }
+                last_clip_seq = clip_seq;
+                let clip_started = std::time::Instant::now();
                 if let Ok(text) = tokio::task::spawn_blocking(crate::clipboard::read_system_text)
                     .await
                     .unwrap_or_else(|e| Err(format!("clipboard read task failed: {e}")))
@@ -3240,6 +3252,12 @@ async fn run_streaming_session(
                             }
                         }
                     }
+                }
+                let clip_elapsed_ms = clip_started.elapsed().as_millis();
+                if clip_elapsed_ms >= 50 {
+                    crate::log_diag(&format!(
+                        "[rd-clip] slow clipboard poll elapsed_ms={clip_elapsed_ms}"
+                    ));
                 }
                 }
             }
@@ -5659,6 +5677,26 @@ async fn run_streaming_session(
                         None
                     };
                     let bn = adaptive.last_bottleneck();
+                    if next_opt.is_some() || qd_sample.is_some_and(|qd| qd >= 150) {
+                        let now_log = now_epoch_ms();
+                        if next_opt.is_some() || now_log.saturating_sub(last_abr_diag_ms) >= 2000 {
+                            last_abr_diag_ms = now_log;
+                            let cur = next_opt.unwrap_or_else(|| adaptive.current());
+                            crate::log_diag(&format!(
+                                "[rd-host-abr] change={} bn={bn:?} {}x{}@{}fps {}kbps rtt_ms={:?} qd_ms={:?} enc_ms={:?} dec_q={:?} cong={}",
+                                next_opt.is_some(),
+                                cur.width,
+                                cur.height,
+                                cur.fps,
+                                cur.bitrate_bps / 1000,
+                                signals.rtt_ms,
+                                signals.queue_delay_ms,
+                                signals.encode_ms_max.map(|v| (v * 10.0).round() / 10.0),
+                                signals.decode_queue,
+                                signals.congestion
+                            ));
+                        }
+                    }
                     net_congested.store(
                         matches!(
                             bn,

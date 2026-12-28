@@ -288,6 +288,9 @@ impl InputBackend for X11InputBackend {
                         (api.fake_key)(self.dpy, keycode as c_uint, i32::from(*down), 0);
                     }
                 }
+                InputEvent::Text { .. } => {
+                    // X11 后端暂未接入 Unicode/IME 文本注入；仅忽略该事件避免中断会话。
+                }
             }
             (api.flush)(self.dpy);
         }

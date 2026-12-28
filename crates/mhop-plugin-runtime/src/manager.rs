@@ -130,6 +130,12 @@ impl NativeCompanionManager {
             if comp.is_running() {
                 return CompanionStatus::Running;
             }
+            let exit_info = comp.last_exit_summary();
+            warn!(
+                plugin_id,
+                exit = %exit_info,
+                "native companion exited unexpectedly (detected on status check)"
+            );
             guard.companion = None;
             guard.status = CompanionStatus::Failed;
         }
@@ -176,6 +182,7 @@ impl NativeCompanionManager {
                         true
                     }
                 } else {
+                    let exit_info = comp.last_exit_summary();
                     guard.companion = None;
                     guard.identity = None;
                     guard.tools.clear();
@@ -186,6 +193,13 @@ impl NativeCompanionManager {
                         guard.restarts = 0;
                     }
                     if guard.restarts >= MAX_AUTO_RESTARTS {
+                        tracing::error!(
+                            plugin_id,
+                            tool,
+                            exit = %exit_info,
+                            max_restarts = MAX_AUTO_RESTARTS,
+                            "native companion crashed repeatedly; giving up auto-restart"
+                        );
                         guard.status = CompanionStatus::Failed;
                         return Err(RuntimeError::Backend(format!(
                             "companion for {plugin_id} crashed repeatedly ({MAX_AUTO_RESTARTS} restarts); stop/re-enable plugin to retry"
@@ -197,6 +211,14 @@ impl NativeCompanionManager {
                     } else {
                         Duration::from_secs(1)
                     };
+                    warn!(
+                        plugin_id,
+                        tool,
+                        attempt = guard.restarts,
+                        backoff_ms = backoff.as_millis() as u64,
+                        exit = %exit_info,
+                        "native companion exited unexpectedly; scheduling auto-restart"
+                    );
                     std::thread::sleep(backoff);
                     true
                 }
@@ -248,11 +270,27 @@ impl NativeCompanionManager {
         // 按工具设超时：建连类工具（对端握手、拉起窗口）允许慢网络下用满上界，
         // 其余工具维持短超时快速失败。默认 5s 对连通性尝试太短——超时即被
         // NativeCompanion 杀进程，插件宿主会被反复重启拖入「永久连接中」。
+        let call_started = Instant::now();
         comp.set_timeout(companion_tool_timeout(tool));
         match comp.call_tool(tool, &arguments) {
             Ok(val) => Ok(val),
             Err(err) => {
-                if !comp.is_running() {
+                let still_running = comp.is_running();
+                let exit_info = if still_running {
+                    String::new()
+                } else {
+                    comp.last_exit_summary()
+                };
+                warn!(
+                    plugin_id,
+                    tool,
+                    elapsed_ms = call_started.elapsed().as_millis() as u64,
+                    still_running,
+                    exit = %exit_info,
+                    error = %err,
+                    "native companion tool call failed"
+                );
+                if !still_running {
                     guard.companion = None;
                     guard.status = CompanionStatus::Failed;
                 }

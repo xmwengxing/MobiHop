@@ -141,17 +141,17 @@ fn quic_transport_config() -> Arc<TransportConfig> {
             .try_into()
             .expect("valid idle timeout"),
     ));
-    // 高码率（30–50+ Mbps）调优：
-    // - datagram 收发缓冲提至 4 MiB，避免大关键帧突发时 quinn 静默丢弃旧 datagram；
-    // - 总接收/发送窗口提至 4 MiB、单向流窗口提至 1 MiB：旧 64 KiB 单流窗口在 50 Mbps 下
-    //   会让单帧 IDR 触发多 RTT 流控停顿；应用层 `prune_expired_frames` + `video_latency_budget_ms`
-    //   仍负责裁剪超时旧帧，防止多秒积压。
+    // 低延迟流控调优（避免单向流大窗口造成数秒缓冲膨胀同时掩盖 Ping 6ms）：
+    // - 32 Mbps @ 6ms RTT BDP 仅 24 KB，100 Mbps @ 20ms RTT BDP 为 250 KB；
+    // - 将单流接收窗口收紧到 256 KiB、发送窗口 512 KiB、总接收窗口 1 MiB，
+    //   在保障高码率吞吐的同时将最坏单流队列积压压低 4×–8×；
+    // - datagram 收发缓冲维持 4 MiB，供显式 Datagram 实验模式承受大关键帧突发。
     tc.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
     tc.datagram_send_buffer_size(4 * 1024 * 1024);
     tc.max_concurrent_uni_streams(VarInt::from_u32(128));
-    tc.receive_window(VarInt::from_u32(4 * 1024 * 1024));
-    tc.stream_receive_window(VarInt::from_u32(1024 * 1024));
-    tc.send_window(4 * 1024 * 1024);
+    tc.receive_window(VarInt::from_u32(1024 * 1024));
+    tc.stream_receive_window(VarInt::from_u32(256 * 1024));
+    tc.send_window(512 * 1024);
     Arc::new(tc)
 }
 
@@ -619,6 +619,7 @@ fn spawn_quic_pumps(
         let budget_ms = video_latency_budget_ms();
         let mut awaiting_keyframe = false;
         let mut next_pace_at = tokio::time::Instant::now();
+        let mut last_slow_log_ms = 0u64;
         while let Some(first) = video_out_rx.recv().await {
             let mut batch: Vec<WireVideoFrame> = vec![first];
             while batch.len() <= 16 {
@@ -642,6 +643,14 @@ fn spawn_quic_pumps(
             let pruned = prune_expired_frames(&mut batch, now_epoch_ms(), budget_ms);
             if pruned > 0 {
                 send_errors.fetch_add(pruned, Ordering::Relaxed);
+                let now_log = now_epoch_ms();
+                if now_log.saturating_sub(last_slow_log_ms) >= 2000 {
+                    last_slow_log_ms = now_log;
+                    crate::log_diag(&format!(
+                        "[rd-transport] pruned {pruned} expired video frame(s) budget_ms={budget_ms} qd_ms={}",
+                        queue_delay_task.load(Ordering::Relaxed)
+                    ));
+                }
                 if batch.is_empty() {
                     // 整段过期 P 帧链已清空，跨批阻断同 GOP 后续孤立 P 帧，直至新关键帧到达。
                     awaiting_keyframe = true;
@@ -656,10 +665,15 @@ fn spawn_quic_pumps(
                     }
                     awaiting_keyframe = false;
                 }
-                // RD21.20：队列等待延迟 EMA（入队戳 → 写起始），喂 ABR 探针。
-                if frame.enqueued_ms > 0 {
-                    let wait = now_epoch_ms().saturating_sub(frame.enqueued_ms) as u32;
-                    update_queue_delay_ema(&queue_delay_task, wait);
+                // 先记录写前排队耗时；发送完成后再用「入队 → 写入完成」总驻留耗时覆盖 EMA，
+                // 把 QUIC 流控/拥塞反压阻塞时间也纳入 ABR 信号（避免 write_all 卡数秒而 qd 报 0ms）。
+                let pre_wait_ms = if frame.enqueued_ms > 0 {
+                    now_epoch_ms().saturating_sub(frame.enqueued_ms) as u32
+                } else {
+                    0
+                };
+                if qmode != QuicVideoMode::SingleUniStream && frame.enqueued_ms > 0 {
+                    update_queue_delay_ema(&queue_delay_task, pre_wait_ms);
                 }
                 // Phase 4：大帧微突发平滑 Pacing（按 2.2× 总预算码率，仅对 >24 KiB 大关键帧/大运动帧生效，
                 // 上限 35ms，防止单帧突发打爆 TUN/Wi-Fi 发送队列；普通小 P 帧零等待直发）。
@@ -783,14 +797,40 @@ fn spawn_quic_pumps(
                             }
                         }
                         let stream = uni.as_mut().expect("stream just opened");
-                        // 写超时按帧大小放宽（慢速链路上传大关键帧允许更久），上限 8s。
-                        let budget_secs = ((frame.data.len() as f64) / 200_000.0).clamp(2.0, 8.0);
+                        // 写超时按帧大小收紧到 0.6s..2.0s：在 2 Mbps 下 150KB 关键帧仍可完成，
+                        // 同时避免链路拥塞或对端解码反压时单次写卡死 2–8s。
+                        let budget_secs = ((frame.data.len() as f64) / 250_000.0).clamp(0.6, 2.0);
+                        let write_started = std::time::Instant::now();
                         let write_res =
                             tokio::time::timeout(Duration::from_secs_f64(budget_secs), async {
                                 stream.write_all(&hdr).await?;
                                 stream.write_all(&frame.data).await
                             })
                             .await;
+                        let write_ms = write_started.elapsed().as_millis() as u32;
+                        let total_wait_ms = if frame.enqueued_ms > 0 {
+                            now_epoch_ms().saturating_sub(frame.enqueued_ms) as u32
+                        } else {
+                            write_ms
+                        };
+                        update_queue_delay_ema(&queue_delay_task, total_wait_ms);
+                        if write_ms >= 100 || !matches!(write_res, Ok(Ok(()))) {
+                            let now_log = now_epoch_ms();
+                            if now_log.saturating_sub(last_slow_log_ms) >= 2000 {
+                                last_slow_log_ms = now_log;
+                                crate::log_diag(&format!(
+                                    "[rd-transport] slow_video_write ok={} kf={} bytes={} pre_ms={} write_ms={} total_ms={} qd_ema_ms={} rate_kbps={}",
+                                    matches!(write_res, Ok(Ok(()))),
+                                    frame.keyframe,
+                                    frame.data.len(),
+                                    pre_wait_ms,
+                                    write_ms,
+                                    total_wait_ms,
+                                    queue_delay_task.load(Ordering::Relaxed),
+                                    rate_bps / 1000
+                                ));
+                            }
+                        }
                         match write_res {
                             Ok(Ok(())) => {
                                 datagrams_sent_task.fetch_add(1, Ordering::Relaxed);

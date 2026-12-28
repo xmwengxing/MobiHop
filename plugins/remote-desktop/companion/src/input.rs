@@ -84,6 +84,10 @@ pub enum InputEvent {
         code: String,
         down: bool,
     },
+    /// IME 提交或 Unicode 文本输入（如中文输入法上屏字符，UTF-8，注入端按 UTF-16 `KEYEVENTF_UNICODE` 处理）。
+    Text {
+        text: String,
+    },
 }
 
 /// 目标显示器与虚拟桌面的矩形，用于精确的多显示器 + DPI 坐标映射。
@@ -231,7 +235,8 @@ impl<B: InputBackend> InputTracker<B> {
             InputEvent::MouseMove { .. }
             | InputEvent::MouseMoveRel { .. }
             | InputEvent::MouseWheel { .. }
-            | InputEvent::WheelSmooth { .. } => {}
+            | InputEvent::WheelSmooth { .. }
+            | InputEvent::Text { .. } => {}
             InputEvent::Pointer {
                 pointer_kind,
                 pointer_id,
@@ -515,6 +520,22 @@ mod tests {
         assert_eq!(dom_code_to_vk("F12"), Some((0x7B, false)));
         assert_eq!(dom_code_to_vk("ArrowUp"), Some((0x26, true)));
         assert_eq!(dom_code_to_vk("UnknownKey"), None);
+    }
+
+    #[test]
+    fn text_event_roundtrips_and_never_sticks_held_count() {
+        let ev = InputEvent::Text {
+            text: "你好，MobiHop！😀".into(),
+        };
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(json.contains("\"kind\":\"text\""));
+        let decoded: InputEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, ev);
+
+        let mut tracker = InputTracker::new(MockBackend::default());
+        tracker.inject(&decoded).unwrap();
+        assert_eq!(tracker.held_count(), 0);
+        assert_eq!(tracker.backend().events, vec![ev]);
     }
 
     #[test]

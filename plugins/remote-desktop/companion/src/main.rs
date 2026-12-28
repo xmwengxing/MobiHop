@@ -7,6 +7,9 @@ use std::io::{self, BufRead, Write};
 
 use mrd_companion::Companion;
 
+#[cfg(windows)]
+static CRASH_LOG_HANDLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// 把本进程 stderr 重定向到数据目录日志文件（宿主以 null/piped 方式拉起
 /// companion 时 eprintln 诊断会丢失，真机排查只能靠此文件：
 /// `%LOCALAPPDATA%\MobiHop\remote-desktop\rd-companion.log`，约 4MB 轮转）。
@@ -38,6 +41,10 @@ fn redirect_stderr_to_log() {
         return;
     };
     let handle = windows::Win32::Foundation::HANDLE(file.as_raw_handle());
+    CRASH_LOG_HANDLE.store(
+        file.as_raw_handle() as usize,
+        std::sync::atomic::Ordering::SeqCst,
+    );
     unsafe {
         let _ = windows::Win32::System::Console::SetStdHandle(
             windows::Win32::System::Console::STD_ERROR_HANDLE,
@@ -46,6 +53,176 @@ fn redirect_stderr_to_log() {
     }
     // 句柄必须活满进程周期：泄漏 File（不关闭），fd 由 OS 在退出时回收。
     std::mem::forget(file);
+}
+
+#[cfg(windows)]
+mod crash_filter {
+    use core::ffi::c_void;
+    use std::sync::atomic::Ordering;
+
+    #[repr(C)]
+    struct ExceptionRecord {
+        exception_code: u32,
+        exception_flags: u32,
+        exception_record: *const ExceptionRecord,
+        exception_address: *const c_void,
+        number_parameters: u32,
+    }
+
+    #[repr(C)]
+    struct ExceptionPointers {
+        exception_record: *const ExceptionRecord,
+        context_record: *const c_void,
+    }
+
+    type UnhandledExceptionFilter = unsafe extern "system" fn(*const ExceptionPointers) -> i32;
+
+    extern "system" {
+        fn SetUnhandledExceptionFilter(
+            filter: Option<UnhandledExceptionFilter>,
+        ) -> Option<UnhandledExceptionFilter>;
+        fn GetModuleHandleExW(flags: u32, name: *const u16, module: *mut *mut c_void) -> i32;
+        fn GetModuleFileNameW(module: *mut c_void, filename: *mut u16, size: u32) -> u32;
+        fn GetCurrentThreadId() -> u32;
+        fn WriteFile(
+            file: *mut c_void,
+            buffer: *const u8,
+            bytes_to_write: u32,
+            bytes_written: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
+    }
+
+    struct StackBuf {
+        data: [u8; 512],
+        len: usize,
+    }
+
+    impl StackBuf {
+        fn new() -> Self {
+            Self {
+                data: [0; 512],
+                len: 0,
+            }
+        }
+        fn push_bytes(&mut self, bytes: &[u8]) {
+            let room = self.data.len().saturating_sub(self.len);
+            let n = bytes.len().min(room);
+            self.data[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+            self.len += n;
+        }
+        fn push_hex(&mut self, mut val: u64, min_digits: usize) {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut tmp = [0u8; 16];
+            let mut i = 0;
+            while val > 0 || i < min_digits {
+                tmp[i] = HEX[(val & 0xf) as usize];
+                val >>= 4;
+                i += 1;
+            }
+            while i > 0 {
+                i -= 1;
+                self.push_bytes(&tmp[i..i + 1]);
+            }
+        }
+        fn push_dec(&mut self, mut val: u64) {
+            let mut tmp = [0u8; 20];
+            let mut i = 0;
+            if val == 0 {
+                self.push_bytes(b"0");
+                return;
+            }
+            while val > 0 {
+                tmp[i] = b'0' + (val % 10) as u8;
+                val /= 10;
+                i += 1;
+            }
+            while i > 0 {
+                i -= 1;
+                self.push_bytes(&tmp[i..i + 1]);
+            }
+        }
+    }
+
+    unsafe extern "system" fn filter(info: *const ExceptionPointers) -> i32 {
+        let handle = super::CRASH_LOG_HANDLE.load(Ordering::Relaxed) as *mut c_void;
+        if handle.is_null() || info.is_null() {
+            return 0;
+        }
+        let rec = (*info).exception_record;
+        if rec.is_null() {
+            return 0;
+        }
+        let code = (*rec).exception_code;
+        let addr = (*rec).exception_address as usize;
+        let tid = GetCurrentThreadId();
+        let pid = std::process::id();
+
+        let mut buf = StackBuf::new();
+        buf.push_bytes(b"[crash pid=");
+        buf.push_dec(pid as u64);
+        buf.push_bytes(b" tid=");
+        buf.push_dec(tid as u64);
+        buf.push_bytes(b"] unhandled SEH exception code=0x");
+        buf.push_hex(code as u64, 8);
+        buf.push_bytes(b" addr=0x");
+        buf.push_hex(addr as u64, 1);
+
+        // GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | UNCHANGED_REFCOUNT
+        let mut hmod: *mut c_void = core::ptr::null_mut();
+        if GetModuleHandleExW(6, addr as *const u16, &mut hmod) != 0 && !hmod.is_null() {
+            let mut name_w = [0u16; 260];
+            let n = GetModuleFileNameW(hmod, name_w.as_mut_ptr(), name_w.len() as u32) as usize;
+            buf.push_bytes(b" mod=");
+            let start = name_w[..n]
+                .iter()
+                .rposition(|&c| c == b'\\' as u16 || c == b'/' as u16)
+                .map(|p| p + 1)
+                .unwrap_or(0);
+            for &ch in &name_w[start..n] {
+                let b = if ch < 0x80 { ch as u8 } else { b'?' };
+                buf.push_bytes(&[b]);
+            }
+            buf.push_bytes(b"+0x");
+            buf.push_hex(addr.saturating_sub(hmod as usize) as u64, 1);
+        }
+        buf.push_bytes(b"\r\n");
+        let mut written = 0u32;
+        let _ = WriteFile(
+            handle,
+            buf.data.as_ptr(),
+            buf.len as u32,
+            &mut written,
+            core::ptr::null_mut(),
+        );
+        // EXCEPTION_CONTINUE_SEARCH: 保留系统 WER / CrashDumps 正常生成转储。
+        0
+    }
+
+    pub fn install() {
+        unsafe {
+            let _ = SetUnhandledExceptionFilter(Some(filter));
+        }
+    }
+}
+
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("unnamed");
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "<non-string panic payload>".to_string()
+        };
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown>".to_string());
+        mrd_companion::log_diag(&format!("[panic] thread={name} at {loc}: {payload}"));
+    }));
 }
 
 fn main() {
@@ -89,6 +266,9 @@ fn main() {
     // 重拉起回退/附着处理完之后再落日志：存活进程即最终进程，路径不漂。
     #[cfg(windows)]
     redirect_stderr_to_log();
+    install_panic_hook();
+    #[cfg(windows)]
+    crash_filter::install();
     mrd_companion::log_diag(&format!(
         "companion started v{} log={:?}",
         env!("CARGO_PKG_VERSION"),
@@ -102,21 +282,26 @@ fn main() {
     // 绝不在 initialize 握手之前同步执行 maybe_autostart_host()，避免慢机上 DXGI/QUIC 初始化
     // 超过宿主 initialize 超时而被 kill_tree 误杀（被控自启由 mhop-rpc 在启用/就绪时异步触发）。
 
+    let mut exit_reason = "stdin_eof".to_string();
+    let mut lines_handled: u64 = 0;
     for line in stdin.lock().lines() {
         let line = match line {
             Ok(line) => line,
             Err(error) => {
+                exit_reason = format!("stdin_read_error:{error}");
                 eprintln!("stdin read error: {error}");
                 break;
             }
         };
+        lines_handled += 1;
         if let Some(response) = companion.handle_line(&line) {
-            if writeln!(out, "{response}")
-                .and_then(|_| out.flush())
-                .is_err()
-            {
+            if let Err(error) = writeln!(out, "{response}").and_then(|_| out.flush()) {
+                exit_reason = format!("stdout_write_error:{error}");
                 break;
             }
         }
     }
+    mrd_companion::log_diag(&format!(
+        "companion exiting reason={exit_reason} lines={lines_handled}"
+    ));
 }

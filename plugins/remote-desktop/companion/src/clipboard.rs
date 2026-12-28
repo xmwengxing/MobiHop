@@ -263,6 +263,19 @@ impl ClipboardDeduper {
     }
 }
 
+/// 查询系统剪贴板变更序号（Windows 走无锁 `GetClipboardSequenceNumber()`）；
+/// 其他平台返回 `None`，调用方保持原有轮询逻辑。
+pub fn clipboard_sequence_number() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        win_clip::sequence_number()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// 读取当前系统剪贴板文本。
 pub fn read_system_text() -> Result<String, String> {
     #[cfg(windows)]
@@ -724,6 +737,7 @@ mod win_clip {
     type DragQueryFileWFn = unsafe extern "system" fn(*mut c_void, u32, *mut u16, u32) -> u32;
     type OpenInputDesktopFn = unsafe extern "system" fn(u32, i32, u32) -> usize;
     type SetThreadDesktopFn = unsafe extern "system" fn(usize) -> i32;
+    type GetClipboardSequenceNumberFn = unsafe extern "system" fn() -> u32;
 
     struct ClipApi {
         open: OpenClipboardFn,
@@ -731,6 +745,7 @@ mod win_clip {
         empty: EmptyClipboardFn,
         get_data: GetClipboardDataFn,
         set_data: SetClipboardDataFn,
+        get_seq: Option<GetClipboardSequenceNumberFn>,
         global_alloc: GlobalAllocFn,
         global_free: GlobalFreeFn,
         global_lock: GlobalLockFn,
@@ -804,6 +819,7 @@ mod win_clip {
                 empty: sym(user, s!("EmptyClipboard"))?,
                 get_data: sym(user, s!("GetClipboardData"))?,
                 set_data: sym(user, s!("SetClipboardData"))?,
+                get_seq: sym(user, s!("GetClipboardSequenceNumber")),
                 global_alloc: sym(k32, s!("GlobalAlloc"))?,
                 global_free: sym(k32, s!("GlobalFree"))?,
                 global_lock: sym(k32, s!("GlobalLock"))?,
@@ -816,6 +832,11 @@ mod win_clip {
             })
         })
         .as_ref()
+    }
+
+    pub fn sequence_number() -> Option<u32> {
+        let a = api()?;
+        a.get_seq.map(|f| unsafe { f() })
     }
 
     pub fn read_text() -> Result<String, String> {

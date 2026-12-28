@@ -415,6 +415,9 @@ impl InputBackend for CGEventInputBackend {
                     }
                 }
             }
+            InputEvent::Text { .. } => {
+                // macOS 原生后端暂未接入 Unicode/IME 文本注入；仅忽略该事件避免中断会话。
+            }
         }
         if !source.is_null() {
             unsafe { crate::macos::screen::cf_release(source) };
