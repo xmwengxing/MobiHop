@@ -19,6 +19,7 @@ type CGEventSourceCreateFn = unsafe extern "C" fn(c_int) -> CGEventSourceRef;
 type CGEventCreateMouseFn =
     unsafe extern "C" fn(CGEventSourceRef, c_int, CGPoint, c_int) -> CGEventRef;
 type CGEventCreateKeyboardFn = unsafe extern "C" fn(CGEventSourceRef, u16, bool) -> CGEventRef;
+type CGEventKeyboardSetUnicodeStringFn = unsafe extern "C" fn(CGEventRef, usize, *const u16);
 type CGEventPostFn = unsafe extern "C" fn(c_int, CGEventRef);
 type CGEventCreateScrollWheelEventFn =
     unsafe extern "C" fn(CGEventSourceRef, c_int, u32, i32, ...) -> CGEventRef;
@@ -56,6 +57,7 @@ struct CGEventApi {
     source_create: CGEventSourceCreateFn,
     create_mouse: CGEventCreateMouseFn,
     create_keyboard: CGEventCreateKeyboardFn,
+    set_unicode: Option<CGEventKeyboardSetUnicodeStringFn>,
     create_scroll: Option<CGEventCreateScrollWheelEventFn>,
     set_flags: Option<CGEventSetFlagsFn>,
     set_field: Option<CGEventSetIntegerValueFieldFn>,
@@ -86,6 +88,7 @@ fn api() -> Option<&'static CGEventApi> {
                 source_create: sym(h, b"CGEventSourceCreate\0")?,
                 create_mouse: sym(h, b"CGEventCreateMouseEvent\0")?,
                 create_keyboard: sym(h, b"CGEventCreateKeyboardEvent\0")?,
+                set_unicode: sym(h, b"CGEventKeyboardSetUnicodeString\0"),
                 create_scroll: sym(h, b"CGEventCreateScrollWheelEvent\0"),
                 set_flags: sym(h, b"CGEventSetFlags\0"),
                 set_field: sym(h, b"CGEventSetIntegerValueField\0"),
@@ -415,8 +418,46 @@ impl InputBackend for CGEventInputBackend {
                     }
                 }
             }
-            InputEvent::Text { .. } => {
-                // macOS 原生后端暂未接入 Unicode/IME 文本注入；仅忽略该事件避免中断会话。
+            InputEvent::Text { text } => {
+                let Some(set_unicode) = a.set_unicode else {
+                    if !source.is_null() {
+                        unsafe { crate::macos::screen::cf_release(source) };
+                    }
+                    return Err("CGEventKeyboardSetUnicodeString unavailable".into());
+                };
+                // 按完整 Unicode 标量值切块（每块 ≤ 20 个 UTF-16 码元，不拆代理对）。
+                let mut chunk: Vec<u16> = Vec::with_capacity(20);
+                let emit = |buf: &[u16]| {
+                    if buf.is_empty() {
+                        return;
+                    }
+                    for down in [true, false] {
+                        let ev = unsafe { (a.create_keyboard)(source, 0, down) };
+                        if !ev.is_null() {
+                            if let Some(set) = a.set_flags {
+                                unsafe { set(ev, 0) };
+                            }
+                            unsafe {
+                                set_unicode(ev, buf.len(), buf.as_ptr());
+                                (a.post)(HID_TAP, ev);
+                                crate::macos::screen::cf_release(ev);
+                            }
+                        }
+                    }
+                };
+                for ch in text.chars() {
+                    if ch == '\0' {
+                        continue;
+                    }
+                    let mut tmp = [0u16; 2];
+                    let encoded = ch.encode_utf16(&mut tmp);
+                    if chunk.len() + encoded.len() > 20 {
+                        emit(&chunk);
+                        chunk.clear();
+                    }
+                    chunk.extend_from_slice(encoded);
+                }
+                emit(&chunk);
             }
         }
         if !source.is_null() {

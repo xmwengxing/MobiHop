@@ -189,7 +189,7 @@ pub fn list_displays() -> Result<Vec<DisplayInfo>, CaptureError> {
 
 use std::ptr;
 
-// CoreGraphics / CoreFoundation 在 macOS 上不是默认链接库，链接器参数在 build.rs 里按平台加。
+// CoreGraphics / CoreFoundation 与 ScreenCaptureKit 桥接（链接器参数在 build.rs 按平台加）。
 unsafe extern "C" {
     fn CGDisplayCreateImageForRect(display: CGDirectDisplayId, rect: CGRect) -> *mut c_void;
     fn CGImageGetWidth(img: *mut c_void) -> usize;
@@ -201,10 +201,72 @@ unsafe extern "C" {
     fn CFDataGetBytePtr(data: *mut c_void) -> *const u8;
     fn CFDataGetLength(data: *mut c_void) -> isize;
     fn CFRelease(obj: *const c_void);
+
+    fn mrd_sck_create(
+        display_id: u32,
+        width: u32,
+        height: u32,
+        shows_cursor: c_int,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> *mut c_void;
+    fn mrd_sck_next_frame(
+        ctx: *mut c_void,
+        timeout_ms: u32,
+        dst_bgra: *mut u8,
+        dst_w: u32,
+        dst_h: u32,
+        out_w: *mut u32,
+        out_h: *mut u32,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> c_int;
+    fn mrd_sck_set_shows_cursor(ctx: *mut c_void, shows_cursor: c_int);
+    fn mrd_sck_destroy(ctx: *mut c_void);
+    pub fn mrd_macos_pasteboard_change_count() -> u32;
 }
 use crate::video::{BgraFrame, FrameSource, FrameStatus};
 
-/// 用已废弃但仍可用的 `CGDisplayCreateImageForRect` 抓一帧（macOS 15 起需 TCC，返回 null）。
+fn c_err_string(buf: &[c_char]) -> String {
+    let bytes: Vec<u8> = buf
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// 采样 BGRA 帧上/中/下三行的平均亮度（仅用于首次采集诊断日志）。
+fn sample_row_luma(frame: &BgraFrame, y: u32) -> f32 {
+    if frame.width == 0 || frame.height == 0 {
+        return 0.0;
+    }
+    let row = y.min(frame.height - 1) as usize;
+    let stride = frame.width as usize * 4;
+    let step = (frame.width as usize / 64).max(1);
+    let mut sum = 0.0f32;
+    let mut count = 0u32;
+    let mut x = 0usize;
+    while x < frame.width as usize {
+        let off = row * stride + x * 4;
+        if off + 2 < frame.data.len() {
+            let b = frame.data[off] as f32;
+            let g = frame.data[off + 1] as f32;
+            let r = frame.data[off + 2] as f32;
+            sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            count += 1;
+        }
+        x += step;
+    }
+    if count == 0 {
+        0.0
+    } else {
+        sum / count as f32
+    }
+}
+
+/// 回退抓图：`CGDisplayCreateImageForRect`（macOS 14+ 已废弃，仅在 ScreenCaptureKit 不可用时使用）。
+/// `CFRelease(img)` 必须在像素拷贝完成后再执行，避免提前释放懒映射表面。
 pub fn grab_display_cg(display: CGDirectDisplayId, w: u32, h: u32) -> Option<BgraFrame> {
     let rect = CGRect {
         origin: CGPoint { x: 0.0, y: 0.0 },
@@ -231,21 +293,48 @@ pub fn grab_display_cg(display: CGDirectDisplayId, w: u32, h: u32) -> Option<Bgr
     } else {
         unsafe { CGDataProviderCopyData(provider) }
     };
-    unsafe { CFRelease(img) };
     if data.is_null() {
+        unsafe { CFRelease(img) };
         return None;
     }
     let raw_len = unsafe { CFDataGetLength(data) };
     let ptr_ = unsafe { CFDataGetBytePtr(data) };
     if ptr_.is_null() || iw == 0 || ih == 0 {
-        unsafe { CFRelease(data) };
+        unsafe {
+            CFRelease(data);
+            CFRelease(img);
+        }
         return None;
     }
     // P0-11：严格校验像素格式与行步幅，避免对 CFData 缓冲区越界读。
-    let row_bytes = iw.checked_mul(4)?;
-    let needed = (ih - 1).checked_mul(bpr)?.checked_add(row_bytes)?;
+    let row_bytes = match iw.checked_mul(4) {
+        Some(v) => v,
+        None => {
+            unsafe {
+                CFRelease(data);
+                CFRelease(img);
+            }
+            return None;
+        }
+    };
+    let needed = match (ih - 1)
+        .checked_mul(bpr)
+        .and_then(|v| v.checked_add(row_bytes))
+    {
+        Some(v) => v,
+        None => {
+            unsafe {
+                CFRelease(data);
+                CFRelease(img);
+            }
+            return None;
+        }
+    };
     if bpp != 32 || bpr < row_bytes || raw_len < 0 || (raw_len as usize) < needed {
-        unsafe { CFRelease(data) };
+        unsafe {
+            CFRelease(data);
+            CFRelease(img);
+        }
         return None;
     }
     let mut frame = BgraFrame::new(iw as u32, ih as u32);
@@ -258,7 +347,10 @@ pub fn grab_display_cg(display: CGDirectDisplayId, w: u32, h: u32) -> Option<Bgr
             );
         }
     }
-    unsafe { CFRelease(data) };
+    unsafe {
+        CFRelease(data);
+        CFRelease(img);
+    }
     Some(frame)
 }
 
@@ -271,20 +363,35 @@ pub unsafe fn cf_release(obj: *mut std::ffi::c_void) {
     CFRelease(obj);
 }
 
-/// ScreenCaptureKit 采集源。
-///
-/// 每次 `next_frame` 用 `CGDisplayCreateImageForRect` 拉一帧：该 API 虽在 macOS 15 被标记废弃，
-/// 但需要与 ScreenCaptureKit 相同的 TCC 授权，且不需要 async 桥接；权限未授予时返回 null，
-/// 这里如实映射成 `CaptureError::SecureDesktop("Screen Recording permission not granted")`。
-/// TODO(RD17+): 改用 ScreenCaptureKit 的 `SCStream` 连续帧，减少每帧一次的 IPC 开销。
+struct SckHandle {
+    ptr: *mut c_void,
+}
+
+// `mrd_sck_*` 内部使用 pthread_mutex + 独立串行 dispatch queue 保护状态，跨线程移动安全。
+unsafe impl Send for SckHandle {}
+
+impl Drop for SckHandle {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { mrd_sck_destroy(self.ptr) };
+            self.ptr = ptr::null_mut();
+        }
+    }
+}
+
+/// macOS 屏幕采集源：优先 ScreenCaptureKit `SCStream` 连续帧（合成器同步、避免部分驱动下
+/// `CGDisplayCreateImageForRect` 返回上半黑屏帧），macOS < 12.3 或初始化失败时回退 CoreGraphics。
 pub struct ScreenCapturer {
     display_id: CGDirectDisplayId,
     /// 抓图请求使用的逻辑点尺寸（固定不变，绝不用输出图像的物理像素尺寸回填，
     /// 否则 Retina 2× 屏幕每帧区域都会翻倍直至 OOM）。
     logical_width: u32,
     logical_height: u32,
+    sck: Option<SckHandle>,
+    hide_cursor: bool,
     frame: BgraFrame,
     has_frame: bool,
+    first_frame_logged: bool,
 }
 
 impl ScreenCapturer {
@@ -320,23 +427,110 @@ impl ScreenCapturer {
             .nth(display.output_index as usize)
             .ok_or(CaptureError::NoSuchDisplay(display.index))?;
         let (w, h) = (display.width & !1, display.height & !1);
+        let mut err_buf = [0 as c_char; 256];
+        let sck_ptr = unsafe { mrd_sck_create(id, w, h, 1, err_buf.as_mut_ptr(), err_buf.len()) };
+        let sck = if !sck_ptr.is_null() {
+            crate::log_diag(&format!(
+                "[rd-mac-capture] ScreenCaptureKit active display_id={id} size={w}x{h}"
+            ));
+            Some(SckHandle { ptr: sck_ptr })
+        } else {
+            let reason = c_err_string(&err_buf);
+            crate::log_diag(&format!(
+                "[rd-mac-capture] ScreenCaptureKit unavailable ({reason}); falling back to CGDisplayCreateImageForRect display_id={id} size={w}x{h}"
+            ));
+            None
+        };
         Ok(Self {
             display_id: id,
             logical_width: w,
             logical_height: h,
+            sck,
+            hide_cursor: false,
             frame: BgraFrame::new(w, h),
             has_frame: false,
+            first_frame_logged: false,
         })
+    }
+
+    fn log_first_frame(&mut self, backend: &str) {
+        if self.first_frame_logged {
+            return;
+        }
+        self.first_frame_logged = true;
+        let top = sample_row_luma(&self.frame, 8);
+        let mid = sample_row_luma(&self.frame, self.frame.height / 2);
+        let bot = sample_row_luma(&self.frame, self.frame.height.saturating_sub(8));
+        crate::log_diag(&format!(
+            "[rd-mac-capture] first frame backend={backend} {}x{} luma(top={top:.1},mid={mid:.1},bot={bot:.1})",
+            self.frame.width, self.frame.height
+        ));
     }
 }
 
 impl FrameSource for ScreenCapturer {
-    fn next_frame(&mut self, _timeout_ms: u32) -> Result<FrameStatus, CaptureError> {
+    fn set_hide_video_cursor(&mut self, hide: bool) {
+        if self.hide_cursor == hide {
+            return;
+        }
+        self.hide_cursor = hide;
+        if let Some(sck) = &self.sck {
+            unsafe { mrd_sck_set_shows_cursor(sck.ptr, if hide { 0 } else { 1 }) };
+        }
+    }
+
+    fn next_frame(&mut self, timeout_ms: u32) -> Result<FrameStatus, CaptureError> {
+        if let Some(sck) = &self.sck {
+            let mut err_buf = [0 as c_char; 256];
+            let mut out_w: u32 = 0;
+            let mut out_h: u32 = 0;
+            for attempt in 0..2 {
+                let rc = unsafe {
+                    mrd_sck_next_frame(
+                        sck.ptr,
+                        if attempt == 0 { timeout_ms } else { 0 },
+                        self.frame.data.as_mut_ptr(),
+                        self.frame.width,
+                        self.frame.height,
+                        &mut out_w,
+                        &mut out_h,
+                        err_buf.as_mut_ptr(),
+                        err_buf.len(),
+                    )
+                };
+                match rc {
+                    1 => {
+                        self.has_frame = true;
+                        self.log_first_frame("sck");
+                        return Ok(FrameStatus::Fresh);
+                    }
+                    0 => return Ok(FrameStatus::Unchanged),
+                    2 if attempt == 0 && out_w >= 2 && out_h >= 2 => {
+                        self.frame = BgraFrame::new(out_w, out_h);
+                    }
+                    _ => {
+                        if screen_capture_allowed() == Some(false) {
+                            return Err(CaptureError::SecureDesktop(
+                                "macOS Screen Recording permission revoked".to_string(),
+                            ));
+                        }
+                        let reason = c_err_string(&err_buf);
+                        crate::log_diag(&format!(
+                            "[rd-mac-capture] ScreenCaptureKit stream error rc={rc}: {reason}"
+                        ));
+                        return Err(CaptureError::AccessLost);
+                    }
+                }
+            }
+            return Ok(FrameStatus::Unchanged);
+        }
+
         let grab = grab_display_cg(self.display_id, self.logical_width, self.logical_height);
         match grab {
             Some(f) => {
                 self.frame = f;
                 self.has_frame = true;
+                self.log_first_frame("cg");
                 Ok(FrameStatus::Fresh)
             }
             None => {

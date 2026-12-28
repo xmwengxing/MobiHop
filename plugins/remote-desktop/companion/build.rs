@@ -31,18 +31,78 @@ fn main() {
         }
     }
     if target_os == "macos" {
+        println!("cargo:rerun-if-changed=src/macos/sck_capture.m");
         // macOS 后端（`src/macos/*.rs`）直接声明 CoreFoundation / CoreGraphics /
         // CoreMedia / CoreVideo / VideoToolbox / AudioToolbox 的 C 符号，需要显式
         // 链接系统框架（macOS 上系统框架不会默认参与链接）。
         for framework in [
+            "AppKit",
             "CoreFoundation",
             "CoreGraphics",
             "CoreMedia",
             "CoreVideo",
             "VideoToolbox",
             "AudioToolbox",
+            "Foundation",
         ] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
+        // ScreenCaptureKit 自 macOS 12.3 起可用；weak link 保证低版本仍能加载并回退 CoreGraphics。
+        println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit");
+        println!("cargo:rustc-link-lib=objc");
+
+        let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+        let obj = out_dir.join("sck_capture.o");
+        let lib = out_dir.join("libmrd_sck.a");
+        let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+        let clang_arch = match target_arch.as_str() {
+            "aarch64" => "arm64",
+            "x86_64" => "x86_64",
+            other => panic!("unsupported macOS target arch: {other}"),
+        };
+        let min_os =
+            std::env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| "11.0".to_string());
+        let clang_target = format!("{clang_arch}-apple-macosx{min_os}");
+        let sdk = std::process::Command::new("xcrun")
+            .args(["--show-sdk-path"])
+            .output()
+            .expect("failed to invoke xcrun --show-sdk-path");
+        assert!(sdk.status.success(), "xcrun --show-sdk-path failed");
+        let sdk_path = String::from_utf8(sdk.stdout)
+            .expect("xcrun sdk path utf8")
+            .trim()
+            .to_string();
+
+        let status = std::process::Command::new("clang")
+            .args([
+                "-c",
+                "-fobjc-arc",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Wno-unused-parameter",
+                "-target",
+                &clang_target,
+                "-isysroot",
+                &sdk_path,
+                "-o",
+            ])
+            .arg(&obj)
+            .arg("src/macos/sck_capture.m")
+            .status()
+            .expect("failed to invoke clang for sck_capture.m");
+        assert!(status.success(), "clang failed to compile sck_capture.m");
+
+        let _ = std::fs::remove_file(&lib);
+        let ar_status = std::process::Command::new("ar")
+            .arg("rcs")
+            .arg(&lib)
+            .arg(&obj)
+            .status()
+            .expect("failed to invoke ar for libmrd_sck.a");
+        assert!(ar_status.success(), "ar failed to create libmrd_sck.a");
+
+        println!("cargo:rustc-link-search=native={}", out_dir.display());
+        println!("cargo:rustc-link-lib=static=mrd_sck");
     }
 }

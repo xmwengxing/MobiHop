@@ -420,23 +420,23 @@ fn configure_macos(
 }
 
 /// 给 macOS 加一条走指定接口的网段路由（`-interface`，不指定网关）。
+///
+/// 先 best-effort 删除同 CIDR 旧路由再新增：热重启切换 `utunN -> utunM` 时，若旧接口尚未
+/// 彻底退出，直接 `route add` 可能因旧路由存在而失败或仍挂在将死的旧接口上，随后旧接口
+/// 销毁会把网段路由一并删空。
 #[cfg(target_os = "macos")]
 fn add_macos_route(
     interface: &str,
     net: &impl MacosRouteNet,
     v6: bool,
 ) -> Result<(), DataPlaneError> {
-    let mut argv = vec!["-q", "-n", "add"];
-    if v6 {
-        argv.push("-inet6");
-    } else {
-        argv.push("-net");
-    }
     let cidr = net.cidr();
-    argv.push(&cidr);
-    argv.push("-interface");
-    argv.push(interface);
-    run("route", &args(&argv))
+    let family = if v6 { "-inet6" } else { "-net" };
+    let _ = try_run("route", &args(&["-q", "-n", "delete", family, &cidr]));
+    run(
+        "route",
+        &args(&["-q", "-n", "add", family, &cidr, "-interface", interface]),
+    )
 }
 
 /// `add_macos_route` 需要的最小网段信息（IPv4/IPv6 共用）。

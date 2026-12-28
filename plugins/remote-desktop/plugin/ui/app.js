@@ -1,4 +1,4 @@
-/* 远程桌面插件 UI — RD21 (v0.11.77)，独立窗左导航四页重写。
+/* 远程桌面插件 UI — RD21 (v0.11.79)，独立窗左导航四页重写。
  *
  * 1. 回应宿主 plugin.hello / plugin.ping 握手；host.ready 后读配置并自动按设置启被控（D6）；
  * 2. 左导航四页：桌面墙（收藏巡检，单击观看 / 双击控制）、设备（组网列表直控 + 入站会话卡片）、
@@ -88,6 +88,12 @@
       return { ok: false, value: raw, error: "ZakoDisplay 宽高须为 320–7680、刷新率须为 24–240Hz" };
     }
     return { ok: true, value: `${width}x${height}@${hz}`, error: "" };
+  }
+
+  // 非 Windows 平台无 D3D11/MF 原生查看器：默认走 app 独立浏览器窗口（避免 Safari/Edge 异步弹窗拦截与 WKWebView WebCodecs 兼容性问题）。
+  function preferredViewerMode(opts, platformText) {
+    if (opts && opts.viaBrowser) return "browser";
+    return /Win/i.test(String(platformText || "")) ? "native" : "app";
   }
   // ==== MHOP_RD_HOST_START_PURE_END ====
 
@@ -284,6 +290,12 @@
     }
     if (text.includes("invalid_token")) {
       return "认证未通过：账号或口令不正确（不区分账号是否存在）。";
+    }
+    if (text.includes("macOS Screen Recording permission")) {
+      return "macOS 未授予「屏幕录制」权限：请在「系统设置 → 隐私与安全性 → 屏幕录制 / 辅助功能」中移除旧条目并重新添加 /Applications/MobiHop.app 后重试（ad-hoc 重装会改变签名哈希，需重新授权）。";
+    }
+    if (text.includes("macOS accessibility")) {
+      return "macOS 未授予「辅助功能」权限：请在「系统设置 → 隐私与安全性 → 辅助功能」中移除旧条目并重新添加 /Applications/MobiHop.app 后重试。";
     }
     return "";
   }
@@ -589,12 +601,16 @@
 
   async function connectToPeer(ip, name, options) {
     const opts = options || {};
+    const requestedMode = preferredViewerMode(
+      opts,
+      (typeof navigator !== "undefined" && (navigator.platform || navigator.userAgent)) || "",
+    );
     const args = {
       host: ip,
       port: peerPort(),
       watchOnly: Boolean(opts.watchOnly),
-      // 浏览器打开模式直接交由交互会话内的 companion 唤起系统默认浏览器（不依赖独立窗 Tauri invoke 权限）。
-      windowMode: opts.viaBrowser ? "browser" : "native",
+      // Windows 走原生 D3D11/MF；macOS/Linux 默认由 companion 拉起独立浏览器应用窗（--app），显式浏览器打开则走默认浏览器。
+      windowMode: requestedMode,
     };
     if (opts.cred) {
       args.authMode = opts.cred.mode;
@@ -615,15 +631,15 @@
       err.rawMessage = raw;
       throw err;
     }
-    // C2：原生 D3D11/MF 查看器或系统浏览器已由 companion 在交互会话中直接拉起，不再重复调 hostOpenViewer。
+    // C2：原生 D3D11/MF 查看器或独立应用窗/系统浏览器已由 companion 在交互会话中直接拉起，不再重复调 hostOpenViewer。
     if (res.launchedMode === "native") {
       return { res, opened: true, reason: "", nativeWindow: true };
     }
-    if (opts.viaBrowser && res.launchedMode === "browser") {
+    if (res.launchedMode === "app" || res.launchedMode === "browser") {
       return { res, opened: true, reason: "", nativeWindow: false };
     }
     const openedRes = await hostOpenViewer({
-      mode: opts.viaBrowser ? "browser" : "native",
+      mode: requestedMode === "browser" ? "browser" : "native",
       sessionId: res.sessionId,
       url: res.viewerUrl,
       title: "MobiHop 远程桌面 · " + name,
@@ -712,7 +728,7 @@
       ? "宿主已连接 · 协议 v" + (state.protocol || "?") + (state.nodeRunning ? " · 节点运行中" : " · 节点未运行")
       : "等待宿主握手…";
     $("plugin-version").textContent =
-      "v" + ((state.plugin && state.plugin.version) || "0.11.77") +
+      "v" + ((state.plugin && state.plugin.version) || "0.11.79") +
       (state.plugin ? " · " + (state.plugin.state === "enabled" ? "已启用" : String(state.plugin.state || "")) : "");
     $("local-vip").textContent = state.virtualIp || "—";
     $("inbound-count").textContent = String(inboundSessions().length);
@@ -1941,9 +1957,13 @@
     $("invite-in").value = "";
     state.busyKey = "assist-connect";
     try {
+      const assistMode = preferredViewerMode(
+        {},
+        (typeof navigator !== "undefined" && (navigator.platform || navigator.userAgent)) || "",
+      );
       const res = await nativeCall(
         "desktop_viewer_open",
-        { invite, windowMode: "native", preset: state.config.defaultPreset || "1080p60" },
+        { invite, windowMode: assistMode, preset: state.config.defaultPreset || "1080p60" },
         LONG_CALL_TIMEOUT_MS,
       );
       if (!res || !res.ok) {
@@ -1954,8 +1974,12 @@
         showActionMsg("已通过协助码连入并打开原生远程桌面窗口。", "");
         return;
       }
+      if (res.launchedMode === "app" || res.launchedMode === "browser") {
+        showActionMsg("已通过协助码连入并打开远程桌面窗口。", "");
+        return;
+      }
       const openedRes = await hostOpenViewer({
-        mode: "native",
+        mode: assistMode === "browser" ? "browser" : "native",
         sessionId: res.sessionId,
         url: res.viewerUrl,
         title: "MobiHop 远程桌面 · 协助连接",

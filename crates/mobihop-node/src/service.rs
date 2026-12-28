@@ -176,6 +176,8 @@ pub fn launchd_plist(command: &ServiceCommand, data_dir: &str, log_dir: &str) ->
     <dict>
         <key>MHOP_SERVICE_MODE</key>
         <string>1</string>
+        <key>MOBIHOP_RPC_ACCESS_GROUP</key>
+        <string>admin</string>
     </dict>
     <key>RunAtLoad</key>
     <true/>
@@ -1281,6 +1283,9 @@ mod tests {
         assert!(plist.contains("<key>RunAtLoad</key>\n    <true/>"));
         assert!(plist.contains("<key>KeepAlive</key>\n    <true/>"));
         assert!(plist.contains("<key>MHOP_SERVICE_MODE</key>\n        <string>1</string>"));
+        assert!(
+            plist.contains("<key>MOBIHOP_RPC_ACCESS_GROUP</key>\n        <string>admin</string>")
+        );
         assert!(plist.contains("<string>/Library/Logs/MobiHop/node.log</string>"));
         assert!(plist.contains("<string>/Library/Logs/MobiHop/node.err.log</string>"));
         assert!(plist.contains("<string>/Library/Application Support/MobiHop/data</string>"));

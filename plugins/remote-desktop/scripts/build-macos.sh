@@ -41,5 +41,10 @@ grep -q '^supported_os = \["macos"\]' "${STAGE}/mhop-plugin.toml"
 grep -q '^entrypoint = "bin/mobihop-rd-host"' "${STAGE}/mhop-plugin.toml"
 
 lipo -info "${STAGE}/bin/mobihop-rd-host"
+if command -v codesign >/dev/null 2>&1; then
+  # Apple Silicon requires at least an ad-hoc signature before executing Mach-O binaries.
+  codesign --force --sign "${MHOP_MACOS_SIGN_IDENTITY:--}" "${STAGE}/bin/mobihop-rd-host"
+  codesign --force --sign "${MHOP_MACOS_SIGN_IDENTITY:--}" "${ROOT}/dist/dev/mrd-probe"
+fi
 ls -lh "${STAGE}/mhop-plugin.toml" "${STAGE}/bin/mobihop-rd-host" "${ROOT}/dist/dev/mrd-probe"
 echo "install with: mobihop plugin install \"${STAGE}\" --data-dir <node-data-dir>"

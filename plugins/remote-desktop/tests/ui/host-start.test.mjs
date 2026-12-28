@@ -111,7 +111,8 @@ function loadPureContext() {
       "\nglobalThis.__parseShareDirLines = parseShareDirLines;" +
       "\nglobalThis.__validateShareDirLine = validateShareDirLine;" +
       "\nglobalThis.__shareDirNamesFromLines = shareDirNamesFromLines;" +
-      "\nglobalThis.__parseZakoDisplayMode = parseZakoDisplayMode;",
+      "\nglobalThis.__parseZakoDisplayMode = parseZakoDisplayMode;" +
+      "\nglobalThis.__preferredViewerMode = preferredViewerMode;",
     context,
     { filename: appJsPath },
   );
@@ -124,6 +125,7 @@ const parseShareDirLines = pureContext.__parseShareDirLines;
 const validateShareDirLine = pureContext.__validateShareDirLine;
 const shareDirNamesFromLines = pureContext.__shareDirNamesFromLines;
 const parseZakoDisplayMode = pureContext.__parseZakoDisplayMode;
+const preferredViewerMode = pureContext.__preferredViewerMode;
 
 test("宿主返回 ok=false 时判为失败，并带上错误码", () => {
   const outcome = describeHostStartOutcome(
@@ -330,8 +332,13 @@ test("设置页补齐 Phase 2~4 启动项入口：多端观摩、分辨率跟随
   assert.ok(appJs.includes("args.zakoDisplayMode = zako.value"), "被控启动参数缺少 zakoDisplayMode");
   assert.ok(appJs.includes("liveHost.shared_dir_names"), "设置页未对比运行中共享目录");
   assert.ok(appJs.includes("liveHost.zako_display_mode"), "设置页未对比运行中 ZakoDisplay 模式");
-  assert.ok(manifest.includes('version = "0.11.77"'), "插件版本应统一为 0.11.77");
-  assert.ok(html.includes("v0.11.77") && !html.includes("0.11.76"), "UI 版本号未刷新");
+  assert.ok(manifest.includes('version = "0.11.79"'), "插件版本应统一为 0.11.79");
+  assert.ok(html.includes("v0.11.79") && !html.includes("0.11.78"), "UI 版本号未刷新");
+  assert.equal(preferredViewerMode({}, "Win32"), "native");
+  assert.equal(preferredViewerMode({}, "MacIntel"), "app");
+  assert.equal(preferredViewerMode({}, "Linux x86_64"), "app");
+  assert.equal(preferredViewerMode({ viaBrowser: true }, "MacIntel"), "browser");
+  assert.ok(appJs.includes('res.launchedMode === "app" || res.launchedMode === "browser"'), "app/browser 已由 companion 拉起时不应重复调 hostOpenViewer");
   assert.ok(
     appJs.includes("sessionInfo") && appJs.includes("console_logonui") && appJs.includes("Winlogon"),
     "UI 应展示会话断开与 Winlogon 登录桌面状态提示",

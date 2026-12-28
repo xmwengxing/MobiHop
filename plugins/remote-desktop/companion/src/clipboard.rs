@@ -263,14 +263,18 @@ impl ClipboardDeduper {
     }
 }
 
-/// 查询系统剪贴板变更序号（Windows 走无锁 `GetClipboardSequenceNumber()`）；
-/// 其他平台返回 `None`，调用方保持原有轮询逻辑。
+/// 查询系统剪贴板变更序号（Windows 走 `GetClipboardSequenceNumber()`，
+/// macOS 走 `NSPasteboard.changeCount`）；其他平台返回 `None`，调用方保持原有轮询逻辑。
 pub fn clipboard_sequence_number() -> Option<u32> {
     #[cfg(windows)]
     {
         win_clip::sequence_number()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        Some(unsafe { crate::macos::screen::mrd_macos_pasteboard_change_count() })
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         None
     }

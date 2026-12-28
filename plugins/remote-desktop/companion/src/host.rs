@@ -2636,7 +2636,7 @@ async fn run_streaming_session(
     client_cursor: bool,
     mut hdr_passthrough: bool,
     mut viewer_supports_yuv444: bool,
-    viewer_audio_opus: bool,
+    mut viewer_audio_opus: bool,
     viewer_peak_nits: u32,
     session_control: Arc<AtomicBool>,
     session_notify: Arc<Notify>,
@@ -3512,6 +3512,14 @@ async fn run_streaming_session(
                         hdr_passthrough = hdr_passthrough && hdr_supported;
                         viewer_supports_yuv444 = viewer_supports_yuv444
                             && session_supports_yuv444(new_codec, Some(&capabilities));
+                        let viewer_supports_opus = capabilities
+                            .audio_codecs
+                            .iter()
+                            .any(|a| a.eq_ignore_ascii_case("opus"));
+                        if viewer_audio_opus && !viewer_supports_opus {
+                            viewer_audio_opus = false;
+                            opus_encoder = None;
+                        }
                         controls
                             .allow_hdr_passthrough
                             .store(hdr_passthrough, Ordering::Release);

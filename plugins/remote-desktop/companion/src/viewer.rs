@@ -501,8 +501,9 @@ impl Drop for ViewerHandle {
 /// 解析邀请串、连接 Host、完成 SPKI Pin + Token 认证，并启动本地 `127.0.0.1` 查看器服务（默认无头，供测试兼容）。
 fn build_viewer_caps(window_mode: WindowLaunchMode) -> crate::session::NegotiationCaps {
     let mut caps = crate::session::NegotiationCaps::h264_baseline(3840, 2160, 120, 1);
-    // 浏览器查看器仅实现 IMA-ADPCM 实时音频解码，Opus 只对原生查看器协商。
-    if window_mode == WindowLaunchMode::Native {
+    // 浏览器查看器仅实现 IMA-ADPCM 实时音频解码；非 Windows 平台无原生查看器，
+    // 即使调用方传入 native 也不要提前协商 Opus（避免回退后误发 Opus 帧）。
+    if cfg!(windows) && window_mode == WindowLaunchMode::Native {
         caps = caps.with_opus_audio();
     }
     if let Some(nits) = std::env::var("MRD_TARGET_PEAK_NITS")

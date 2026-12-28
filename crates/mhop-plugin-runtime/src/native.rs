@@ -217,10 +217,11 @@ const STDERR_TAIL_BYTES: usize = 8 * 1024;
 /// 只 kill 父进程会留下持有监听端口的孤儿子进程，插件启停/超时回收全部失效
 /// （真机实证：停被控端口一直被占、主控端永久连不上）。
 fn kill_tree(child: &mut Child) {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        // Linux 下 companion 在独立进程组里（`process_group(0)`），先整组 SIGKILL：
-        // 经 runuser 拉起的 companion 若只杀父进程会留下孤儿继续占用监听端口。
+        // Linux/macOS 下 companion 在独立进程组里（`process_group(0)`），先整组 SIGKILL：
+        // 经 runuser 或 launchctl asuser + sudo 拉起的 companion 若只杀父进程，
+        // 孙进程会继续持有 stdout/stderr 管道，导致 stop() join 读线程永久死锁。
         let pid = child.id();
         if let Ok(pid) = i32::try_from(pid) {
             let killed = std::process::Command::new("kill")
@@ -493,9 +494,9 @@ impl NativeCompanion {
             }
         };
 
-        // Linux：companion 放进独立进程组（pgid = pid），kill_tree 可整组回收
-        // （runuser 父进程被杀时子进程不至于留下）。
-        #[cfg(target_os = "linux")]
+        // Linux/macOS：companion 放进独立进程组（pgid = pid），kill_tree 可整组回收
+        // （runuser / launchctl asuser + sudo 父进程被杀时不至于留下孤儿持有管道或端口）。
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
