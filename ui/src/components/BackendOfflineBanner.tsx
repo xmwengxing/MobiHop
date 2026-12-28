@@ -26,7 +26,7 @@ export function BackendOfflineBanner({
   const { t } = useI18n();
   const unauthorized = status.connection === 'unauthorized';
   const runtime = useNodeRuntime();
-  const restarting = !unauthorized && (runtime.pending === 'restart' || runtime.runtime?.state === 'restarting');
+  const restarting = !unauthorized && (runtime.restarting || status.restarting);
 
   if (restarting) return (
     <div role="status" className={`console-card text-sm ${className}`}>

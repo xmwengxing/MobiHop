@@ -38,6 +38,8 @@ export { CapabilityBadge } from './CapabilityBadge';
 export { AppHeader } from './AppHeader';
 export { BrandLockup, BrandMarkSmall } from './Brand';
 export { BackendOfflineBanner } from './BackendOfflineBanner';
+export { NodeRestartingCard } from './NodeRestartingCard';
+export { TopologyMetrics } from './TopologyMetrics';
 export { RuntimeLogPanel } from './RuntimeLogPanel';
 export { TopologyCanvas } from './TopologyCanvas';
 export type { TopologyEdgeSelection, TopologyPulse, TopologyRelayInfo } from './TopologyCanvas';

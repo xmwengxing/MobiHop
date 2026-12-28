@@ -5,10 +5,11 @@ import { downloadText } from '../../api/doctor';
 import { bumpRefreshVersion } from '../../api/fallback';
 import { configDraft, describeConfigApply, exportConfig, importConfig, needsRestart, rebaseConfigDraft, updateFromDraft, type NodeConfigDraft } from '../../api/nodeConfig';
 import type { NodeConfigSnapshot, NodeConfigValidation, RelayRegistrySnapshot, StatusSnapshot } from '../../api/types';
-import { InfoTip, MultiInstancesPanel, NetworkPanel, Section, StateBanner, useConfirm } from '../../components';
+import { InfoTip, MultiInstancesPanel, NetworkPanel, NodeRestartingCard, Section, StateBanner, useConfirm } from '../../components';
 import type { DraftBannerControls, ProfileSelectionState } from '../../components/NetworkProfiles';
 import { useApi } from '../../hooks/useApi';
 import { useCapabilities } from '../../hooks/useCapabilities';
+import { useNodeRestarting } from '../../hooks/useNodeRestarting';
 import { useUnsavedChanges } from '../../hooks/useUnsavedChanges';
 import { notifyProfilesChanged } from '../../hooks/useNetworkProfiles';
 import { formatDateTime, formatTime, useI18n } from '../../i18n';
@@ -24,6 +25,7 @@ export function NodeSettingsView({ tab = 'profiles' }: { tab?: string }) {
   const status = useApi(fetchStatus);
   const relayRegistry = useApi(fetchRelayRegistry);
   const caps = useCapabilities();
+  const restarting = useNodeRestarting();
   const [confirm, confirmDialog] = useConfirm();
   const [draft, setDraft] = useState<DraftSession | null>(null);
   const [validation, setValidation] = useState<NodeConfigValidation | null>(null);
@@ -227,6 +229,8 @@ export function NodeSettingsView({ tab = 'profiles' }: { tab?: string }) {
     onDiscard: () => void discard(),
   } : undefined;
   const showNonProfileDraftBanner = !isProfiles && (dirty || changedElsewhere || rebased || Boolean(notice) || Boolean(error) || Boolean(validation && !validation.valid) || Boolean(isRevisions && requiresRestartNote));
+
+  if (restarting) return <div className="space-y-3"><NodeRestartingCard /></div>;
 
   return <div className="space-y-3">
     {isProfiles ? <NetworkPanel surface="webui" tab="profiles" blocked={dirty || busy} onSelectionChange={setSelection} draftBar={draftBar} /> : null}

@@ -1644,39 +1644,101 @@ pub fn host_subnets() -> Vec<IpNet> {
 /// 档案会被自己的 TUN 地址判定为「与 本机网段 重叠」（真实误报）。
 /// 默认接口名是 `mobihop0`，坏名字自愈后会变成 `mobihop0-2` / `mobihop0-3`，
 /// 所以按前缀匹配。
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
 fn is_own_interface(name: &str) -> bool {
     name.trim().to_ascii_lowercase().starts_with("mobihop")
 }
 
-/// Windows：`Get-NetIPAddress` 输出 `IP/PrefixLength`，无控制台窗口。
+/// Windows：直接调用 IP Helper `GetAdaptersAddresses` 枚举本机 IPv4 地址。
 ///
-/// 过滤掉 `mobihop*` 适配器：这是本进程/上次进程创建的虚拟网卡，不是物理局域网。
-/// 不能简单按 CIDR 去重，否则真正的物理 LAN 恰好和虚拟网段相同时会被误吞。
+/// 之前这里每次调用都 spawn 一个 `powershell Get-NetIPAddress`，进程启动要
+/// 3–5 秒，而且 `profiles()` 一次请求还会调用两次——打开「网络管理」页面时
+/// 卡片和节点会明显延迟。改走系统 API 后是毫秒级、无子进程。
+///
+/// 过滤掉回环适配器与 `mobihop*` 适配器：后者是本进程/上次进程创建的虚拟网卡，
+/// 不是物理局域网；不能简单按 CIDR 去重，否则真正的物理 LAN 恰好和虚拟网段
+/// 相同时会被误吞。
 #[cfg(target_os = "windows")]
 fn windows_subnets() -> Vec<IpNet> {
-    use std::os::windows::process::CommandExt;
-    let output = std::process::Command::new("powershell")
-        .creation_flags(0x08000000)
-        .args([
-            "-NoProfile",
-            "-Command",
-            "Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.InterfaceAlias -notlike 'mobihop*' } | ForEach-Object { $_.IPAddress + '/' + $_.PrefixLength }",
-        ])
-        .output();
-    match output {
-        Ok(out) if out.status.success() => parse_cidr_lines(&String::from_utf8_lossy(&out.stdout)),
-        Ok(out) => {
-            tracing::debug!(
-                stderr = %String::from_utf8_lossy(&out.stderr).trim(),
-                "读取本机网段失败（继续，不阻塞创建档案）"
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+        GAA_FLAG_SKIP_MULTICAST, IF_TYPE_SOFTWARE_LOOPBACK, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+
+    fn pwstr_to_string(ptr: *const u16) -> String {
+        if ptr.is_null() {
+            return String::new();
+        }
+        let mut len = 0usize;
+        // SAFETY: `FriendlyName` 是系统分配的空终止 UTF-16 字符串。
+        unsafe {
+            while *ptr.add(len) != 0 {
+                len += 1;
+            }
+            String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+        }
+    }
+
+    // SAFETY: 缓冲区由系统 API 按 `size` 填写；所有指针只在本次调用内解引用。
+    unsafe {
+        let mut size: u32 = 16 * 1024;
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut attempt = 0;
+        loop {
+            buffer.resize(size as usize, 0);
+            let code = GetAdaptersAddresses(
+                AF_INET as u32,
+                GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                std::ptr::null(),
+                buffer.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+                &mut size,
             );
-            Vec::new()
+            if code == NO_ERROR {
+                break;
+            }
+            if code == ERROR_BUFFER_OVERFLOW && attempt < 4 {
+                attempt += 1;
+                continue;
+            }
+            tracing::debug!(code, "读取本机网段失败（继续，不阻塞创建档案）");
+            return Vec::new();
         }
-        Err(e) => {
-            tracing::debug!(error = %e, "读取本机网段失败（继续，不阻塞创建档案）");
-            Vec::new()
+
+        let mut nets = Vec::new();
+        let mut adapter = buffer.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while !adapter.is_null() {
+            let a = &*adapter;
+            let name = pwstr_to_string(a.FriendlyName);
+            if a.IfType != IF_TYPE_SOFTWARE_LOOPBACK && !is_own_interface(&name) {
+                let mut unicast = a.FirstUnicastAddress;
+                while !unicast.is_null() {
+                    let u = &*unicast;
+                    let sockaddr = u.Address.lpSockaddr;
+                    if !sockaddr.is_null()
+                        && u.Address.iSockaddrLength >= std::mem::size_of::<SOCKADDR_IN>() as i32
+                        && (*sockaddr).sa_family == AF_INET
+                    {
+                        let sin = &*(sockaddr as *const SOCKADDR_IN);
+                        let b = sin.sin_addr.S_un.S_un_b;
+                        let prefix = u.OnLinkPrefixLength;
+                        if prefix <= 32 {
+                            let cidr =
+                                format!("{}.{}.{}.{}/{}", b.s_b1, b.s_b2, b.s_b3, b.s_b4, prefix);
+                            if let Some(net) = parse_host_cidr(&cidr) {
+                                nets.push(net);
+                            }
+                        }
+                    }
+                    unicast = u.Next;
+                }
+            }
+            adapter = a.Next;
         }
+        nets.sort_by_key(|net| net.to_string());
+        nets.dedup();
+        nets
     }
 }
 
@@ -1724,7 +1786,7 @@ fn linux_subnets_from_text(text: &str) -> Vec<IpNet> {
     nets
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 fn parse_cidr_lines(text: &str) -> Vec<IpNet> {
     text.lines()
         .filter_map(|line| parse_host_cidr(line.trim()))

@@ -18,8 +18,10 @@ import {
   rejectDevice,
 } from '../api/client';
 import { subscribeRefresh } from '../api/fallback';
+import { isNodeRestarting } from '../api/nodeRestart';
 import type { ApprovalInfo, ApprovalList, WsApprovalEvent } from '../api/types';
 import { useCapabilities } from '../hooks/useCapabilities';
+import { useNodeRestarting } from '../hooks/useNodeRestarting';
 import { useI18n, type MessageParams } from '../i18n';
 import { tAgents, type AgentsMessageKey } from '../i18n/agents';
 import { SurfaceLink } from './SurfaceLink';
@@ -56,10 +58,14 @@ export function useApprovalInbox(wsApprovals: Pick<WsApprovalEvent, 'requestId' 
   const [trustMode, setTrustMode] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const nodeRestarting = useNodeRestarting();
   const requestSeq = useRef(0);
   const busyRef = useRef<string | null>(null);
 
   const reload = useCallback(async () => {
+    // 节点重启窗口里控制面短暂不可达：不拉取、不清空已展示的审批、
+    // 也不把读取失败塞进 error（否则右下角会弹出「审批」错误卡片）。
+    if (isNodeRestarting()) return;
     const seq = ++requestSeq.current;
     const [policyRes, deviceRes, trustRes] = await Promise.allSettled([
       fetchApprovals(50),
@@ -68,6 +74,7 @@ export function useApprovalInbox(wsApprovals: Pick<WsApprovalEvent, 'requestId' 
     ]);
     // 只采纳最后一次发起的拉取结果，避免慢轮询覆盖 decide 后的新快照。
     if (seq !== requestSeq.current) return;
+    if (isNodeRestarting()) return;
     const failures: string[] = [];
     if (policyRes.status === 'fulfilled') setData(policyRes.value);
     else failures.push(messageOf(policyRes.reason));
@@ -76,6 +83,11 @@ export function useApprovalInbox(wsApprovals: Pick<WsApprovalEvent, 'requestId' 
     if (trustRes.status === 'fulfilled') setTrustMode(trustRes.value.mode);
     setError(failures.length > 0 ? failures.join('；') : null);
   }, []);
+
+  // 重启开始后立即撤掉残留的审批读取错误，避免继续显示红色提示。
+  useEffect(() => {
+    if (nodeRestarting) setError(null);
+  }, [nodeRestarting]);
 
   const latestWsKey = wsApprovals[0]
     ? `${wsApprovals[0].requestId}:${wsApprovals[0].atMs}:${wsApprovals[0].state}`
@@ -360,6 +372,7 @@ export function ApprovalNotifier({
 }) {
   const { locale } = useI18n();
   const ta: ApprovalTa = (key, params) => tAgents(key, params, locale);
+  const restarting = useNodeRestarting();
   const [dismissed, setDismissed] = useState<string[]>([]);
 
   const visible = inbox.pending.filter((item) => !dismissed.includes(`${item.kind}:${item.id}`));
@@ -368,12 +381,15 @@ export function ApprovalNotifier({
     setDismissed((prev) => prev.filter((key) => inbox.pending.some((item) => `${item.kind}:${item.id}` === key)));
   }, [inbox.pending]);
 
-  if (visible.length === 0 && !inbox.error) return null;
+  // 没有真实待审批项时不展示通知卡片（读取失败只展示在审批中心，不再以
+  // 「审批卡片」的形式在右下角弹出；节点重启期间更是不能弹）。
+  if (visible.length === 0) return null;
   const head = visible[0];
+  const showError = !restarting && Boolean(inbox.error);
 
   return (
     <aside
-      role={inbox.error && visible.length === 0 ? 'status' : 'alert'}
+      role="alert"
       aria-live="polite"
       className={`fixed ${surface === 'gui' ? 'bottom-16 right-3 w-[min(360px,calc(100vw-1.5rem))]' : 'bottom-4 right-4 w-[min(380px,calc(100vw-2rem))]'} z-50 rounded-xl border border-amber-500/50 bg-slate-950/95 p-3 shadow-2xl backdrop-blur`}
     >
@@ -390,7 +406,7 @@ export function ApprovalNotifier({
           <ItemActions item={head} inbox={inbox} surface={surface} ta={ta} compact />
         </>
       ) : null}
-      {inbox.error ? <p className="mt-2 break-words text-[10px] text-rose-300">{inbox.error}</p> : null}
+      {showError ? <p className="mt-2 break-words text-[10px] text-rose-300">{inbox.error}</p> : null}
       <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px]">
         {surface === 'webui' ? (
           <a

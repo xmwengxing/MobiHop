@@ -292,6 +292,9 @@ body {
 .console-link:hover { text-decoration: underline; }
 .console-input { min-height: 40px; padding: 6px 9px; border: 1px solid var(--console-border); border-radius: 8px; background: var(--mhop-control-bg); color: var(--mhop-heading-fg); font-size: 14px; }
 .console-card { min-width: 0; padding: 14px; border: 1px solid var(--console-border); border-radius: 12px; background: var(--color-mhop-panel); }
+/* 拓扑指标条固定单行：数值过长时横向滚动，不换行撑高卡片。 */
+.topology-metrics { scrollbar-width: none; }
+.topology-metrics::-webkit-scrollbar { display: none; }
 
 /*
  * 折叠容器统一凹凸态（深浅主题通用）：

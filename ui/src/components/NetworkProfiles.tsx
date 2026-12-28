@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Network, Plus } from 'lucide-react';
+import { Loader2, Network, Plus } from 'lucide-react';
 import { fetchNodeConfig, fetchRelayRegistry, fetchStatus, joinNodeNetwork } from '../api/client';
 import { bumpRefreshVersion } from '../api/fallback';
 import { describeConfigApply } from '../api/nodeConfig';
@@ -9,6 +9,7 @@ import { useApi } from '../hooks/useApi';
 import { useBackendStatus } from '../hooks/useBackendStatus';
 import { useCapabilities } from '../hooks/useCapabilities';
 import { useNetworkProfiles } from '../hooks/useNetworkProfiles';
+import { useNodeRestarting } from '../hooks/useNodeRestarting';
 import { useNodeRuntime } from '../hooks/useNodeRuntime';
 import { CopyText } from './CopyText';
 import { ListenPortsSummary } from './ListenPortsSummary';
@@ -467,7 +468,9 @@ export function NetworkPanel({ surface, tab = 'overview', blocked = false, openC
   const mutation = useRef(false);
   const createRequested = useRef(false);
   const runtime = useNodeRuntime();
-  const config = configQuery.error || !backend.online ? null : configQuery.data;
+  const nodeRestarting = useNodeRestarting();
+  const restarting = runtime.restarting || nodeRestarting;
+  const config = restarting ? configQuery.data : configQuery.error || !backend.online ? null : configQuery.data;
   // 目录读取失败/后端离线时保留上次成功的目录（useApi 不清旧数据）：
   // 创建/切换网络触发控制面重启的窗口里，列表应留着并提示「切换中」，
   // 而不是整卡翻成错误banner。无任何成功数据时才走加载/错误态。
@@ -476,7 +479,6 @@ export function NetworkPanel({ surface, tab = 'overview', blocked = false, openC
   const active = list.find((item) => item.id === catalog?.activeId) ?? list.find((item) => item.active);
   const selected = list.find((item) => item.id === selectedId) ?? active ?? list[0];
   const ready = Boolean(config?.networkName && config.pskConfigured);
-  const restarting = runtime.runtime?.state === 'restarting' || runtime.pending === 'restart';
   const runtimeKnown = runtime.runtime !== null && !runtime.query.error;
   const running = runtimeKnown && runtime.runtime?.enabled === true;
   const pendingRestart = config?.liveApply?.requiresRestart === true;
@@ -650,7 +652,7 @@ export function NetworkPanel({ surface, tab = 'overview', blocked = false, openC
     });
   }
 
-  const error = [problem, profiles.error].filter(Boolean).join(' ');
+  const error = restarting ? '' : [problem, profiles.error].filter(Boolean).join(' ');
   const feedback = notice === restartRequested
     ? restarting || !runtimeKnown || !backend.online ? tn('net.profiles.restartPending') : tn('net.profiles.restartDone', { state: running ? tn('net.profiles.runtimeRunningText') : tn('net.profiles.runtimePausedText') })
     : notice ?? profiles.notice;
@@ -702,7 +704,10 @@ export function NetworkPanel({ surface, tab = 'overview', blocked = false, openC
                   </span>
                 ) : null}
               </div>
-              <p className="text-xs text-slate-400">{bannerStateText}{active?.temporary ? tn('net.profiles.tempAssistSuffix') : ''}</p>
+              <p className="flex items-center gap-1.5 text-xs text-slate-400">
+                {restarting ? <Loader2 aria-hidden="true" className="h-3.5 w-3.5 shrink-0 animate-spin text-cyan-400" /> : null}
+                <span>{bannerStateText}{active?.temporary ? tn('net.profiles.tempAssistSuffix') : ''}</span>
+              </p>
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -744,8 +749,8 @@ export function NetworkPanel({ surface, tab = 'overview', blocked = false, openC
           config={config}
           status={backend.online && !statusQuery.error ? statusQuery.data : null}
         /> : null}
-        {configQuery.error && backend.online ? <p className="w-full break-words text-sm text-rose-200">{configQuery.error}</p> : null}
-        {runtime.query.error && backend.online ? <p className="w-full break-words text-sm text-rose-200">{tn('net.profiles.runtimeLoadErr', { error: runtime.query.error })}</p> : null}
+        {configQuery.error && backend.online && !restarting ? <p className="w-full break-words text-sm text-rose-200">{configQuery.error}</p> : null}
+        {runtime.query.error && backend.online && !restarting ? <p className="w-full break-words text-sm text-rose-200">{tn('net.profiles.runtimeLoadErr', { error: runtime.query.error })}</p> : null}
         {draftBar?.changedElsewhere ? <StateBanner kind="error" message={tn('net.profiles.conflictBanner')} detail={tn('net.profiles.conflictDetail')} /> : null}
         {draftBar?.rebased && !draftBar.changedElsewhere ? <p className="text-xs text-amber-200">{tn('net.profiles.rebasedNotice')}</p> : null}
         {draftBar?.error ? <StateBanner kind="error" message={tn('net.profiles.configOpFailed')} detail={draftBar.error} /> : null}
@@ -779,7 +784,8 @@ export function NetworkPanel({ surface, tab = 'overview', blocked = false, openC
     </> : null}
 
     {tab === 'profiles' ? <Section title={tn('net.profiles.listTitle')} description={tn('net.profiles.listDesc')} actions={ready ? <button type="button" className="console-button" disabled={busy || !canCreate} onClick={() => open('create')}><Plus size={15} aria-hidden="true" />{tn('net.profiles.createNetwork')}</button> : undefined}>
-      {profiles.query.error && !catalog && !profilesTransient ? <StateBanner kind="error" message={tn('net.profiles.loadErrTitle')} detail={profiles.query.error} onRetry={profiles.reload} /> : !catalog ? <p role="status" className="text-sm text-slate-400">{profilesTransient || profiles.query.loading || profiles.query.refreshing ? tn('net.profiles.loadingHint') : tn('net.profiles.unknownCatalog')}</p> : list.length === 0 ? <p className="text-sm text-slate-400">{tn('net.profiles.emptyCatalog')}</p> : <>
+      {restarting ? <p role="status" className="flex items-center gap-2 text-sm text-slate-400"><Loader2 aria-hidden="true" className="h-4 w-4 animate-spin text-cyan-400" />{tn('net.profiles.restartingWait')}</p>
+        : profiles.query.error && !catalog && !profilesTransient ? <StateBanner kind="error" message={tn('net.profiles.loadErrTitle')} detail={profiles.query.error} onRetry={profiles.reload} /> : !catalog ? <p role="status" className="text-sm text-slate-400">{profilesTransient || profiles.query.loading || profiles.query.refreshing ? tn('net.profiles.loadingHint') : tn('net.profiles.unknownCatalog')}</p> : list.length === 0 ? <p className="text-sm text-slate-400">{tn('net.profiles.emptyCatalog')}</p> : <>
         {profiles.query.error ? <p role="status" className="mb-2 flex flex-wrap items-center gap-2 text-xs text-amber-200"><span>{profilesTransient ? tn('net.profiles.refreshTransient') : tn('net.profiles.refreshFailed')}</span><button type="button" className="console-link" onClick={() => profiles.reload()}>{t('common.retry')}</button></p> : null}
         <div className={`grid gap-2 ${gui ? 'grid-cols-1' : 'sm:grid-cols-2 lg:grid-cols-3'}`} role="list" aria-label={tn('net.profiles.listAria')}>
           {list.map((entry) => {

@@ -11,6 +11,7 @@
  */
 
 import { apiUrl, getToken, isMockEnabled } from './config';
+import { clearNodeRestarting, markNodeRestarting } from './nodeRestart';
 import type {
   AclSimRequest,
   AclSimResponse,
@@ -571,8 +572,23 @@ export function fetchNodeRuntime(): Promise<NodeRuntimeStatus> {
 }
 
 /** 启动、暂停或重启节点；必须显式确认。重启会短暂断开控制台。 */
-export function setNodeRuntime(action: NodeRuntimeAction): Promise<NodeRuntimeStatus> {
-  return apiPost<NodeRuntimeStatus>('/api/v1/node/runtime', { action, confirm: true });
+export async function setNodeRuntime(action: NodeRuntimeAction): Promise<NodeRuntimeStatus> {
+  const expectsRestart = action === 'restart';
+  try {
+    const next = await apiPost<NodeRuntimeStatus>('/api/v1/node/runtime', { action, confirm: true });
+    // 重启已受理：立起跨窗口的「重启中」旗标，界面统一切到加载态。
+    if (next.state === 'restarting') markNodeRestarting();
+    else if (expectsRestart) clearNodeRestarting();
+    return next;
+  } catch (error) {
+    // HTTP 明确拒绝（未真正重启）→ 撤销旗标并保留错误提示；
+    // 网络层断开（status=0）可能是节点已开始重启、响应被掐断，保留旗标等恢复。
+    if (expectsRestart) {
+      if (error instanceof ApiError && error.status === 0) markNodeRestarting();
+      else clearNodeRestarting();
+    }
+    throw error;
+  }
 }
 
 /**

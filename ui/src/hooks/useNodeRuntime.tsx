@@ -1,11 +1,15 @@
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { fetchNodeRuntime, setNodeRuntime } from '../api/client';
 import { bumpRefreshVersion } from '../api/fallback';
+import { clearNodeRestarting, getNodeRestartSince, markNodeRestarting } from '../api/nodeRestart';
 import type { NodeRuntimeAction, NodeRuntimeStatus } from '../api/types';
 import { useApi } from './useApi';
 import { useCapabilities } from './useCapabilities';
+import { useNodeRestarting } from './useNodeRestarting';
 
 const RESTART_POLL_MS = 2000;
+/** 重启受理后至少等这么久才允许用一次成功查询清除旗标（避开退出前的旧快照）。 */
+const RESTART_SETTLE_MS = 500;
 
 function useRuntimeController(canWrite: boolean) {
   const revision = useRef(0);
@@ -13,18 +17,39 @@ function useRuntimeController(canWrite: boolean) {
   const wasRestarting = useRef(false);
   const [actionResult, setActionResult] = useState<NodeRuntimeStatus | null>(null);
   const [pending, setPending] = useState<NodeRuntimeAction | null>(null);
+  const nodeRestarting = useNodeRestarting();
   const query = useApi(async () => {
     const requestedRevision = revision.current;
-    return { status: await fetchNodeRuntime(), revision: requestedRevision };
+    const startedAt = Date.now();
+    return { status: await fetchNodeRuntime(), revision: requestedRevision, startedAt };
   });
   const runtime = query.data?.revision === revision.current ? query.data.status : actionResult;
-  const restarting = runtime?.state === 'restarting';
+  // 只有查询成功返回的 restarting 才当作服务端事实；查询失败时 actionResult
+  // 可能是重启前留下的旧快照，不能让它永久压住真实的离线错误。
+  const serverRestarting = runtime?.state === 'restarting' && !query.error;
+  const restarting = pending === 'restart' || nodeRestarting || serverRestarting;
 
   useEffect(() => {
-    if (!restarting || query.loading || query.refreshing) return;
+    if (serverRestarting) markNodeRestarting();
+  }, [serverRestarting]);
+
+  useEffect(() => {
+    if (!nodeRestarting || pending !== null) return;
+    // 只认「重启受理之后发起、且确实成功」的运行时查询：旧快照（可能仍写着
+    // 重启前的 running）不能把旗标撤掉，否则会出现刚显示加载又弹错误的闪回。
+    const since = getNodeRestartSince();
+    if (since <= 0 || query.error || !query.data) return;
+    if (query.data.revision !== revision.current) return;
+    if (query.data.status.state === 'restarting') return;
+    if (query.data.startedAt < since + RESTART_SETTLE_MS) return;
+    clearNodeRestarting();
+  }, [nodeRestarting, pending, query.data, query.error]);
+
+  useEffect(() => {
+    if (!restarting || pending !== null || query.loading || query.refreshing) return;
     const timer = window.setTimeout(query.reload, RESTART_POLL_MS);
     return () => window.clearTimeout(timer);
-  }, [restarting, query.loading, query.refreshing, query.data, query.errorObject, query.reload]);
+  }, [restarting, pending, query.loading, query.refreshing, query.data, query.errorObject, query.reload]);
 
   useEffect(() => {
     if (restarting) wasRestarting.current = true;
@@ -69,7 +94,7 @@ function useRuntimeController(canWrite: boolean) {
     }
   }
 
-  return { runtime, pending, query, canAct, run };
+  return { runtime, pending, query, canAct, run, restarting };
 }
 
 const RuntimeContext = createContext<ReturnType<typeof useRuntimeController> | null>(null);

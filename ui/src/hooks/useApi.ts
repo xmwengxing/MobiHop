@@ -12,6 +12,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError } from '../api/client';
 import { subscribeRefresh } from '../api/fallback';
+import { isNodeRestarting } from '../api/nodeRestart';
 
 /**
  * 默认过期阈值：距上次成功加载超过该时长即视为「已过期」。
@@ -123,6 +124,15 @@ export function useApi<T>(
       })
       .catch((err: unknown) => {
         if (cancelled || !mounted.current) return;
+        // 节点重启窗口里控制面短暂不可达是预期现象：保留上一次数据，
+        // 不把这次失败写成卡片错误；重启页面由重启加载态接管。
+        if (isNodeRestarting()) {
+          setError(null);
+          setErrorObject(null);
+          setLoading(false);
+          setRefreshing(false);
+          return;
+        }
         const message =
           err instanceof ApiError
             ? err.message

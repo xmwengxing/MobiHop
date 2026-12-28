@@ -5,7 +5,7 @@ import { isMockEnabled } from '../../api/config';
 import { DOCTOR_SEVERITY_META, MANUAL_CATEGORY_LABEL, MANUAL_PRIORITY_META, comparisonHeadline, formatReportTime, lowRiskActions, problemChecks } from '../../api/doctor';
 import { bumpRefreshVersion } from '../../api/fallback';
 import { isRelayed, peerDisplayName, peerOsLabel, peerPath, peerPathKind } from '../../api/peers';
-import { CopyText, DataFreshness, EventStream, EventTimeline, NetworkPanel, RelayCapacityCard, RuntimeLogPanel, Section, StateBanner, TopologyCanvas, useConfirm } from '../../components';
+import { CopyText, DataFreshness, EventStream, EventTimeline, NetworkPanel, NodeRestartingCard, RelayCapacityCard, RuntimeLogPanel, Section, StateBanner, TopologyCanvas, TopologyMetrics, useConfirm } from '../../components';
 import { formatBps } from '../../components/StatusCard';
 import { SurfaceLink } from '../../components/SurfaceLink';
 import { profileIcon } from '../../data/profileIcons';
@@ -13,6 +13,7 @@ import { useApi } from '../../hooks/useApi';
 import { useBackendStatus } from '../../hooks/useBackendStatus';
 import { useCapabilities } from '../../hooks/useCapabilities';
 import { useNetworkProfiles } from '../../hooks/useNetworkProfiles';
+import { useNodeRestarting } from '../../hooks/useNodeRestarting';
 import { usePeersOverview } from '../../hooks/usePeersOverview';
 import { useTopologyPulses } from '../../hooks/useTopologyPulses';
 import type { UseWebSocketResult } from '../../hooks/useWebSocket';
@@ -31,6 +32,14 @@ const NAT_TYPE_KEYS: Record<string, 'pg.gui.nat.open' | 'pg.gui.nat.restricted' 
 function natLabel(natType: string | null | undefined, locale: Locale): string {
   const key = NAT_TYPE_KEYS[natType ?? 'unknown'];
   return key ? tPg(key, undefined, locale) : (natType ?? '');
+}
+
+function shortMs(value?: number | null): string {
+  return value == null ? '—' : `${value.toFixed(1)} ms`;
+}
+
+function shortPercent(value?: number | null): string {
+  return value == null ? '—' : `${(value * 100).toFixed(1)}%`;
 }
 
 async function latestDoctorReport() {
@@ -70,6 +79,9 @@ export function GuiOverviewPage({ socket }: SocketProps) {
     });
   const localId = peers.localPeer?.nodeId;
   const miniPulses = useTopologyPulses(devices, backend.online && !isMockEnabled());
+  const restarting = useNodeRestarting();
+  // 节点重启期间整页显示统一加载态，避免网络/拓扑/设备/体检各卡片分别报错。
+  if (restarting) return <div className="space-y-3"><NodeRestartingCard /></div>;
   const online = devices.filter((peer) => peer.up);
   // 直连口径必须与完整控制台一致（`peerPathKind`）：跨网段（L3 不通）对端不算直连。
   const direct = online.filter((peer) => peer.nodeId !== localId && peerPathKind(peer).tier === 'direct').length;
@@ -95,23 +107,22 @@ export function GuiOverviewPage({ socket }: SocketProps) {
       <a className="console-link" href="#doctor">{tPg('pg.gui.overview.viewDoctor', undefined, locale)}</a>
     </p> : null}
     <section className="console-card" aria-labelledby="gui-topology-heading">
-      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+      <div className="mb-2 flex min-w-0 flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
           <h2 id="gui-topology-heading" className="font-semibold">{tPg('pg.gui.overview.topologyTitle', undefined, locale)}</h2>
-          {devices.length ? <span className="text-xs text-slate-400">{tPg('pg.gui.overview.onlineSummary', {
-            online: online.length,
-            localState: localId ? tPg('pg.gui.overview.localIncluded', undefined, locale) : tPg('pg.gui.overview.localUnknown', undefined, locale),
-            tiers: localId ? tPg('pg.gui.overview.tierCounts', { direct, relayed }, locale) : '',
-          }, locale)}</span> : null}
           {/* 新鲜度：拓扑数据会静默变旧（后端不可达 / 轮询被隐藏门禁挡住），必须标出来。 */}
           <DataFreshness lastUpdatedAt={peers.query.lastUpdatedAt} stale={peers.query.stale} label={tPg('pg.gui.overview.freshnessLabel', undefined, locale)} />
         </div>
-        {devices.length && (totalTx != null || totalRx != null) ? (
-          <span className="inline-flex items-center gap-2 rounded-full border border-[var(--color-mhop-border)] px-2 py-0.5 font-mono text-[11px]">
-            <span className="text-cyan-300">↑ {formatBps(totalTx)}</span>
-            <span className="text-emerald-300">↓ {formatBps(totalRx)}</span>
-          </span>
-        ) : null}
+      </div>
+      {/* 与完整控制台同一套指标条：只显示值（名称在图标提示/无障碍标签里），
+          单行不换行，避免速率数值变大时反复撑高卡片。 */}
+      <div className="mb-2">
+        <TopologyMetrics
+          online={backend.online ? String(online.length) : '—'}
+          tiers={localId ? `${direct} / ${relayed}` : '—'}
+          quality={`${shortMs(stats?.rttMs ?? status.data?.rttMs)} / ${shortPercent(stats?.lossRate ?? status.data?.lossRate)}`}
+          rates={totalTx != null || totalRx != null ? `↑ ${formatBps(totalTx)} ↓ ${formatBps(totalRx)}` : '— / —'}
+        />
       </div>
       {devices.length ? <TopologyCanvas mode="mini" peers={devices} localId={localId ?? null} pulses={miniPulses} height={264} relayInfo={relayInfo} localAccent={accent} networkConfigured={status.data?.networkConfigured} />
         : peers.query.error ? <StateBanner kind="error" message={tPg('pg.gui.overview.topologyError', undefined, locale)} detail={backend.online ? peers.query.error : undefined} />
@@ -167,13 +178,19 @@ export function GuiOverviewPage({ socket }: SocketProps) {
 
 export function GuiNetworkPage({ fragment }: { fragment: GuiFragment }) {
   const { locale } = useI18n();
+  const restarting = useNodeRestarting();
   const tab = fragment === 'network-invites' ? 'invites' : 'profiles';
   const openCreate = fragment === 'network-create';
-  return <>
+  const subnav = (
     <nav aria-label={tPg('pg.gui.network.subnavAria', undefined, locale)} className="console-subnav">
       <a href="#network" aria-current={tab === 'profiles' ? 'location' : undefined}>{tPg('pg.gui.network.tabProfiles', undefined, locale)}</a>
       <a href="#network-invites" aria-current={tab === 'invites' ? 'location' : undefined}>{tPg('pg.gui.network.tabInvites', undefined, locale)}</a>
     </nav>
+  );
+  // 节点重启期间整页显示统一加载态，避免档案 / 状态卡片报错。
+  if (restarting) return <>{subnav}<NodeRestartingCard className="mt-3" /></>;
+  return <>
+    {subnav}
     <NetworkPanel surface="gui" tab={tab} openCreate={openCreate} />
     <div className="mt-2 flex flex-wrap gap-x-2">
       <SurfaceLink surface="webui" to="network-profiles" className="console-link">{tPg('pg.gui.network.advancedLink', undefined, locale)}</SurfaceLink>

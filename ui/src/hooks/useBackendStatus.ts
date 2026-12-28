@@ -1,6 +1,8 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { apiUrl, getToken, isMockEnabled } from '../api/config';
 import { bumpRefreshVersion } from '../api/fallback';
+import { isNodeRestarting } from '../api/nodeRestart';
+import { useNodeRestarting } from './useNodeRestarting';
 
 type Connection = 'checking' | 'online' | 'unauthorized' | 'offline';
 
@@ -11,6 +13,8 @@ export interface BackendStatus {
   error: string | null;
   generation: number;
   retry: () => void;
+  /** 是否处于节点重启窗口（控制面短暂退出，不代表故障）。 */
+  restarting: boolean;
 }
 
 export const BackendConnection = createContext<BackendStatus | null>(null);
@@ -23,6 +27,7 @@ export function useBackendStatus() {
 
 export function useBackendProbe(): BackendStatus {
   const mock = isMockEnabled();
+  const restarting = useNodeRestarting();
   const [connection, setConnection] = useState<Connection>(mock ? 'online' : 'checking');
   const [error, setError] = useState<string | null>(null);
   const [generation, setGeneration] = useState(0);
@@ -61,6 +66,8 @@ export function useBackendProbe(): BackendStatus {
         setError(null);
       } catch (cause) {
         if (disposed || token !== getToken()) return;
+        // 重启窗口内控制面短暂不可达：保持原状态，不弹「控制面未连接」告警。
+        if (isNodeRestarting()) return;
         wasOnline.current = false;
         setConnection(denied ? 'unauthorized' : 'offline');
         setError(request.signal.aborted ? '控制面 3 秒内没有响应' : cause instanceof Error ? cause.message : String(cause));
@@ -77,7 +84,7 @@ export function useBackendProbe(): BackendStatus {
       active?.abort();
       window.clearInterval(timer);
     };
-  }, [mock, probeVersion]);
+  }, [mock, probeVersion, restarting]);
 
   const retry = useCallback(() => {
     if (mock) return;
@@ -86,5 +93,13 @@ export function useBackendProbe(): BackendStatus {
     setProbeVersion((current) => current + 1);
   }, [mock]);
 
-  return { connection, online: connection === 'online', checked: connection !== 'checking', error, generation, retry };
+  return {
+    connection,
+    online: connection === 'online' || (restarting && connection !== 'unauthorized'),
+    checked: connection !== 'checking',
+    error,
+    generation,
+    retry,
+    restarting,
+  };
 }

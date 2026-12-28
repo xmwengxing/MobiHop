@@ -7,7 +7,7 @@
  * - 缺数据时明确写“未测量 / 未上报”，不以 0 冒充。
  */
 
-import { Gauge, RadioTower } from 'lucide-react';
+import { Gauge, Loader2, RadioTower } from 'lucide-react';
 import {
   egressBuckets,
   egressTotal,
@@ -19,6 +19,7 @@ import {
 } from '../api/pathAccounting';
 import type { StatusSnapshot } from '../api/types';
 import { Section } from './Section';
+import { useNodeRestarting } from '../hooks/useNodeRestarting';
 import { useI18n } from '../i18n';
 import { tNet, type NetworkKey } from '../i18n/network.ts';
 
@@ -49,6 +50,7 @@ function tierMeta(tier?: string | null) {
 
 export function RelayCapacityCard({ status, compact = false }: RelayCapacityCardProps) {
   const { locale } = useI18n();
+  const restarting = useNodeRestarting();
   const tn = (key: NetworkKey, params?: Record<string, string | number>) => tNet(key, params, locale);
   const tier = status?.pathTier ?? null;
   const meta = tierMeta(tier);
@@ -94,7 +96,12 @@ export function RelayCapacityCard({ status, compact = false }: RelayCapacityCard
       description={compact ? undefined : tn('net.relayCap.desc')}
       actions={compact ? undefined : tierBadge}
     >
-      {!status ? (
+      {restarting ? (
+        <p role="status" className="flex items-center gap-2 text-sm text-slate-400">
+          <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin text-cyan-400" />
+          {tn('net.relayCap.restarting')}
+        </p>
+      ) : !status ? (
         <p className="text-sm text-slate-400">{tn('net.relayCap.unreadable')}</p>
       ) : (
         <div className="space-y-3">

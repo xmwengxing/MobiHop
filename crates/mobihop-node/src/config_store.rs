@@ -2767,6 +2767,8 @@ impl NodeConfigStore for FileConfigStore {
         let first_read = !store.path().exists();
         let mut file = store.load()?;
         let current = self.current_optional()?;
+        // 同一请求内只探测一次本机网段（探测失败也不能阻塞档案列表）。
+        let host = self.host_subnet_list();
         if first_read {
             if let Some(current) = current
                 .as_ref()
@@ -2774,21 +2776,13 @@ impl NodeConfigStore for FileConfigStore {
             {
                 let before = file.profiles.len();
                 // 与本机物理网段重叠等冲突只影响「能否登记」，不应让整个列表报错。
-                let _ = crate::profiles::ensure_profile_for_current(
-                    &mut file,
-                    current,
-                    &self.host_subnet_list(),
-                );
+                let _ = crate::profiles::ensure_profile_for_current(&mut file, current, &host);
                 if file.profiles.len() > before {
                     store.save(&file)?;
                 }
             }
         }
-        Ok(crate::profiles::catalog(
-            &file,
-            current.as_ref(),
-            &self.host_subnet_list(),
-        ))
+        Ok(crate::profiles::catalog(&file, current.as_ref(), &host))
     }
 
     fn create_profile(

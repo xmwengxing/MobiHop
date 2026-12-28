@@ -3,13 +3,14 @@ import { fetchAgentInventory, fetchWolOverview, wakeWolTarget } from '../api/cli
 import { isMockEnabled } from '../api/config';
 import { isRelayed, peerDisplayName, peerOsLabel, peerPath, peerPathKind } from '../api/peers';
 import type { AgentDevice, PeerInfo, StatusSnapshot, WolTargetView } from '../api/types';
-import { CopyText, DataFreshness, Modal, PeerBadge, Section, StateBanner, ToolBadge } from '../components';
+import { CopyText, DataFreshness, Modal, PeerBadge, Section, StateBanner, ToolBadge, TopologyMetrics } from '../components';
 import { formatBps } from '../components/StatusCard';
 import { TopologyCanvas, type TopologyEdgeSelection } from '../components/TopologyCanvas';
 import { profileIcon } from '../data/profileIcons';
 import { useApi } from '../hooks/useApi';
 import { useBackendStatus } from '../hooks/useBackendStatus';
 import { useNetworkProfiles } from '../hooks/useNetworkProfiles';
+import { useNodeRestarting } from '../hooks/useNodeRestarting';
 import { usePeersOverview } from '../hooks/usePeersOverview';
 import { useTopologyPulses } from '../hooks/useTopologyPulses';
 import type { UseWebSocketResult } from '../hooks/useWebSocket';
@@ -37,6 +38,7 @@ export function MeshTopologyView({ socket, list, status, aside }: {
   const ms = (value?: number | null) => value == null ? missing : `${value.toFixed(1)} ms`;
   const percent = (value?: number | null) => value == null ? missing : `${(value * 100).toFixed(1)}%`;
   const backend = useBackendStatus();
+  const restarting = useNodeRestarting();
   const { query, localPeer, peers } = usePeersOverview(status?.nodeId, backend.online);
   const profiles = useNetworkProfiles();
   const activeProfile = profiles.catalog?.profiles.find((item) => item.active);
@@ -142,13 +144,6 @@ export function MeshTopologyView({ socket, list, status, aside }: {
     ) : null}
     <div className="console-overview-grid">
       <Section id="mesh-topology" title={tn('net.topo.title')} description={list ? tn('net.topo.descList') : tn('net.topo.descGraph')} actions={<>
-        {/* 四项链路指标收进标题行（与快速面板一致），不再单独占一排卡片高度。 */}
-        <dl className="flex flex-wrap items-center gap-x-4 gap-y-1" aria-label={tn('net.topo.metricsAria')}>
-          <Metric label={localId ? tn('net.topo.onlineLocal') : tn('net.topo.onlineUnknown')} value={available ? String(online.length) : tn('net.topo.unreadable')} />
-          <Metric label={tn('net.topo.directRelay')} value={available && localId ? `${direct} / ${relay}` : tn('net.topo.unreadable')} />
-          <Metric label={tn('net.topo.avgRttLoss')} value={`${ms(stats?.rttMs ?? status?.rttMs)} / ${percent(stats?.lossRate ?? status?.lossRate)}`} />
-          <Metric label={tn('net.topo.upDown')} value={`↑ ${formatBps(stats?.txBps ?? local?.txBps)} · ↓ ${formatBps(stats?.rxBps ?? local?.rxBps)}`} />
-        </dl>
         {/* 新鲜度：拓扑数据会静默变旧，必须让用户看见「这份数据有多旧」。 */}
         <DataFreshness lastUpdatedAt={query.lastUpdatedAt} stale={query.stale} label={tn('net.topo.freshnessLabel')} />
         <nav className="flex flex-wrap gap-1" aria-label={tn('net.topo.viewSwitchAria')}>
@@ -156,7 +151,18 @@ export function MeshTopologyView({ socket, list, status, aside }: {
           <a className="console-button" href="#overview-list" aria-current={list ? 'location' : undefined}>{tn('net.topo.viewList')}</a>
         </nav>
       </>}>
-        {query.loading && query.data === null ? <StateBanner kind="loading" message={tn('net.topo.loading')} />
+        {/* 四项链路指标：只显示值（名称放进图标 title / 无障碍标签），固定单行不换行，
+            数值变大时横向滚动而不是撑高卡片。 */}
+        <div className="mb-3">
+          <TopologyMetrics
+            online={available ? String(online.length) : '—'}
+            tiers={available && localId ? `${direct} / ${relay}` : '—'}
+            quality={`${ms(stats?.rttMs ?? status?.rttMs)} / ${percent(stats?.lossRate ?? status?.lossRate)}`}
+            rates={`↑ ${formatBps(stats?.txBps ?? local?.txBps)} ↓ ${formatBps(stats?.rxBps ?? local?.rxBps)}`}
+          />
+        </div>
+        {restarting ? <StateBanner kind="loading" message={tn('net.topo.restarting')} />
+          : query.loading && query.data === null ? <StateBanner kind="loading" message={tn('net.topo.loading')} />
           : !available ? <StateBanner kind="error" message={tn('net.topo.loadError')} detail={query.error ?? undefined} onRetry={query.reload} />
           : merged.length === 0 ? <StateBanner kind="empty" message={tn('net.topo.empty')} />
           : <div className="space-y-3">
@@ -288,10 +294,6 @@ export function MeshTopologyView({ socket, list, status, aside }: {
       ) : null}
     </Modal>
   </>;
-}
-
-function Metric({ label, value }: { label: string; value: string }) {
-  return <div className="flex flex-wrap items-baseline gap-x-1.5"><dt className="text-xs text-slate-400">{label}</dt><dd className="break-words font-mono text-sm font-semibold text-slate-100">{value}</dd></div>;
 }
 
 function DetailRow({ label, value }: { label: string; value: ReactNode }) {
