@@ -1,0 +1,264 @@
+{
+  "schema_version": 1,
+  "matrix_doc": "docs/PLATFORM_MATRIX.md",
+  "notes": "Machine-readable change-impact map consumed by tools/phase-gate.ps1. Keep it in sync with docs/PLATFORM_MATRIX.md.",
+  "fallback_platforms": ["windows-x64", "linux-x64", "macos-universal"],
+  "platforms": {
+    "windows-x64": {
+      "label": "Windows x64",
+      "tier": "A",
+      "ci": "ci.yml: test/desktop/plugins (windows-latest)",
+      "release": "NSIS installer, portable zip, npm win32-x64, Wintun"
+    },
+    "windows-arm64": {
+      "label": "Windows ARM64",
+      "tier": "B",
+      "ci": "none (release workflow only)",
+      "release": "ARM64 NSIS installer (aarch64-pc-windows-msvc core + desktop; bundled plugins are the Windows x64 packages)"
+    },
+    "linux-x64": {
+      "label": "Linux x64",
+      "tier": "A",
+      "ci": "ci.yml: test/plugins (ubuntu-latest)",
+      "release": "full deb, portable tar.gz, Docker amd64, DSM amd64, npm linux-x64"
+    },
+    "linux-arm64": {
+      "label": "Linux arm64",
+      "tier": "B",
+      "ci": "none (release workflow only)",
+      "release": "minimal CLI (--no-default-features), Docker arm64, DSM arm64, npm linux-arm64"
+    },
+    "linux-armv7": {
+      "label": "Linux armv7 (armhf)",
+      "tier": "B",
+      "ci": "none (release workflow only)",
+      "release": "minimal CLI (--no-default-features), armhf deb, Docker arm/v7, DSM armv7, npm linux-armv7"
+    },
+    "macos-universal": {
+      "label": "macOS Universal (x86_64 + arm64)",
+      "tier": "A",
+      "ci": "none in ci.yml (release workflow only)",
+      "release": "DMG, portable tar.gz, npm darwin-x64 / darwin-arm64"
+    },
+    "android-arm64": {
+      "label": "Android arm64-v8a",
+      "tier": "A",
+      "ci": "ci.yml: android (host clippy, aarch64-linux-android check/clippy, Gradle unit tests + lint)",
+      "release": "APK arm64-v8a"
+    },
+    "android-x86_64": {
+      "label": "Android x86_64",
+      "tier": "B",
+      "ci": "none (release workflow only)",
+      "release": "APK x86_64"
+    },
+    "neutral": {
+      "label": "Platform-neutral (WebUI / Edge worker / docs)",
+      "tier": "A",
+      "ci": "ci.yml: ui/edge/docs/npm-package (ubuntu-latest)",
+      "release": "embedded in installers or deployed as an edge worker"
+    }
+  },
+  "cross_checks": {
+    "android-node-arm64": {
+      "label": "mobihop-node (aarch64-linux-android, android feature)",
+      "requires": "android-ndk",
+      "hosts": ["windows", "linux", "macos"],
+      "target": "aarch64-linux-android",
+      "cwd": ".",
+      "args": ["check", "-j", "2", "-p", "mobihop-node", "--target", "aarch64-linux-android", "--no-default-features", "--features", "android"]
+    },
+    "android-mhop-arm64": {
+      "label": "mhop-android (aarch64-linux-android clippy)",
+      "requires": "android-ndk",
+      "hosts": ["windows", "linux", "macos"],
+      "target": "aarch64-linux-android",
+      "cwd": ".",
+      "args": ["clippy", "-j", "2", "-p", "mhop-android", "--target", "aarch64-linux-android", "--", "-D", "warnings"]
+    },
+    "android-mhop-x86_64": {
+      "label": "mhop-android (x86_64-linux-android clippy)",
+      "requires": "android-ndk",
+      "hosts": ["windows", "linux", "macos"],
+      "target": "x86_64-linux-android",
+      "cwd": ".",
+      "args": ["clippy", "-j", "2", "-p", "mhop-android", "--target", "x86_64-linux-android", "--", "-D", "warnings"]
+    },
+    "windows-node-arm64": {
+      "label": "mobihop-node (aarch64-pc-windows-msvc check)",
+      "requires": "msvc-arm64",
+      "hosts": ["windows"],
+      "target": "aarch64-pc-windows-msvc",
+      "cwd": ".",
+      "args": ["check", "-j", "2", "-p", "mobihop-node", "--target", "aarch64-pc-windows-msvc"]
+    },
+    "windows-cli-arm64": {
+      "label": "mobihop-cli (aarch64-pc-windows-msvc check)",
+      "requires": "msvc-arm64",
+      "hosts": ["windows"],
+      "target": "aarch64-pc-windows-msvc",
+      "cwd": ".",
+      "args": ["check", "-j", "2", "-p", "mobihop-cli", "--target", "aarch64-pc-windows-msvc"]
+    },
+    "windows-desktop-arm64": {
+      "label": "mhop-desktop (aarch64-pc-windows-msvc check)",
+      "requires": "msvc-arm64",
+      "hosts": ["windows"],
+      "target": "aarch64-pc-windows-msvc",
+      "cwd": "crates/mhop-desktop",
+      "args": ["check", "-j", "2", "--target", "aarch64-pc-windows-msvc"]
+    },
+    "linux-cli-arm64": {
+      "label": "mobihop-cli (aarch64-unknown-linux-gnu minimal check)",
+      "requires": "zig-linux-cross",
+      "hosts": ["linux", "macos"],
+      "target": "aarch64-unknown-linux-gnu",
+      "zig_target": "aarch64-linux-gnu.2.28",
+      "cwd": ".",
+      "args": ["check", "-j", "2", "-p", "mobihop-cli", "--no-default-features", "--target", "aarch64-unknown-linux-gnu"]
+    },
+    "linux-cli-armv7": {
+      "label": "mobihop-cli (armv7-unknown-linux-gnueabihf minimal check)",
+      "requires": "zig-linux-cross",
+      "hosts": ["linux", "macos"],
+      "target": "armv7-unknown-linux-gnueabihf",
+      "zig_target": "arm-linux-gnueabihf.2.28",
+      "cwd": ".",
+      "args": ["check", "-j", "2", "-p", "mobihop-cli", "--no-default-features", "--target", "armv7-unknown-linux-gnueabihf"]
+    }
+  },
+  "rules": [
+    {
+      "id": "core-shared",
+      "summary": "Core crates shared by desktop, CLI and Android bridge",
+      "paths": [
+        "crates/mobihop-proto/**",
+        "crates/mobihop-crypto/**",
+        "crates/mobihop-transport/**",
+        "crates/mobihop-routing/**",
+        "crates/mobihop-dataplane/**",
+        "crates/mobihop-node/**",
+        "crates/mobihop-host/**",
+        "crates/mobihop-agent/**",
+        "crates/mhop-rpc/**",
+        "crates/mhop-plugin/**",
+        "crates/mhop-plugin-host/**",
+        "crates/mhop-plugin-runtime/**",
+        "crates/mhop-relay-contract/**",
+        "vendor/tappers/**"
+      ],
+      "platforms": ["windows-x64", "windows-arm64", "linux-x64", "linux-arm64", "linux-armv7", "macos-universal", "android-arm64", "android-x86_64"],
+      "cross_checks": ["android-node-arm64", "windows-node-arm64", "linux-cli-arm64", "linux-cli-armv7"]
+    },
+    {
+      "id": "host-tools",
+      "summary": "CLI, installer bundle, self-hosted control plane and relay server",
+      "paths": [
+        "crates/mobihop-cli/**",
+        "crates/mobihop-bundle/**",
+        "crates/mobihop-control/**",
+        "crates/mobihop-relay/**"
+      ],
+      "platforms": ["windows-x64", "windows-arm64", "linux-x64", "linux-arm64", "linux-armv7", "macos-universal"],
+      "cross_checks": ["windows-cli-arm64", "linux-cli-arm64", "linux-cli-armv7"]
+    },
+    {
+      "id": "android-bridge",
+      "summary": "Android native bridge and Gradle project",
+      "paths": ["crates/mhop-android/**", "android/**"],
+      "platforms": ["android-arm64", "android-x86_64"],
+      "cross_checks": ["android-mhop-arm64", "android-mhop-x86_64"]
+    },
+    {
+      "id": "desktop",
+      "summary": "Tauri desktop shell (separate workspace)",
+      "paths": ["crates/mhop-desktop/**"],
+      "platforms": ["windows-x64", "windows-arm64", "linux-x64", "macos-universal"],
+      "cross_checks": ["windows-desktop-arm64"]
+    },
+    {
+      "id": "plugin-remote-desktop",
+      "summary": "Remote Desktop plugin (Windows full; Linux X11; macOS with permissions)",
+      "paths": ["plugins/remote-desktop/**"],
+      "platforms": ["windows-x64", "linux-x64", "macos-universal"],
+      "cross_checks": []
+    },
+    {
+      "id": "plugin-file-transfer",
+      "summary": "File Transfer plugin companion",
+      "paths": ["plugins/file-transfer/**"],
+      "platforms": ["windows-x64", "linux-x64", "macos-universal"],
+      "cross_checks": []
+    },
+    {
+      "id": "plugin-relay-deploy",
+      "summary": "Relay Deploy plugin companion and embedded edge worker bundle",
+      "paths": ["plugins/relay-deploy/**"],
+      "platforms": ["windows-x64", "linux-x64", "macos-universal"],
+      "cross_checks": []
+    },
+    {
+      "id": "web-ui",
+      "summary": "Web UI (embedded into binaries by mhop-rpc build.rs)",
+      "paths": ["ui/**"],
+      "platforms": ["neutral"],
+      "cross_checks": []
+    },
+    {
+      "id": "edge-worker",
+      "summary": "Cloudflare Worker relay",
+      "paths": ["edge/**"],
+      "platforms": ["neutral"],
+      "cross_checks": []
+    },
+    {
+      "id": "docs-and-rules",
+      "summary": "Documentation, agent rules and docs gate",
+      "paths": ["docs/**", "README.md", "README.zh-CN.md", "AGENTS.md", "scripts/check-docs.mjs"],
+      "platforms": ["neutral"],
+      "cross_checks": []
+    },
+    {
+      "id": "windows-packaging",
+      "summary": "Windows installer, Wintun staging and bundled plugin staging",
+      "paths": ["tools/build-installers.ps1", "tools/stage-wintun.ps1", "tools/stage-bundled-plugins.ps1", "packaging/windows/**"],
+      "platforms": ["windows-x64", "windows-arm64"],
+      "cross_checks": []
+    },
+    {
+      "id": "linux-packaging",
+      "summary": "Linux deb / CLI cross builds, DSM package and container deployment",
+      "paths": ["tools/build-linux.sh", "tools/build-linux-cli.sh", "tools/build-armhf-deb.sh", "tools/build-dsm-installer.sh", "tools/zigcc.sh", "packaging/dsm/**", "deploy/**"],
+      "platforms": ["linux-x64", "linux-arm64", "linux-armv7"],
+      "cross_checks": []
+    },
+    {
+      "id": "macos-packaging",
+      "summary": "macOS Universal DMG packaging",
+      "paths": ["tools/build-macos.sh"],
+      "platforms": ["macos-universal"],
+      "cross_checks": []
+    },
+    {
+      "id": "npm-packaging",
+      "summary": "npm CLI packages (win32-x64, linux x64/arm64/armv7, darwin x64/arm64)",
+      "paths": ["packaging/npm/**"],
+      "platforms": ["windows-x64", "linux-x64", "linux-arm64", "linux-armv7", "macos-universal"],
+      "cross_checks": []
+    },
+    {
+      "id": "android-packaging",
+      "summary": "Android APK build script",
+      "paths": ["tools/build-android.ps1"],
+      "platforms": ["android-arm64", "android-x86_64"],
+      "cross_checks": []
+    },
+    {
+      "id": "ci-and-gates",
+      "summary": "CI workflows and developer gate scripts",
+      "paths": [".github/workflows/**", "tools/gate.ps1", "tools/phase-gate.ps1", "tools/clean.ps1", "tools/platform-impact.json", "tools/release-check.sh"],
+      "platforms": ["windows-x64", "windows-arm64", "linux-x64", "linux-arm64", "linux-armv7", "macos-universal", "android-arm64", "android-x86_64"],
+      "cross_checks": []
+    }
+  ]
+}
