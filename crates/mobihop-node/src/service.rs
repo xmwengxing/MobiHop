@@ -838,8 +838,8 @@ mod windows {
     use std::time::Duration;
 
     use windows_service::service::{
-        ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode,
-        ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
+        Service, ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl,
+        ServiceExitCode, ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
     };
     use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
     use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
@@ -878,23 +878,59 @@ mod windows {
         ))
     }
 
-    /// 写入 SCM（需管理员）：创建服务 → 设置描述 → 配恢复策略。
-    ///
-    /// `os error 1314`（客户端没有所需的特权）就是当前会话未提权：注册服务本身需要
-    /// `SeCreateServicePrivilege`。服务运行身份是 LocalSystem，所以节点侧创建 TUN
-    /// **不需要**再给用户提权。
-    pub fn install(
-        spec: &WindowsServiceSpec,
-        command: &super::ServiceCommand,
-    ) -> anyhow::Result<()> {
-        let manager = ServiceManager::local_computer(
-            None::<&str>,
-            ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
-        )
-        .map_err(|e| anyhow::anyhow!("无法访问 SCM：{e}（os error 1314/5 = 需要管理员权限）"))?;
+    /// 是否为 Win32 错误码（如 1060 = 服务不存在、1072 = 已标记删除）。
+    fn raw_error_code(err: &windows_service::Error) -> Option<i32> {
+        match err {
+            windows_service::Error::Winapi(io) => io.raw_os_error(),
+            _ => None,
+        }
+    }
 
+    fn service_missing(err: &windows_service::Error) -> bool {
+        raw_error_code(err) == Some(1060)
+    }
+
+    fn service_marked_for_delete(err: &windows_service::Error) -> bool {
+        raw_error_code(err) == Some(1072)
+    }
+
+    /// 停止服务并等到 SCM 真正进入 STOPPED（最多等 `timeout`）。
+    ///
+    /// 旧实现打开的句柄缺少 `QUERY_STATUS`，`query_status()` 立刻 Access Denied
+    /// 被当成「已停止」，随后在服务仍在运行时调用 DeleteService，把服务留成
+    /// “标记删除”直到重启；也容易让安装器覆盖文件时碰到仍被占用的二进制。
+    fn stop_and_wait(service: &Service, timeout: Duration) -> anyhow::Result<()> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let status = match service.query_status() {
+                Ok(status) => status,
+                // 服务已不存在 / 已标记删除：无需再等。
+                Err(e) if service_missing(&e) || service_marked_for_delete(&e) => return Ok(()),
+                Err(e) => return Err(anyhow::anyhow!("查询服务状态失败：{e}")),
+            };
+            match status.current_state {
+                ServiceState::Stopped => return Ok(()),
+                ServiceState::StopPending => {}
+                // Running / StartPending：请求停止；1061/1062 表示当前状态暂不接受
+                // 控制或本来就没运行，下一轮继续查询即可。
+                _ => {
+                    let _ = service.stop();
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                anyhow::bail!(
+                    "服务未能在 {} 秒内停止（当前状态: {:?}）",
+                    timeout.as_secs(),
+                    status.current_state
+                );
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }
+
+    fn service_info(spec: &WindowsServiceSpec, command: &super::ServiceCommand) -> ServiceInfo {
         let (program, args) = command.install_parts();
-        let info = ServiceInfo {
+        ServiceInfo {
             name: OsString::from(&spec.name),
             display_name: OsString::from(&spec.display_name),
             service_type: ServiceType::OWN_PROCESS,
@@ -906,23 +942,69 @@ mod windows {
             dependencies: vec![],
             account_name: None, // LocalSystem：TUN 创建/密钥读写在服务身份下无需再提权
             account_password: None,
+        }
+    }
+
+    /// 写入 SCM（需管理员）：创建或**原地更新**服务 → 设置描述 → 配恢复策略。
+    ///
+    /// 升级/修复时旧服务已存在：先停止旧服务，再用 `ChangeServiceConfig` 更新
+    /// 二进制路径与启动类型，而不是先删除再新建（删除服务在句柄未释放时会被
+    /// 标记删除，导致重启前无法重新注册）。`os error 1314`（客户端没有所需的
+    /// 特权）就是当前会话未提权；服务运行身份是 LocalSystem，节点侧创建 TUN
+    /// 不需要再给用户提权。
+    pub fn install(
+        spec: &WindowsServiceSpec,
+        command: &super::ServiceCommand,
+    ) -> anyhow::Result<()> {
+        let manager = ServiceManager::local_computer(
+            None::<&str>,
+            ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
+        )
+        .map_err(|e| anyhow::anyhow!("无法访问 SCM：{e}（os error 1314/5 = 需要管理员权限）"))?;
+
+        let info = service_info(spec, command);
+        let service = match manager.open_service(
+            &spec.name,
+            ServiceAccess::CHANGE_CONFIG | ServiceAccess::STOP | ServiceAccess::QUERY_STATUS,
+        ) {
+            Ok(existing) => {
+                stop_and_wait(&existing, Duration::from_secs(30))
+                    .map_err(|e| anyhow::anyhow!("停止旧服务 {} 失败：{e}", spec.name))?;
+                existing.change_config(&info).map_err(|e| {
+                    anyhow::anyhow!("更新服务 {} 配置失败：{e}", spec.name)
+                })?;
+                existing
+            }
+            Err(e) if service_missing(&e) => manager
+                .create_service(&info, ServiceAccess::CHANGE_CONFIG)
+                .map_err(|e| {
+                    // 1073 = ERROR_SERVICE_EXISTS；1072 = MARKED_FOR_DELETE。
+                    if service_marked_for_delete(&e) {
+                        anyhow::anyhow!(
+                            "旧服务 {} 仍在等待系统删除；请重启 Windows 后再安装/修复",
+                            spec.name
+                        )
+                    } else if raw_error_code(&e) == Some(1073) {
+                        anyhow::anyhow!(
+                            "服务 {} 已存在；请先重试安装（安装器会原地更新服务），若仍失败请重启 Windows",
+                            spec.name
+                        )
+                    } else {
+                        anyhow::anyhow!("创建服务失败：{e}")
+                    }
+                })?,
+            Err(e) if service_marked_for_delete(&e) => {
+                anyhow::bail!(
+                    "旧服务 {} 正在等待系统删除；请重启 Windows 后再安装/修复",
+                    spec.name
+                );
+            }
+            Err(e) => anyhow::bail!("打开现有服务 {} 失败：{e}", spec.name),
         };
-        let service = manager
-            .create_service(&info, ServiceAccess::CHANGE_CONFIG)
-            .map_err(|e| {
-                // 1073 = ERROR_SERVICE_EXISTS：重复安装给出可操作的下一步，而不是裸错误。
-                if matches!(&e, windows_service::Error::Winapi(io) if io.raw_os_error() == Some(1073)) {
-                    anyhow::anyhow!(
-                        "服务 {} 已存在；先 `mobihop service uninstall` 再安装",
-                        spec.name
-                    )
-                } else {
-                    anyhow::anyhow!("创建服务失败：{e}")
-                }
-            })?;
         let _ = service.set_description(&spec.description);
 
         // 崩溃自动重启：5s → 10s → 30s，1 天后重置计数（`sc.exe` 是稳定可用的接口）。
+        // 安装前 ForceStop 可能把 actions 清空以阻止恢复策略拉起旧进程，这里重新写回。
         if spec.restart {
             let _ = hidden_command("sc.exe")
                 .args([
@@ -945,32 +1027,25 @@ mod windows {
         Ok(())
     }
 
-    /// 删除服务（需管理员）。停不下来不算错（可能本来没在跑）。
+    /// 删除服务（需管理员）：先停稳再删，服务本来不存在视为成功。
     pub fn uninstall() -> anyhow::Result<()> {
         let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
             .map_err(|e| anyhow::anyhow!("无法访问 SCM：{e}（需要管理员权限）"))?;
-        let service = manager
-            .open_service(SERVICE_NAME, ServiceAccess::STOP | ServiceAccess::DELETE)
-            .map_err(|e| anyhow::anyhow!("打开服务失败：{e}"))?;
-        let _ = service.stop();
-        // 必须等它真的停下再删：运行中的服务会被“标记删除”而不是删除，
-        // 立刻 `sc query` 仍能看到（真机首次卸载就误以为卸载失败）。
-        for _ in 0..40 {
-            match service.query_status() {
-                Ok(st) if st.current_state == ServiceState::Stopped => break,
-                Ok(_) => std::thread::sleep(Duration::from_millis(250)),
-                Err(_) => break,
-            }
+        let service = match manager.open_service(
+            SERVICE_NAME,
+            ServiceAccess::STOP | ServiceAccess::DELETE | ServiceAccess::QUERY_STATUS,
+        ) {
+            Ok(service) => service,
+            Err(e) if service_missing(&e) || service_marked_for_delete(&e) => return Ok(()),
+            Err(e) => return Err(anyhow::anyhow!("打开服务失败：{e}")),
+        };
+        stop_and_wait(&service, Duration::from_secs(30))?;
+        match service.delete() {
+            Ok(()) => Ok(()),
+            // 1060 = 已不存在；1072 = 已被标记删除（重启后消失），都视为已卸载。
+            Err(e) if service_missing(&e) || service_marked_for_delete(&e) => Ok(()),
+            Err(e) => Err(anyhow::anyhow!("删除服务失败：{e}")),
         }
-        service.delete().map_err(|e| {
-            // 1072 = ERROR_SERVICE_MARKED_FOR_DELETE：已经删了，不算失败。
-            if matches!(&e, windows_service::Error::Winapi(io) if io.raw_os_error() == Some(1072)) {
-                anyhow::anyhow!("服务已标记删除（重启后消失）")
-            } else {
-                anyhow::anyhow!("删除服务失败：{e}")
-            }
-        })?;
-        Ok(())
     }
 
     /// 查询服务状态（`sc query` 的等价物，无参数解析开销）。
@@ -1108,15 +1183,17 @@ mod windows {
             out
         });
 
-        // 等本地 API 开始监听（最多 50s）。TUN 首次创建上限 10s，超时后会自动换名
-        // 重建，最坏要「10s + 10s + 10s + 平台配置」；20s 会在第二次尝试中途把节点杀掉
-        // （真机：启动后首次超时，随后服务退出）。
-        // 50s 覆盖两次换名并可容忍驱动初始化偏慢，同时仍在 SCM 可接受的范围内。
+        // 等本地 API 开始监听（最多 75s）。单次 TUN 创建上限 20s（需大于驱动内部
+        // 约 15s 的失败返回时间，避免超时后仍在后台创建导致幽灵适配器），
+        // 换名重试可与平台配置耗时叠加；等待期间定期上报 StartPending 进度，
+        // 避免超过 SCM 的等待提示后被误判启动超时。
         match api_listen {
             Some(addr) => {
                 let probe = std::net::SocketAddr::from((addr.ip(), addr.port()));
-                let deadline = std::time::Instant::now() + Duration::from_secs(50);
+                let deadline = std::time::Instant::now() + Duration::from_secs(75);
                 let mut ready = false;
+                let mut checkpoint = 0u32;
+                let mut last_report = std::time::Instant::now();
                 while std::time::Instant::now() < deadline {
                     if node_handle.is_finished() {
                         break; // 节点已退出（失败），不再等
@@ -1126,6 +1203,19 @@ mod windows {
                     {
                         ready = true;
                         break;
+                    }
+                    if last_report.elapsed() >= Duration::from_secs(4) {
+                        checkpoint = checkpoint.wrapping_add(1);
+                        last_report = std::time::Instant::now();
+                        let _ = status_handle.set_service_status(ServiceStatus {
+                            service_type: ServiceType::OWN_PROCESS,
+                            current_state: ServiceState::StartPending,
+                            controls_accepted: ServiceControlAccept::empty(),
+                            exit_code: ServiceExitCode::Win32(0),
+                            checkpoint,
+                            wait_hint: Duration::from_secs(30),
+                            process_id: None,
+                        });
                     }
                     std::thread::sleep(Duration::from_millis(300));
                 }

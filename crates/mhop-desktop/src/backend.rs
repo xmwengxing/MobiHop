@@ -794,7 +794,22 @@ pub fn desktop_log_fallback() -> Option<PathBuf> {
             std::env::var_os("HOME").as_deref(),
         )
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        // Windows：%PROGRAMDATA%\MobiHop 由服务/提权安装器创建，其中 desktop.log
+        // 可能是管理员属主、普通用户只读；回退到用户自己的 LocalAppData。
+        let local = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+                    .map(|home| home.join("AppData").join("Local"))
+            });
+        local.map(|base| base.join("MobiHop").join("logs").join("desktop.log"))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         None
     }

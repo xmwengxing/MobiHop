@@ -228,6 +228,10 @@ pub fn default_client_config() -> String {
 /// 端口若是自己残留就按 PID 杀掉，若是别人的程序就弹出「谁占着、要不要继续」。
 fn nsis_preflight(binary: &str, desktop: &str) -> String {
     let script = nsis_port_check_script();
+    let maintenance = nsis_embed_ps_file(
+        "$PLUGINSDIR\\mh-maintenance.ps1",
+        nsis_maintenance_ps_source(),
+    );
     format!(
         r#"; ---- Running-instance / port preflight (see nsis_preflight in the generator) ----
 Var MhPortConflict
@@ -261,68 +265,14 @@ Function .onInit
   mh_init_done:
 FunctionEnd
 
-; Force-stop the tray client and the node, then wait until both are really gone.
-; NSIS refuses to let the uninstall section call a function without the un. prefix,
-; and the same label may not appear twice in one script - hence one macro body with
-; two thin wrappers and a parameterised label prefix.
-!macro MobiHopForceStopBody P
-  DetailPrint "Stopping the MobiHop service and closing its processes..."
-  ; RD21.20: disable auto-start BEFORE stopping. A crash-looping service gets
-  ; respawned by SCM and races Setup for file locks (per-file retry dialogs).
-  ; "service install" re-enables auto-start when Setup finishes.
-  nsExec::ExecToStack /TIMEOUT=10000 '"$SYSDIR\sc.exe" config MobiHop start= disabled'
-  Pop $0
-  Pop $1
-  nsExec::ExecToStack /TIMEOUT=10000 '"$SYSDIR\sc.exe" stop MobiHop'
-  Pop $0
-  Pop $1
-  nsExec::ExecToStack /TIMEOUT=10000 '"$SYSDIR\taskkill.exe" /F /T /IM {desktop}'
-  Pop $0
-  Pop $1
-  nsExec::ExecToStack /TIMEOUT=10000 '"$SYSDIR\taskkill.exe" /F /T /IM {binary}'
-  Pop $0
-  Pop $1
-  ; RD companion children also lock the plugin bin exe; without killing them the
-  ; overwrite copy pops a per-file Retry/Abort/Ignore dialog. /T takes the whole
-  ; service tree (companion parent + relaunched child) down with it.
-  nsExec::ExecToStack /TIMEOUT=10000 '"$SYSDIR\taskkill.exe" /F /T /IM mobihop-rd-host.exe'
-  Pop $0
-  Pop $1
-  StrCpy $R4 0
-  ${{P}}wait_loop:
-    Sleep 700
-    IntOp $R4 $R4 + 1
-    nsExec::ExecToStack /TIMEOUT=10000 '"$SYSDIR\cmd.exe" /d /s /c ""$SYSDIR\tasklist.exe" /FI "IMAGENAME eq {binary}" /NH | "$SYSDIR\find.exe" /I "{binary}" >NUL"'
-    Pop $R5
-    Pop $1
-    nsExec::ExecToStack /TIMEOUT=10000 '"$SYSDIR\cmd.exe" /d /s /c ""$SYSDIR\tasklist.exe" /FI "IMAGENAME eq {desktop}" /NH | "$SYSDIR\find.exe" /I "{desktop}" >NUL"'
-    Pop $R6
-    Pop $1
-    nsExec::ExecToStack /TIMEOUT=10000 '"$SYSDIR\cmd.exe" /d /s /c ""$SYSDIR\tasklist.exe" /FI "IMAGENAME eq mobihop-rd-host.exe" /NH | "$SYSDIR\find.exe" /I "mobihop-rd-host.exe" >NUL"'
-    Pop $R7
-    Pop $1
-    StrCmp $R5 "0" ${{P}}wait_again
-    StrCmp $R6 "0" ${{P}}wait_again
-    StrCmp $R7 "0" ${{P}}wait_again
-    DetailPrint "MobiHop processes are closed."
-    Return
-  ${{P}}wait_again:
-    IntCmp $R4 20 ${{P}}wait_give_up ${{P}}wait_loop ${{P}}wait_loop
-  ${{P}}wait_give_up:
-    MessageBox MB_ICONSTOP|MB_OK "MobiHop is still running, so Setup cannot replace its files.$\r$\n$\r$\nOpen Task Manager, end every {binary} / {desktop} process (or restart Windows), then run Setup again." /SD IDOK
-    Abort
-!macroend
-
-Function MobiHopForceStop
-  !insertmacro MobiHopForceStopBody ""
-FunctionEnd
-
-Function un.MobiHopForceStop
-  !insertmacro MobiHopForceStopBody "un_"
-FunctionEnd
-
-; Called at the very beginning of the install section, BEFORE any file is copied.
+; The maintenance script stops the service via SCM (graceful wait, then force-kill),
+; disables failure recovery so SCM cannot respawn the old binary, and verifies that
+; the installed files (especially wintun.dll) are really writable before NSIS copies.
 Function MobiHopPrepareInstall
+  InitPluginsDir
+  IfFileExists "$PLUGINSDIR\mh-maintenance.ps1" mh_maint_ready
+{maintenance}
+  mh_maint_ready:
   nsExec::ExecToStack /TIMEOUT=10000 '"$SYSDIR\cmd.exe" /d /s /c ""$SYSDIR\tasklist.exe" /FI "IMAGENAME eq {binary}" /NH | "$SYSDIR\find.exe" /I "{binary}" >NUL"'
   Pop $R5
   Pop $1
@@ -335,19 +285,26 @@ Function MobiHopPrepareInstall
   StrCmp $R5 "0" mh_running
   StrCmp $R6 "0" mh_running
   StrCmp $R7 "0" mh_running
-  Goto mh_check_ports
+  Goto mh_stop_service
   mh_running:
     DetailPrint "MobiHop is running: asking the user before closing it."
-    MessageBox MB_ICONEXCLAMATION|MB_YESNO "MobiHop is already running.$\r$\n$\r$\nSetup must close the tray client and the node service before it can replace their files. Any active tunnel disconnects and unfinished transfers are lost; the app starts again when Setup finishes.$\r$\n$\r$\nClose MobiHop now and continue?" /SD IDYES IDYES mh_stop_now
+    MessageBox MB_ICONEXCLAMATION|MB_YESNO "MobiHop is already running.$\r$\n$\r$\nSetup must close the tray client and the node service before it can replace their files. Any active tunnel disconnects and unfinished transfers are lost; the app starts again when Setup finishes.$\r$\n$\r$\nClose MobiHop now and continue?" /SD IDYES IDYES mh_stop_service
     DetailPrint "Installation cancelled: MobiHop is still running."
     Abort
-  mh_stop_now:
-    Call MobiHopForceStop
-  mh_check_ports:
-    InitPluginsDir
-    IfFileExists "$PLUGINSDIR\mh-port-check.ps1" mh_ps_ready
+  mh_stop_service:
+    DetailPrint "Stopping MobiHop service and closing its processes..."
+    nsExec::ExecToStack /TIMEOUT=70000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$PLUGINSDIR\mh-maintenance.ps1" -Mode install -InstallDir "$INSTDIR"'
+    Pop $R8
+    Pop $R7
+    StrCmp $R8 "0" mh_stopped
+      DetailPrint "Could not stop MobiHop or release its files (result: $R8): $R7"
+      SetErrorLevel 1
+      MessageBox MB_ICONSTOP|MB_OK "Setup could not stop the MobiHop service or release its files (result: $R8).$\r$\n$R7$\r$\n$\r$\nClose MobiHop from Task Manager or restart Windows, then run Setup again." /SD IDOK
+      Abort
+  mh_stopped:
+    DetailPrint "MobiHop stopped and its files are writable."
+  IfFileExists "$PLUGINSDIR\mh-port-check.ps1" mh_ps_ready
 {script}
-    FileClose $9
   mh_ps_ready:
     nsExec::ExecToStack /TIMEOUT=20000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$PLUGINSDIR\mh-port-check.ps1"'
     Pop $R8
@@ -376,18 +333,26 @@ Function MobiHopPrepareInstall
     DetailPrint "Port check finished."
 FunctionEnd
 
-; Uninstall counterpart: a running tray/node cannot be deleted, and deleting a
-; running exe fails silently, which leaves a half-uninstalled product. Ask first,
-; then force-stop; refuse to continue if the user says no.
+; Uninstall counterpart: ask before closing a running tray/node; the PowerShell
+; maintenance script (run from the Uninstall section) actually stops the service,
+; removes it, and deletes the install directory with verification.
 Function un.MobiHopPrepareUninstall
+  InitPluginsDir
+  IfFileExists "$PLUGINSDIR\mh-maintenance.ps1" mh_un_maint_ready
+{maintenance}
+  mh_un_maint_ready:
   nsExec::ExecToStack /TIMEOUT=10000 '"$SYSDIR\cmd.exe" /d /s /c ""$SYSDIR\tasklist.exe" /FI "IMAGENAME eq {binary}" /NH | "$SYSDIR\find.exe" /I "{binary}" >NUL"'
   Pop $R5
   Pop $1
   nsExec::ExecToStack /TIMEOUT=10000 '"$SYSDIR\cmd.exe" /d /s /c ""$SYSDIR\tasklist.exe" /FI "IMAGENAME eq {desktop}" /NH | "$SYSDIR\find.exe" /I "{desktop}" >NUL"'
   Pop $R6
   Pop $1
+  nsExec::ExecToStack /TIMEOUT=10000 '"$SYSDIR\cmd.exe" /d /s /c ""$SYSDIR\tasklist.exe" /FI "IMAGENAME eq mobihop-rd-host.exe" /NH | "$SYSDIR\find.exe" /I "mobihop-rd-host.exe" >NUL"'
+  Pop $R7
+  Pop $1
   StrCmp $R5 "0" mh_un_running
   StrCmp $R6 "0" mh_un_running
+  StrCmp $R7 "0" mh_un_running
   Goto mh_un_done
   mh_un_running:
     DetailPrint "MobiHop is running: asking the user before closing it for removal."
@@ -395,7 +360,7 @@ Function un.MobiHopPrepareUninstall
     DetailPrint "Uninstall cancelled: MobiHop is still running."
     Abort
   mh_un_stop:
-    Call un.MobiHopForceStop
+    DetailPrint "Uninstall confirmed while MobiHop is running."
   mh_un_done:
     DetailPrint "Running-instance check finished."
 FunctionEnd
@@ -403,6 +368,7 @@ FunctionEnd
         binary = binary,
         desktop = desktop,
         script = script,
+        maintenance = maintenance,
     )
 }
 
@@ -415,6 +381,165 @@ FunctionEnd
 ///
 /// 注意：PowerShell 源码里不能出现单引号（NSIS 用单引号包裹 `FileWrite`），
 /// 且 NSIS 会把 `$` 当变量前缀，所以这里把 `$` 全部转义成 `$$`。
+/// 安装/卸载共用的 PowerShell 维护脚本源码（全 ASCII、不含单引号）。
+///
+/// - `-Mode install`：停止服务（先禁用恢复策略避免 SCM 重新拉起）、结束残留进程、
+///   等待 `wintun.dll` / 主程序文件真正可写；失败返回非 0，安装器据此报出明确原因，
+///   而不是 NSIS 原生的 `Error opening file for writing`。
+/// - `-Mode uninstall`：停止服务、删除服务、等待并删除整个安装目录，删除失败时
+///   返回非 0 并列出残留文件，绝不把「已计划重启后删除」当成卸载成功。
+fn nsis_maintenance_ps_source() -> &'static str {
+    r#"param([string]$Mode, [string]$InstallDir)
+$ErrorActionPreference = "SilentlyContinue"
+$serviceName = "MobiHop"
+$logDir = Join-Path $env:PROGRAMDATA "MobiHop"
+function Write-Log([string]$msg) {
+  try {
+    if (-not (Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
+    $line = "[" + (Get-Date -Format "yyyy-MM-dd HH:mm:ss") + "] " + $Mode + ": " + $msg
+    Add-Content -LiteralPath (Join-Path $logDir "maintenance.log") -Value $line -Encoding UTF8
+  } catch {}
+}
+function Get-MobiHopService {
+  return Get-Service -Name $serviceName -ErrorAction SilentlyContinue
+}
+function Test-MobiHopProcess([string]$imageName) {
+  $base = [System.IO.Path]::GetFileNameWithoutExtension($imageName)
+  return [bool](Get-Process -Name $base -ErrorAction SilentlyContinue)
+}
+function Stop-MobiHopService {
+  Write-Log "stopping service and processes"
+  $svc = Get-MobiHopService
+  if ($svc) {
+    & "$env:SystemRoot\System32\sc.exe" config $serviceName start= disabled | Out-Null
+    & "$env:SystemRoot\System32\sc.exe" failure $serviceName reset= 0 actions= "" | Out-Null
+    if ($svc.Status -ne "Stopped") {
+      try { $svc.Stop() } catch {}
+    }
+  }
+  # Tray/helper processes do not own TUN; close them first so they cannot force-kill the service,
+  # which would skip graceful TUN release and leave a stale adapter for the next start.
+  foreach ($n in @("mhop-desktop.exe", "mobihop-rd-host.exe")) {
+    if (Test-MobiHopProcess $n) {
+      Write-Log ("closing helper process: " + $n)
+      & "$env:SystemRoot\System32\taskkill.exe" /F /T /IM $n | Out-Null
+    }
+  }
+  $deadline = (Get-Date).AddSeconds(12)
+  while ((Get-Date) -lt $deadline) {
+    $s = Get-MobiHopService
+    if ((-not $s) -or ($s.Status -eq "Stopped")) { break }
+    Start-Sleep -Milliseconds 300
+  }
+  $s = Get-MobiHopService
+  if ($s -and ($s.Status -ne "Stopped")) {
+    Write-Log "graceful service stop timed out; forcing service exit"
+    if (Test-MobiHopProcess "mobihop.exe") {
+      & "$env:SystemRoot\System32\taskkill.exe" /F /T /IM "mobihop.exe" | Out-Null
+    }
+  } elseif (Test-MobiHopProcess "mobihop.exe") {
+    Write-Log "leftover mobihop process found; forcing exit"
+    & "$env:SystemRoot\System32\taskkill.exe" /F /T /IM "mobihop.exe" | Out-Null
+  }
+  $deadline = (Get-Date).AddSeconds(20)
+  while ((Get-Date) -lt $deadline) {
+    $busy = $false
+    foreach ($n in @("mhop-desktop.exe", "mobihop.exe", "mobihop-rd-host.exe")) {
+      if (Test-MobiHopProcess $n) { $busy = $true }
+    }
+    $s = Get-MobiHopService
+    $svcOk = (-not $s) -or ($s.Status -eq "Stopped")
+    if ((-not $busy) -and $svcOk) { Write-Log "processes stopped"; return $true }
+    Start-Sleep -Milliseconds 400
+  }
+  $s = Get-MobiHopService
+  $state = if ($s) { $s.Status.ToString() } else { "missing" }
+  Write-Log ("stop failed; service status=" + $state)
+  return $false
+}
+function Wait-FilesUnlocked {
+  $names = @("mobihop.exe", "wintun.dll", "mhop-desktop.exe", "mobihop-rd-host.exe")
+  $deadline = (Get-Date).AddSeconds(20)
+  while ($true) {
+    $locked = @()
+    foreach ($name in $names) {
+      $path = Join-Path $InstallDir $name
+      if (-not (Test-Path -LiteralPath $path)) { continue }
+      try {
+        $stream = [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        $stream.Close()
+      } catch { $locked += $name }
+    }
+    if ($locked.Count -eq 0) { return "OK" }
+    if ((Get-Date) -ge $deadline) { return ("LOCKED:" + ($locked -join ",")) }
+    Start-Sleep -Milliseconds 400
+  }
+}
+if ($Mode -eq "install") {
+  if (-not (Stop-MobiHopService)) { Write-Output "ERROR:could not stop the MobiHop service or its processes"; exit 2 }
+  $unlock = Wait-FilesUnlocked
+  Write-Log ("unlock check: " + $unlock)
+  if ($unlock -ne "OK") { Write-Output ("ERROR:" + $unlock); exit 3 }
+  Write-Output "OK"
+  exit 0
+}
+if ($Mode -eq "uninstall") {
+  if (-not (Stop-MobiHopService)) { Write-Output "ERROR:could not stop the MobiHop service or its processes"; exit 2 }
+  $s = Get-MobiHopService
+  if ($s) {
+    & "$env:SystemRoot\System32\sc.exe" delete $serviceName | Out-Null
+    $deadline = (Get-Date).AddSeconds(15)
+    while (((Get-Date) -lt $deadline) -and (Get-MobiHopService)) { Start-Sleep -Milliseconds 300 }
+    if (Get-MobiHopService) {
+      Write-Log "service still registered after delete (marked for deletion)"
+      Write-Output "ERROR:the MobiHop service is still marked for deletion; restart Windows and run the uninstaller again"
+      exit 4
+    }
+  }
+  Write-Log "service removed"
+  if ((Test-Path -LiteralPath $InstallDir) -and ($InstallDir -match "^[A-Za-z]:\\?$")) {
+    Write-Output "ERROR:refusing to delete a drive root path"
+    exit 5
+  }
+  if (Test-Path -LiteralPath $InstallDir) {
+    $deadline = (Get-Date).AddSeconds(20)
+    while ((Get-Date) -lt $deadline) {
+      Remove-Item -LiteralPath $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
+      if (-not (Test-Path -LiteralPath $InstallDir)) { Write-Log "install directory removed"; Write-Output "OK"; exit 0 }
+      Start-Sleep -Milliseconds 400
+    }
+    $left = @()
+    try { $left = @(Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) } catch {}
+    $text = ($left -join ",")
+    Write-Log ("leftover files: " + $text)
+    Write-Output ("ERROR:LEFTOVER:" + $text)
+    exit 6
+  }
+  Write-Output "OK"
+  exit 0
+}
+Write-Output "ERROR:unknown maintenance mode"
+exit 9
+"#
+}
+
+/// 把 PowerShell 源码以 NSIS `FileWrite` 行形式写入 `$PLUGINSDIR` 指定路径。
+/// NSIS 字符串里 `$` 是变量前缀，必须写成 `$$`；源码不得含单引号。
+fn nsis_embed_ps_file(nsis_path: &str, source: &str) -> String {
+    assert!(
+        !source.contains('\''),
+        "PowerShell 源码不能含单引号：NSIS 的 FileWrite 用单引号包裹"
+    );
+    let mut out = String::new();
+    out.push_str(&format!("    FileOpen $9 \"{nsis_path}\" w\n"));
+    for line in source.lines() {
+        let escaped = line.replace('$', "$$");
+        out.push_str(&format!("    FileWrite $9 '{escaped}$\\r$\\n'\n"));
+    }
+    out.push_str("    FileClose $9");
+    out
+}
+
 fn nsis_port_check_script() -> String {
     let source = r#"$ErrorActionPreference = "SilentlyContinue"
 $result = "FREE"
@@ -520,10 +645,6 @@ pub fn nsis_script(spec: &BundleSpec) -> String {
             .expect("valid Wintun packaging metadata");
     let wintun_sha256 = wintun_pin["dllSha256"].as_str().expect("Wintun SHA256");
     assert!(wintun_sha256.len() == 64 && wintun_sha256.bytes().all(|c| c.is_ascii_hexdigit()));
-    let desktop_delete = match &spec.desktop_binary {
-        Some(desktop) => format!("  Delete /REBOOTOK \"$INSTDIR\\{desktop}\"\n"),
-        None => String::new(),
-    };
     format!(
         r#"!define PRODUCT "{product}"
 !define VERSION "{version}"
@@ -688,15 +809,19 @@ Section "Uninstall"
   ; Detect a running tray/node first and ask before closing it: this is what the
   ; user reported ("uninstall did not clean up"). Refusing aborts the uninstall.
   Call un.MobiHopPrepareUninstall
-  ; Stop first, then unregister: `sc stop` after deletion fails with 1060 and leaves a
-  ; running mobihop.exe behind (the binary cannot be deleted while it runs).
-  nsExec::ExecToStack /TIMEOUT=10000 '"$SYSDIR\sc.exe" stop MobiHop'
-  Pop $0
-  Pop $1
-  Sleep 1500
-  nsExec::ExecToStack /TIMEOUT=10000 '"$INSTDIR\{binary_name}.exe" service uninstall'
-  Pop $0
-  Pop $1
+  ; The maintenance script stops the service through SCM, removes the service
+  ; registration, waits for file handles to be released, deletes the install
+  ; directory, and fails loudly with the leftover list when anything remains.
+  DetailPrint "Removing MobiHop service and installation files..."
+  nsExec::ExecToStack /TIMEOUT=90000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$PLUGINSDIR\mh-maintenance.ps1" -Mode uninstall -InstallDir "$INSTDIR"'
+  Pop $R8
+  Pop $R7
+  StrCmp $R8 "0" mh_un_removed
+    DetailPrint "Uninstall failed (result: $R8): $R7"
+    SetErrorLevel 1
+    MessageBox MB_ICONSTOP|MB_OK "MobiHop could not be removed completely (result: $R8).$\r$\n$R7$\r$\n$\r$\nDetails: C:\ProgramData\MobiHop\maintenance.log$\r$\nRestart Windows and run the uninstaller again." /SD IDOK
+    Abort
+  mh_un_removed:
   nsExec::ExecToStack /TIMEOUT=10000 '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="MobiHop"'
   Pop $0
   Pop $1
@@ -705,19 +830,14 @@ Section "Uninstall"
   Pop $1
   nsExec::ExecToStack /TIMEOUT=10000 '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="MobiHop Mesh Interface Inbound"'
   Pop $0
-  ; Close the tray client AND any manually started node before deleting binaries:
-  ; deleting a running exe fails silently and leaves a half-uninstalled product.
-  Call un.MobiHopForceStop
-  Delete /REBOOTOK "$INSTDIR\{binary_name}.exe"
-  Delete /REBOOTOK "$INSTDIR\wintun.dll"
-  Delete "$INSTDIR\uninstall.exe"
-{desktop_delete}
-{bundled_delete}
+  Pop $1
   RMDir /r "$SMPROGRAMS\MobiHop"
   Delete "$DESKTOP\MobiHop.lnk"
-  Delete "$INSTDIR\install.ini"
-  RMDir /r "$INSTDIR\docs"
   DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\MobiHop"
+  ; The maintenance script already removed the install directory; these calls are
+  ; harmless fallbacks and never schedule deletion for reboot (no silent half-uninstall).
+  RMDir /r "$INSTDIR\docs"
+{bundled_delete}
   RMDir "$INSTDIR"
   ; User data under %PROGRAMDATA%\MobiHop (network configs + node identity) is
   ; NEVER deleted by uninstall: reinstalls must keep mesh settings and identity,
@@ -739,7 +859,6 @@ SectionEnd
         shortcut_target = shortcut_target,
         wintun_sha256 = wintun_sha256,
         finish_run = finish_run,
-        desktop_delete = desktop_delete,
         preflight = preflight,
         service_section = if spec.register_service {
             format!(
@@ -751,10 +870,6 @@ SectionEnd
   StrCmp $R0 "" 0 svc_have_pd
     StrCpy $R0 "$COMMONFILES\.."
   svc_have_pd:
-  ; On upgrade, unregister first (ignore failure) so ImagePath follows the new binary.
-  nsExec::ExecToStack /TIMEOUT=10000 '"$INSTDIR\{binary_name}.exe" service uninstall'
-  Pop $0
-  Pop $1
   ; Allow inbound traffic for the node process. Windows blocks inbound UDP by default,
   ; so without this rule two machines never complete a handshake even though both are
   ; installed and running (real M2 failure on Windows). Program-based rule keeps it
@@ -766,13 +881,15 @@ SectionEnd
   Pop $0
   Pop $1
   ; Register SCM + crash recovery (sc failure 5s/10s/30s, reset after 1 day).
-  nsExec::ExecToStack /TIMEOUT=15000 '"$INSTDIR\{binary_name}.exe" service install --config "$R0\MobiHop\node.toml"'
+  ; On upgrade the binary updates the existing service in place (stop + ChangeServiceConfig)
+  ; instead of delete/recreate, which avoids the "marked for deletion until reboot" state.
+  nsExec::ExecToStack /TIMEOUT=45000 '"$INSTDIR\{binary_name}.exe" service install --config "$R0\MobiHop\node.toml"'
   Pop $0
   Pop $1
   ${{If}} $0 S!= 0
     DetailPrint "Service registration failed (result: $0)."
     SetErrorLevel 1
-    MessageBox MB_ICONEXCLAMATION|MB_OK "Setup could not register the MobiHop service (result: $0). Check $R0\MobiHop\node.toml and whether the old service is still present, then rerun Setup." /SD IDOK
+    MessageBox MB_ICONEXCLAMATION|MB_OK "Setup could not register the MobiHop service (result: $0). Check $R0\MobiHop\node.toml and whether a previous uninstall is still pending, then restart Windows and rerun Setup." /SD IDOK
     Goto svc_done
   ${{EndIf}}
   ; Do NOT start the service during setup: a TUN failure at that moment would
@@ -1105,8 +1222,10 @@ mod tests {
         // 升级保留配置：仅在 node.toml 缺失时写入默认配置。
         assert!(s.contains("IfFileExists"));
         assert!(s.contains("skip_default_config"));
-        // 卸载先注销服务；卸载器须实际写出（否则 warning 6020 无卸载入口）。
-        assert!(s.contains("service uninstall"));
+        // 卸载通过维护脚本停服、删服务并验证安装目录已删除；不再用 /REBOOTOK 假装成功。
+        assert!(s.contains("mh-maintenance.ps1"));
+        assert!(s.contains("-Mode uninstall -InstallDir \"$INSTDIR\""));
+        assert!(!s.contains("/REBOOTOK"));
         assert!(s.contains("WriteUninstaller"));
         assert!(s.contains("Uninstall\\MobiHop"));
         // 二进制名与 CLI 一致（不再用 mobihopd）。
@@ -1189,7 +1308,7 @@ mod tests {
                 "{entry}"
             );
         }
-        assert!(script.contains(r#"Delete /REBOOTOK "$INSTDIR\wintun.dll""#));
+        assert!(!script.contains("/REBOOTOK"));
         assert!(!script.contains("WintunDeleteDriver"));
         assert!(!script.contains("wintun.net"));
     }
@@ -1343,21 +1462,24 @@ mod tests {
         let first_copy = script.find("File \"mobihop.exe\"").expect("缺少主程序");
         assert!(call < first_copy, "前置检查必须在复制文件之前");
 
-        // 检测两个进程 + 明确告知后果（会断开现有隧道）后再杀。
+        // 检测进程后先问用户；实际停止服务/解锁文件交给维护脚本（先优雅停服，
+        // 清空失败恢复策略，再兜底强制结束并轮询文件可写）。
         assert!(script.contains("Function MobiHopPrepareInstall"));
-        assert!(script.contains("Function MobiHopForceStop"));
         assert!(script.contains("tasklist.exe\" /FI \"IMAGENAME eq mobihop.exe\""));
         assert!(script.contains("tasklist.exe\" /FI \"IMAGENAME eq mhop-desktop.exe\""));
-        assert!(script.contains(r#"taskkill.exe" /F /T /IM mobihop.exe"#));
-        assert!(script.contains(r#"taskkill.exe" /F /T /IM mhop-desktop.exe"#));
-        assert!(script.contains(r#"taskkill.exe" /F /T /IM mobihop-rd-host.exe"#));
-        assert!(script.contains(r#"sc.exe" config MobiHop start= disabled"#));
+        assert!(script.contains("tasklist.exe\" /FI \"IMAGENAME eq mobihop-rd-host.exe\""));
+        assert!(script.contains("taskkill.exe\" /F /T /IM $$n"));
+        assert!(script.contains("sc.exe\" config $$serviceName start= disabled"));
+        assert!(script.contains("sc.exe\" failure $$serviceName reset= 0 actions= \"\""));
+        assert!(script.contains("Wait-FilesUnlocked"));
+        assert!(script.contains("[System.IO.File]::Open"));
+        assert!(script.contains("LOCKED:"));
+        assert!(script.contains("-Mode install -InstallDir \"$INSTDIR\""));
         assert!(script.contains("Any active tunnel disconnects"));
         // 用户拒绝 → 中止，而不是硬装出个坏状态。
         assert!(script.contains("Installation cancelled: MobiHop is still running."));
-        // 杀完要轮询确认真的没了，否则照样覆盖失败。
-        assert!(script.contains("wait_loop:"));
-        assert!(script.contains("IntCmp $R4 20 ${P}wait_give_up"));
+        // 停服/解锁失败要明确报错并中止，而不是继续复制触发 NSIS 原生文件占用弹窗。
+        assert!(script.contains("Setup could not stop the MobiHop service or release its files"));
 
         // 端口检查：写临时 ps1 → 解析 OWN / FOREIGN / FREE。
         assert!(script.contains("mh-port-check.ps1"));
@@ -1393,14 +1515,15 @@ mod tests {
         assert!(script.contains("ReadRegStr $R9 HKLM"));
         assert!(script.contains("is already installed. Setup will upgrade it to"));
 
-        // 卸载也要先结束进程，否则删不掉 exe（半卸载）。
+        // 卸载也要「先检测、先问、拒绝就中止」；确认后由维护脚本停服、删服务、
+        // 删除安装目录并验证结果；禁止使用 /REBOOTOK 静默推迟删除。
         let uninstall = script.find("Section \"Uninstall\"").unwrap();
         let uninstall_body = &script[uninstall..];
-        assert!(uninstall_body.contains("Call un.MobiHopForceStop"));
-        assert!(uninstall_body.contains("Delete /REBOOTOK"));
-        // 卸载也要「先检测、先问、拒绝就中止」：直接杀会让用户以为卸载很粗暴，
-        // 不杀又删不干净（用户实测反馈）。
         assert!(uninstall_body.contains("Call un.MobiHopPrepareUninstall"));
+        assert!(uninstall_body.contains("-Mode uninstall -InstallDir \"$INSTDIR\""));
+        assert!(uninstall_body.contains("Uninstall failed (result: $R8)"));
+        assert!(!uninstall_body.contains("/REBOOTOK"));
+        assert!(!uninstall_body.contains("service uninstall"));
         assert!(script.contains("Function un.MobiHopPrepareUninstall"));
         assert!(script.contains("Close MobiHop and continue uninstalling?"));
         assert!(script.contains("Uninstall cancelled: MobiHop is still running."));
@@ -1687,10 +1810,11 @@ mod tests {
             "完成页应启动托盘而非守护进程"
         );
         assert!(
-            s.contains(r#"taskkill.exe" /F /T /IM mhop-desktop.exe"#),
-            "卸载要求强制结束托盘进程（只 /IM 会静默失败）"
+            s.contains(r#"taskkill.exe" /F /T /IM $$n"#),
+            "卸载要求强制结束托盘等残留进程（只 /IM 会静默失败）"
         );
-        assert!(s.contains("Delete /REBOOTOK \"$INSTDIR\\mhop-desktop.exe\""));
+        assert!(s.contains(r#""mhop-desktop.exe", "mobihop.exe", "mobihop-rd-host.exe""#));
+        assert!(!s.contains("/REBOOTOK"));
     }
 
     #[test]

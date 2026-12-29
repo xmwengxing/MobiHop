@@ -5245,11 +5245,12 @@ const TUN_MAX_AUTO_RENAMES: u32 = 8;
 
 /// 单次 `TUN 创建` 的等待上限。
 ///
-/// 正常创建在真机约 3–5s；设 10s 既能把「旧实例仍持有适配器」的无限等待压到
-/// 可换名的程度，又不会把冷启动/慢机器上的正常创建误判为超时（服务启动窗口见
-/// `service.rs` 的 API 等待上限，必须明显大于「首次 10s + 一次换名 10s」）。
+/// 正常创建在真机约 3–5s，但驱动内部对坏名字/刚释放适配器的失败本身就要约
+/// 15s；旧值 10s 会在 Wintun 自己返回之前就放弃并启动下一次创建，留下仍在
+/// 后台运行的阻塞调用和幽灵适配器（连续换名，启动拖到 20–30s）。设为 20s
+/// 足以让驱动先给出真实结果，避免并发创建；service.rs 的 API 等待上限相应放宽。
 #[cfg_attr(any(target_os = "macos", target_os = "android"), allow(dead_code))]
-const TUN_CREATE_TIMEOUT_SECS: u64 = 10;
+const TUN_CREATE_TIMEOUT_SECS: u64 = 20;
 
 /// 自愈换名：`mhk1w` → `mhk1w-2` → `mhk1w-3`（始终基于**配置里的原名**，不叠加后缀）。
 #[cfg_attr(any(target_os = "macos", target_os = "android"), allow(dead_code))]

@@ -24,38 +24,41 @@ fn main() -> anyhow::Result<()> {
     // 故障才能事后取证（RD21.2 白屏问题即因此无日志可查）。
     // macOS：/Library/Logs/MobiHop 属于 root（守护进程日志），普通用户通常不可写，
     // 此时回退到 ~/Library/Logs/MobiHop/desktop.log，避免托盘启动失败。
+    // 日志只是诊断设施，绝不能因为打不开日志就退出：Windows 上 ProgramData 下的
+    // desktop.log 可能由高权限进程创建（普通用户只读），此前直接 return Err 导致
+    // GUI 子系统双击图标毫无反应。打不开时依次回退到用户目录，最后退化为丢弃日志。
     let primary_log = mhop_desktop_lib::backend::desktop_log_path();
     if let Some(parent) = primary_log.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let log_file = match std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&primary_log)
-    {
-        Ok(file) => file,
+    let open_log = |path: &std::path::Path| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+    };
+    let log_file: Box<dyn std::io::Write + Send> = match open_log(&primary_log) {
+        Ok(file) => Box::new(file),
         Err(primary_err) => {
-            // macOS：/Library/Logs/MobiHop 属于 root；Linux：/var/log/mobihop 属于服务。
-            // 普通用户的桌面托盘不可写时回退到用户目录下的日志，避免托盘启动失败。
-            match mhop_desktop_lib::backend::desktop_log_fallback() {
-                Some(fallback) => {
-                    if let Some(parent) = fallback.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&fallback)
-                        .map_err(|e| {
-                            anyhow::anyhow!(
-                                "打开桌面日志 {primary_log:?} 失败: {primary_err}; 回退日志 {fallback:?} 失败: {e}"
-                            )
-                        })?
+            let mut fallback_file = None;
+            if let Some(fallback) = mhop_desktop_lib::backend::desktop_log_fallback() {
+                if let Some(parent) = fallback.parent() {
+                    let _ = std::fs::create_dir_all(parent);
                 }
+                match open_log(&fallback) {
+                    Ok(file) => {
+                        fallback_file = Some(Box::new(file) as Box<dyn std::io::Write + Send>);
+                    }
+                    Err(e) => eprintln!("打开回退桌面日志 {fallback:?} 失败: {e}"),
+                }
+            }
+            match fallback_file {
+                Some(file) => file,
                 None => {
-                    return Err(anyhow::anyhow!(
-                        "打开桌面日志 {primary_log:?} 失败: {primary_err}"
-                    ));
+                    eprintln!(
+                        "打开桌面日志 {primary_log:?} 失败: {primary_err}；继续启动但不写日志"
+                    );
+                    Box::new(std::io::sink())
                 }
             }
         }
