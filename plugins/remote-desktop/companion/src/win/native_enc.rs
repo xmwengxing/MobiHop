@@ -18,7 +18,7 @@ use crate::video::{
     EncodeError, EncodedFrame, Encoder, EncoderConfig, EncoderKind, PixelFormat, VideoCodec,
 };
 use rusty_nvenc::{
-    Config as NvConfig, D3d11Device, D3d11Texture, Encoder as NvEncoder, Frame as NvFrame,
+    Bitrate, Config as NvConfig, D3d11Device, D3d11Texture, Encoder as NvEncoder, Frame as NvFrame,
     PixelFormat as NvPixelFormat, Preset, RateControl, TextureFrame, Tuning,
 };
 
@@ -126,6 +126,26 @@ fn inject_pending_hdr(mut data: Vec<u8>, codec: VideoCodec, pending: &[Vec<u8>])
     data
 }
 
+/// 低延迟峰值受限 VBR 码控（`MRD_NVENC_RC=cbr` 可一键回退对照）。
+/// - 将 VBV 限制在约 3 帧码量（240 Kb – 1.6 Mb，即 30 KB – 200 KB），彻底消除默认 ~1s VBV 产出的 650 KB+ 巨型 IDR；
+/// - `max = 1.25× average`，兼顾拖动窗口突发清晰度与公网隧道防洪。
+fn nv_rate_control(bitrate_bps: u32, fps: u32) -> RateControl {
+    let average = bitrate_bps.max(500_000);
+    let vbv_bits = ((average as u64) * 3 / fps.max(1) as u64).clamp(240_000, 1_600_000) as u32;
+    let use_cbr = std::env::var("MRD_NVENC_RC")
+        .map(|v| v.trim().eq_ignore_ascii_case("cbr"))
+        .unwrap_or(false);
+    let mut b = Bitrate::new(average);
+    b.vbv_buffer_size = Some(vbv_bits);
+    b.vbv_initial_delay = Some(vbv_bits);
+    if use_cbr {
+        RateControl::Cbr(b)
+    } else {
+        b.max = Some(((average as u64) * 125 / 100).clamp(average as u64, 100_000_000) as u32);
+        RateControl::Vbr(b)
+    }
+}
+
 fn nv_config(config: &EncoderConfig, pixel_format: NvPixelFormat) -> NvConfig {
     let mut c = match config.codec {
         VideoCodec::Hevc => NvConfig::hevc(config.width, config.height),
@@ -147,7 +167,8 @@ fn nv_config(config: &EncoderConfig, pixel_format: NvPixelFormat) -> NvConfig {
     c.b_frames = Some(0);
     c.zero_reorder_delay = Some(true);
     c.gop_length = None;
-    c.rate_control = RateControl::cbr(config.bitrate_bps.max(500_000));
+    c.rate_control = nv_rate_control(config.bitrate_bps, config.fps);
+    c.spatial_aq = Some(8);
     c
 }
 
@@ -534,16 +555,27 @@ impl Encoder for NvencEncoder {
 
     fn set_bitrate(&mut self, bitrate_bps: u32) -> Result<(), EncodeError> {
         let rate = bitrate_bps.max(500_000);
+        let rc = nv_rate_control(rate, self.fps);
+        let fallback_rc = RateControl::cbr(rate);
         if let Some(inner) = self.inner.as_mut() {
-            inner
-                .reconfigure(RateControl::cbr(rate))
-                .map_err(|e| EncodeError::InvalidConfig(format!("NVENC reconfigure: {e}")))?;
+            if let Err(e) = inner.reconfigure(rc) {
+                crate::log_diag(&format!(
+                    "[rd-nvenc] reconfigure VBR/VBV rejected ({e}), falling back to CBR"
+                ));
+                inner
+                    .reconfigure(fallback_rc)
+                    .map_err(|e2| EncodeError::InvalidConfig(format!("NVENC reconfigure: {e2}")))?;
+            }
         }
         if let Some(state) = self.gpu.as_mut() {
-            state
-                .encoder
-                .reconfigure(RateControl::cbr(rate))
-                .map_err(|e| EncodeError::InvalidConfig(format!("NVENC GPU reconfigure: {e}")))?;
+            if let Err(e) = state.encoder.reconfigure(rc) {
+                crate::log_diag(&format!(
+                    "[rd-nvenc] GPU reconfigure VBR/VBV rejected ({e}), falling back to CBR"
+                ));
+                state.encoder.reconfigure(fallback_rc).map_err(|e2| {
+                    EncodeError::InvalidConfig(format!("NVENC GPU reconfigure: {e2}"))
+                })?;
+            }
         }
         self.bitrate_bps = rate;
         Ok(())
@@ -1047,5 +1079,30 @@ mod tests {
         if let Ok(enc) = r {
             assert_eq!(enc.kind(), EncoderKind::Hardware);
         }
+    }
+
+    #[test]
+    fn nv_rate_control_bounds_vbv_and_validates() {
+        let rc = nv_rate_control(16_000_000, 60);
+        match rc {
+            RateControl::Vbr(b) => {
+                assert_eq!(b.average, 16_000_000);
+                assert_eq!(b.max, Some(20_000_000));
+                assert_eq!(b.vbv_buffer_size, Some(800_000)); // 100 KB
+                assert_eq!(b.vbv_initial_delay, Some(800_000));
+            }
+            RateControl::Cbr(b) => {
+                assert_eq!(b.vbv_buffer_size, Some(800_000));
+            }
+            other => panic!("unexpected rate control: {other:?}"),
+        }
+        let mut hi = cfg(PixelFormat::Nv12);
+        hi.width = 2560;
+        hi.height = 1440;
+        hi.fps = 60;
+        hi.bitrate_bps = 16_000_000;
+        let c = nv_config(&hi, NvPixelFormat::Nv12);
+        assert_eq!(c.spatial_aq, Some(8));
+        c.validate().expect("2k60 VBR+VBV+AQ config must validate");
     }
 }

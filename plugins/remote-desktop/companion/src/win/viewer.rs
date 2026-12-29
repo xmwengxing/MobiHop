@@ -105,6 +105,28 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Win32 输入法组合中占位虚拟键码（中文输入法拼写阶段 WM_KEYDOWN 会报告该值）。
 const VK_PROCESSKEY: u16 = 0xE5;
 
+/// 按当前输入法策略与相对鼠标状态计算是否应将按键直接透传给被控端输入法。
+/// 相对鼠标（游戏模式）下自动暂停本地 IME，避免移动/按键误触发候选框。
+fn effective_remote_ime(setting_remote_ime: bool, mouse_rel: bool) -> bool {
+    setting_remote_ime || mouse_rel
+}
+
+type ImmAssociateContextFn = unsafe extern "system" fn(HWND, isize) -> isize;
+
+/// 按需加载 `imm32.dll::ImmAssociateContext`，避免在 Session 0 服务态引入静态 GUI/IMM 依赖。
+fn imm_associate_context_fn() -> Option<ImmAssociateContextFn> {
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    static FN: std::sync::OnceLock<Option<ImmAssociateContextFn>> = std::sync::OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        let lib = LoadLibraryW(w!("imm32.dll")).ok()?;
+        let proc = GetProcAddress(lib, windows::core::s!("ImmAssociateContext"))?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            ImmAssociateContextFn,
+        >(proc))
+    })
+}
+
 /// 从 `WM_CHAR` 的 UTF-16 码元中提取需走 `InputEvent::Text` 转发的非 ASCII/IME 字符（含代理对重组）。
 /// ASCII 字符（`< 0x80`）仍由 `WM_KEYDOWN`/`WM_KEYUP` 路径处理，避免双输入或破坏组合键。
 fn decode_ime_utf16_unit(unit: u16, high_surrogate: &mut Option<u16>) -> Option<String> {
@@ -381,6 +403,7 @@ const ID_FS_AUTOHIDE: usize = 9242;
 const ID_HUD_DETAIL: usize = 9243;
 const ID_MIC_TOGGLE: usize = 9244;
 const ID_RES0: usize = 9245;
+const ID_IME_MODE: usize = 9249;
 const ID_TOUCH0: usize = 9250;
 /// D2D 工具菜单：刷新受控共享目录 / 下载列表项（避免与 9250..9261 触控键冲突）。
 const ID_SHARED_REFRESH: usize = 9261;
@@ -743,6 +766,9 @@ pub struct ViewerSettings {
     /// true = 快捷键锁定在被控端（拦截 Win/Alt+Tab/组合键直发被控端，全屏不切回桌面）；
     /// false = 快捷键锁定在主控端（本地优先，不向被控端重复发送 Win/系统组合键）。
     pub capture_hotkeys: bool,
+    /// true = 被控端输入法（临时摘除本地窗口 IME 上下文，直接透传原始键码）；
+    /// false = 主控端输入法（默认：本地 IME 拼词后转发 `InputEvent::Text`）。
+    pub remote_ime: bool,
     pub custom_combos: Vec<(String, Vec<String>)>,
 }
 
@@ -759,6 +785,7 @@ impl Default for ViewerSettings {
             audio_vol: 100,
             hud_detailed: false,
             capture_hotkeys: true,
+            remote_ime: false,
             custom_combos: Vec::new(),
         }
     }
@@ -775,15 +802,9 @@ fn viewer_settings_path() -> Option<std::path::PathBuf> {
     )
 }
 
-pub fn load_viewer_settings() -> ViewerSettings {
+fn parse_viewer_settings(text: &str) -> ViewerSettings {
     let mut s = ViewerSettings::default();
-    let Some(path) = viewer_settings_path() else {
-        return s;
-    };
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return s;
-    };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
         return s;
     };
     let get_bool = |k: &str, d: bool| v.get(k).and_then(|x| x.as_bool()).unwrap_or(d);
@@ -798,6 +819,7 @@ pub fn load_viewer_settings() -> ViewerSettings {
     s.audio_vol = (get_u64("audioVol", 100) as u32).clamp(0, 100);
     s.hud_detailed = get_bool("hudDetailed", false);
     s.capture_hotkeys = get_bool("captureHotkeys", true);
+    s.remote_ime = get_bool("remoteIme", false);
     if let Some(arr) = v.get("customCombos").and_then(|x| x.as_array()) {
         for item in arr {
             let label = item.get("label").and_then(|x| x.as_str()).unwrap_or("");
@@ -818,6 +840,16 @@ pub fn load_viewer_settings() -> ViewerSettings {
     s
 }
 
+pub fn load_viewer_settings() -> ViewerSettings {
+    let Some(path) = viewer_settings_path() else {
+        return ViewerSettings::default();
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return ViewerSettings::default();
+    };
+    parse_viewer_settings(&text)
+}
+
 pub fn save_viewer_settings(s: &ViewerSettings) {
     let Some(path) = viewer_settings_path() else {
         return;
@@ -836,6 +868,7 @@ pub fn save_viewer_settings(s: &ViewerSettings) {
         "audioVol": s.audio_vol,
         "hudDetailed": s.hud_detailed,
         "captureHotkeys": s.capture_hotkeys,
+        "remoteIme": s.remote_ime,
         "customCombos": s.custom_combos.iter().map(|(label, codes)| {
             serde_json::json!({"label": label, "codes": codes})
         }).collect::<Vec<_>>(),
@@ -2695,6 +2728,9 @@ struct WindowState {
     mouse_rel: bool,
     /// IME UTF-16 代理对高代理暂存（如中文输入法上屏 emoji 拆成两条 WM_CHAR）。
     ime_high_surrogate: Option<u16>,
+    /// 已从查看器窗口临时摘除的本地 `HIMC`（切换回主控端输入法或关闭窗口时恢复）。
+    saved_himc: Option<isize>,
+    ime_detached: bool,
     /// Wave 4：Esc 退出相对鼠标时吞掉配对的 WM_KEYUP，避免把 Esc 抬起泄漏到远端。
     suppress_escape_up: bool,
     recording_combo: bool,
@@ -2750,6 +2786,51 @@ struct WindowState {
 impl WindowState {
     fn can_control(&self) -> bool {
         self.metrics.allow_control.load(Ordering::Relaxed)
+    }
+
+    fn effective_remote_ime(&self) -> bool {
+        effective_remote_ime(self.settings.remote_ime, self.mouse_rel)
+    }
+
+    /// 同步查看器窗口的本地 IME 绑定状态：被控端输入法或相对鼠标模式下摘除 `HIMC`，
+    /// 切回主控端输入法时恢复原 `HIMC`。
+    unsafe fn sync_ime_mode(&mut self, hwnd: HWND) {
+        let want_remote = self.effective_remote_ime();
+        let imm_fn = imm_associate_context_fn();
+        if want_remote && !self.ime_detached {
+            self.ime_high_surrogate = None;
+            let prev = imm_fn.map(|f| f(hwnd, 0)).unwrap_or(0);
+            self.saved_himc = Some(prev);
+            self.ime_detached = true;
+            crate::log_diag(&format!(
+                "[rd-viewer] ime mode=remote pref={} mouse_rel={} imm_ok={} prev_himc={prev}",
+                self.settings.remote_ime,
+                self.mouse_rel,
+                imm_fn.is_some()
+            ));
+        } else if !want_remote && self.ime_detached {
+            let restore = self.saved_himc.take().unwrap_or(0);
+            if let Some(f) = imm_fn {
+                let _ = f(hwnd, restore);
+            }
+            self.ime_detached = false;
+            crate::log_diag(&format!(
+                "[rd-viewer] ime mode=local pref={} mouse_rel={} imm_ok={} restored_himc={restore}",
+                self.settings.remote_ime,
+                self.mouse_rel,
+                imm_fn.is_some()
+            ));
+        }
+    }
+
+    unsafe fn restore_ime(&mut self, hwnd: HWND) {
+        if self.ime_detached {
+            let restore = self.saved_himc.take().unwrap_or(0);
+            if let Some(f) = imm_associate_context_fn() {
+                let _ = f(hwnd, restore);
+            }
+            self.ime_detached = false;
+        }
     }
 
     fn send_input(&mut self, event: InputEvent) {
@@ -3187,6 +3268,18 @@ impl WindowState {
                             "快捷键锁定：主控端".into()
                         },
                         on: self.settings.capture_hotkeys,
+                        disabled: !ctrl,
+                    },
+                    MenuItem::Toggle {
+                        cmd_id: ID_IME_MODE as u32,
+                        label: if self.mouse_rel {
+                            "输入法：被控端（相对鼠标）".into()
+                        } else if self.settings.remote_ime {
+                            "输入法：被控端".into()
+                        } else {
+                            "输入法：主控端".into()
+                        },
+                        on: self.effective_remote_ime(),
                         disabled: !ctrl,
                     },
                     MenuItem::Action {
@@ -5108,6 +5201,8 @@ fn run_viewer_thread(
         file_ver_seen: 0,
         mouse_rel: false,
         ime_high_surrogate: None,
+        saved_himc: None,
+        ime_detached: false,
         suppress_escape_up: false,
         recording_combo: false,
         privacy_mode: 0,
@@ -5184,6 +5279,7 @@ fn run_viewer_thread(
     // 进程级单键盘钩子：窗口只登记自己的槽位，RAII 守卫在窗口退出/展开时自动注销。
     let capture_init = state.settings.capture_hotkeys && state.can_control();
     state.hook_guard = KeyboardHookGuard::register(hwnd, capture_init);
+    unsafe { state.sync_ime_mode(hwnd) };
     crate::log_diag(&format!(
         "[rd-viewer] ui opened {}x{} codec={} kbd_hook={} capture={}",
         client_w,
@@ -5837,6 +5933,7 @@ unsafe fn set_relative_mouse(state: &mut WindowState, hwnd: HWND, on: bool) {
         let arrow = LoadCursorW(None, IDC_ARROW).ok();
         let _ = SetCursor(arrow);
     }
+    state.sync_ime_mode(hwnd);
 }
 
 /// 文件上传后台线程：读文件 → 等 Host 续传回执 → 分块发送 → SHA-256 收尾。
@@ -6355,6 +6452,25 @@ unsafe fn dispatch_viewer_command(
             "快捷键已锁定在被控端（Win / Alt+Tab 等仅在被控端生效）".into()
         } else {
             "快捷键已锁定在主控端（Win / Alt+Tab 等仅在主控端生效）".into()
+        };
+        state.refresh_panel(false);
+        focus_main(hwnd);
+        return;
+    }
+    if cmd == ID_IME_MODE {
+        state.settings.remote_ime = !state.settings.remote_ime;
+        save_viewer_settings(&state.settings);
+        state.sync_ime_mode(hwnd);
+        *state.metrics.action_hint.lock().unwrap() = if state.mouse_rel {
+            if state.settings.remote_ime {
+                "已记住「被控端输入法」（当前相对鼠标模式已自动透传）".into()
+            } else {
+                "已记住「主控端输入法」（退出相对鼠标模式后恢复）".into()
+            }
+        } else if state.settings.remote_ime {
+            "已切换为被控端输入法（已暂停本地 IME，直接透传原始键码）".into()
+        } else {
+            "已切换为主控端输入法（使用本地 IME 拼词并转发文本）".into()
         };
         state.refresh_panel(false);
         focus_main(hwnd);
@@ -6917,7 +7033,7 @@ unsafe extern "system" fn viewer_wnd_proc(
             LRESULT(0)
         }
         WM_CHAR => {
-            if !state.recording_combo {
+            if !state.recording_combo && !state.effective_remote_ime() {
                 let unit = (wparam.0 & 0xFFFF) as u16;
                 if let Some(text) = decode_ime_utf16_unit(unit, &mut state.ime_high_surrogate) {
                     state.send_input(InputEvent::Text { text });
@@ -7267,6 +7383,7 @@ unsafe extern "system" fn viewer_wnd_proc(
             crate::log_diag("[rd-viewer] WM_CLOSE received");
             state.stop_mic_and_notify();
             state.release_all();
+            state.restore_ime(hwnd);
             let _ = ClipCursor(None);
             let _ = SetCursor(LoadCursorW(None, IDC_ARROW).ok());
             state.closed_sent = true;
@@ -7490,6 +7607,18 @@ mod tests {
         assert_eq!(high, None);
         // 孤立低代理忽略
         assert_eq!(decode_ime_utf16_unit(0xDE00, &mut high), None);
+    }
+
+    #[test]
+    fn ime_mode_defaults_to_local_and_forces_remote_in_relative_mouse() {
+        assert!(!ViewerSettings::default().remote_ime);
+        assert!(!effective_remote_ime(false, false));
+        assert!(effective_remote_ime(true, false));
+        assert!(effective_remote_ime(false, true));
+        assert!(effective_remote_ime(true, true));
+        assert!(!parse_viewer_settings("{}").remote_ime);
+        assert!(parse_viewer_settings(r#"{"remoteIme":true}"#).remote_ime);
+        assert!(!parse_viewer_settings(r#"{"remoteIme":false}"#).remote_ime);
     }
 
     #[test]

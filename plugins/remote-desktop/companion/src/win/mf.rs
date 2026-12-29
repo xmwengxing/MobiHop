@@ -1136,13 +1136,13 @@ fn variant_u32(v: u32) -> VARIANT {
     }
 }
 
-/// VBV（HRD/CPB）缓冲 ≈ 200ms 码量（12 帧 @ 60fps，上限 4 MiB），
-/// 兼顾低延迟与拖动窗口大面积运动突发，避免旧 6 帧极小桶一动就爆 QP 变糊。
+/// VBV（HRD/CPB）缓冲 ≈ 3 帧码量（64 KiB – 384 KiB），防止 Media Foundation
+/// 硬件/软件编码器在 2K/4K 切换时吐出 500 KB+ 巨型关键帧堵死隧道。
 ///
 /// H.264 的 `CODECAPI_AVEncCommonBufferSize` 单位是**字节**（MPEG 才是比特）。
-fn vbv_buffer_bytes(bitrate_bps: u32, _fps: u32) -> u32 {
-    let bytes = (bitrate_bps as u64 / 8) / 5; // 200ms
-    bytes.clamp(128 * 1024, 4 * 1024 * 1024) as u32
+fn vbv_buffer_bytes(bitrate_bps: u32, fps: u32) -> u32 {
+    let bytes = (bitrate_bps as u64).saturating_mul(3) / (8 * fps.max(1) as u64);
+    bytes.clamp(64 * 1024, 384 * 1024) as u32
 }
 
 fn variant_bool(v: bool) -> VARIANT {
@@ -1507,12 +1507,13 @@ mod tests {
     }
 
     #[test]
-    fn vbv_buffer_bytes_scales_for_high_bitrate_30_to_100_mbps() {
-        // 200ms 缓冲：30 Mbps -> 750_000 B；50 Mbps -> 1_250_000 B；100 Mbps -> 2_500_000 B
-        assert_eq!(vbv_buffer_bytes(30_000_000, 60), 750_000);
-        assert_eq!(vbv_buffer_bytes(50_000_000, 60), 1_250_000);
-        assert_eq!(vbv_buffer_bytes(100_000_000, 30), 2_500_000);
-        // 低码率下限保护 128 KiB
-        assert_eq!(vbv_buffer_bytes(1_000_000, 30), 128 * 1024);
+    fn vbv_buffer_bytes_caps_burst_for_low_latency_tunnel() {
+        // 3 帧码量，钳制在 64 KiB – 384 KiB：
+        // 16 Mbps @ 60fps -> 100_000 B；32 Mbps @ 60fps -> 200_000 B；100 Mbps @ 30fps -> 384 KiB
+        assert_eq!(vbv_buffer_bytes(16_000_000, 60), 100_000);
+        assert_eq!(vbv_buffer_bytes(32_000_000, 60), 200_000);
+        assert_eq!(vbv_buffer_bytes(100_000_000, 30), 384 * 1024);
+        // 低码率下限保护 64 KiB
+        assert_eq!(vbv_buffer_bytes(1_000_000, 60), 64 * 1024);
     }
 }

@@ -1137,15 +1137,16 @@ fn encode_loop(
         if want_br == applied_bitrate {
             rejected_at = None;
         }
-        // 编码器实际接受的格式与本帧格式不一致（例如硬件 MFT 只做 4:2:0）或目标帧率变化时都要重建：
-        // 避免 MF_MT_FRAME_RATE / VBV 停在旧帧率导致码控失真。
+        // 仅当分辨率/格式/编码/HDR/显式重配变化，或目标帧率相对当前编码器变化超过 25% 时才重建；
+        // 小幅 ABR fps_cap 波动由采集节拍控制，避免反复销毁重建编码器引入卡顿与额外 IDR。
+        let fps_shift_large = active_fps > 0 && cur_fps.abs_diff(active_fps) * 4 > active_fps;
         let need_rebuild = encoder
             .as_ref()
             .is_none_or(|e| e.pixel_format() != frame.format)
             || active_codec != Some(live_codec)
             || active_transfer != frame.hdr_transfer
             || current != (frame.width, frame.height)
-            || active_fps != cur_fps
+            || fps_shift_large
             || active_generation != Some(frame.generation)
             || (cur_reconfig != seen_reconfig_seq && frame.reconfig_seq == cur_reconfig)
             || rejected_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(3));

@@ -13,7 +13,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use quinn::{ClientConfig, Endpoint, ServerConfig, TransportConfig, VarInt};
+use quinn::{
+    congestion, ClientConfig, Endpoint, MtuDiscoveryConfig, ServerConfig, TransportConfig, VarInt,
+};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -76,15 +78,17 @@ const MAX_VIDEO_FRAME_BYTES: usize = 4 * 1024 * 1024; // 4 MiB 安全上限
 /// `queue_delay_ms` 尚未采集到任何样本时的哨兵值（区分真实 `0 ms` 局域网延迟与无样本）。
 pub const QUEUE_DELAY_UNSET: u32 = u32::MAX;
 
-fn update_queue_delay_ema(slot: &AtomicU32, wait_ms: u32) {
+fn update_queue_delay_ema(slot: &AtomicU32, seq: &AtomicU64, wait_ms: u32) {
     let wait = wait_ms.min(QUEUE_DELAY_UNSET - 1);
     let cur = slot.load(Ordering::Relaxed);
     let next = if cur == QUEUE_DELAY_UNSET {
         wait
     } else {
-        (cur.saturating_mul(7).saturating_add(wait).saturating_add(4)) / 8
+        // 3/4 EMA 权重：比旧 7/8 更快衰减历史突发尖峰，避免单次大帧拖累多个 ABR 窗口。
+        (cur.saturating_mul(3).saturating_add(wait).saturating_add(2)) / 4
     };
     slot.store(next.min(QUEUE_DELAY_UNSET - 1), Ordering::Relaxed);
+    seq.fetch_add(1, Ordering::Release);
 }
 
 #[allow(deprecated)]
@@ -133,6 +137,11 @@ pub fn client_tls_config_tofu() -> Result<
     Ok((cfg, captured))
 }
 
+/// 依据真实 MobiHop UDP6 直连隧道（MTU=1384, RTT 3-12ms）A/B 压测结果定型：
+/// - 默认拥塞控制切为 BBR（`MRD_QUIC_CC=cubic` 一键回退），20 Mbps 下丢包/拥塞事件较 Cubic 减半；
+/// - PMTUD 上限钳制至 1300（`MRD_QUIC_MAX_MTU` 覆盖），较 1326 丢包降低 2.4×；
+/// - 默认关闭 UDP GSO（`MRD_QUIC_GSO=1` 覆盖），20 Mbps BBR 下丢包降低 6×、60 Mbps 尾延迟更低；
+/// - `initial_rtt=20ms` 加速首秒收敛；流控窗口维持 2M/1M/512K，防止 BBR 探测时打爆 TUN 队列。
 fn quic_transport_config() -> Arc<TransportConfig> {
     let mut tc = TransportConfig::default();
     tc.keep_alive_interval(Some(Duration::from_secs(5)));
@@ -141,17 +150,42 @@ fn quic_transport_config() -> Arc<TransportConfig> {
             .try_into()
             .expect("valid idle timeout"),
     ));
-    // 低延迟流控调优（避免单向流大窗口造成数秒缓冲膨胀同时掩盖 Ping 6ms）：
-    // - 32 Mbps @ 6ms RTT BDP 仅 24 KB，100 Mbps @ 20ms RTT BDP 为 250 KB；
-    // - 将单流接收窗口收紧到 256 KiB、发送窗口 512 KiB、总接收窗口 1 MiB，
-    //   在保障高码率吞吐的同时将最坏单流队列积压压低 4×–8×；
-    // - datagram 收发缓冲维持 4 MiB，供显式 Datagram 实验模式承受大关键帧突发。
+    tc.initial_rtt(Duration::from_millis(20));
+
+    let max_mtu = std::env::var("MRD_QUIC_MAX_MTU")
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .map(|m| m.clamp(1200, 1452))
+        .unwrap_or(1300);
+    tc.initial_mtu(1200);
+    if max_mtu <= 1200 {
+        tc.mtu_discovery_config(None);
+    } else {
+        let mut mtu_cfg = MtuDiscoveryConfig::default();
+        mtu_cfg.upper_bound(max_mtu);
+        tc.mtu_discovery_config(Some(mtu_cfg));
+    }
+
+    let gso_enabled = std::env::var("MRD_QUIC_GSO")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+        .unwrap_or(false);
+    tc.enable_segmentation_offload(gso_enabled);
+
+    let use_cubic = std::env::var("MRD_QUIC_CC")
+        .map(|v| v.trim().eq_ignore_ascii_case("cubic"))
+        .unwrap_or(false);
+    if use_cubic {
+        tc.congestion_controller_factory(Arc::new(congestion::CubicConfig::default()));
+    } else {
+        tc.congestion_controller_factory(Arc::new(congestion::BbrConfig::default()));
+    }
+
     tc.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
     tc.datagram_send_buffer_size(4 * 1024 * 1024);
     tc.max_concurrent_uni_streams(VarInt::from_u32(128));
-    tc.receive_window(VarInt::from_u32(1024 * 1024));
-    tc.stream_receive_window(VarInt::from_u32(256 * 1024));
-    tc.send_window(512 * 1024);
+    tc.receive_window(VarInt::from_u32(2 * 1024 * 1024));
+    tc.stream_receive_window(VarInt::from_u32(512 * 1024));
+    tc.send_window(1024 * 1024);
     Arc::new(tc)
 }
 
@@ -223,6 +257,18 @@ pub struct PeerChannel {
     pub datagrams_received: Arc<AtomicU64>,
     /// RD21.20：写端队列等待延迟 EMA（ms，TCP 模式恒 0）；ABR 队列延迟探针信号源。
     pub queue_delay_ms: Arc<AtomicU32>,
+    /// 每次写入真实 `queue_delay_ms` 样本时递增，供 ABR 判断队列延迟是否为新样本。
+    pub queue_delay_sample_seq: Arc<AtomicU64>,
+    /// QUIC 传输层实时 RTT（ms，200ms 刷新；无样本时为 `QUEUE_DELAY_UNSET`）。
+    pub transport_rtt_ms: Arc<AtomicU32>,
+    /// QUIC 拥塞窗口字节数（诊断与遥测）。
+    pub transport_cwnd_bytes: Arc<AtomicU64>,
+    /// QUIC 累计丢包数。
+    pub transport_lost_packets: Arc<AtomicU64>,
+    /// QUIC 累计拥塞事件数。
+    pub transport_congestion_events: Arc<AtomicU64>,
+    /// 滑窗/EWMA 估算的真实净交付速率（bps，0=尚无有效样本）。
+    pub transport_acked_bps: Arc<AtomicU64>,
     pub peer_addr: SocketAddr,
     pub mode: TransportMode,
 }
@@ -498,12 +544,16 @@ fn control_msg_priority(msg: &ControlMsg) -> u8 {
     match msg {
         ControlMsg::Input { .. } | ControlMsg::ReleaseAll => 0,
         ControlMsg::CursorShape { .. } | ControlMsg::Ping { .. } | ControlMsg::Pong { .. } => 1,
+        ControlMsg::AudioFrame { .. } => 3,
         ControlMsg::FileUploadBegin { .. }
         | ControlMsg::FileUploadChunk { .. }
         | ControlMsg::FileUploadFinish { .. }
         | ControlMsg::FileTransferCancel { .. }
         | ControlMsg::FileDownloadRequest { .. }
-        | ControlMsg::FileDownloadChunk { .. } => 3,
+        | ControlMsg::FileDownloadChunk { .. }
+        | ControlMsg::ClipboardUploadBegin { .. }
+        | ControlMsg::ClipboardUploadChunk { .. }
+        | ControlMsg::ClipboardUploadFinish { .. } => 4,
         _ => 2,
     }
 }
@@ -614,6 +664,71 @@ fn spawn_quic_pumps(
     let datagrams_received = Arc::new(AtomicU64::new(0));
     let queue_delay_ms = Arc::new(AtomicU32::new(QUEUE_DELAY_UNSET));
     let queue_delay_task = queue_delay_ms.clone();
+    let queue_delay_sample_seq = Arc::new(AtomicU64::new(0));
+    let queue_delay_seq_task = queue_delay_sample_seq.clone();
+    let transport_rtt_ms = Arc::new(AtomicU32::new(QUEUE_DELAY_UNSET));
+    let transport_cwnd_bytes = Arc::new(AtomicU64::new(0));
+    let transport_lost_packets = Arc::new(AtomicU64::new(0));
+    let transport_congestion_events = Arc::new(AtomicU64::new(0));
+    let transport_acked_bps = Arc::new(AtomicU64::new(0));
+    let video_bytes_written = Arc::new(AtomicU64::new(0));
+    let video_bytes_written_task = video_bytes_written.clone();
+
+    // 200ms 周期采样 QUIC 传输层真实 RTT / cwnd / 丢包 / 拥塞事件 / 净交付速率，供 ABR 即时消费。
+    {
+        let conn_stats = conn.clone();
+        let rtt_slot = transport_rtt_ms.clone();
+        let cwnd_slot = transport_cwnd_bytes.clone();
+        let lost_slot = transport_lost_packets.clone();
+        let cong_slot = transport_congestion_events.clone();
+        let acked_bps_slot = transport_acked_bps.clone();
+        let written_slot = video_bytes_written.clone();
+        let alive_tx = video_in_tx.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(200));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_at = std::time::Instant::now();
+            let mut last_written = 0u64;
+            let mut last_lost_bytes = 0u64;
+            loop {
+                tokio::select! {
+                    _ = alive_tx.closed() => break,
+                    _ = tick.tick() => {}
+                }
+                let st = conn_stats.stats();
+                let rtt_ms = st.path.rtt.as_millis().min((QUEUE_DELAY_UNSET - 1) as u128) as u32;
+                rtt_slot.store(rtt_ms, Ordering::Relaxed);
+                cwnd_slot.store(st.path.cwnd, Ordering::Relaxed);
+                lost_slot.store(st.path.lost_packets, Ordering::Relaxed);
+                cong_slot.store(st.path.congestion_events, Ordering::Relaxed);
+
+                let now_t = std::time::Instant::now();
+                let dt = now_t.saturating_duration_since(last_at).as_secs_f64();
+                if dt >= 0.15 {
+                    let cur_written = written_slot.load(Ordering::Relaxed);
+                    let d_written = cur_written.saturating_sub(last_written);
+                    let d_lost = st.path.lost_bytes.saturating_sub(last_lost_bytes);
+                    // 仅在窗口内确实有视频数据发出时更新交付速率 EWMA，避免静止桌面把估计拉成 0。
+                    if d_written >= 16 * 1024 {
+                        let delivered = d_written.saturating_sub(d_lost);
+                        let inst_bps = (delivered as f64 * 8.0 / dt) as u64;
+                        let prev = acked_bps_slot.load(Ordering::Relaxed);
+                        let next = if prev == 0 {
+                            inst_bps
+                        } else {
+                            (prev.saturating_mul(3).saturating_add(inst_bps)) / 4
+                        };
+                        acked_bps_slot.store(next, Ordering::Relaxed);
+                    }
+                    last_at = now_t;
+                    last_written = cur_written;
+                    last_lost_bytes = st.path.lost_bytes;
+                }
+            }
+        });
+    }
+    let conn_diag = conn_send.clone();
+    let acked_bps_diag = transport_acked_bps.clone();
     tokio::spawn(async move {
         let mut uni: Option<quinn::SendStream> = None;
         let budget_ms = video_latency_budget_ms();
@@ -673,18 +788,18 @@ fn spawn_quic_pumps(
                     0
                 };
                 if qmode != QuicVideoMode::SingleUniStream && frame.enqueued_ms > 0 {
-                    update_queue_delay_ema(&queue_delay_task, pre_wait_ms);
+                    update_queue_delay_ema(&queue_delay_task, &queue_delay_seq_task, pre_wait_ms);
                 }
-                // Phase 4：大帧微突发平滑 Pacing（按 2.2× 总预算码率，仅对 >24 KiB 大关键帧/大运动帧生效，
-                // 上限 35ms，防止单帧突发打爆 TUN/Wi-Fi 发送队列；普通小 P 帧零等待直发）。
+                // Phase 4：大帧微突发平滑 Pacing（按 1.8× 总预算码率，仅对 >16 KiB 帧生效，
+                // 上限 20ms，防止单帧突发打爆 TUN 发送队列；普通小 P 帧零等待直发）。
                 let rate_bps = transport_bitrate_task.load(Ordering::Relaxed);
-                if rate_bps > 0 && frame.data.len() > 24 * 1024 {
+                if rate_bps > 0 && frame.data.len() > 16 * 1024 {
                     let now_t = tokio::time::Instant::now();
                     if next_pace_at > now_t {
                         tokio::time::sleep_until(next_pace_at).await;
                     }
                     let pace_secs =
-                        ((frame.data.len() as f64 * 8.0) / (rate_bps as f64 * 2.2)).min(0.035);
+                        ((frame.data.len() as f64 * 8.0) / (rate_bps as f64 * 1.8)).min(0.020);
                     next_pace_at = tokio::time::Instant::now() + Duration::from_secs_f64(pace_secs);
                 }
                 let mut hdr = [0u8; 17];
@@ -789,7 +904,11 @@ fn spawn_quic_pumps(
                             match tokio::time::timeout(Duration::from_secs(3), conn_send.open_uni())
                                 .await
                             {
-                                Ok(Ok(s)) => uni = Some(s),
+                                Ok(Ok(s)) => {
+                                    // 视频流显式低优先级（0 < 控制流 10），保证输入与心跳优先调度。
+                                    let _ = s.set_priority(0);
+                                    uni = Some(s);
+                                }
                                 _ => {
                                     send_errors.fetch_add(1, Ordering::Relaxed);
                                     break;
@@ -813,13 +932,18 @@ fn spawn_quic_pumps(
                         } else {
                             write_ms
                         };
-                        update_queue_delay_ema(&queue_delay_task, total_wait_ms);
+                        update_queue_delay_ema(
+                            &queue_delay_task,
+                            &queue_delay_seq_task,
+                            total_wait_ms,
+                        );
                         if write_ms >= 100 || !matches!(write_res, Ok(Ok(()))) {
                             let now_log = now_epoch_ms();
                             if now_log.saturating_sub(last_slow_log_ms) >= 2000 {
                                 last_slow_log_ms = now_log;
+                                let pst = conn_diag.stats().path;
                                 crate::log_diag(&format!(
-                                    "[rd-transport] slow_video_write ok={} kf={} bytes={} pre_ms={} write_ms={} total_ms={} qd_ema_ms={} rate_kbps={}",
+                                    "[rd-transport] slow_video_write ok={} kf={} bytes={} pre_ms={} write_ms={} total_ms={} qd_ema_ms={} rate_kbps={} cwnd={} lost={} mtu={} delivered_kbps={}",
                                     matches!(write_res, Ok(Ok(()))),
                                     frame.keyframe,
                                     frame.data.len(),
@@ -827,12 +951,20 @@ fn spawn_quic_pumps(
                                     write_ms,
                                     total_wait_ms,
                                     queue_delay_task.load(Ordering::Relaxed),
-                                    rate_bps / 1000
+                                    rate_bps / 1000,
+                                    pst.cwnd,
+                                    pst.lost_packets,
+                                    pst.current_mtu,
+                                    acked_bps_diag.load(Ordering::Relaxed) / 1000
                                 ));
                             }
                         }
                         match write_res {
                             Ok(Ok(())) => {
+                                video_bytes_written_task.fetch_add(
+                                    (hdr.len() + frame.data.len()) as u64,
+                                    Ordering::Relaxed,
+                                );
                                 datagrams_sent_task.fetch_add(1, Ordering::Relaxed);
                             }
                             _ => {
@@ -1057,6 +1189,12 @@ fn spawn_quic_pumps(
         datagrams_sent,
         datagrams_received,
         queue_delay_ms,
+        queue_delay_sample_seq,
+        transport_rtt_ms,
+        transport_cwnd_bytes,
+        transport_lost_packets,
+        transport_congestion_events,
+        transport_acked_bps,
         peer_addr,
         mode: TransportMode::Quic,
     }
@@ -1175,6 +1313,8 @@ where
     let datagrams_received_task = datagrams_received.clone();
     let queue_delay_ms = Arc::new(AtomicU32::new(QUEUE_DELAY_UNSET));
     let queue_delay_task = queue_delay_ms.clone();
+    let queue_delay_sample_seq = Arc::new(AtomicU64::new(0));
+    let queue_delay_seq_task = queue_delay_sample_seq.clone();
     let send_errors_task = video_send_errors.clone();
 
     // 复用发送：优先控制消息，其次视频帧
@@ -1201,7 +1341,7 @@ where
                     let frame: WireVideoFrame = pending.take().unwrap();
                     if frame.enqueued_ms > 0 {
                         let wait = now_epoch_ms().saturating_sub(frame.enqueued_ms) as u32;
-                        update_queue_delay_ema(&queue_delay_task, wait);
+                        update_queue_delay_ema(&queue_delay_task, &queue_delay_seq_task, wait);
                     }
                     let payload_len = 13 + frame.data.len();
                     let mut hdr = [0u8; 18];
@@ -1331,6 +1471,12 @@ where
         datagrams_sent,
         datagrams_received,
         queue_delay_ms,
+        queue_delay_sample_seq,
+        transport_rtt_ms: Arc::new(AtomicU32::new(QUEUE_DELAY_UNSET)),
+        transport_cwnd_bytes: Arc::new(AtomicU64::new(0)),
+        transport_lost_packets: Arc::new(AtomicU64::new(0)),
+        transport_congestion_events: Arc::new(AtomicU64::new(0)),
+        transport_acked_bps: Arc::new(AtomicU64::new(0)),
         peer_addr,
         mode: TransportMode::Tcp,
     }
@@ -1678,5 +1824,44 @@ mod tests {
             ControlMsg::Input { events }
                 if matches!(events.as_slice(), [crate::input::InputEvent::MouseMoveRel { dx: 1500, dy: 0 }])
         ));
+    }
+
+    #[test]
+    fn control_priority_places_input_above_audio_and_bulk() {
+        let input = ControlMsg::Input {
+            events: vec![crate::input::InputEvent::Key {
+                code: "KeyA".into(),
+                down: true,
+            }],
+        };
+        let ping = ControlMsg::Ping { seq: 1, sent_ms: 0 };
+        let audio = ControlMsg::AudioFrame {
+            seq: 1,
+            sample_rate: 48_000,
+            channels: 2,
+            codec: "opus".into(),
+            data_b64: String::new(),
+        };
+        let chunk = ControlMsg::FileUploadChunk {
+            transfer_id: "t".into(),
+            offset: 0,
+            data_b64: "AA==".into(),
+        };
+        assert!(control_msg_priority(&input) < control_msg_priority(&ping));
+        assert!(control_msg_priority(&ping) < control_msg_priority(&audio));
+        assert!(control_msg_priority(&audio) < control_msg_priority(&chunk));
+    }
+
+    #[test]
+    fn queue_delay_ema_updates_seq_and_decays_faster() {
+        let slot = AtomicU32::new(QUEUE_DELAY_UNSET);
+        let seq = AtomicU64::new(0);
+        update_queue_delay_ema(&slot, &seq, 400);
+        assert_eq!(slot.load(Ordering::Relaxed), 400);
+        assert_eq!(seq.load(Ordering::Relaxed), 1);
+        update_queue_delay_ema(&slot, &seq, 0);
+        // 3/4 * 400 = 300 (faster decay than old 7/8 = 350)
+        assert_eq!(slot.load(Ordering::Relaxed), 300);
+        assert_eq!(seq.load(Ordering::Relaxed), 2);
     }
 }

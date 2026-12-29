@@ -178,133 +178,133 @@ pub const PRESETS: &[QualityPreset] = &[
         width: 1280,
         height: 720,
         fps: 30,
-        bitrate_bps: 3_000_000,
+        bitrate_bps: 2_500_000,
     },
     QualityPreset {
         name: "900p30",
         width: 1600,
         height: 900,
         fps: 30,
-        bitrate_bps: 4_500_000,
+        bitrate_bps: 3_500_000,
     },
     QualityPreset {
         name: "720p60",
         width: 1280,
         height: 720,
         fps: 60,
-        bitrate_bps: 5_000_000,
+        bitrate_bps: 4_000_000,
     },
     QualityPreset {
         name: "720p90",
         width: 1280,
         height: 720,
         fps: 90,
-        bitrate_bps: 7_000_000,
+        bitrate_bps: 5_500_000,
     },
     QualityPreset {
         name: "720p120",
         width: 1280,
         height: 720,
         fps: 120,
-        bitrate_bps: 9_000_000,
+        bitrate_bps: 7_000_000,
     },
     QualityPreset {
         name: "720p144",
         width: 1280,
         height: 720,
         fps: 144,
-        bitrate_bps: 11_000_000,
+        bitrate_bps: 8_500_000,
     },
     QualityPreset {
         name: "1080p30",
         width: 1920,
         height: 1080,
         fps: 30,
-        bitrate_bps: 6_000_000,
+        bitrate_bps: 4_000_000,
     },
     QualityPreset {
         name: "1080p60",
         width: 1920,
         height: 1080,
         fps: 60,
-        bitrate_bps: 20_000_000,
+        bitrate_bps: 10_000_000,
     },
     QualityPreset {
         name: "1080p90",
         width: 1920,
         height: 1080,
         fps: 90,
-        bitrate_bps: 24_000_000,
+        bitrate_bps: 14_000_000,
     },
     QualityPreset {
         name: "1080p120",
         width: 1920,
         height: 1080,
         fps: 120,
-        bitrate_bps: 30_000_000,
+        bitrate_bps: 18_000_000,
     },
     QualityPreset {
         name: "1080p144",
         width: 1920,
         height: 1080,
         fps: 144,
-        bitrate_bps: 35_000_000,
+        bitrate_bps: 22_000_000,
     },
     QualityPreset {
         name: "2k30",
         width: 2560,
         height: 1440,
         fps: 30,
-        bitrate_bps: 12_000_000,
+        bitrate_bps: 8_000_000,
     },
     QualityPreset {
         name: "2k60",
         width: 2560,
         height: 1440,
         fps: 60,
-        bitrate_bps: 32_000_000,
+        bitrate_bps: 16_000_000,
     },
     QualityPreset {
         name: "2k90",
         width: 2560,
         height: 1440,
         fps: 90,
-        bitrate_bps: 40_000_000,
+        bitrate_bps: 22_000_000,
     },
     QualityPreset {
         name: "2k120",
         width: 2560,
         height: 1440,
         fps: 120,
-        bitrate_bps: 48_000_000,
+        bitrate_bps: 28_000_000,
     },
     QualityPreset {
         name: "2k144",
         width: 2560,
         height: 1440,
         fps: 144,
-        bitrate_bps: 55_000_000,
+        bitrate_bps: 34_000_000,
     },
     QualityPreset {
         name: "4k30",
         width: 3840,
         height: 2160,
         fps: 30,
-        bitrate_bps: 24_000_000,
+        bitrate_bps: 14_000_000,
     },
     QualityPreset {
         name: "4k60",
         width: 3840,
         height: 2160,
         fps: 60,
-        bitrate_bps: 50_000_000,
+        bitrate_bps: 26_000_000,
     },
     QualityPreset {
         name: "4k90",
         width: 3840,
         height: 2160,
         fps: 90,
-        bitrate_bps: 65_000_000,
+        bitrate_bps: 36_000_000,
     },
 ];
 
@@ -452,6 +452,10 @@ pub struct Signals {
     pub is_yuv444: bool,
     /// Phase B：底层链路/路径是否发生切换（重置 min-RTT 与队列延迟基线，避免永久锁低档）。
     pub path_changed: bool,
+    /// 本窗口新增 QUIC 拥塞事件数（显著突发丢包时计入网络拥塞）。
+    pub transport_loss_events: u64,
+    /// QUIC 实测净交付速率（bps；桌面静止时可能偏低，仅作诊断与参考）。
+    pub delivered_bps: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -507,7 +511,7 @@ impl Default for AdaptiveConfig {
 }
 
 impl AdaptiveConfig {
-    /// Phase B 瓶颈分类策略预设：2×250ms 拥塞降 20%，稳定 5s 上探 5%，配置重建冷却 3s。
+    /// Phase B 瓶颈分类策略预设：2×250ms 拥塞降 20%，稳定 5s 上探 5%，清晰度优先（min_scale=0.20、重建冷却 10s）。
     pub fn phase_b() -> Self {
         Self {
             policy: AbrPolicy::BottleneckAware,
@@ -518,9 +522,9 @@ impl AdaptiveConfig {
             decode_queue_limit: 6,
             step_down_cooldown: Duration::from_millis(500),
             step_up_interval: Duration::from_secs(5),
-            reconfig_cooldown: Duration::from_secs(3),
-            retry_backoff: Duration::from_secs(30),
-            min_scale: 0.35,
+            reconfig_cooldown: Duration::from_secs(10),
+            retry_backoff: Duration::from_secs(45),
+            min_scale: 0.20,
             probe_scale: 0.85,
             metered: false,
         }
@@ -586,6 +590,11 @@ pub struct AdaptiveController {
     last_bottleneck: BottleneckKind,
     /// Phase B：解码过载且当前为 4:4:4 时置位，通知宿主优先关闭 4:4:4 回退 4:2:0。
     disable_444_pending: bool,
+    /// 最近拥塞触发时记录的带宽天花板（bps）与时刻，用于阻尼上探、避免 2–3 分钟周期性冲顶崩溃。
+    congested_ceiling_bps: Option<u32>,
+    last_ceiling_hit: Option<Instant>,
+    /// 温和冷启动/切档爬坡状态：未遇到拥塞时每秒 +25% 快速收敛至预设上限或天花板。
+    startup_ramp: bool,
 }
 
 impl AdaptiveController {
@@ -660,6 +669,9 @@ impl AdaptiveController {
             congestion_streak: 0,
             last_bottleneck: BottleneckKind::None,
             disable_444_pending: false,
+            congested_ceiling_bps: None,
+            last_ceiling_hit: None,
+            startup_ramp: false,
         }
     }
 
@@ -698,7 +710,23 @@ impl AdaptiveController {
             congestion_streak: 0,
             last_bottleneck: BottleneckKind::None,
             disable_444_pending: false,
+            congested_ceiling_bps: None,
+            last_ceiling_hit: None,
+            startup_ramp: false,
         }
+    }
+
+    /// 温和冷启动或手动切档后保留已学安全带宽（避免首秒/切到 2K 瞬间盲打高码率）。
+    pub fn with_initial_bitrate_hint(&mut self, hint_bps: u32) {
+        let preset_bps = self.ladder[self.index].bitrate_bps.max(1);
+        let next_scale =
+            (hint_bps.max(500_000) as f64 / preset_bps as f64).clamp(self.cfg.min_scale, 1.0);
+        self.scale = next_scale;
+        self.startup_ramp = next_scale < 0.99;
+    }
+
+    pub fn congested_ceiling_bps(&self) -> Option<u32> {
+        self.congested_ceiling_bps
     }
 
     pub fn current(&self) -> QualityTarget {
@@ -745,6 +773,8 @@ impl AdaptiveController {
         self.fps_bad = 0;
         self.fps_good = 0;
         self.last_step_down = None;
+        self.congested_ceiling_bps = None;
+        self.last_ceiling_hit = None;
     }
 
     pub fn set_metered(&mut self, metered: bool) {
@@ -850,7 +880,13 @@ impl AdaptiveController {
         let extreme_abs_rtt = s
             .rtt_ms
             .is_some_and(|r| r >= self.cfg.high_rtt_ms.saturating_mul(2));
-        let net_bad = s.congestion || rtt_inflated || delay_elevated || extreme_abs_rtt;
+        // 忽略偶发轻微探测拥塞事件（如 BBR 正常探顶 1–4 次/250ms），仅在持续显著突发时判拥塞。
+        let heavy_transport_loss = s.transport_loss_events >= 5;
+        let net_bad = s.congestion
+            || rtt_inflated
+            || delay_elevated
+            || extreme_abs_rtt
+            || heavy_transport_loss;
 
         self.last_bottleneck = match (net_bad, enc_bad, dec_bad) {
             (false, false, false) => BottleneckKind::None,
@@ -911,6 +947,12 @@ impl AdaptiveController {
                 return None;
             }
             let before = self.current();
+            self.startup_ramp = false;
+            self.congested_ceiling_bps = Some(
+                self.congested_ceiling_bps
+                    .map_or(before.bitrate_bps, |prev| prev.min(before.bitrate_bps)),
+            );
+            self.last_ceiling_hit = Some(now);
             if self.scale > self.cfg.min_scale + 1e-6 {
                 // 带宽突降快速减码 20%
                 self.scale = (self.scale * 0.80).max(self.cfg.min_scale);
@@ -945,24 +987,57 @@ impl AdaptiveController {
             }
         }
 
-        // 稳定 5s 后上探 5%：只要有 RTT 数据且相对 min-RTT 未膨胀即可恢复（不把高基线中继永久锁低档）
+        // 稳定探测上行：
+        // - 冷启动爬坡期（无拥塞历史）：每 1s 上探 +25%，快速收敛到链路可用带宽；
+        // - 常态稳定期：每 5s 上探 +5%，若逼近 `0.85 * congested_ceiling_bps` 则暂缓上探，
+        //   持续健康满 30s 后逐步放宽天花板 15%，抑制 2–3 分钟一次的周期性冲顶崩溃。
         s.rtt_ms?;
-        if now.saturating_duration_since(self.last_congestion) < self.cfg.step_up_interval
-            || now.saturating_duration_since(self.last_change) < self.cfg.step_up_interval
+        let (up_interval, up_factor) = if self.startup_ramp {
+            (Duration::from_secs(1), 1.25)
+        } else {
+            (self.cfg.step_up_interval, 1.05)
+        };
+        if now.saturating_duration_since(self.last_congestion) < up_interval
+            || now.saturating_duration_since(self.last_change) < up_interval
         {
             return None;
         }
-        let before = self.current();
-        if self.cfg.metered {
-            // 按流量计费模式：限制上探，码率比例上限 0.75，且不向上跨档
-            let cap_scale = 0.75;
-            if self.scale < cap_scale - 1e-6 {
-                self.scale = (self.scale * 1.05).min(cap_scale);
-                self.last_change = now;
+        if let (Some(ceil), Some(hit_at)) = (self.congested_ceiling_bps, self.last_ceiling_hit) {
+            if now.saturating_duration_since(hit_at) >= Duration::from_secs(30) {
+                let relaxed = ((ceil as f64) * 1.15) as u32;
+                if relaxed >= self.ladder[self.best_index].bitrate_bps {
+                    self.congested_ceiling_bps = None;
+                    self.last_ceiling_hit = None;
+                } else {
+                    self.congested_ceiling_bps = Some(relaxed);
+                    self.last_ceiling_hit = Some(now);
+                }
             }
-        } else if self.scale < 1.0 - 1e-6 {
-            self.scale = (self.scale * 1.05).min(1.0);
+        }
+        let before = self.current();
+        let soft_cap_bps = self
+            .congested_ceiling_bps
+            .map(|c| ((c as f64) * 0.85).max(500_000.0) as u32);
+        let max_scale_for_tier = if self.cfg.metered {
+            0.75
+        } else if let Some(cap_bps) = soft_cap_bps {
+            let tier_bps = self.ladder[self.index].bitrate_bps.max(1) as f64;
+            (cap_bps as f64 / tier_bps).clamp(self.cfg.min_scale, 1.0)
+        } else {
+            1.0
+        };
+        if self.scale < max_scale_for_tier - 1e-6 {
+            self.scale = (self.scale * up_factor).min(max_scale_for_tier);
+            if self.scale >= max_scale_for_tier - 1e-6 {
+                self.startup_ramp = false;
+            }
             self.last_change = now;
+        } else if self.cfg.metered {
+            // 按流量计费模式：不向上跨档
+            return None;
+        } else if soft_cap_bps.is_some() {
+            // 已逼近历史拥塞天花板：等待 30s 健康放宽后再跨档试探，防止反复冲顶降级。
+            return None;
         } else if self.index > self.best_index && !reconfig_cool {
             let up = self.step_up_index();
             let blocked = self.last_step_down.is_some_and(|(idx, at)| {
@@ -1131,6 +1206,7 @@ impl AdaptiveController {
 
     fn step_down(&mut self, now: Instant) {
         let from = self.index;
+        let prev_bps = self.current().bitrate_bps;
         if self.index < self.worst_index {
             let cur = self.ladder[self.index];
             // 降档优先同分辨率降帧率（如 1080p60 -> 1080p30），其次降分辨率且不反向拉高帧率，
@@ -1147,9 +1223,12 @@ impl AdaptiveController {
             self.index = next_idx;
             self.last_step_down = Some((from, now));
             self.last_tier_change = Some(now);
+            // 保持码率单调连续：绝不能把 scale 重置回 1.0，否则会出现降档后目标码率反而升高的震荡。
+            let next_preset_bps = self.ladder[next_idx].bitrate_bps.max(1) as f64;
+            self.scale = (prev_bps as f64 / next_preset_bps).clamp(self.cfg.min_scale, 0.90);
+        } else {
+            self.scale = self.cfg.min_scale;
         }
-        // 降档后回到满码率比例（这一档的码率本来就更低）。
-        self.scale = 1.0;
         self.last_change = now;
     }
 }
@@ -1601,20 +1680,20 @@ mod tests {
             .is_none());
         assert_eq!(c.last_bottleneck(), BottleneckKind::Network);
 
-        // 连续第二窗拥塞 → 降 20%（20 Mbps → 16 Mbps）
+        // 连续第二窗拥塞 → 降 20%（10 Mbps → 8 Mbps）
         let cut = c
             .on_signals(&sig(false, Some(220)), t0 + Duration::from_millis(500))
             .expect("2x250ms congestion must cut 20%");
-        assert_eq!(cut.bitrate_bps, 16_000_000);
+        assert_eq!(cut.bitrate_bps, 8_000_000);
 
-        // 恢复到稳定基线 140ms，4s 内不上探，满 5s 后上探 5%（16 Mbps → 16.8 Mbps）
+        // 恢复到稳定基线 140ms，4s 内不上探，满 5s 后上探 5%（8 Mbps → 8.4 Mbps）
         assert!(c
             .on_signals(&sig(false, Some(140)), t0 + Duration::from_secs(4))
             .is_none());
         let up = c
             .on_signals(&sig(false, Some(140)), t0 + Duration::from_secs(6))
             .expect("5s stable at baseline RTT=140ms must probe up 5%");
-        assert_eq!(up.bitrate_bps, 16_800_000);
+        assert_eq!(up.bitrate_bps, 8_400_000);
     }
 
     #[test]
@@ -1643,15 +1722,17 @@ mod tests {
             "actual {d1:?}"
         );
 
-        // 3s 重建冷却内不连续降档
+        // 10s 重建冷却内不连续降档
         assert!(c
             .on_signals(&enc_over, t0 + Duration::from_secs(1))
             .is_none());
         assert!(c
             .on_signals(&enc_over, t0 + Duration::from_secs(2))
             .is_none());
-        // 满 3s 后连续 3 窗允许再次降档
-        let d2 = c.on_signals(&enc_over, t0 + Duration::from_secs(4));
+        // 满 10s 后允许再次降档（1s/2s 已累计 2 窗，第 3 窗 at 11s 触发）。
+        let d2 = [11_000u64, 11_250, 11_500]
+            .into_iter()
+            .find_map(|ms| c.on_signals(&enc_over, t0 + Duration::from_millis(ms)));
         assert!(d2.is_some());
     }
 
@@ -1677,7 +1758,7 @@ mod tests {
         assert!(!c.take_disable_444(), "flag should reset after take");
         assert_eq!(c.current().width, 1920);
 
-        // 回到 NV12 后若解码仍过载（且 3s 冷却已过），再降分辨率/帧率档位
+        // 回到 NV12 后若解码仍过载（且 10s 冷却已过），再降分辨率/帧率档位
         let dec_nv12 = Signals {
             rtt_ms: Some(20),
             decode_queue: Some(10),
@@ -1685,10 +1766,10 @@ mod tests {
             ..Default::default()
         };
         assert!(c
-            .on_signals(&dec_nv12, t0 + Duration::from_secs(4))
+            .on_signals(&dec_nv12, t0 + Duration::from_secs(11))
             .is_none());
         let stepped = c
-            .on_signals(&dec_nv12, t0 + Duration::from_secs(5))
+            .on_signals(&dec_nv12, t0 + Duration::from_secs(12))
             .expect("sustained decoder overload on NV12 must step down tier");
         assert!(stepped.width < 1920 || stepped.fps < 60);
     }
@@ -1780,5 +1861,69 @@ mod tests {
             );
             assert!(c.current().bitrate_bps < before);
         }
+    }
+
+    #[test]
+    fn step_down_never_increases_bitrate() {
+        let mut c =
+            AdaptiveController::new(parse_preset("2k60").unwrap(), AdaptiveConfig::phase_b());
+        c.fps_cap = u32::MAX;
+        let t0 = Instant::now();
+        // 将 2k60 压低到 min_scale (0.20 * 16M = 3.2M)
+        c.scale = 0.20;
+        let before = c.current().bitrate_bps;
+        c.step_down(t0);
+        let after = c.current().bitrate_bps;
+        assert!(
+            after <= before,
+            "step_down must keep bitrate monotonic: before={before} after={after}"
+        );
+    }
+
+    #[test]
+    fn cold_start_hint_ramps_quickly_and_ceiling_damps_oscillation() {
+        let mut c =
+            AdaptiveController::new(parse_preset("2k60").unwrap(), AdaptiveConfig::phase_b());
+        c.with_initial_bitrate_hint(6_000_000);
+        assert_eq!(c.current().bitrate_bps, 6_000_000);
+        let t0 = Instant::now();
+        let healthy = sig(false, Some(6));
+        let r1 = c
+            .on_signals(&healthy, t0 + Duration::from_secs(1))
+            .expect("startup ramp must climb +25% after 1s");
+        assert_eq!(r1.bitrate_bps, 7_500_000);
+
+        // 触发两次拥塞窗后记录拥塞天花板 7.5M，码率降至 6.0M
+        let _ = c.on_signals(&sig(true, Some(6)), t0 + Duration::from_millis(1250));
+        let cut = c
+            .on_signals(&sig(true, Some(6)), t0 + Duration::from_millis(1500))
+            .expect("congestion cuts bitrate");
+        assert_eq!(c.congested_ceiling_bps(), Some(7_500_000));
+        assert_eq!(cut.bitrate_bps, 6_000_000);
+
+        // 5s 稳定后软上限 0.85 * 7.5M = 6.375M，抑制瞬间冲回 7.5M 反复震荡
+        let up = c
+            .on_signals(&healthy, t0 + Duration::from_secs(7))
+            .expect("should recover slightly below ceiling");
+        assert!(
+            up.bitrate_bps <= 6_375_000,
+            "ceiling damping must cap probe <= 6.375M, got {}",
+            up.bitrate_bps
+        );
+    }
+
+    #[test]
+    fn phase_b_preserves_2k_resolution_via_min_scale_before_stepping_down() {
+        let mut c =
+            AdaptiveController::new(parse_preset("2k60").unwrap(), AdaptiveConfig::phase_b());
+        c.fps_cap = u32::MAX;
+        let t0 = Instant::now();
+        // 连续 4 次降码（16M -> 12.8 -> 10.24 -> 8.19 -> 6.55 Mbps）仍保持 2560x1440 分辨率
+        for i in 0..8 {
+            let _ = c.on_signals(&sig(true, Some(6)), t0 + Duration::from_millis(i * 300));
+        }
+        assert_eq!(c.current().width, 2560);
+        assert_eq!(c.current().height, 1440);
+        assert!(c.current().bitrate_bps < 10_000_000);
     }
 }

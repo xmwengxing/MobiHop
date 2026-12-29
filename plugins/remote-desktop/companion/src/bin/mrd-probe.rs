@@ -906,8 +906,9 @@ mod windows_main {
                 );
                 Ok(())
             }
+            "bench-transport" => super::bench_transport::run(&args.0),
             _ => Err(
-                "usage: mrd-probe displays | encoders | chromas | gamepad [--pulse-ms 600] | record ... | host ... | viewer ... | bench-convert [--width 2560 --height 1440 --iters 30]"
+                "usage: mrd-probe displays | encoders | chromas | gamepad [--pulse-ms 600] | record ... | host ... | viewer ... | bench-convert [--width 2560 --height 1440 --iters 30] | bench-transport --role server|client ..."
                     .into(),
             ),
         }
@@ -1407,13 +1408,23 @@ mod windows_main {
         let seconds: u64 = args.num("--seconds", 300)?;
         let allow_control = args.0.iter().any(|a| a == "--allow-control");
         let window = args.value("--window").map(str::to_string);
-        let (_info, backends) = host::windows_backends_with_window(display, window)?;
+        let max_width: u32 = args.num("--max-width", 1280)?;
+        let max_height: u32 = args.num("--max-height", 720)?;
+        let synthetic = args.value("--source") == Some("synthetic");
+        let (_info, mut backends) = host::windows_backends_with_window(display, window)?;
+        if synthetic {
+            let (sw, sh) = (max_width, max_height);
+            backends.make_source = Box::new(move || {
+                let source: Box<dyn FrameSource> = Box::new(super::SyntheticSource::new(sw, sh));
+                Ok(source)
+            });
+        }
         let opts = HostOptions {
             bind_addr,
             advertise_ip: args.value("--advertise-ip").map(str::to_string),
             display,
-            width: args.num("--max-width", 1280)?,
-            height: args.num("--max-height", 720)?,
+            width: max_width,
+            height: max_height,
             fps: args.num("--fps", 30)?,
             bitrate_bps: args.num("--bitrate", 3_000_000)?,
             gop: args.num("--gop", 60)?,
@@ -1602,5 +1613,535 @@ mod windows_main {
                 Err(format!("{}: {e}", e.code()))
             }
         }
+    }
+}
+
+/// 开发期传输基准工具：在真实网络/TUN 路径上对照 TCP vs QUIC（Cubic/BBR、GSO、MTU、窗口），
+/// 同步测量吞吐、丢包/拥塞事件以及并发控制流 Ping 延迟分位数。
+#[cfg(windows)]
+mod bench_transport {
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use mrd_companion::session::EphemeralCert;
+    use mrd_companion::transport::{client_tls_config_tofu, server_tls_config};
+    use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+    use quinn::{
+        congestion, ClientConfig, Endpoint, MtuDiscoveryConfig, ServerConfig, TransportConfig,
+        VarInt,
+    };
+    use rustls::pki_types::ServerName;
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+    struct Params {
+        role: String,
+        mode: String,
+        listen: SocketAddr,
+        connect: SocketAddr,
+        cc: String,
+        gso: bool,
+        max_mtu: u16,
+        initial_rtt_ms: u64,
+        init_win_kb: u64,
+        stream_rwnd_kb: u32,
+        recv_win_kb: u32,
+        send_win_kb: u64,
+        secs: u64,
+        target_mbps: u32,
+        frame_kb: usize,
+        idr_kb: usize,
+        idr_every: u32,
+        fps: u32,
+    }
+
+    fn arg_val<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1))
+            .map(String::as_str)
+    }
+
+    fn arg_num<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> Result<T, String> {
+        match arg_val(args, name) {
+            None => Ok(default),
+            Some(v) => v
+                .parse()
+                .map_err(|_| format!("invalid value for {name}: {v}")),
+        }
+    }
+
+    fn make_tc(p: &Params) -> Arc<TransportConfig> {
+        let mut tc = TransportConfig::default();
+        tc.keep_alive_interval(Some(Duration::from_secs(5)));
+        tc.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));
+        tc.initial_rtt(Duration::from_millis(p.initial_rtt_ms.max(1)));
+        tc.initial_mtu(1200);
+        if p.max_mtu <= 1200 {
+            tc.mtu_discovery_config(None);
+        } else {
+            let mut mtu_cfg = MtuDiscoveryConfig::default();
+            mtu_cfg.upper_bound(p.max_mtu);
+            tc.mtu_discovery_config(Some(mtu_cfg));
+        }
+        tc.enable_segmentation_offload(p.gso);
+        tc.receive_window(VarInt::from_u32(p.recv_win_kb.max(64) * 1024));
+        tc.stream_receive_window(VarInt::from_u32(p.stream_rwnd_kb.max(64) * 1024));
+        tc.send_window(p.send_win_kb.max(64) * 1024);
+        match p.cc.as_str() {
+            "bbr" => {
+                let mut cfg = congestion::BbrConfig::default();
+                if p.init_win_kb > 0 {
+                    cfg.initial_window(p.init_win_kb * 1024);
+                }
+                tc.congestion_controller_factory(Arc::new(cfg));
+            }
+            _ => {
+                let mut cfg = congestion::CubicConfig::default();
+                if p.init_win_kb > 0 {
+                    cfg.initial_window(p.init_win_kb * 1024);
+                }
+                tc.congestion_controller_factory(Arc::new(cfg));
+            }
+        }
+        Arc::new(tc)
+    }
+
+    fn pct(samples: &mut [f64], p: f64) -> f64 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        samples.sort_by(|a, b| a.total_cmp(b));
+        let idx = ((samples.len() as f64 * p).ceil() as usize)
+            .saturating_sub(1)
+            .min(samples.len() - 1);
+        (samples[idx] * 100.0).round() / 100.0
+    }
+
+    pub fn run(args: &[String]) -> Result<(), String> {
+        let p = Params {
+            role: arg_val(args, "--role").unwrap_or("client").to_string(),
+            mode: arg_val(args, "--mode")
+                .unwrap_or("quic")
+                .to_ascii_lowercase(),
+            listen: arg_val(args, "--listen")
+                .unwrap_or("0.0.0.0:47950")
+                .parse()
+                .map_err(|e| format!("bad --listen: {e}"))?,
+            connect: arg_val(args, "--connect")
+                .unwrap_or("127.0.0.1:47950")
+                .parse()
+                .map_err(|e| format!("bad --connect: {e}"))?,
+            cc: arg_val(args, "--cc")
+                .unwrap_or("cubic")
+                .to_ascii_lowercase(),
+            gso: arg_num::<u8>(args, "--gso", 1)? != 0,
+            max_mtu: arg_num(args, "--max-mtu", 1452)?,
+            initial_rtt_ms: arg_num(args, "--initial-rtt-ms", 333)?,
+            init_win_kb: arg_num(args, "--init-win-kb", 0)?,
+            stream_rwnd_kb: arg_num(args, "--stream-rwnd-kb", 256)?,
+            recv_win_kb: arg_num(args, "--recv-win-kb", 1024)?,
+            send_win_kb: arg_num(args, "--send-win-kb", 512)?,
+            secs: arg_num(args, "--secs", 8)?,
+            target_mbps: arg_num(args, "--target-mbps", 20)?,
+            frame_kb: arg_num(args, "--frame-kb", 40)?,
+            idr_kb: arg_num(args, "--idr-kb", 250)?,
+            idr_every: arg_num(args, "--idr-every", 60)?,
+            fps: arg_num(args, "--fps", 60)?,
+        };
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("tokio runtime: {e}"))?;
+        rt.block_on(async move {
+            match (p.role.as_str(), p.mode.as_str()) {
+                ("server", "quic") => server_quic(p).await,
+                ("client", "quic") => client_quic(p).await,
+                ("server", "tcp") => server_tcp(p).await,
+                ("client", "tcp") => client_tcp(p).await,
+                _ => Err(format!("unsupported role={} mode={}", p.role, p.mode)),
+            }
+        })
+    }
+
+    async fn server_quic(p: Params) -> Result<(), String> {
+        let cert = EphemeralCert::generate()?;
+        let tls = server_tls_config(&cert)?;
+        let crypto =
+            QuicServerConfig::try_from(tls).map_err(|e| format!("quic server config: {e}"))?;
+        let mut cfg = ServerConfig::with_crypto(Arc::new(crypto));
+        cfg.transport_config(make_tc(&p));
+        let ep = Endpoint::server(cfg, p.listen).map_err(|e| format!("bind {}: {e}", p.listen))?;
+        let incoming = tokio::time::timeout(Duration::from_secs(30), ep.accept())
+            .await
+            .map_err(|_| "accept timeout".to_string())?
+            .ok_or_else(|| "endpoint closed".to_string())?;
+        let conn = incoming.await.map_err(|e| format!("accept hs: {e}"))?;
+        let (mut ctrl_send, mut ctrl_recv) = conn
+            .accept_bi()
+            .await
+            .map_err(|e| format!("accept_bi: {e}"))?;
+        let _ = ctrl_send.set_priority(10);
+
+        let echo = tokio::spawn(async move {
+            let mut buf = [0u8; 16];
+            while ctrl_recv.read_exact(&mut buf).await.is_ok() {
+                if ctrl_send.write_all(&buf).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut uni = conn
+            .open_uni()
+            .await
+            .map_err(|e| format!("open_uni: {e}"))?;
+        let _ = uni.set_priority(0);
+        let p_bytes = (p.frame_kb.max(1) * 1024).min(2 * 1024 * 1024);
+        let idr_bytes = (p.idr_kb.max(1) * 1024).min(2 * 1024 * 1024);
+        let p_buf = vec![0x42u8; p_bytes];
+        let idr_buf = vec![0x65u8; idr_bytes];
+
+        let started = Instant::now();
+        let dur = Duration::from_secs(p.secs.max(1));
+        let interval = Duration::from_micros(1_000_000 / p.fps.max(1) as u64);
+        let target_bytes_per_sec = (p.target_mbps as f64) * 1_000_000.0 / 8.0;
+        let mut next_tick = Instant::now();
+        let mut frames = 0u64;
+        let mut bytes = 0u64;
+        let mut slow_writes = 0u64;
+        let mut max_write_ms = 0.0f64;
+
+        while started.elapsed() < dur {
+            let is_idr = p.idr_every > 0 && frames.is_multiple_of(p.idr_every as u64);
+            let payload = if is_idr { &idr_buf } else { &p_buf };
+            let now = Instant::now();
+            if next_tick > now {
+                tokio::time::sleep(next_tick - now).await;
+            }
+            let mut hdr = [0u8; 9];
+            hdr[0] = u8::from(is_idr);
+            hdr[1..5].copy_from_slice(&(frames as u32).to_be_bytes());
+            hdr[5..9].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+            let w0 = Instant::now();
+            if uni.write_all(&hdr).await.is_err() || uni.write_all(payload).await.is_err() {
+                break;
+            }
+            let wms = w0.elapsed().as_secs_f64() * 1000.0;
+            if wms >= 100.0 {
+                slow_writes += 1;
+            }
+            if wms > max_write_ms {
+                max_write_ms = wms;
+            }
+            frames += 1;
+            bytes += (hdr.len() + payload.len()) as u64;
+            let frame_pace = if target_bytes_per_sec > 0.0 {
+                Duration::from_secs_f64(payload.len() as f64 / target_bytes_per_sec)
+            } else {
+                interval
+            };
+            next_tick = next_tick.max(Instant::now() - interval) + frame_pace.max(interval);
+        }
+        let _ = uni.finish();
+        let elapsed = started.elapsed().as_secs_f64().max(0.001);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let st = conn.stats();
+        echo.abort();
+        conn.close(VarInt::from_u32(0), b"done");
+        ep.wait_idle().await;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "role": "server",
+                "mode": "quic",
+                "cc": p.cc,
+                "gso": p.gso,
+                "maxMtu": p.max_mtu,
+                "initWinKb": p.init_win_kb,
+                "streamRwndKb": p.stream_rwnd_kb,
+                "recvWinKb": p.recv_win_kb,
+                "sendWinKb": p.send_win_kb,
+                "elapsedSec": (elapsed * 100.0).round() / 100.0,
+                "framesSent": frames,
+                "bytesSent": bytes,
+                "txMbps": ((bytes as f64 * 8.0 / elapsed / 1_000_000.0) * 100.0).round() / 100.0,
+                "slowWritesOver100ms": slow_writes,
+                "maxWriteMs": (max_write_ms * 100.0).round() / 100.0,
+                "path": {
+                    "rttMs": (st.path.rtt.as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
+                    "cwnd": st.path.cwnd,
+                    "congestionEvents": st.path.congestion_events,
+                    "lostPackets": st.path.lost_packets,
+                    "lostBytes": st.path.lost_bytes,
+                    "sentPackets": st.path.sent_packets,
+                    "currentMtu": st.path.current_mtu,
+                    "blackHoles": st.path.black_holes_detected,
+                },
+                "udpTxDatagrams": st.udp_tx.datagrams,
+                "udpTxIos": st.udp_tx.ios,
+            }))
+            .unwrap()
+        );
+        Ok(())
+    }
+
+    async fn client_quic(p: Params) -> Result<(), String> {
+        let (tls, _) = client_tls_config_tofu()?;
+        let crypto =
+            QuicClientConfig::try_from(tls).map_err(|e| format!("quic client config: {e}"))?;
+        let mut cfg = ClientConfig::new(Arc::new(crypto));
+        cfg.transport_config(make_tc(&p));
+        let mut ep = Endpoint::client("0.0.0.0:0".parse().unwrap())
+            .map_err(|e| format!("client ep: {e}"))?;
+        ep.set_default_client_config(cfg);
+        let conn = tokio::time::timeout(
+            Duration::from_secs(10),
+            ep.connect(p.connect, "mobihop-rd.local")
+                .map_err(|e| format!("connect init: {e}"))?,
+        )
+        .await
+        .map_err(|_| "connect timeout".to_string())?
+        .map_err(|e| format!("connect: {e}"))?;
+        let (mut ctrl_send, mut ctrl_recv) =
+            conn.open_bi().await.map_err(|e| format!("open_bi: {e}"))?;
+        let _ = ctrl_send.set_priority(10);
+
+        let ping_task = tokio::spawn(async move {
+            let mut rtts = Vec::<f64>::new();
+            let mut seq = 0u64;
+            let origin = Instant::now();
+            let mut tick = tokio::time::interval(Duration::from_millis(20));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let t_us = origin.elapsed().as_micros() as u64;
+                let mut msg = [0u8; 16];
+                msg[0..8].copy_from_slice(&seq.to_be_bytes());
+                msg[8..16].copy_from_slice(&t_us.to_be_bytes());
+                if ctrl_send.write_all(&msg).await.is_err() {
+                    break;
+                }
+                let mut echo = [0u8; 16];
+                if ctrl_recv.read_exact(&mut echo).await.is_err() {
+                    break;
+                }
+                let sent_us = u64::from_be_bytes(echo[8..16].try_into().unwrap());
+                let now_us = origin.elapsed().as_micros() as u64;
+                rtts.push(now_us.saturating_sub(sent_us) as f64 / 1000.0);
+                seq += 1;
+            }
+            rtts
+        });
+
+        let mut uni = tokio::time::timeout(Duration::from_secs(10), conn.accept_uni())
+            .await
+            .map_err(|_| "accept_uni timeout".to_string())?
+            .map_err(|e| format!("accept_uni: {e}"))?;
+        let started = Instant::now();
+        let mut frames = 0u64;
+        let mut bytes = 0u64;
+        let mut hdr = [0u8; 9];
+        let mut scratch = vec![0u8; 64 * 1024];
+        while uni.read_exact(&mut hdr).await.is_ok() {
+            let len = u32::from_be_bytes([hdr[5], hdr[6], hdr[7], hdr[8]]) as usize;
+            if len == 0 || len > 4 * 1024 * 1024 {
+                break;
+            }
+            if scratch.len() < len {
+                scratch.resize(len, 0);
+            }
+            if uni.read_exact(&mut scratch[..len]).await.is_err() {
+                break;
+            }
+            frames += 1;
+            bytes += (hdr.len() + len) as u64;
+        }
+        let elapsed = started.elapsed().as_secs_f64().max(0.001);
+        let st = conn.stats();
+        conn.close(VarInt::from_u32(0), b"done");
+        let mut rtts = ping_task.await.unwrap_or_default();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "role": "client",
+                "mode": "quic",
+                "elapsedSec": (elapsed * 100.0).round() / 100.0,
+                "framesRecv": frames,
+                "bytesRecv": bytes,
+                "rxMbps": ((bytes as f64 * 8.0 / elapsed / 1_000_000.0) * 100.0).round() / 100.0,
+                "pingSamples": rtts.len(),
+                "pingP50Ms": pct(&mut rtts, 0.50),
+                "pingP95Ms": pct(&mut rtts, 0.95),
+                "pingP99Ms": pct(&mut rtts, 0.99),
+                "pingMaxMs": pct(&mut rtts, 1.00),
+                "clientPathRttMs": (st.path.rtt.as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
+                "clientCurrentMtu": st.path.current_mtu,
+            }))
+            .unwrap()
+        );
+        Ok(())
+    }
+
+    async fn server_tcp(p: Params) -> Result<(), String> {
+        let cert = EphemeralCert::generate()?;
+        let tls = server_tls_config(&cert)?;
+        let acceptor = TlsAcceptor::from(Arc::new(tls));
+        let listener = TcpListener::bind(p.listen)
+            .await
+            .map_err(|e| format!("tcp bind: {e}"))?;
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(30), listener.accept())
+            .await
+            .map_err(|_| "tcp accept timeout".to_string())?
+            .map_err(|e| format!("tcp accept: {e}"))?;
+        let _ = stream.set_nodelay(true);
+        let tls_stream = acceptor
+            .accept(stream)
+            .await
+            .map_err(|e| format!("tcp tls accept: {e}"))?;
+        let (mut rd, mut wr) = tokio::io::split(tls_stream);
+        let (ping_tx, mut ping_rx) = tokio::sync::mpsc::channel::<[u8; 16]>(64);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 16];
+            while rd.read_exact(&mut buf).await.is_ok() {
+                let _ = ping_tx.try_send(buf);
+            }
+        });
+        let p_buf = vec![0x42u8; p.frame_kb.max(1) * 1024];
+        let idr_buf = vec![0x65u8; p.idr_kb.max(1) * 1024];
+        let started = Instant::now();
+        let dur = Duration::from_secs(p.secs.max(1));
+        let interval = Duration::from_micros(1_000_000 / p.fps.max(1) as u64);
+        let target_bytes_per_sec = (p.target_mbps as f64) * 1_000_000.0 / 8.0;
+        let mut next_tick = Instant::now();
+        let mut frames = 0u64;
+        let mut bytes = 0u64;
+        while started.elapsed() < dur {
+            while let Ok(ping) = ping_rx.try_recv() {
+                let mut phdr = [0u8; 5];
+                phdr[0] = 1;
+                phdr[1..5].copy_from_slice(&16u32.to_be_bytes());
+                if wr.write_all(&phdr).await.is_err() || wr.write_all(&ping).await.is_err() {
+                    break;
+                }
+            }
+            let now = Instant::now();
+            if next_tick > now {
+                tokio::time::sleep(next_tick - now).await;
+            }
+            let is_idr = p.idr_every > 0 && frames.is_multiple_of(p.idr_every as u64);
+            let payload = if is_idr { &idr_buf } else { &p_buf };
+            let mut hdr = [0u8; 5];
+            hdr[0] = 2;
+            hdr[1..5].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+            if wr.write_all(&hdr).await.is_err() || wr.write_all(payload).await.is_err() {
+                break;
+            }
+            frames += 1;
+            bytes += (5 + payload.len()) as u64;
+            let frame_pace = if target_bytes_per_sec > 0.0 {
+                Duration::from_secs_f64(payload.len() as f64 / target_bytes_per_sec)
+            } else {
+                interval
+            };
+            next_tick = next_tick.max(Instant::now() - interval) + frame_pace.max(interval);
+        }
+        let elapsed = started.elapsed().as_secs_f64().max(0.001);
+        let _ = wr.shutdown().await;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "role": "server",
+                "mode": "tcp",
+                "elapsedSec": (elapsed * 100.0).round() / 100.0,
+                "framesSent": frames,
+                "bytesSent": bytes,
+                "txMbps": ((bytes as f64 * 8.0 / elapsed / 1_000_000.0) * 100.0).round() / 100.0,
+            }))
+            .unwrap()
+        );
+        Ok(())
+    }
+
+    async fn client_tcp(p: Params) -> Result<(), String> {
+        let (tls, _) = client_tls_config_tofu()?;
+        let stream = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(p.connect))
+            .await
+            .map_err(|_| "tcp connect timeout".to_string())?
+            .map_err(|e| format!("tcp connect: {e}"))?;
+        let _ = stream.set_nodelay(true);
+        let connector = TlsConnector::from(Arc::new(tls));
+        let sni = ServerName::try_from("mobihop-rd.local").unwrap();
+        let tls_stream = connector
+            .connect(sni, stream)
+            .await
+            .map_err(|e| format!("tcp tls: {e}"))?;
+        let (mut rd, mut wr) = tokio::io::split(tls_stream);
+        let origin = Instant::now();
+        let ping_tx = tokio::spawn(async move {
+            let mut seq = 0u64;
+            let mut tick = tokio::time::interval(Duration::from_millis(20));
+            loop {
+                tick.tick().await;
+                let t_us = origin.elapsed().as_micros() as u64;
+                let mut msg = [0u8; 16];
+                msg[0..8].copy_from_slice(&seq.to_be_bytes());
+                msg[8..16].copy_from_slice(&t_us.to_be_bytes());
+                if wr.write_all(&msg).await.is_err() {
+                    break;
+                }
+                seq += 1;
+            }
+        });
+        let started = Instant::now();
+        let mut frames = 0u64;
+        let mut bytes = 0u64;
+        let mut rtts = Vec::<f64>::new();
+        let mut hdr = [0u8; 5];
+        let mut scratch = vec![0u8; 64 * 1024];
+        while rd.read_exact(&mut hdr).await.is_ok() {
+            let chan = hdr[0];
+            let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+            if len == 0 || len > 4 * 1024 * 1024 {
+                break;
+            }
+            if scratch.len() < len {
+                scratch.resize(len, 0);
+            }
+            if rd.read_exact(&mut scratch[..len]).await.is_err() {
+                break;
+            }
+            if chan == 1 && len == 16 {
+                let sent_us = u64::from_be_bytes(scratch[8..16].try_into().unwrap());
+                let now_us = origin.elapsed().as_micros() as u64;
+                rtts.push(now_us.saturating_sub(sent_us) as f64 / 1000.0);
+            } else if chan == 2 {
+                frames += 1;
+                bytes += (5 + len) as u64;
+            }
+        }
+        let elapsed = started.elapsed().as_secs_f64().max(0.001);
+        ping_tx.abort();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "role": "client",
+                "mode": "tcp",
+                "elapsedSec": (elapsed * 100.0).round() / 100.0,
+                "framesRecv": frames,
+                "bytesRecv": bytes,
+                "rxMbps": ((bytes as f64 * 8.0 / elapsed / 1_000_000.0) * 100.0).round() / 100.0,
+                "pingSamples": rtts.len(),
+                "pingP50Ms": pct(&mut rtts, 0.50),
+                "pingP95Ms": pct(&mut rtts, 0.95),
+                "pingP99Ms": pct(&mut rtts, 0.99),
+                "pingMaxMs": pct(&mut rtts, 1.00),
+            }))
+            .unwrap()
+        );
+        Ok(())
     }
 }

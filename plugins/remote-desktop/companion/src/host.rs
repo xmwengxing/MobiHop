@@ -2888,14 +2888,14 @@ async fn run_streaming_session(
                             shared_sink.bytes_sent.fetch_add(bytes, Ordering::Relaxed);
                         } else {
                             drops_sink.fetch_add(1, Ordering::Relaxed);
-                            // 丢帧即断参考链：阻断同 GOP 后续孤立 P 帧并尽快补关键帧（限频 120ms）。
+                            // 丢帧即断参考链：阻断同 GOP 后续孤立 P 帧并补关键帧（限频 1000ms，防自激关键帧风暴）。
                             sink_awaiting_kf = true;
                             let now_ms = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .map(|d| d.as_millis() as u64)
                                 .unwrap_or(0);
                             let last = kf_last_sink.load(Ordering::Relaxed);
-                            if now_ms.saturating_sub(last) >= 120
+                            if now_ms.saturating_sub(last) >= 1000
                                 && kf_last_sink
                                     .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
                                     .is_ok()
@@ -3011,6 +3011,7 @@ async fn run_streaming_session(
         .fec_parity
         .store(fec_ctrl.parity() as u32, Ordering::Relaxed);
     // Phase B：默认瓶颈分类驱动 ABR，可通过 `MRD_ABR_LEGACY=1` 一键回退 Phase A 策略。
+    // 冷启动温和爬坡：初始码率 > 6 Mbps 时从 6 Mbps 起步（健康时每秒 +25%），避免首开瞬发冲垮公网隧道。
     let mut adaptive = crate::abr::AdaptiveController::for_target_with_source(
         pcfg.max_width,
         pcfg.max_height,
@@ -3019,8 +3020,28 @@ async fn run_streaming_session(
         src_h,
         crate::abr::AdaptiveConfig::from_env(),
     );
+    if pcfg.bitrate_bps > 6_000_000 {
+        adaptive.with_initial_bitrate_hint(6_000_000);
+        let start_bps = adaptive.current().bitrate_bps;
+        base_total_bitrate_bps = start_bps;
+        fec_ctrl.set_base_bitrate(start_bps);
+        channel
+            .transport_bitrate_bps
+            .store(start_bps, Ordering::Relaxed);
+        let merged = fec_ctrl.decision();
+        let start_media = merged.media_bitrate_bps.min(start_bps);
+        controls
+            .target_bitrate
+            .store(start_media, Ordering::Relaxed);
+        channel
+            .video_bitrate_bps
+            .store(start_media, Ordering::Relaxed);
+    }
     let net_congested = Arc::new(AtomicBool::new(false));
     let mut last_drops = 0u64;
+    let mut last_qd_sample_seq = channel.queue_delay_sample_seq.load(Ordering::Acquire);
+    let mut last_transport_cong_events =
+        channel.transport_congestion_events.load(Ordering::Relaxed);
     // RD18：datagram 发送失败（TooLarge 等触发回落单向流）也要能被 Host 看见。
     let video_send_errors = channel.video_send_errors.clone();
     let mut last_send_errors = 0u64;
@@ -3343,17 +3364,20 @@ async fn run_streaming_session(
                     crate::audio::AudioPacket::Opus(data) => (data, "opus"),
                     crate::audio::AudioPacket::ImaAdpcm(data) => (data, "ima_adpcm"),
                 };
-                audio_seq = audio_seq.wrapping_add(1);
-                let _ = channel.ctrl_tx.try_send(ControlMsg::AudioFrame {
-                    seq: audio_seq,
-                    sample_rate: crate::audio::AUDIO_SAMPLE_RATE,
-                    channels: crate::audio::AUDIO_CHANNELS,
-                    codec: codec.to_string(),
-                    data_b64: base64::engine::general_purpose::STANDARD.encode(&payload),
-                });
+                // 保证音频不会在弱网控制通道拥塞时挤占键鼠输入容量（保留至少 64 槽位给输入/心跳）。
+                if channel.ctrl_tx.capacity() >= 64 {
+                    audio_seq = audio_seq.wrapping_add(1);
+                    let _ = channel.ctrl_tx.try_send(ControlMsg::AudioFrame {
+                        seq: audio_seq,
+                        sample_rate: crate::audio::AUDIO_SAMPLE_RATE,
+                        channels: crate::audio::AUDIO_CHANNELS,
+                        codec: codec.to_string(),
+                        data_b64: base64::engine::general_purpose::STANDARD.encode(&payload),
+                    });
+                }
             }
             _ = keepalive_tick.tick(), if opus_encoder.is_some() => {
-                if silence_keepalive.due(now_epoch_ms()) {
+                if silence_keepalive.due(now_epoch_ms()) && channel.ctrl_tx.capacity() >= 64 {
                     if let Some(enc) = opus_encoder.as_mut() {
                         use base64::Engine;
                         if let Ok(opus) = enc.encode_silence(crate::audio::AUDIO_FRAME_SAMPLES) {
@@ -3747,7 +3771,8 @@ async fn run_streaming_session(
                         channel
                             .video_bitrate_bps
                             .store(merged_media, Ordering::Relaxed);
-                        // RD18：手动改档后，自适应控制器的上限跟着回到用户请求的档位。
+                        // RD18：手动改档后保留已学安全带宽，避免切到 2K/4K 瞬间盲打满预设码率冲垮隧道。
+                        let learned_bps = adaptive.current().bitrate_bps;
                         let (sw, sh) = source_size;
                         adaptive = crate::abr::AdaptiveController::for_target_with_source(
                             cur_w,
@@ -3757,6 +3782,23 @@ async fn run_streaming_session(
                             sh,
                             crate::abr::AdaptiveConfig::from_env(),
                         );
+                        if cur_br > learned_bps {
+                            adaptive.with_initial_bitrate_hint(learned_bps);
+                            let hint_bps = adaptive.current().bitrate_bps;
+                            base_total_bitrate_bps = hint_bps;
+                            fec_ctrl.set_base_bitrate(hint_bps);
+                            channel
+                                .transport_bitrate_bps
+                                .store(hint_bps, Ordering::Relaxed);
+                            let merged = fec_ctrl.decision();
+                            let hint_media = merged.media_bitrate_bps.min(hint_bps);
+                            controls
+                                .target_bitrate
+                                .store(hint_media, Ordering::Relaxed);
+                            channel
+                                .video_bitrate_bps
+                                .store(hint_media, Ordering::Relaxed);
+                        }
                         *shared.stream.lock().unwrap() = Some(StreamSnapshot {
                             max_width: cur_w,
                             max_height: cur_h,
@@ -5575,8 +5617,8 @@ async fn run_streaming_session(
                 let errs_now = video_send_errors.load(Ordering::Relaxed);
                 let send_failed = errs_now > last_send_errors;
                 last_send_errors = errs_now;
-                if send_failed && last_keyframe_at.elapsed() >= Duration::from_millis(120) {
-                    // 发送失败/丢帧 = 参考链可能断裂：立刻补关键帧，别等 GOP（限频 120ms）。
+                if send_failed && last_keyframe_at.elapsed() >= Duration::from_millis(1000) {
+                    // 发送失败/丢帧 = 参考链可能断裂：补关键帧并限频 1000ms，防自激关键帧风暴。
                     keyframe_req.store(true, Ordering::Release);
                     last_keyframe_at = std::time::Instant::now();
                 }
@@ -5659,21 +5701,48 @@ async fn run_streaming_session(
                     let is_yuv444 = crate::video::PixelFormat::from_code(
                         controls.pixel_format.load(Ordering::Relaxed),
                     ) == crate::video::PixelFormat::Yuv444;
+                    let qd_seq = channel.queue_delay_sample_seq.load(Ordering::Acquire);
                     let qd_raw = channel.queue_delay_ms.load(Ordering::Relaxed);
-                    let qd_sample = (qd_raw != crate::transport::QUEUE_DELAY_UNSET).then_some(qd_raw);
+                    // 仅在有新写样本到达时才传递 queue_delay_ms，防止陈旧 EMA 跨多个 tick 重复触发降码。
+                    let qd_sample = if qd_seq != last_qd_sample_seq
+                        && qd_raw != crate::transport::QUEUE_DELAY_UNSET
+                    {
+                        last_qd_sample_seq = qd_seq;
+                        Some(qd_raw)
+                    } else {
+                        None
+                    };
+                    let tr_rtt_raw = channel.transport_rtt_ms.load(Ordering::Relaxed);
+                    let tr_rtt = (tr_rtt_raw != crate::transport::QUEUE_DELAY_UNSET)
+                        .then_some(tr_rtt_raw as u64);
+                    let rtt_ms = tr_rtt.or_else(|| {
+                        viewer_rtt_sample
+                            .filter(|(_, at)| {
+                                now.saturating_duration_since(*at) < Duration::from_secs(3)
+                            })
+                            .map(|(r, _)| r)
+                    });
+                    let cong_now = channel
+                        .transport_congestion_events
+                        .load(Ordering::Relaxed);
+                    let transport_loss_events =
+                        cong_now.saturating_sub(last_transport_cong_events);
+                    last_transport_cong_events = cong_now;
+                    let acked_bps_raw = channel.transport_acked_bps.load(Ordering::Relaxed);
+                    let delivered_bps = (acked_bps_raw > 0).then_some(acked_bps_raw);
                     let signals = crate::abr::Signals {
                         congestion: drops_now > last_drops
                             || send_failed
                             || std::mem::take(&mut viewer_dropped_pending),
-                        rtt_ms: viewer_rtt_sample
-                            .filter(|(_, at)| now.saturating_duration_since(*at) < Duration::from_secs(3))
-                            .map(|(r, _)| r),
+                        rtt_ms,
                         // 字段名沿用 max 历史命名，实际喂窗口均值（见 abr.rs 阈值相对帧预算）。
                         encode_ms_max: encode_ms_mean,
                         decode_queue: fresh_decode_queue,
                         queue_delay_ms: qd_sample,
                         is_yuv444,
                         path_changed: false,
+                        transport_loss_events,
+                        delivered_bps,
                     };
                     last_drops = drops_now;
                     // RD21.19：静止画面（本窗口零新鲜帧）冻结 ABR——空闲信号抖动反复
@@ -5755,7 +5824,12 @@ async fn run_streaming_session(
                     // Phase 2：即使没有新的 FecSummary，也按 250ms tick 推进 FEC 退避释放。
                     // （Wave 4 已移至 abr_tick 顶部，ABR 关闭时同样推进。）
                     if let Some(next) = next_opt {
+                        let prev_w = controls.target_max_width.load(Ordering::Relaxed);
+                        let prev_h = controls.target_max_height.load(Ordering::Relaxed);
                         let prev_fps = controls.target_fps.load(Ordering::Relaxed);
+                        let res_changed = next.width != prev_w || next.height != prev_h;
+                        let fps_shift_large =
+                            prev_fps > 0 && next.fps.abs_diff(prev_fps) * 4 > prev_fps;
                         base_total_bitrate_bps = next.bitrate_bps;
                         fec_ctrl.set_base_bitrate(next.bitrate_bps);
                         channel
@@ -5777,13 +5851,14 @@ async fn run_streaming_session(
                         channel
                             .video_bitrate_bps
                             .store(next_media, Ordering::Relaxed);
-                        if next.fps != prev_fps {
+                        // 仅在分辨率变化或帧率变动超过 25% 时才重建编码器并请求关键帧；
+                        // 纯码率升降严禁强插 IDR，彻底消除「调码 → 巨型 IDR → 拥塞 → 再调码」的关键帧风暴。
+                        if res_changed || fps_shift_large {
                             controls
                                 .encoder_reconfigure_seq
                                 .fetch_add(1, Ordering::AcqRel);
+                            keyframe_req.store(true, Ordering::Release);
                         }
-                        // 档位变化后必须立刻补关键帧（新分辨率/帧率要重建编码器）。
-                        keyframe_req.store(true, Ordering::Release);
                         *shared.stream.lock().unwrap() = Some(StreamSnapshot {
                             max_width: next.width,
                             max_height: next.height,
