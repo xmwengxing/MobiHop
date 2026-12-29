@@ -22,7 +22,7 @@ Open **Compatibility** in the full WebUI sidebar to see each capability's state,
 | Proxy exit node | Not verified | Supported (needs proxy) | Not verified | Depends on proxy and host privileges |
 | WSS edge room | Supported | Supported | Supported | Supported |
 
-> This is an overview. Check the console page and current release notes for exact switches, rollout, and limits. The container image received full networking validation on amd64; arm64/armv7 focused on build and startup, so verify on your actual NAS model.
+> This is an overview. Check the console page and current release notes for exact switches, rollout, and limits. The container image received full networking validation on amd64; arm64/armv7 focused on build and startup, so verify on your actual NAS model. For per-platform / architecture support tiers, build artifacts and known capability degradations (such as kernel NAT, user-nat and GSO/GRO differences), see the [Platform support matrix](../../../PLATFORM_MATRIX.md).
 
 ## Not offered
 
@@ -46,7 +46,7 @@ Open **Compatibility** in the full WebUI sidebar to see each capability's state,
 ## Troubleshooting and security notes
 
 - **No plugins in the container**: that is the minimal image boundary, not an install failure; use the full installer.
-- **No Remote Desktop on macOS/Linux**: related to platform session capabilities and permissions; check Compatibility and plugin permissions first.
+- **No Remote Desktop on macOS/Linux**: related to platform session capabilities and permissions; Linux supports X11 only (Wayland-only sessions are unsupported), macOS requires Screen Recording and Accessibility permissions, and hardware encoding and system-session capabilities are Windows-only. Check Compatibility and plugin permissions first.
 - For details, rely on this table and the feature guides.
 
 ---

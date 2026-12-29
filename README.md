@@ -79,6 +79,7 @@ The node uses host networking with `/dev/net/tun` and `NET_ADMIN`, starts unconf
 | Platform | Artifact / install | Signing & notes |
 |---|---|---|
 | Windows 10/11 x64 | `MobiHop-0.3.0-beta.3-windows-setup.exe` (NSIS) or `MobiHop-0.3.0-beta.3-windows-x64.zip`; includes service, tray, Wintun, and bundled plugins | Unsigned unless commercial signing is configured; verify with `SHA256SUMS`. |
+| Windows 11 ARM64 | `MobiHop-0.3.0-beta.3-windows-arm64-setup.exe` (NSIS; ARM64 core + desktop tray + Wintun; bundled plugins are the Windows x64 packages) | Unsigned unless commercial signing is configured; verify with `SHA256SUMS`; no npm CLI package for `win32-arm64`. |
 | macOS 13+ (Intel + Apple Silicon) | `MobiHop-0.3.0-beta.3-macos-universal.dmg` or `.tar.gz` (Universal `MobiHop.app` + LaunchDaemon + tray agent) | Ad-hoc signed and not notarized unless Apple signing credentials are configured; first launch may require right-click → Open. |
 | Linux amd64 | `MobiHop-0.3.0-beta.3-linux-amd64.deb` or `.tar.gz` (CLI + desktop tray + systemd + 3 bundled plugins) | Unsigned package; verify with `SHA256SUMS`. |
 | Linux armhf (armv7) | `MobiHop-0.3.0-beta.3-linux-armhf.deb` (CLI-only, glibc ≥ 2.28, systemd) | Unsigned deb. Linux arm64 CLI build is also available. |
@@ -86,7 +87,7 @@ The node uses host networking with `/dev/net/tun` and `NET_ADMIN`, starts unconf
 | Docker (amd64 / arm64 / armv7) | GHCR `ghcr.io/xmwengxing/mobihop-node:0.3.0-beta.3` or offline `MobiHop-0.3.0-beta.3-docker-<arch>.tar` | Multi-arch image; minimal image excludes plugins and agent executors. |
 | Android 8.0+ | `MobiHop-0.3.0-beta.3-android.apk` (release-signed when Android keystore credentials are configured) or debug fallback | Sideload distribution only; debug fallback is not release-signed. |
 | npm CLI | `@mobihop/cli@0.3.0-beta.3` + 6 platform packages (`win32-x64`, `linux-x64/arm64/armv7`, `darwin-x64/arm64`) | Zero lifecycle scripts; platform binaries via `optionalDependencies`; beta versions use the `next` dist-tag. |
-| Not supported yet | iOS, Windows ARM64, HarmonyOS, OpenWrt | Not supported in this release. |
+| Not supported yet | iOS, HarmonyOS, OpenWrt | Not supported in this release. |
 
 All release assets are built from a tagged commit and accompanied by `SHA256SUMS`, SPDX/CycloneDX SBOMs, and third-party license notices.
 
@@ -121,18 +122,18 @@ Three official bundled plugins ship with the installers and can be enabled on de
 - **Official guide (bilingual, 29 pages per language):** [English](docs/guide/en/README.md) · [简体中文](docs/guide/zh/README.md)
 - **Plugin market:** index v2 template and validation scripts live in [`packaging/plugin-marketplace/`](packaging/plugin-marketplace/); plugin authoring is documented in the [official guide](docs/guide/en/03-agents-and-plugins/plugin-authoring.md) and [Manifest Schema](docs/mhop-plugin.schema.json).
 - **Official bundled plugins:** File Transfer ([guide](docs/guide/en/03-agents-and-plugins/plugin-file-transfer.md)), Relay Deploy ([guide](docs/guide/en/03-agents-and-plugins/plugin-relay-deploy.md)), Remote Desktop ([guide](docs/guide/en/03-agents-and-plugins/plugin-remote-desktop.md)).
-- **Technical references:** [Official guide](docs/guide/en/README.md) · [Roadmap](docs/ROADMAP.md) · [Manifest Schema](docs/mhop-plugin.schema.json).
+- **Technical references:** [Official guide](docs/guide/en/README.md) · [Roadmap](docs/ROADMAP.md) · [Platform support matrix](docs/PLATFORM_MATRIX.md) · [Manifest Schema](docs/mhop-plugin.schema.json).
 
 ## Security boundaries and non-goals
 
 - **Not a full-tunnel VPN by default:** MobiHop does not replace the default route; use an exit node explicitly (default fail-closed).
-- **No public ingress / Funnel-like service in 0.3.0.** iOS, Windows ARM64, HarmonyOS, and OpenWrt are not supported yet.
+- **No public ingress / Funnel-like service in 0.3.0.** iOS, HarmonyOS, and OpenWrt are not supported yet.
 - **No silent fake signatures:** without commercial certificates/keys, Windows builds are unsigned, macOS builds are ad-hoc signed, and Android falls back to a verifiable debug APK. Verify `SHA256SUMS` and prefer building from source when in doubt.
 - **Early-stage security:** MobiHop 0.3.0 has not completed an independent third-party security audit.
 - **Blind relays protect payload, not all metadata:** relays cannot decrypt business traffic, but can observe routing metadata such as addresses and timing. Self-host the control plane and relays if that matters to you.
 - **AI agent features are privileged:** MCP tools, local host execution, and Remote Desktop require explicit configuration and platform permissions; review permissions before exposing them to untrusted agents.
 - **Docker minimal image:** excludes bundled plugins and agent executor APIs; use the full installer when you need them.
-- **Platform support:** check the installation matrix above for per-platform limitations.
+- **Platform support:** check the installation matrix above and the [Platform support matrix](docs/PLATFORM_MATRIX.md) for per-platform / architecture tiers and limitations.
 
 ## Building from source, contributing, and license
 
