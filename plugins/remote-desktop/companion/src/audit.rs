@@ -56,8 +56,11 @@ impl AuditLog {
         }
     }
 
-    /// 默认用户级审计路径（不依赖管理员权限，不写全局目录）。
+    /// 默认用户级审计路径（优先 MRD_DATA_DIR，保证锁屏切 SYSTEM 代理后写入同一审计文件）。
     pub fn default_path() -> Option<PathBuf> {
+        if let Some(dir) = crate::companion_data_dir() {
+            return Some(dir.join("audit.jsonl"));
+        }
         #[cfg(windows)]
         let base = std::env::var_os("LOCALAPPDATA")
             .or_else(|| std::env::var_os("TEMP"))

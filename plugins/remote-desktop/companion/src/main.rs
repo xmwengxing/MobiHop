@@ -17,11 +17,9 @@ static CRASH_LOG_HANDLE: std::sync::atomic::AtomicUsize = std::sync::atomic::Ato
 #[cfg(windows)]
 fn redirect_stderr_to_log() {
     use std::os::windows::io::AsRawHandle;
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("TEMP").map(std::path::PathBuf::from));
-    let Some(base) = base else { return };
-    let dir = base.join("MobiHop").join("remote-desktop");
+    let Some(dir) = mrd_companion::companion_data_dir() else {
+        return;
+    };
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
@@ -280,8 +278,36 @@ fn main() {
     let mut out = io::BufWriter::new(stdout.lock());
     let mut companion = Companion::new();
     // 绝不在 initialize 握手之前同步执行 maybe_autostart_host()，避免慢机上 DXGI/QUIC 初始化
-    // 超过宿主 initialize 超时而被 kill_tree 误杀（被控自启由 mhop-rpc 在启用/就绪时异步触发）。
+    // 超过宿主 initialize 超时而被 kill_tree 误杀（在首条 initialize 响应 flush 后立即异步触发）。
+    #[cfg(windows)]
+    if mrd_companion::win::session::current_process_is_system()
+        && !mrd_companion::win::session::is_session_zero()
+    {
+        // 解锁后空闲平滑交回最小权限用户态进程：5s 巡检一次，未锁屏且零活跃会话持续 15s 则退出，
+        // 交由宿主重新拉起 UserSession。
+        std::thread::spawn(|| {
+            let mut unlocked_idle_secs = 0u32;
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                let cur_sid = mrd_companion::win::dxgi::current_session_id();
+                let locked = mrd_companion::win::session::session_is_locked(cur_sid);
+                let active = mrd_companion::active_session_count();
+                if !locked && active == 0 {
+                    unlocked_idle_secs += 5;
+                    if unlocked_idle_secs >= 15 {
+                        mrd_companion::log_diag(&format!(
+                            "[rd] SYSTEM 代理检测到会话已解锁且空闲 15s (session={cur_sid})，退出以交回用户态进程"
+                        ));
+                        std::process::exit(0);
+                    }
+                } else {
+                    unlocked_idle_secs = 0;
+                }
+            }
+        });
+    }
 
+    let mut did_post_init_autostart = false;
     let mut exit_reason = "stdin_eof".to_string();
     let mut lines_handled: u64 = 0;
     for line in stdin.lock().lines() {
@@ -299,6 +325,10 @@ fn main() {
                 exit_reason = format!("stdout_write_error:{error}");
                 break;
             }
+        }
+        if !did_post_init_autostart && line.contains("\"initialize\"") {
+            did_post_init_autostart = true;
+            companion.maybe_autostart_host();
         }
     }
     mrd_companion::log_diag(&format!(

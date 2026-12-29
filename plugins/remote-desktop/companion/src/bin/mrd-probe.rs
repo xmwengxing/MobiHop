@@ -840,12 +840,45 @@ mod windows_main {
                     "sessionZero": dxgi::is_session_zero(),
                     "inputDesktop": dxgi::input_desktop_name(),
                     "primaryHdr": dxgi::primary_display_hdr_supported(),
+                    "anyHdr": dxgi::any_display_hdr_supported(),
                     "displays": displays.iter().map(|d| json!({
                         "index": d.index, "name": d.name, "adapter": d.adapter_name,
                         "width": d.width, "height": d.height, "x": d.x, "y": d.y,
                         "rotation": d.rotation, "dpiScalePercent": d.dpi_scale_percent,
-                        "primary": d.primary,
+                        "primary": d.primary, "hdr": d.hdr.is_hdr,
                     })).collect::<Vec<_>>(),
+                });
+                println!("{}", serde_json::to_string_pretty(&value).unwrap());
+                Ok(())
+            }
+            "decode-caps" => {
+                use mrd_companion::win::mf_dec;
+                let _rt = mf::MfRuntime::init().map_err(|e| e.to_string())?;
+                let adapter = mf_dec::default_adapter_info();
+                let (adapter_name, adapter_vid, adapter_did, legacy_hybrid) = match &adapter {
+                    Some((vid, did, name)) => (
+                        name.clone(),
+                        format!("0x{vid:04x}"),
+                        format!("0x{did:04x}"),
+                        mf_dec::is_legacy_hybrid_hevc_adapter(*vid, *did),
+                    ),
+                    None => ("unknown".into(), "0x0000".into(), "0x0000".into(), false),
+                };
+                let value = json!({
+                    "adapter": adapter_name,
+                    "adapterVendorId": adapter_vid,
+                    "adapterDeviceId": adapter_did,
+                    "legacyHybridHevcGpu": legacy_hybrid,
+                    "dxvaHevcMain": mf_dec::dxva_profile_supported(&mf_dec::DXVA_HEVC_VLD_MAIN),
+                    "dxvaHevcMain10": mf_dec::dxva_profile_supported(&mf_dec::DXVA_HEVC_VLD_MAIN10),
+                    "dxvaAv1": mf_dec::dxva_profile_supported(&mf_dec::DXVA_AV1_VLD_PROFILE0),
+                    "hevcHwDecode": mf_dec::probe_hevc_hardware_decode_verified(),
+                    "hevcP010Decode": mf_dec::probe_hevc_p010_decode_verified(),
+                    "hevcYuv444Decode": mf_dec::supports_yuv444_decode(),
+                    "av1HwDecode": mf_dec::probe_av1_decode_verified(false),
+                    "primaryHdr": dxgi::primary_display_hdr_supported(),
+                    "anyHdr": dxgi::any_display_hdr_supported(),
+                    "hostHevcP010Encode": mf::probe_hevc_hardware_encode_p010_verified(),
                 });
                 println!("{}", serde_json::to_string_pretty(&value).unwrap());
                 Ok(())

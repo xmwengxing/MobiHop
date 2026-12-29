@@ -1430,8 +1430,8 @@ body.mrd-embed #overlay #msg { max-width: 92%; }
         }
         sendJson({
           type: "update_stream_config",
-          bitrate_bps: 12000000,
-          abr_enabled: false,
+          bitrate_bps: 16000000,
+          abr_enabled: true,
           pixel_format: "yuv444",
         });
         // 真实结果以 Host 回报的 `stream_config.pixel_format` 为准；这里只提示「已请求」，

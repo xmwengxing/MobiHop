@@ -63,19 +63,48 @@ pub const PHASE: &str = "RD21";
 /// Stage C 的桌面墙直接复用这个上限。
 pub const MAX_VIEWER_SESSIONS: usize = 16;
 
-/// 可靠的诊断日志文件路径（优先 `%LOCALAPPDATA%\MobiHop\remote-desktop\rd-companion.log`，
+/// 当前进程全局活跃远程会话计数（入站被控流 + 出站主控查看器）。
+/// 用于锁屏切入的 `SYSTEM` Winlogon 代理在解锁且完全空闲后平滑交回用户态进程。
+static ACTIVE_SESSION_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+pub struct ActiveSessionGuard;
+
+impl Drop for ActiveSessionGuard {
+    fn drop(&mut self) {
+        ACTIVE_SESSION_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+pub fn enter_active_session() -> ActiveSessionGuard {
+    ACTIVE_SESSION_COUNT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    ActiveSessionGuard
+}
+
+pub fn active_session_count() -> usize {
+    ACTIVE_SESSION_COUNT.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// 统一伴生数据目录（优先环境变量 `MRD_DATA_DIR`，次选 `%LOCALAPPDATA%\MobiHop\remote-desktop`）。
+/// 锁屏切到 `SYSTEM` Winlogon 代理时由 Session 0 父进程注入原登录用户的 `MRD_DATA_DIR`，
+/// 确保 TLS 指纹、自启参数、审计与诊断日志始终读写同一目录。
+pub fn companion_data_dir() -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os("MRD_DATA_DIR").filter(|v| !v.is_empty()) {
+        return Some(std::path::PathBuf::from(dir));
+    }
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("TEMP").map(std::path::PathBuf::from))?;
+    Some(base.join("MobiHop").join("remote-desktop"))
+}
+
+/// 可靠的诊断日志文件路径（优先 `MRD_DATA_DIR/rd-companion.log` 或 `%LOCALAPPDATA%\MobiHop\remote-desktop\rd-companion.log`，
 /// 服务/无用户目录时回退 `%ProgramData%\MobiHop\logs\rd-companion.log` 或 `%TEMP%\rd-companion.log`）。
 pub fn companion_log_path() -> Option<std::path::PathBuf> {
     #[cfg(windows)]
     {
         let candidates = [
-            std::env::var_os("LOCALAPPDATA")
-                .map(std::path::PathBuf::from)
-                .map(|p| {
-                    p.join("MobiHop")
-                        .join("remote-desktop")
-                        .join("rd-companion.log")
-                }),
+            companion_data_dir().map(|d| d.join("rd-companion.log")),
             std::env::var_os("ProgramData")
                 .map(std::path::PathBuf::from)
                 .map(|p| p.join("MobiHop").join("logs").join("rd-companion.log")),
@@ -218,12 +247,7 @@ fn autostart_path_with(base: &std::path::Path) -> std::path::PathBuf {
 }
 
 fn autostart_path() -> Option<std::path::PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("TEMP").map(std::path::PathBuf::from))?;
-    Some(autostart_path_with(
-        &base.join("MobiHop").join("remote-desktop"),
-    ))
+    Some(autostart_path_with(&companion_data_dir()?))
 }
 
 fn persist_host_autostart_to(path: &std::path::Path, args: &serde_json::Map<String, Value>) {

@@ -10,8 +10,8 @@ use sha2::{Digest, Sha256};
 
 /// 剪贴板单次同步文本上限（128 KiB）。
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 128 * 1024;
-/// 单次剪贴板文件列表最多同步 32 个文件。
-pub const MAX_CLIPBOARD_FILES: usize = 32;
+/// 单次剪贴板文件列表最多同步 256 个顶层条目。
+pub const MAX_CLIPBOARD_FILES: usize = 256;
 /// 自动双向文件复制粘贴的单次总大小上限（50 MiB，避免误复制大镜像拖垮隧道）。
 pub const AUTO_SYNC_MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
 /// 自动双向文件复制粘贴的单次文件数上限。
@@ -838,6 +838,19 @@ mod win_clip {
         .as_ref()
     }
 
+    /// 短暂占用重试打开剪贴板（资源管理器/输入法/剪贴板历史瞬时锁定导致 OpenClipboard 偶发失败）。
+    unsafe fn open_clipboard_with_retry(a: &ClipApi) -> bool {
+        for attempt in 0..8 {
+            if (a.open)(ptr::null_mut()) != 0 {
+                return true;
+            }
+            if attempt < 7 {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        }
+        false
+    }
+
     pub fn sequence_number() -> Option<u32> {
         let a = api()?;
         a.get_seq.map(|f| unsafe { f() })
@@ -848,7 +861,7 @@ mod win_clip {
         let a = api().ok_or_else(|| "Windows clipboard API unavailable".to_string())?;
         ensure_thread_desktop(a);
         unsafe {
-            if (a.open)(ptr::null_mut()) == 0 {
+            if !open_clipboard_with_retry(a) {
                 return Err("OpenClipboard failed (clipboard busy)".into());
             }
             let result = (|| {
@@ -889,7 +902,7 @@ mod win_clip {
         wide.push(0);
         let bytes = wide.len() * 2;
         unsafe {
-            if (a.open)(ptr::null_mut()) == 0 {
+            if !open_clipboard_with_retry(a) {
                 return Err("OpenClipboard failed (clipboard busy)".into());
             }
             let res = (|| {
@@ -923,7 +936,7 @@ mod win_clip {
         let a = api().ok_or_else(|| "Windows clipboard API unavailable".to_string())?;
         ensure_thread_desktop(a);
         unsafe {
-            if (a.open)(ptr::null_mut()) == 0 {
+            if !open_clipboard_with_retry(a) {
                 return Err("OpenClipboard failed (clipboard busy)".into());
             }
             let result = (|| {
@@ -972,7 +985,7 @@ mod win_clip {
         let a = api().ok_or_else(|| "Windows clipboard API unavailable".to_string())?;
         ensure_thread_desktop(a);
         unsafe {
-            if (a.open)(ptr::null_mut()) == 0 {
+            if !open_clipboard_with_retry(a) {
                 return Err("OpenClipboard failed (clipboard busy)".into());
             }
             let res = (|| {
@@ -1013,7 +1026,7 @@ mod win_clip {
             return Ok(Vec::new());
         };
         unsafe {
-            if (a.open)(ptr::null_mut()) == 0 {
+            if !open_clipboard_with_retry(a) {
                 return Err("OpenClipboard failed (clipboard busy)".into());
             }
             let result = (|| {
@@ -1055,7 +1068,7 @@ mod win_clip {
         ensure_thread_desktop(a);
         let blob = super::build_dropfiles_blob(paths);
         unsafe {
-            if (a.open)(ptr::null_mut()) == 0 {
+            if !open_clipboard_with_retry(a) {
                 return Err("OpenClipboard failed (clipboard busy)".into());
             }
             let res = (|| {

@@ -56,6 +56,9 @@ pub struct NodeHarnessHost {
     /// 任一调用方关闭只移除自身引用，仍有其它引用时绝不误杀共享反代。
     web_refs:
         std::sync::Mutex<std::collections::HashMap<String, std::collections::HashSet<String>>>,
+    /// 托管 WebUI 捕获到的首个导航路径（可含一次性的 `?password=...` 引导参数）。
+    /// 复用已有 WebUI 会话时必须再次返回同一入口，否则 OpenCode 等带启动凭据的 UI 会因缺凭据 401。
+    web_launch_paths: std::sync::Mutex<std::collections::HashMap<String, String>>,
     /// 额外禁止作为回环反代目标的端口（本机控制 API 实际监听端口等）。
     extra_blocked_ports: std::collections::BTreeSet<u16>,
 }
@@ -68,6 +71,7 @@ impl NodeHarnessHost {
             mesh_gateway_port,
             session_owners: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             web_refs: std::sync::Mutex::new(std::collections::HashMap::new()),
+            web_launch_paths: std::sync::Mutex::new(std::collections::HashMap::new()),
             extra_blocked_ports: std::collections::BTreeSet::new(),
         }
     }
@@ -463,6 +467,10 @@ impl RemoteHarnessHost for NodeHarnessHost {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(id);
+                self.web_launch_paths
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(id);
                 view
             }
             other => return Err(format!("不支持的远程会话动作 `{other}`")),
@@ -618,13 +626,23 @@ impl RemoteHarnessHost for NodeHarnessHost {
             self.reusable_web_session(&harness.id, workspace.as_deref())
         {
             self.add_web_ref(&existing.id, caller_node_id);
+            let remembered_launch_path = self
+                .web_launch_paths
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&existing.id)
+                .cloned();
             return Ok(RemoteWebOpened {
                 access_mode: "tunnel".into(),
                 session_id: existing.id,
                 proxy_id: Some(proxy.id),
                 mesh_gateway_port: Some(gw_port),
                 direct_port: None,
-                launch_path: params.launch_path.clone().unwrap_or_else(|| "/".into()),
+                launch_path: params
+                    .launch_path
+                    .clone()
+                    .or(remembered_launch_path)
+                    .unwrap_or_else(|| "/".into()),
                 cookie_isolated,
                 session_token: None,
                 session_token_expires_in_ms: None,
@@ -718,6 +736,14 @@ impl RemoteHarnessHost for NodeHarnessHost {
             .unwrap_or_else(|e| e.into_inner())
             .insert(view.id.clone(), caller_node_id.to_string());
         self.add_web_ref(&view.id, caller_node_id);
+        let launch_path = params
+            .launch_path
+            .clone()
+            .unwrap_or_else(|| captured.launch_path.clone());
+        self.web_launch_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(view.id.clone(), launch_path.clone());
         cleanup.armed = false;
         Ok(RemoteWebOpened {
             access_mode: "tunnel".into(),
@@ -725,7 +751,7 @@ impl RemoteHarnessHost for NodeHarnessHost {
             proxy_id: Some(proxy.id),
             mesh_gateway_port: Some(gw_port),
             direct_port: None,
-            launch_path: params.launch_path.clone().unwrap_or(captured.launch_path),
+            launch_path,
             cookie_isolated,
             session_token: None,
             session_token_expires_in_ms: None,
@@ -788,7 +814,12 @@ impl RemoteHarnessHost for NodeHarnessHost {
             tokio::runtime::Handle::current().block_on(proxies.stop(&params.proxy_id))
         })
         .map(|_| ())
-        .map_err(|e| format!("回收远程 WebUI 反代失败: {e}"))
+        .map_err(|e| format!("回收远程 WebUI 反代失败: {e}"))?;
+        self.web_launch_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&params.session_id);
+        Ok(())
     }
 }
 

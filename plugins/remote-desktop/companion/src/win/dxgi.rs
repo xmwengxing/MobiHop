@@ -458,6 +458,14 @@ pub fn primary_display_hdr_supported() -> bool {
     hdr_info_for_window(windows::Win32::Foundation::HWND::default()).is_hdr
 }
 
+/// 检查任意已接入显示器是否开启 HDR（允许主控窗口拖到副屏 HDR 显示器后启用透传）。
+pub fn any_display_hdr_supported() -> bool {
+    match enumerate_raw() {
+        Ok(raws) if !raws.is_empty() => raws.iter().any(|r| r.info.hdr.is_hdr),
+        _ => primary_display_hdr_supported(),
+    }
+}
+
 /// 枚举接入桌面的显示器（序号稳定，按 DXGI 顺序）。
 pub fn list_displays() -> Result<Vec<DisplayInfo>, CaptureError> {
     if is_session_zero() {

@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11Multithread, ID3D11Texture2D,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
 };
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Media::MediaFoundation::{
     eAVEncAV1VProfile_Main_420_10, eAVEncH265VProfile_Main_420_10, eAVEncH265VProfile_Main_444_8,
     CODECAPI_AVDecVideoAcceleration_H264, CODECAPI_AVLowLatencyMode, IMFActivate, IMFDXGIBuffer,
@@ -452,11 +453,146 @@ impl MfH264Decoder {
     }
 }
 
+/// DXVA2 / D3D11 硬件解码 Profile GUID（Microsoft 官方规范）。
+pub const DXVA_HEVC_VLD_MAIN: GUID = GUID::from_u128(0x5b11d51b_2f4c_4452_bcc3_09f2a1160cc0);
+pub const DXVA_HEVC_VLD_MAIN10: GUID = GUID::from_u128(0x107af0e0_ef1a_4d19_aba8_67a163073d13);
+pub const DXVA_AV1_VLD_PROFILE0: GUID = GUID::from_u128(0xb8be4ccb_cf53_46ba_8d59_d6b8a6da5d2a);
+
+/// 读取 D3D11 设备对应的 DXGI 适配器信息 `(vendor_id, device_id, description)`。
+pub fn adapter_info(device: &ID3D11Device) -> Option<(u32, u32, String)> {
+    let dxgi_device: IDXGIDevice = device.cast().ok()?;
+    let adapter = unsafe { dxgi_device.GetAdapter() }.ok()?;
+    let desc = unsafe { adapter.GetDesc() }.ok()?;
+    let end = desc
+        .Description
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(desc.Description.len());
+    let name = String::from_utf16_lossy(&desc.Description[..end]);
+    Some((desc.VendorId, desc.DeviceId, name))
+}
+
+/// 查询默认硬件 D3D11 设备对应的 DXGI 适配器信息（供探针诊断）。
+pub fn default_adapter_info() -> Option<(u32, u32, String)> {
+    let mut device = None;
+    let ok = unsafe {
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )
+        .is_ok()
+    };
+    if !ok {
+        return None;
+    }
+    device.as_ref().and_then(adapter_info)
+}
+
+/// 识别老旧/混合 HEVC 解码 GPU（无固定功能 HEVC 硬解或易在混合 DXVA 路径触发崩溃/高延迟）。
+pub fn is_legacy_hybrid_hevc_adapter(vendor_id: u32, device_id: u32) -> bool {
+    if vendor_id == 0x1414 {
+        // Microsoft Basic Render Driver / WARP
+        return true;
+    }
+    if vendor_id == 0x8086 {
+        // Intel Sandy/Ivy Bridge (0x01xx)、Haswell (0x04xx/0x0Axx/0x0Cxx/0x0Dxx)、Broadwell (0x16xx)
+        if matches!(
+            device_id & 0xFF00,
+            0x0100 | 0x0400 | 0x0A00 | 0x0C00 | 0x0D00 | 0x1600
+        ) {
+            return true;
+        }
+        // Valleyview / Cherryview
+        if matches!(device_id, 0x0F30..=0x0F33 | 0x22B0..=0x22B3) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 内置合成 HEVC Main 256×144 Annex-B 样帧（VPS+SPS+PPS+IDR，375 B）。
+/// 用于在无 HEVC 硬件编码器的纯硬解主控端也能实测 D3D11 DXVA 真硬解闭环。
+const HEVC_PROBE_IDR_ANNEXB: &[u8] = &[
+    0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00,
+    0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x3c, 0xac, 0x09, 0x00, 0x00, 0x00, 0x01, 0x42,
+    0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00,
+    0x3c, 0xa0, 0x08, 0x08, 0x0a, 0x1f, 0x13, 0x96, 0xb4, 0xa4, 0x25, 0x92, 0xe3, 0x01, 0x6a, 0x02,
+    0x02, 0x02, 0x08, 0x00, 0x00, 0x03, 0x00, 0x08, 0x00, 0x00, 0x03, 0x00, 0xf0, 0x40, 0x00, 0x00,
+    0x00, 0x01, 0x44, 0x01, 0xc0, 0xf7, 0xc0, 0xcc, 0x90, 0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xaf,
+    0x0c, 0xe0, 0x2c, 0xdd, 0x37, 0xff, 0x78, 0x5e, 0x7f, 0x81, 0xe0, 0xb7, 0x80, 0x83, 0x65, 0x6b,
+    0x36, 0x63, 0xff, 0xc1, 0xa6, 0xff, 0x56, 0x07, 0xb9, 0x59, 0x14, 0xf3, 0xb7, 0x68, 0x91, 0x8a,
+    0x49, 0x0c, 0xbc, 0x1b, 0x96, 0x9f, 0x84, 0xa0, 0x42, 0xa9, 0xc1, 0x7b, 0xed, 0xfa, 0x9d, 0xfe,
+    0x59, 0xdf, 0xfa, 0xff, 0xa9, 0x61, 0x81, 0x69, 0xbd, 0xf0, 0xf4, 0x2a, 0x4f, 0xaa, 0x0e, 0xa0,
+    0x58, 0x6f, 0x68, 0xde, 0xaf, 0xcc, 0xab, 0x8f, 0x24, 0xa6, 0xeb, 0xcb, 0x1c, 0xa9, 0x41, 0x3a,
+    0x9b, 0x73, 0x46, 0x0a, 0xf2, 0x22, 0xd8, 0x07, 0x75, 0xcf, 0x85, 0x42, 0x0f, 0xa3, 0x93, 0x32,
+    0x70, 0x9b, 0xd9, 0x7d, 0x59, 0xe8, 0x1b, 0xe8, 0xb4, 0xb3, 0x83, 0x0f, 0x81, 0x35, 0x42, 0xc9,
+    0x2e, 0xd3, 0x06, 0x3e, 0xb9, 0x76, 0x8c, 0x0f, 0x36, 0x41, 0x35, 0x5c, 0x80, 0x88, 0x79, 0x50,
+    0x44, 0x7d, 0xe9, 0xf1, 0x95, 0xb1, 0x18, 0x95, 0xf7, 0xc1, 0x4b, 0xa4, 0xc3, 0xfc, 0x83, 0x3a,
+    0xd0, 0x90, 0x6e, 0xdc, 0x68, 0x6e, 0x75, 0xd4, 0x8f, 0xdc, 0xbe, 0xa8, 0xa7, 0xe8, 0xfd, 0x5a,
+    0xcd, 0xde, 0x82, 0x30, 0xa9, 0x34, 0xfe, 0x01, 0x0a, 0x17, 0x41, 0x8e, 0x5e, 0xaa, 0x92, 0x96,
+    0xf9, 0x2a, 0x31, 0xd4, 0xa5, 0xbd, 0xa6, 0xd8, 0x44, 0x2d, 0x84, 0xcb, 0x9d, 0xc7, 0x47, 0x2d,
+    0x9e, 0x78, 0x64, 0x85, 0x3c, 0xd7, 0x3e, 0x08, 0x18, 0x40, 0x24, 0xd7, 0xa2, 0x0a, 0x04, 0xd1,
+    0xf5, 0xa8, 0xa7, 0xf4, 0x85, 0x8b, 0x81, 0x74, 0xca, 0xb4, 0x05, 0xc2, 0xbe, 0xb1, 0xa7, 0xee,
+    0x56, 0xa7, 0xfa, 0x88, 0xaa, 0x18, 0xa6, 0x3a, 0xb7, 0xd3, 0xea, 0xa4, 0x31, 0x13, 0xb8, 0x4f,
+    0x5a, 0xac, 0x04, 0x4b, 0x93, 0x25, 0x43, 0x3f, 0x54, 0x65, 0xff, 0x60, 0x00, 0x1d, 0x23, 0x18,
+    0x95, 0x3d, 0xd3, 0xe1, 0x0f, 0x6e, 0x12, 0x00, 0x00, 0x03, 0x00, 0x01, 0xd3, 0x03, 0x01, 0x7e,
+    0x6f, 0x16, 0x8f, 0x78, 0x00, 0xe3, 0x80,
+];
+
+/// 查询当前 D3D11 硬件设备驱动是否真实暴露指定的 DXVA 解码 Profile。
+pub fn device_has_dxva_profile(device: &ID3D11Device, profile: &GUID) -> bool {
+    use windows::Win32::Graphics::Direct3D11::ID3D11VideoDevice;
+    let Ok(video_device) = device.cast::<ID3D11VideoDevice>() else {
+        return false;
+    };
+    let count = unsafe { video_device.GetVideoDecoderProfileCount() };
+    for idx in 0..count {
+        if let Ok(p) = unsafe { video_device.GetVideoDecoderProfile(idx) } {
+            if p == *profile {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 便捷查询默认硬件 D3D11 设备是否暴露指定的 DXVA 解码 Profile（供探针诊断）。
+pub fn dxva_profile_supported(profile: &GUID) -> bool {
+    let mut device = None;
+    let ok = unsafe {
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )
+        .is_ok()
+    };
+    if !ok {
+        return false;
+    }
+    device
+        .as_ref()
+        .is_some_and(|d| device_has_dxva_profile(d, profile))
+}
+
 /// Windows 桌面 Viewer 当前是否具备 4:4:4 解码与呈现能力。
 ///
 /// Windows 的 Media Foundation HEVC 解码器通过 `AYUV` 输出 HEVC RExt 4:4:4；
 /// H.264 解码器不提供 I444/AYUV 输出，因此 4:4:4 只允许与 HEVC 会话搭配。
-/// 这里同时验证解码器能协商 AYUV 输出、D3D11 VideoProcessor 能接受 AYUV 输入，
+/// 这里同时验证 HEVC 硬解可用、解码器能协商 AYUV 输出、D3D11 VideoProcessor 能接受 AYUV 输入，
 /// 缺一即返回 `false`，由 Host/Viewer 能力门禁降级为 4:2:0，避免黑屏回归。
 pub fn supports_yuv444_decode() -> bool {
     if std::env::var("MRD_DISABLE_HEVC").as_deref() == Ok("1") {
@@ -469,6 +605,10 @@ pub fn supports_yuv444_decode() -> bool {
         };
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_AYUV, DXGI_RATIONAL};
 
+        if !probe_hevc_hardware_decode_verified() {
+            crate::log_diag("[rd-dec] probe hevc_yuv444=false reason=hevc_hw_unavailable");
+            return false;
+        }
         let mut device = None;
         let ok = unsafe {
             D3D11CreateDevice(
@@ -485,23 +625,26 @@ pub fn supports_yuv444_decode() -> bool {
             .is_ok()
         };
         if !ok {
+            crate::log_diag("[rd-dec] probe hevc_yuv444=false reason=d3d11_create_failed");
             return false;
         }
         let Some(device) = device else {
             return false;
         };
-        if MfH264Decoder::open_with_codec_and_format(
+        if let Err(e) = MfH264Decoder::open_with_codec_and_format(
             &device,
             VideoCodec::Hevc,
             PixelFormat::Yuv444,
             640,
             360,
-        )
-        .is_err()
-        {
+        ) {
+            crate::log_diag(&format!(
+                "[rd-dec] probe hevc_yuv444=false reason=open_failed err={e}"
+            ));
             return false;
         }
         let Ok(video_device) = device.cast::<ID3D11VideoDevice>() else {
+            crate::log_diag("[rd-dec] probe hevc_yuv444=false reason=no_video_device");
             return false;
         };
         let rate = DXGI_RATIONAL {
@@ -521,25 +664,32 @@ pub fn supports_yuv444_decode() -> bool {
         };
         let Ok(enumerator) = (unsafe { video_device.CreateVideoProcessorEnumerator(&content) })
         else {
+            crate::log_diag("[rd-dec] probe hevc_yuv444=false reason=vp_enum_failed");
             return false;
         };
         // D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT = 1
-        unsafe { enumerator.CheckVideoProcessorFormat(DXGI_FORMAT_AYUV) }
+        let supported = unsafe { enumerator.CheckVideoProcessorFormat(DXGI_FORMAT_AYUV) }
             .map(|flags| flags & 1 != 0)
-            .unwrap_or(false)
+            .unwrap_or(false);
+        crate::log_diag(&format!("[rd-dec] probe hevc_yuv444={supported}"));
+        supported
     })
 }
 
 /// Phase 1：实测本机 HEVC 解码器是否能以 P010 输出打开（HDR10/HLG 10 位呈现前置条件）。
 ///
 /// 仅确认 NV12 输出可用还不够：部分 Windows 11 机器的 HEVC 解码器（如应用商店扩展）
-/// 只暴露 NV12。此时 Viewer 不得声明 HDR 输出，Host 会改为输出色调映射后的 SDR NV12。
+/// 只暴露 NV12，且老显卡可能无 `DXVA_HEVC_VLD_MAIN10` 硬解 Profile。
 pub fn probe_hevc_p010_decode_verified() -> bool {
     if std::env::var("MRD_DISABLE_HEVC").as_deref() == Ok("1") {
         return false;
     }
     static VERIFIED: OnceLock<bool> = OnceLock::new();
     *VERIFIED.get_or_init(|| {
+        if !probe_hevc_hardware_decode_verified() {
+            crate::log_diag("[rd-dec] probe hevc_p010=false reason=hevc_hw_unavailable");
+            return false;
+        }
         let mut device = None;
         let ok = unsafe {
             D3D11CreateDevice(
@@ -556,26 +706,38 @@ pub fn probe_hevc_p010_decode_verified() -> bool {
             .is_ok()
         };
         if !ok {
+            crate::log_diag("[rd-dec] probe hevc_p010=false reason=d3d11_create_failed");
             return false;
         }
         let Some(device) = device else {
             return false;
         };
-        MfH264Decoder::open_with_codec_and_format(
+        if !device_has_dxva_profile(&device, &DXVA_HEVC_VLD_MAIN10) {
+            crate::log_diag("[rd-dec] probe hevc_p010=false reason=no_dxva_hevc_main10_profile");
+            return false;
+        }
+        match MfH264Decoder::open_with_codec_and_format(
             &device,
             VideoCodec::Hevc,
             PixelFormat::P010,
             640,
             360,
-        )
-        .is_ok()
+        ) {
+            Ok(_) => {
+                crate::log_diag("[rd-dec] probe hevc_p010=true");
+                true
+            }
+            Err(e) => {
+                crate::log_diag(&format!(
+                    "[rd-dec] probe hevc_p010=false reason=open_failed err={e}"
+                ));
+                false
+            }
+        }
     })
 }
 
-/// Phase 5：实测本机 D3D11 + Media Foundation HEVC DXVA 硬解是否可用（含样帧实测，结果进程内缓存）。
-///
-/// 默认需显式设置 `MRD_ENABLE_HEVC=1` 启用，避免在缺 HEVC 扩展或驱动异常的机器上阻塞/崩溃握手。
-/// Phase 2：探测本机 Media Foundation AV1 解码器（NV12/P010）是否能以 D3D11 硬件路径打开。
+/// Phase 2：探测本机 Media Foundation AV1 解码器（NV12/P010）是否具备真 DXVA 硬解并能以 D3D11 路径打开。
 pub fn probe_av1_decode_verified(p010: bool) -> bool {
     if std::env::var("MRD_DISABLE_AV1").as_deref() == Ok("1") {
         return false;
@@ -600,21 +762,40 @@ pub fn probe_av1_decode_verified(p010: bool) -> bool {
             .is_ok()
         };
         if !ok {
+            crate::log_diag("[rd-dec] probe av1_hw=false reason=d3d11_create_failed");
             return false;
         }
         let Some(device) = device else {
             return false;
         };
+        if !device_has_dxva_profile(&device, &DXVA_AV1_VLD_PROFILE0) {
+            crate::log_diag(&format!(
+                "[rd-dec] probe av1_hw=false p010={p010} reason=no_dxva_av1_profile"
+            ));
+            return false;
+        }
         let format = if p010 {
             PixelFormat::P010
         } else {
             PixelFormat::Nv12
         };
-        MfH264Decoder::open_with_codec_and_format(&device, VideoCodec::Av1, format, 640, 360)
-            .is_ok()
+        match MfH264Decoder::open_with_codec_and_format(&device, VideoCodec::Av1, format, 640, 360)
+        {
+            Ok(_) => {
+                crate::log_diag(&format!("[rd-dec] probe av1_hw=true p010={p010}"));
+                true
+            }
+            Err(e) => {
+                crate::log_diag(&format!(
+                    "[rd-dec] probe av1_hw=false p010={p010} reason=open_failed err={e}"
+                ));
+                false
+            }
+        }
     })
 }
 
+/// 实测本机 D3D11 + Media Foundation HEVC DXVA 硬解是否可用（DXVA Profile + 真实样帧校验，结果进程内缓存）。
 pub fn probe_hevc_hardware_decode_verified() -> bool {
     if std::env::var("MRD_DISABLE_HEVC").as_deref() == Ok("1") {
         return false;
@@ -638,23 +819,75 @@ pub fn probe_hevc_hardware_decode_verified() -> bool {
             .is_ok()
         };
         if !ok {
+            crate::log_diag("[rd-dec] probe hevc_hw=false reason=d3d11_create_failed");
             return false;
         }
         let (Some(device), Some(context)) = (device, context) else {
             return false;
         };
+        let adapter = adapter_info(&device);
+        let adapter_label = adapter
+            .as_ref()
+            .map(|(vid, did, name)| format!("{name} (vid=0x{vid:04x} did=0x{did:04x})"))
+            .unwrap_or_else(|| "unknown".into());
+        if let Some((vid, did, _)) = &adapter {
+            if is_legacy_hybrid_hevc_adapter(*vid, *did) {
+                crate::log_diag(&format!(
+                    "[rd-dec] probe hevc_hw=false reason=legacy_hybrid_gpu adapter={adapter_label}"
+                ));
+                return false;
+            }
+        }
+        if !device_has_dxva_profile(&device, &DXVA_HEVC_VLD_MAIN) {
+            crate::log_diag(&format!(
+                "[rd-dec] probe hevc_hw=false reason=no_dxva_hevc_profile adapter={adapter_label}"
+            ));
+            return false;
+        }
+        // 现代固定功能 HEVC 硬解器（Intel Gen9.5+、NVIDIA GM206/Pascal+、AMD Polaris+）均暴露 Main10；
+        // 老旧混合/着色器 HEVC 驱动仅暴露 8-bit Main，易触发高延迟与进程异常退出。
+        if std::env::var("MRD_ALLOW_HEVC_8BIT_ONLY").as_deref() != Ok("1")
+            && !device_has_dxva_profile(&device, &DXVA_HEVC_VLD_MAIN10)
+        {
+            crate::log_diag(&format!(
+                "[rd-dec] probe hevc_hw=false reason=no_dxva_hevc_main10_profile adapter={adapter_label}"
+            ));
+            return false;
+        }
         if let Ok(mt) = context.cast::<ID3D11Multithread>() {
             unsafe {
                 let _ = mt.SetMultithreadProtected(true);
             }
         }
+        // 1) 优先用内置 256×144 HEVC Main IDR 样帧实测 D3D11 硬解，不依赖本机具备 HEVC 硬件编码器。
+        if let Ok(mut decoder) = MfH264Decoder::open_with_codec(&device, VideoCodec::Hevc, 256, 144)
+        {
+            let started = std::time::Instant::now();
+            if let Ok(surfaces) = decoder.decode(HEVC_PROBE_IDR_ANNEXB, 0) {
+                if surfaces.iter().any(|s| s.hw_d3d11) {
+                    crate::log_diag(&format!(
+                        "[rd-dec] probe hevc_hw=true reason=static_sample_decoded adapter={adapter_label} decode_ms={:.1}",
+                        started.elapsed().as_secs_f64() * 1000.0
+                    ));
+                    return true;
+                }
+            }
+            if let Ok(surfaces) = decoder.drain() {
+                if surfaces.iter().any(|s| s.hw_d3d11) {
+                    crate::log_diag(&format!(
+                        "[rd-dec] probe hevc_hw=true reason=static_sample_decoded_drain adapter={adapter_label} decode_ms={:.1}",
+                        started.elapsed().as_secs_f64() * 1000.0
+                    ));
+                    return true;
+                }
+            }
+        }
+        // 2) 回退：若静态样帧未产出（如驱动要求更大初始尺寸），再走本机 640×360 编解码闭环检查。
         let Ok(mut decoder) = MfH264Decoder::open_with_codec(&device, VideoCodec::Hevc, 640, 360)
         else {
             crate::log_diag("[rd-dec] probe hevc_hw=false reason=no_hw_decoder");
             return false;
         };
-        // 严格要求用真实 HEVC 样帧跑通硬件 D3D11 解码闭环；
-        // 缺少硬件 HEVC 编码器无法完成样帧实测时宁可回落 H.264，也不得盲目放行老核显/混合软解。
         let cfg = EncoderConfig {
             width: 640,
             height: 360,
@@ -707,17 +940,13 @@ pub fn probe_hevc_hardware_decode_verified() -> bool {
 }
 
 fn decoder_enum_flags(codec: VideoCodec) -> Vec<MFT_ENUM_FLAG> {
-    match codec {
-        // HEVC / AV1 只允许真硬件 MFT：混入 SYNCMFT 会把软解/混合 MFT 当成硬解，在老核显上引发崩溃或卡顿。
-        VideoCodec::Hevc | VideoCodec::Av1 => {
-            vec![MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER]
-        }
-        // H.264 保留基线兜底，确保软解环境仍可建立会话。
-        VideoCodec::H264 => vec![
-            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
-            MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
-        ],
-    }
+    let _ = codec;
+    // 微软商店官方 HEVC/AV1 视频扩展以 SYNCMFT + MF_SA_D3D11_AWARE=1 注册，绑定 DXGI 设备后走 DXVA 硬解；
+    // 必须优先 HARDWARE、次选 SYNCMFT，同时由上游 DXVA Profile + MF_SA_D3D11_AWARE + IMFDXGIBuffer 严格拦住纯软解。
+    vec![
+        MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+        MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+    ]
 }
 
 fn enumerate_decoders(
@@ -895,12 +1124,49 @@ mod tests {
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 
     #[test]
-    fn decoder_enum_flags_restricts_hevc_and_av1_to_hardware() {
+    fn decoder_enum_flags_prefers_hardware_then_sync_mft() {
         let hw = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
         let sw = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
-        assert_eq!(decoder_enum_flags(VideoCodec::Hevc), vec![hw]);
-        assert_eq!(decoder_enum_flags(VideoCodec::Av1), vec![hw]);
+        assert_eq!(decoder_enum_flags(VideoCodec::Hevc), vec![hw, sw]);
+        assert_eq!(decoder_enum_flags(VideoCodec::Av1), vec![hw, sw]);
         assert_eq!(decoder_enum_flags(VideoCodec::H264), vec![hw, sw]);
+    }
+
+    #[test]
+    fn embedded_hevc_probe_idr_has_vps_sps_pps_and_idr() {
+        let types: Vec<u8> = annexb::nal_units(HEVC_PROBE_IDR_ANNEXB)
+            .into_iter()
+            .map(|r| (HEVC_PROBE_IDR_ANNEXB[r.start] >> 1) & 0x3f)
+            .collect();
+        assert_eq!(types, vec![32, 33, 34, 19]);
+    }
+
+    #[test]
+    fn legacy_hybrid_hevc_adapter_rejects_old_intel_and_warp() {
+        // Intel Haswell / Broadwell / Valleyview / Cherryview
+        assert!(is_legacy_hybrid_hevc_adapter(0x8086, 0x0416));
+        assert!(is_legacy_hybrid_hevc_adapter(0x8086, 0x0A16));
+        assert!(is_legacy_hybrid_hevc_adapter(0x8086, 0x1616));
+        assert!(is_legacy_hybrid_hevc_adapter(0x8086, 0x0F31));
+        assert!(is_legacy_hybrid_hevc_adapter(0x8086, 0x22B1));
+        // Microsoft Basic Render Driver / WARP
+        assert!(is_legacy_hybrid_hevc_adapter(0x1414, 0x008C));
+
+        // Modern Intel Gen9.5+ / Xe / Arc, NVIDIA, AMD
+        assert!(!is_legacy_hybrid_hevc_adapter(0x8086, 0x5912));
+        assert!(!is_legacy_hybrid_hevc_adapter(0x8086, 0x9A49));
+        assert!(!is_legacy_hybrid_hevc_adapter(0x8086, 0x56A0));
+        assert!(!is_legacy_hybrid_hevc_adapter(0x10DE, 0x1B06));
+        assert!(!is_legacy_hybrid_hevc_adapter(0x10DE, 0x2206));
+        assert!(!is_legacy_hybrid_hevc_adapter(0x1002, 0x67DF));
+        assert!(!is_legacy_hybrid_hevc_adapter(0x1002, 0x73DF));
+    }
+
+    #[test]
+    #[ignore = "requires a D3D11 GPU with DXVA HEVC Main support"]
+    fn probe_hevc_static_sample_succeeds_on_gpu() {
+        assert!(dxva_profile_supported(&DXVA_HEVC_VLD_MAIN));
+        assert!(probe_hevc_hardware_decode_verified());
     }
 
     #[test]

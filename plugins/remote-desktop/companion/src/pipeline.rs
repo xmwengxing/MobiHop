@@ -321,6 +321,8 @@ pub struct DynamicStreamControls {
     pub hdr_target_peak_nits: AtomicU32,
     /// Phase 2：是否注入动态 HDR 元数据（HDR10+ / HDR Vivid）。
     pub dynamic_hdr_metadata: AtomicBool,
+    /// 当前是否因锁屏/安全桌面/显示器消失处于瞬态采集阻塞重试状态。
+    pub capture_blocked: AtomicBool,
 }
 
 impl DynamicStreamControls {
@@ -359,6 +361,7 @@ impl DynamicStreamControls {
             last_input_ms: AtomicU64::new(0),
             hdr_target_peak_nits: AtomicU32::new(0),
             dynamic_hdr_metadata: AtomicBool::new(true),
+            capture_blocked: AtomicBool::new(false),
         }
     }
 
@@ -453,6 +456,7 @@ pub fn run_adaptive(
         last_input_ms: AtomicU64::new(0),
         hdr_target_peak_nits: AtomicU32::new(0),
         dynamic_hdr_metadata: AtomicBool::new(true),
+        capture_blocked: AtomicBool::new(false),
     });
     run_dynamic(
         cfg,
@@ -489,8 +493,12 @@ pub fn run_dynamic(
     let mut backoff = Duration::from_millis(200);
     let first_source = loop {
         match make_source() {
-            Ok(src) => break src,
+            Ok(src) => {
+                controls.capture_blocked.store(false, Ordering::Release);
+                break src;
+            }
             Err(e) if is_transient_source_error(&e) => {
+                controls.capture_blocked.store(true, Ordering::Release);
                 if sleep_unless_stopped(stop.as_ref(), backoff) {
                     return Err(PipelineError::Capture(e));
                 }
@@ -994,6 +1002,9 @@ fn capture_loop(
                 last_emitted_at = Some(now);
                 last_dims = (w, h);
                 seen_reconfig_seq = cur_reconfig;
+                if controls.capture_blocked.load(Ordering::Relaxed) {
+                    controls.capture_blocked.store(false, Ordering::Release);
+                }
 
                 let dropped = queue.push(Nv12Frame {
                     #[cfg(windows)]
@@ -1033,6 +1044,7 @@ fn capture_loop(
                 }
             }
             Err(e) if is_transient_source_error(&e) => {
+                controls.capture_blocked.store(true, Ordering::Release);
                 blocked_since.get_or_insert_with(Instant::now);
                 {
                     let mut stats = shared.stats.lock().unwrap();

@@ -267,7 +267,10 @@ fn builtin_profile(id: &str) -> BuiltinProfile {
                     "0".into(),
                 ],
                 default_ports: vec![4096, 28894, 49374],
-                requires_cookie_isolation: false,
+                // OpenCode v2 首次打开 WebUI 需要密码（由启动输出 `server password ...` 捕获），
+                // 前端会携带 Authorization 请求头且可能写入会话 Cookie；必须启用隔离透传，
+                // 否则桥接层会剥离凭据导致 API 全部 401（白屏/停在未连接页）。
+                requires_cookie_isolation: true,
                 loopback_only_upstream: false,
             }),
             mcp_client_id: Some("opencode"),
@@ -452,6 +455,10 @@ impl HarnessRegistry {
                     if let Some(wp) = &profile.web_profile {
                         saved.web_argv = wp.launch_argv.clone();
                     }
+                }
+                // 迁移旧版 Windows PowerShell 通用 Shell：补 `-NoProfile`，避免加载用户 profile 触发执行策略报错。
+                if info.id == "shell" {
+                    ensure_windows_shell_no_profile(&mut saved.tui_argv);
                 }
                 merged.push(saved);
             } else {
@@ -1208,10 +1215,42 @@ pub fn enriched_session_env(
     env
 }
 
+fn is_windows_powershell(executable: &str) -> bool {
+    let name = executable
+        .replace('\\', "/")
+        .rsplit('/')
+        .next()
+        .unwrap_or(executable)
+        .to_ascii_lowercase();
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    name == "powershell" || name == "pwsh"
+}
+
+/// 兼容旧 `harnesses.json` 与调用方显式传入的 PowerShell 命令：缺少 `-NoProfile` 时补齐，
+/// 防止会话启动加载用户 profile 触发执行策略错误后无法交互。
+fn ensure_windows_shell_no_profile(argv: &mut Vec<String>) {
+    let Some(first) = argv.first() else {
+        return;
+    };
+    if !is_windows_powershell(first) {
+        return;
+    }
+    let has_no_profile = argv.iter().skip(1).any(|arg| {
+        let lower = arg.to_ascii_lowercase();
+        lower == "-noprofile" || lower.starts_with("-noprofile:")
+    });
+    if !has_no_profile {
+        argv.insert(1, "-NoProfile".into());
+    }
+}
+
 /// 智能解析 Harness 启动 `argv`：解析绝对可执行路径，并处理 DSH（`dsh` ↔ `npx @deepseek-ai/dsh`）
 /// 与 Cursor（`cursor-agent` ↔ `agent`）的跨设备命令名回退。
 pub fn resolve_harness_argv(argv: &[String], harness_id: &str, config: &HostConfig) -> Vec<String> {
     let mut out = argv.to_vec();
+    if harness_id == "shell" && cfg!(windows) {
+        ensure_windows_shell_no_profile(&mut out);
+    }
     let Some(first) = out.first() else {
         return out;
     };
@@ -2118,6 +2157,15 @@ mod tests {
                     "shareScope": "mesh_shared",
                     "tuiArgv": [],
                     "webArgv": ["npx", "@deepseek-ai/dsh", "web", "--no-open", "--port", "0"]
+                },
+                {
+                    "id": "shell",
+                    "kind": "builtin",
+                    "label": "Shell",
+                    "enabled": true,
+                    "shareScope": "local_only",
+                    "tuiArgv": ["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "-NoLogo"],
+                    "webArgv": []
                 }
             ]
         });
@@ -2148,6 +2196,38 @@ mod tests {
         let dsh = reg.get("deepseek-harness", &allowed).unwrap();
         assert_eq!(dsh.web_argv, vec!["dsh", "web", "--no-open", "--port", "0"]);
         assert_eq!(dsh.share_scope, ShareScope::MeshShared);
+        let shell = reg.get("shell", &allowed).unwrap();
+        assert!(
+            shell
+                .tui_argv
+                .iter()
+                .any(|arg| arg.eq_ignore_ascii_case("-NoProfile")),
+            "旧版 Windows shell 记录必须迁移补 -NoProfile"
+        );
+    }
+
+    #[test]
+    fn windows_powershell_argv_is_normalized_without_duplicate_no_profile() {
+        let mut legacy = vec![
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".to_string(),
+            "-NoLogo".to_string(),
+        ];
+        ensure_windows_shell_no_profile(&mut legacy);
+        assert_eq!(legacy[1], "-NoProfile");
+        ensure_windows_shell_no_profile(&mut legacy);
+        assert_eq!(
+            legacy
+                .iter()
+                .filter(|arg| arg.eq_ignore_ascii_case("-NoProfile"))
+                .count(),
+            1
+        );
+        let mut already = vec!["pwsh".to_string(), "-NoProfile".to_string()];
+        ensure_windows_shell_no_profile(&mut already);
+        assert_eq!(already, vec!["pwsh", "-NoProfile"]);
+        let mut bash = vec!["/bin/bash".to_string(), "-l".to_string()];
+        ensure_windows_shell_no_profile(&mut bash);
+        assert_eq!(bash, vec!["/bin/bash", "-l"]);
     }
 
     #[test]

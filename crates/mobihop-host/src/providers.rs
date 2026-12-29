@@ -318,6 +318,9 @@ pub fn catalog() -> Vec<ProviderInfo> {
                 vec![
                     r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".into(),
                     "-NoLogo".into(),
+                    // 屏蔽用户 PowerShell profile（如受限执行策略下的 Microsoft.PowerShell_profile.ps1），
+                    // 否则 Windows 通用 Shell 会话启动即报 PSSecurityException 且无法进入提示符。
+                    "-NoProfile".into(),
                 ]
             } else {
                 vec!["/bin/bash".into(), "-l".into()]
@@ -478,6 +481,20 @@ mod tests {
                 info.capabilities.native_web_ui, expected,
                 "{} 的 native_web_ui 与事实不符",
                 info.id
+            );
+        }
+    }
+
+    #[test]
+    fn windows_shell_does_not_load_user_profile() {
+        if cfg!(windows) {
+            let shell = provider("shell").expect("shell provider");
+            assert!(
+                shell
+                    .default_argv
+                    .iter()
+                    .any(|arg| arg.eq_ignore_ascii_case("-NoProfile")),
+                "Windows 通用 Shell 必须带 -NoProfile，避免执行策略拦截 profile.ps1"
             );
         }
     }

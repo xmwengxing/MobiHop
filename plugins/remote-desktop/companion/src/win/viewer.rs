@@ -152,6 +152,10 @@ const WM_APP_STOP: u32 = WM_APP + 2;
 const WM_APP_VIDEO_SIZE: u32 = WM_APP + 3;
 const WM_APP_CURSOR: u32 = WM_APP + 4;
 const WM_APP_HOOK_KEY: u32 = WM_APP + 5;
+/// 覆盖层（工具栏 / 全屏胶囊 / 下拉菜单）异步派发到主窗口消息泵执行命令，
+/// 彻底消除 `overlay_wnd_proc` 持有 `&mut *state_ptr` 期间同步重入主窗口 `WndProc` 的 UB 闪退。
+const WM_APP_OVERLAY_CMD: u32 = WM_APP + 25;
+const WM_APP_OVERLAY_TOOLBAR: u32 = WM_APP + 26;
 const TIMER_WATCHDOG_ID: usize = 1;
 
 /// 低级键盘钩子（WH_KEYBOARD_LL）采用进程级单钩子 + HWND 槽位表：
@@ -1208,6 +1212,8 @@ pub struct NativeViewerMetrics {
     pub pixel_format: Mutex<Option<String>>,
     /// Phase 1：Host 实际生效的 HDR 状态与色彩空间（StreamConfigApplied 写入）。
     pub stream_hdr_active: AtomicBool,
+    /// Host 当前活动显示器是否具备 HDR 能力（Welcome / DisplaysList / StreamConfigApplied 写入）。
+    pub remote_display_hdr: AtomicBool,
     pub stream_color_space: Mutex<Option<String>>,
     /// 当前帧是否正以本地 HDR10 交换链呈现（HUD/诊断用）。
     pub hdr_presenting: AtomicBool,
@@ -1236,6 +1242,10 @@ pub struct NativeViewerMetrics {
     pub clipboard_paste_seq: AtomicU64,
     /// 原生面板点击“拉取远端剪贴板”时递增，由会话泵发起延迟拉取。
     pub clipboard_pull_seq: AtomicU64,
+    /// 窗口重新获焦时递增，通知会话泵立即重扫本机剪贴板（避免切窗瞬间错过 600ms 轮询）。
+    pub clipboard_rescan_seq: AtomicU64,
+    /// 会话泵最近一次观察到的 Windows 剪贴板序号（用于快速 Ctrl+C -> Ctrl+V 检测）。
+    pub last_seen_clip_seq: AtomicU32,
 }
 
 /// 启动原生查看器所需的上下文。
@@ -1254,6 +1264,9 @@ pub struct NativeViewerLaunch {
     pub hdr_active: bool,
     /// Wave 4：Host 在 Welcome 能力里声明支持 Opus 音频（决定麦克风上行编码方式）。
     pub host_opus_audio: bool,
+    /// 启动前在异步上下文预探测好的解码能力，严禁 UI 线程在 WndProc 里同步建 D3D11/MF 设备。
+    pub yuv444_decode_supported: bool,
+    pub p010_decode_supported: bool,
 }
 
 /// 原生查看器句柄：供 `viewer.rs` 泵任务直接投递压缩帧与光标形状更新。
@@ -2740,6 +2753,8 @@ struct WindowState {
     encoder_pref: String,
     chroma444: bool,
     hdr10: bool,
+    yuv444_decode_supported: bool,
+    p010_decode_supported: bool,
     audio_en: bool,
     host_mute: bool,
     local_mute: bool,
@@ -3213,22 +3228,61 @@ impl WindowState {
                 items.push(MenuItem::Toggle {
                     cmd_id: ID_ABR as u32,
                     label: "ABR 自适应码率".into(),
+                    hint: String::new(),
                     on: self.abr_enabled,
                     disabled: false,
                 });
+                let is_hevc = self.codec == crate::video::VideoCodec::Hevc;
+                let yuv444_supported = self.yuv444_decode_supported;
+                let yuv444_disabled = !is_hevc || !yuv444_supported;
+                let yuv444_active = self
+                    .metrics
+                    .pixel_format
+                    .lock()
+                    .unwrap()
+                    .as_deref()
+                    .is_some_and(|f| f.eq_ignore_ascii_case("yuv444"));
+                let yuv444_hint = if !is_hevc {
+                    "需 HEVC"
+                } else if !yuv444_supported {
+                    "解码不支持"
+                } else if yuv444_active {
+                    "4:4:4"
+                } else {
+                    ""
+                };
                 items.push(MenuItem::Toggle {
                     cmd_id: ID_CHROMA444 as u32,
                     label: "清晰文字 4:4:4".into(),
-                    on: self.chroma444,
-                    disabled: !crate::win::mf_dec::supports_yuv444_decode()
-                        || self.codec != crate::video::VideoCodec::Hevc,
+                    hint: yuv444_hint.into(),
+                    on: yuv444_active,
+                    disabled: yuv444_disabled,
                 });
+                let win_hdr = self.render_shared.local_hdr.lock().unwrap().is_hdr;
+                let p010_supported = self.p010_decode_supported;
+                let stream_hdr_on = self.metrics.stream_hdr_active.load(Ordering::Acquire);
+                let remote_hdr =
+                    self.metrics.remote_display_hdr.load(Ordering::Acquire) || stream_hdr_on;
+                let hdr_disabled = !is_hevc || !win_hdr || !p010_supported || !remote_hdr;
+                let hdr_hint = if !is_hevc {
+                    "需 HEVC"
+                } else if !win_hdr {
+                    "本机未开 HDR"
+                } else if !p010_supported {
+                    "缺 10 位硬解"
+                } else if !remote_hdr {
+                    "被控端非 HDR"
+                } else if stream_hdr_on {
+                    "P010"
+                } else {
+                    ""
+                };
                 items.push(MenuItem::Toggle {
                     cmd_id: ID_HDR10 as u32,
                     label: "HDR10 透传".into(),
-                    on: self.hdr10 && self.metrics.stream_hdr_active.load(Ordering::Acquire),
-                    disabled: !crate::win::dxgi::primary_display_hdr_supported()
-                        || self.codec != crate::video::VideoCodec::Hevc,
+                    hint: hdr_hint.into(),
+                    on: stream_hdr_on,
+                    disabled: hdr_disabled,
                 });
                 items.push(MenuItem::Separator);
                 items.push(MenuItem::Action {
@@ -3267,6 +3321,7 @@ impl WindowState {
                         } else {
                             "快捷键锁定：主控端".into()
                         },
+                        hint: String::new(),
                         on: self.settings.capture_hotkeys,
                         disabled: !ctrl,
                     },
@@ -3279,6 +3334,7 @@ impl WindowState {
                         } else {
                             "输入法：主控端".into()
                         },
+                        hint: String::new(),
                         on: self.effective_remote_ime(),
                         disabled: !ctrl,
                     },
@@ -3334,6 +3390,7 @@ impl WindowState {
                 items.push(MenuItem::Toggle {
                     cmd_id: ID_LOCK_INPUT as u32,
                     label: "锁定被控端键鼠".into(),
+                    hint: String::new(),
                     on: self.lock_input,
                     disabled: !ctrl,
                 });
@@ -3354,6 +3411,7 @@ impl WindowState {
                     MenuItem::Toggle {
                         cmd_id: ID_AUDIO_EN as u32,
                         label: "接收被控端声音".into(),
+                        hint: String::new(),
                         on: self.audio_en,
                         disabled: false,
                     },
@@ -3368,12 +3426,14 @@ impl WindowState {
                     MenuItem::Toggle {
                         cmd_id: ID_LOCAL_MUTE as u32,
                         label: "本地静音".into(),
+                        hint: String::new(),
                         on: self.local_mute,
                         disabled: false,
                     },
                     MenuItem::Toggle {
                         cmd_id: ID_HOST_MUTE as u32,
                         label: "被控端静音".into(),
+                        hint: String::new(),
                         on: self.host_mute,
                         disabled: !ctrl,
                     },
@@ -3381,6 +3441,7 @@ impl WindowState {
                     MenuItem::Toggle {
                         cmd_id: ID_MIC_TOGGLE as u32,
                         label: "远程麦克风输入".into(),
+                        hint: String::new(),
                         on: self.mic_en,
                         disabled: !ctrl,
                     },
@@ -3485,12 +3546,14 @@ impl WindowState {
                     MenuItem::Toggle {
                         cmd_id: ID_MENU_HUD as u32,
                         label: "显示性能 HUD".into(),
+                        hint: String::new(),
                         on: self.settings.hud_visible,
                         disabled: false,
                     },
                     MenuItem::Toggle {
                         cmd_id: ID_HUD_DETAIL as u32,
                         label: "详细诊断模式（双行）".into(),
+                        hint: String::new(),
                         on: self.settings.hud_detailed,
                         disabled: false,
                     },
@@ -3520,6 +3583,7 @@ impl WindowState {
                 items.push(MenuItem::Toggle {
                     cmd_id: ID_FS_AUTOHIDE as u32,
                     label: "全屏顶栏自动隐藏".into(),
+                    hint: String::new(),
                     on: self.settings.fs_autohide,
                     disabled: false,
                 });
@@ -4202,23 +4266,36 @@ unsafe extern "system" fn overlay_wnd_proc(
                 let h_dip = (rc.bottom - rc.top).max(1) as f32 / scale;
                 let btns = layout_toolbar_buttons(w_dip, h_dip, kind == OVERLAY_KIND_FSBAR);
                 if let Some(btn) = btns.iter().find(|b| b.contains(x / scale, y / scale)) {
-                    match btn.action {
+                    let (tag, group_val) = match btn.action {
                         ToolbarAction::Menu(group) => {
-                            let mut wr = RECT::default();
-                            let _ = GetWindowRect(hwnd, &mut wr);
-                            let ax = wr.left + (btn.left * scale).round() as i32;
-                            let ay = wr.bottom + 4;
-                            s.open_dropdown(group, ax, ay);
+                            let g = match group {
+                                MenuGroup::Display => 1,
+                                MenuGroup::Quality => 2,
+                                MenuGroup::Actions => 3,
+                                MenuGroup::Audio => 4,
+                                MenuGroup::Tools => 5,
+                                MenuGroup::More => 6,
+                            };
+                            (1usize, g)
                         }
-                        ToolbarAction::ToggleFullscreen => {
-                            s.toggle_fullscreen(owner);
-                        }
-                        ToolbarAction::Disconnect => {
-                            let _ = PostMessageW(Some(owner), WM_CLOSE, WPARAM(0), LPARAM(0));
-                        }
-                    }
+                        ToolbarAction::ToggleFullscreen => (2usize, 0),
+                        ToolbarAction::Disconnect => (3usize, 0),
+                    };
+                    let mut wr = RECT::default();
+                    let _ = GetWindowRect(hwnd, &mut wr);
+                    let ax = wr.left + (btn.left * scale).round() as i32;
+                    let ay = wr.bottom + 4;
+                    let packed = (tag & 0xF)
+                        | ((group_val & 0xF) << 4)
+                        | (((ax as i64 & 0xFFFF) as usize) << 16);
+                    let _ = PostMessageW(
+                        Some(owner),
+                        WM_APP_OVERLAY_TOOLBAR,
+                        WPARAM(packed),
+                        LPARAM(ay as isize),
+                    );
                 } else {
-                    s.close_dropdown();
+                    let _ = PostMessageW(Some(owner), WM_APP_OVERLAY_TOOLBAR, WPARAM(0), LPARAM(0));
                 }
             }
             LRESULT(0)
@@ -4275,19 +4352,22 @@ unsafe extern "system" fn overlay_wnd_proc(
                             MenuItem::Toggle {
                                 cmd_id, disabled, ..
                             } if !disabled => {
-                                dispatch_viewer_command(s, owner, cmd_id, true);
-                                s.sync_dropdown_window();
+                                let _ = PostMessageW(
+                                    Some(owner),
+                                    WM_APP_OVERLAY_CMD,
+                                    WPARAM(cmd_id as usize),
+                                    LPARAM(1),
+                                );
                             }
                             MenuItem::Action {
                                 cmd_id, disabled, ..
                             } if !disabled => {
-                                if cmd_id as usize == ID_COMBOS_TOGGLE {
-                                    s.combos_expanded = !s.combos_expanded;
-                                    s.sync_dropdown_window();
-                                } else {
-                                    s.close_dropdown();
-                                    dispatch_viewer_command(s, owner, cmd_id, false);
-                                }
+                                let _ = PostMessageW(
+                                    Some(owner),
+                                    WM_APP_OVERLAY_CMD,
+                                    WPARAM(cmd_id as usize),
+                                    LPARAM(0),
+                                );
                             }
                             _ => {}
                         }
@@ -5209,8 +5289,10 @@ fn run_viewer_thread(
         lock_input: false,
         abr_enabled: true,
         encoder_pref: "auto".to_string(),
-        chroma444: false,
-        hdr10: false,
+        chroma444: launch.pixel_format.eq_ignore_ascii_case("yuv444"),
+        hdr10: launch.hdr_active,
+        yuv444_decode_supported: launch.yuv444_decode_supported,
+        p010_decode_supported: launch.p010_decode_supported,
         audio_en: true,
         host_mute: false,
         local_mute: false,
@@ -5387,6 +5469,51 @@ fn run_viewer_thread(
                                 Some(LPARAM(1)),
                             );
                         }
+                    }
+                }
+                continue;
+            }
+            if msg.message == WM_APP_OVERLAY_TOOLBAR {
+                let packed = msg.wParam.0;
+                let tag = packed & 0xF;
+                unsafe {
+                    match tag {
+                        0 => state.close_dropdown(),
+                        1 => {
+                            let group = match (packed >> 4) & 0xF {
+                                1 => MenuGroup::Display,
+                                2 => MenuGroup::Quality,
+                                3 => MenuGroup::Actions,
+                                4 => MenuGroup::Audio,
+                                5 => MenuGroup::Tools,
+                                _ => MenuGroup::More,
+                            };
+                            let ax = ((packed >> 16) as u16) as i16 as i32;
+                            let ay = msg.lParam.0 as i32;
+                            state.open_dropdown(group, ax, ay);
+                        }
+                        2 => state.toggle_fullscreen(hwnd),
+                        3 => {
+                            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+            if msg.message == WM_APP_OVERLAY_CMD {
+                let cmd_id = msg.wParam.0 as u32;
+                let is_toggle = msg.lParam.0 != 0;
+                unsafe {
+                    if !is_toggle && cmd_id as usize == ID_COMBOS_TOGGLE {
+                        state.combos_expanded = !state.combos_expanded;
+                        state.sync_dropdown_window();
+                    } else if is_toggle {
+                        dispatch_viewer_command(&mut state, hwnd, cmd_id, true);
+                        state.sync_dropdown_window();
+                    } else {
+                        state.close_dropdown();
+                        dispatch_viewer_command(&mut state, hwnd, cmd_id, false);
                     }
                 }
                 continue;
@@ -6356,18 +6483,30 @@ unsafe fn dispatch_viewer_command(
         return;
     }
     if cmd == ID_CHROMA444 {
-        if !crate::win::mf_dec::supports_yuv444_decode()
-            || state.codec != crate::video::VideoCodec::Hevc
-        {
+        if !state.yuv444_decode_supported || state.codec != crate::video::VideoCodec::Hevc {
             return;
         }
-        state.chroma444 = !state.chroma444;
-        let (bitrate, abr, fmt) = if state.chroma444 {
-            state.abr_enabled = false;
-            (Some(12_000_000), Some(false), "yuv444")
+        let currently_444 = state
+            .metrics
+            .pixel_format
+            .lock()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|f| f.eq_ignore_ascii_case("yuv444"));
+        state.chroma444 = !currently_444;
+        // 保持 ABR 开启，避免公网直连下 4:4:4 滚动文字锁死码率导致拥塞；
+        // 开启时仅将目标码率下限抬高至 16 Mbps（或保留当前更高值）。
+        state.abr_enabled = true;
+        let (bitrate, fmt) = if state.chroma444 {
+            let cur_bps = state
+                .metrics
+                .bitrate_bps
+                .lock()
+                .unwrap()
+                .unwrap_or(16_000_000);
+            (Some(cur_bps.max(16_000_000)), "yuv444")
         } else {
-            state.abr_enabled = true;
-            (None, Some(true), "nv12")
+            (None, "nv12")
         };
         let _ = state.ctrl_tx.try_send(ControlMsg::UpdateStreamConfig {
             preset: None,
@@ -6375,7 +6514,7 @@ unsafe fn dispatch_viewer_command(
             max_height: None,
             max_fps: None,
             bitrate_bps: bitrate,
-            abr_enabled: abr,
+            abr_enabled: Some(true),
             encoder_preference: None,
             pixel_format: Some(fmt.to_string()),
         });
@@ -6384,7 +6523,15 @@ unsafe fn dispatch_viewer_command(
         return;
     }
     if cmd == ID_HDR10 {
-        state.hdr10 = !state.hdr10;
+        let is_hevc = state.codec == crate::video::VideoCodec::Hevc;
+        let win_hdr = state.render_shared.local_hdr.lock().unwrap().is_hdr;
+        let p010_supported = state.p010_decode_supported;
+        let stream_hdr_on = state.metrics.stream_hdr_active.load(Ordering::Acquire);
+        let remote_hdr = state.metrics.remote_display_hdr.load(Ordering::Acquire) || stream_hdr_on;
+        if !is_hevc || !win_hdr || !p010_supported || !remote_hdr {
+            return;
+        }
+        state.hdr10 = !stream_hdr_on;
         state.abr_enabled = true;
         let fmt = if state.hdr10 { "p010" } else { "nv12" };
         let _ = state.ctrl_tx.try_send(ControlMsg::UpdateStreamConfig {
@@ -7140,18 +7287,22 @@ unsafe extern "system" fn viewer_wnd_proc(
             if !state.settings.capture_hotkeys && msg == WM_SYSKEYDOWN && vk == 0x73 {
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
-            // Phase 3：本机剪贴板有延迟上传清单时，Ctrl+V 先按需上传内容，完成后再向远端补发粘贴。
+            // Phase 3：本机剪贴板有延迟上传清单，或系统剪贴板序号已变化（快速 Ctrl+C -> Ctrl+V 错过 600ms 轮询）时，
+            // 先交会话泵即时重扫并按需上传/同步，再向远端补发粘贴。
+            let clip_changed = crate::clipboard::clipboard_sequence_number()
+                .is_some_and(|s| s != state.metrics.last_seen_clip_seq.load(Ordering::Acquire));
             if msg == WM_KEYDOWN
                 && vk == 0x56
                 && (lparam.0 & (1 << 30)) == 0
                 && unsafe { GetAsyncKeyState(0x11) } < 0
                 && unsafe { GetAsyncKeyState(0x12) } >= 0
-                && state
-                    .metrics
-                    .local_clipboard_offer
-                    .lock()
-                    .unwrap()
-                    .is_some()
+                && (clip_changed
+                    || state
+                        .metrics
+                        .local_clipboard_offer
+                        .lock()
+                        .unwrap()
+                        .is_some())
             {
                 state
                     .metrics
@@ -7227,7 +7378,11 @@ unsafe extern "system" fn viewer_wnd_proc(
                     }
                 }
             } else {
-                // WA_ACTIVE / WA_CLICKACTIVE：切回查看器时立即恢复 HUD/浮层。
+                // WA_ACTIVE / WA_CLICKACTIVE：切回查看器时立即恢复 HUD/浮层并触发一次剪贴板即时重扫。
+                state
+                    .metrics
+                    .clipboard_rescan_seq
+                    .fetch_add(1, Ordering::Release);
                 state.sync_overlays();
                 // Wave 4：重新激活时若仍处相对鼠标且未暂停，要重新把光标裁剪回客户区
                 // （切出窗口时已 ClipCursor(None)）。

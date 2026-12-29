@@ -1,8 +1,8 @@
 manifest_version = 1
 id = "com.mobihop.remote-desktop"
 name = "远程桌面"
-version = "0.11.80"
-description = "MobiHop 官方远程桌面插件（v0.11.80：优化公网直连 QUIC BBR/MTU1300/GSO=0 传输、NVENC 有界 VBR+VBV+AQ 码控、ABR 单调降档与关键帧风暴修复，支持原生查看器主/被控输入法切换；保留 HDR/AV1/4:4:4、多端观摩、共享目录、剪贴板、音视频与 DSU 体感等功能）。"
+version = "0.11.83"
+description = "MobiHop 官方远程桌面插件（v0.11.83：拦截老核显/混合 HEVC 驱动误判并要求 DXVA Main10，自动回退 H.264 消除高延迟与闪退；保留覆盖层重入修复、2 GiB/2048 项剪贴板同步、锁屏自动切入 SYSTEM Winlogon 代理、HEVC/4:4:4/HDR10 与公网直连传输优化）。"
 author = "MobiHop"
 license = "AGPL-3.0-only"
 supported_os = ["windows"]

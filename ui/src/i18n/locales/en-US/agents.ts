@@ -343,6 +343,9 @@ export const agentsEn: Record<keyof typeof agentsZh, string> = {
   'remote.availableHarnesses': 'Available agents',
   'remote.collapseSidebar': 'Collapse device sidebar',
   'remote.expandSidebar': 'Expand device sidebar',
+  'remote.collapsePeer': 'Collapse {device}',
+  'remote.expandPeer': 'Expand {device}',
+  'remote.sessionActions': 'Session actions',
   'remote.noTabs': 'Workspace · no open tabs',
   'remote.closeTabAria': 'Close {device} {harness} tab',
   'remote.exitFullscreen': 'Exit fullscreen',
@@ -1133,6 +1136,8 @@ export const agentsEn: Record<keyof typeof agentsZh, string> = {
   'terminal.scTab': 'Tab',
   'terminal.scUp': '↑',
   'terminal.scDown': '↓',
+  'terminal.scLeft': '←',
+  'terminal.scRight': '→',
   'terminal.scYes': 'y ↵',
   'terminal.scNo': 'n ↵',
 

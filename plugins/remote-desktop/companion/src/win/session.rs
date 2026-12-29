@@ -30,8 +30,8 @@ use windows::Win32::System::Console::{
 use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::RemoteDesktop::{
-    WTSActive, WTSDisconnected, WTSEnumerateSessionsW, WTSFreeMemory, WTSQueryUserToken,
-    WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW,
+    WTSActive, WTSDisconnected, WTSEnumerateSessionsW, WTSFreeMemory, WTSQuerySessionInformationW,
+    WTSQueryUserToken, WTSSessionInfoEx, WTSINFOEXW, WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW,
 };
 use windows::Win32::System::Threading::{
     CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken,
@@ -101,45 +101,84 @@ pub fn current_process_is_system() -> bool {
     })
 }
 
-/// 跨 Session 0 重拉起目标：优先已登录交互用户会话（最小权限），
-/// 无已登录活跃会话且物理控制台处于锁屏/登录界面时回退为 `SYSTEM` 控制台代理。
+/// 跨 Session 0 重拉起目标：优先未锁屏的交互用户会话（最小权限）；
+/// 控制台锁屏/LogonUI/注销态且无其他未锁屏活跃会话时回退为 `SYSTEM` 控制台代理进入 `Winlogon`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LaunchTarget {
     UserSession(u32),
     SystemConsole(u32),
 }
 
+/// 通过 `WTSSessionInfoEx` 判断会话是否处于锁屏态（`WTS_SESSIONSTATE_LOCK == 0`）。
+/// 查询失败时保守返回 `false`，避免误杀正常的用户态会话。
+pub fn session_is_locked(session_id: u32) -> bool {
+    const WTS_SESSIONSTATE_LOCK: i32 = 0;
+    unsafe {
+        let mut buf: PWSTR = PWSTR::null();
+        let mut bytes: u32 = 0;
+        let ok = WTSQuerySessionInformationW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            session_id,
+            WTSSessionInfoEx,
+            &mut buf,
+            &mut bytes,
+        )
+        .is_ok();
+        if !ok || buf.0.is_null() {
+            if !buf.0.is_null() {
+                WTSFreeMemory(buf.0 as *mut c_void);
+            }
+            return false;
+        }
+        let locked = if (bytes as usize) >= std::mem::size_of::<WTSINFOEXW>() {
+            let info = &*(buf.0 as *const WTSINFOEXW);
+            info.Level == 1 && info.Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK
+        } else {
+            false
+        };
+        WTSFreeMemory(buf.0 as *mut c_void);
+        locked
+    }
+}
+
 fn pick_launch_target(
-    candidates: &[(u32, String, bool)],
+    candidates: &[(u32, String, bool, bool)],
     active_console_sid: Option<u32>,
 ) -> Option<LaunchTarget> {
-    // 1) 优先物理控制台上已登录的交互用户（最小权限原则）。
-    for (id, name, token_ok) in candidates {
-        if *token_ok && name.eq_ignore_ascii_case("Console") {
+    // 1) 优先物理控制台上已登录且未锁屏的交互用户（最小权限原则）。
+    for (id, name, token_ok, locked) in candidates {
+        if *token_ok && !*locked && name.eq_ignore_ascii_case("Console") {
             return Some(LaunchTarget::UserSession(*id));
         }
     }
-    // 2) 其次任意已登录且活跃的会话（如活跃 RDP），避免抢占正在使用的远程桌面。
-    if let Some((id, _, _)) = candidates.iter().find(|(_, _, token_ok)| *token_ok) {
+    // 2) 其次任意已登录、活跃且未锁屏的会话（如活跃 RDP），避免抢占正在使用的远程桌面。
+    if let Some((id, _, _, _)) = candidates
+        .iter()
+        .find(|(_, _, token_ok, locked)| *token_ok && !*locked)
+    {
         return Some(LaunchTarget::UserSession(*id));
     }
-    // 3) 物理控制台处于锁屏 / LogonUI / 注销态（无可用用户令牌）时，
-    //    以 SYSTEM 令牌拉起控制台代理进入 Winlogon 桌面供远端输入登录密码。
+    // 3) 物理控制台处于锁屏 / LogonUI / 注销态且无其他未锁屏活跃会话时，
+    //    以 SYSTEM 令牌拉起控制台代理进入 Winlogon 桌面供远端输入登录密码与 SendSAS。
     active_console_sid
         .filter(|&sid| sid != 0 && sid != u32::MAX)
         .map(LaunchTarget::SystemConsole)
 }
 
-/// 会话选择（保留给单测及只读兼容）：仅挑选存在可用用户令牌的活跃会话。
+/// 会话选择（保留给单测及只读兼容）：仅挑选存在可用用户令牌且未锁屏的活跃会话。
 #[cfg(test)]
 fn pick_interactive_session(candidates: &[(u32, String, bool)]) -> Option<u32> {
-    match pick_launch_target(candidates, None) {
+    let with_lock: Vec<(u32, String, bool, bool)> = candidates
+        .iter()
+        .map(|(id, name, ok)| (*id, name.clone(), *ok, false))
+        .collect();
+    match pick_launch_target(&with_lock, None) {
         Some(LaunchTarget::UserSession(id)) => Some(id),
         _ => None,
     }
 }
 
-/// 找一个重拉起目标：已登录活跃会话优先，否则在物理控制台处于登录界面时选 `SystemConsole`。
+/// 找一个重拉起目标：未锁屏活跃用户会话优先，锁屏/LogonUI 态选 `SystemConsole`。
 fn find_launch_target() -> Option<LaunchTarget> {
     let active_console = active_console_session_id();
     unsafe {
@@ -157,23 +196,24 @@ fn find_launch_target() -> Option<LaunchTarget> {
             return active_console.map(LaunchTarget::SystemConsole);
         }
         let sessions = std::slice::from_raw_parts(info, count as usize);
-        let mut candidates: Vec<(u32, String, bool)> = Vec::with_capacity(sessions.len());
+        let mut candidates: Vec<(u32, String, bool, bool)> = Vec::with_capacity(sessions.len());
         for s in sessions {
             if s.State != WTSActive {
                 continue;
             }
-            // 令牌取得到才算真的登录了（console 锁屏/LogonUI 界面取不到）。
+            // 令牌取得到才算真的登录了（console LogonUI 界面取不到）。
             let mut token = HANDLE::default();
             let token_ok = WTSQueryUserToken(s.SessionId, &mut token).is_ok();
             if token_ok {
                 let _ = CloseHandle(token);
             }
+            let locked = token_ok && session_is_locked(s.SessionId);
             let name = if s.pWinStationName.is_null() {
                 String::new()
             } else {
                 s.pWinStationName.to_string().unwrap_or_default()
             };
-            candidates.push((s.SessionId, name, token_ok));
+            candidates.push((s.SessionId, name, token_ok, locked));
         }
         WTSFreeMemory(info as *mut c_void);
         pick_launch_target(&candidates, active_console)
@@ -602,8 +642,52 @@ unsafe fn read_env_block(ptr: *const core::ffi::c_void) -> Vec<u16> {
     std::slice::from_raw_parts(base, len).to_vec()
 }
 
+/// 从环境变量块里提取指定键（不区分大小写）。
+fn find_env_var(utf16: &[u16], want_key: &str) -> Option<String> {
+    let mut pos = 0;
+    while pos < utf16.len() {
+        let end = match utf16[pos..].iter().position(|&c| c == 0) {
+            Some(0) => break,
+            Some(rel) => pos + rel,
+            None => utf16.len(),
+        };
+        let entry = String::from_utf16_lossy(&utf16[pos..end]);
+        pos = end + 1;
+        if let Some((k, v)) = entry.split_once('=') {
+            if k.eq_ignore_ascii_case(want_key) && !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 当以 `SYSTEM` 代理接管一个已登录但锁屏的用户会话时，提取该用户的
+/// `<LOCALAPPDATA>\MobiHop\remote-desktop` 作为共享 `MRD_DATA_DIR`，
+/// 确保锁屏切换后 TLS 指纹（host-identity.json）、自启配置与日志完全一致。
+unsafe fn shared_data_dir_for_locked_session(session_id: u32) -> Option<String> {
+    let mut user_tok_raw = HANDLE::default();
+    if WTSQueryUserToken(session_id, &mut user_tok_raw).is_err() {
+        return None;
+    }
+    let user_tok = OwnedHandle::from_raw(user_tok_raw);
+    let mut env_block: *mut core::ffi::c_void = null_mut();
+    let ok = CreateEnvironmentBlock(&mut env_block, Some(user_tok.get()), false).is_ok()
+        && !env_block.is_null();
+    if !ok {
+        return None;
+    }
+    let base = read_env_block(env_block);
+    let _ = DestroyEnvironmentBlock(env_block);
+    let local_appdata = find_env_var(&base, "LOCALAPPDATA")?;
+    Some(format!("{local_appdata}\\MobiHop\\remote-desktop"))
+}
+
 /// 为交互用户会话构造合并后的 Unicode 环境块；失败返回 `None`（回退继承父环境）。
-unsafe fn build_interactive_env_block(primary: HANDLE) -> Option<Vec<u16>> {
+unsafe fn build_interactive_env_block(
+    primary: HANDLE,
+    extra_overlays: &[(String, String)],
+) -> Option<Vec<u16>> {
     let mut env_block: *mut core::ffi::c_void = null_mut();
     let ok = CreateEnvironmentBlock(&mut env_block, Some(primary), false).is_ok()
         && !env_block.is_null();
@@ -612,9 +696,10 @@ unsafe fn build_interactive_env_block(primary: HANDLE) -> Option<Vec<u16>> {
     }
     let base = read_env_block(env_block);
     let _ = DestroyEnvironmentBlock(env_block);
-    let overlays: Vec<(String, String)> = std::env::vars()
+    let mut overlays: Vec<(String, String)> = std::env::vars()
         .filter(|(k, _)| should_inherit_parent_env_var(k))
         .collect();
+    overlays.extend(extra_overlays.iter().cloned());
     Some(merge_env_block(&base, &overlays))
 }
 
@@ -761,7 +846,15 @@ pub fn relaunch_in_interactive_session() -> Result<(), String> {
         };
         let mut pi = PROCESS_INFORMATION::default();
         // 基于目标交互用户环境块合并 MHOP_*/MRD_*，确保子进程收到 MHOP_COMPANION=1 等标识。
-        let merged_env = build_interactive_env_block(primary.get());
+        // 锁屏切到 SYSTEM Winlogon 代理时，同步注入原登录用户的 MRD_DATA_DIR 保持指纹与配置一致。
+        let mut extra_overlays: Vec<(String, String)> = Vec::new();
+        if is_system_console {
+            if let Some(dir) = shared_data_dir_for_locked_session(session_id) {
+                eprintln!("[rd] SYSTEM Winlogon 代理复用用户数据目录：{dir}");
+                extra_overlays.push(("MRD_DATA_DIR".into(), dir));
+            }
+        }
+        let merged_env = build_interactive_env_block(primary.get(), &extra_overlays);
         let env_arg = merged_env.as_ref().map(|b| b.as_ptr() as *const _);
         let creation_flags = CREATE_NO_WINDOW
             | if merged_env.is_some() {
@@ -908,33 +1001,47 @@ pub fn relaunch_in_interactive_session() -> Result<(), String> {
             });
         }
 
-        // 若是以 SYSTEM 控制台登录代理模式启动：监控物理控制台会话切换
-        // （例如用户在 Session 2 的 LogonUI 输入密码后切回既有的 Session 1），
-        // 一旦控制台切走即退出代理，交由宿主自动按新会话重新拉起。
+        // 双向会话监控（1.5s 轮询）：
+        // - SYSTEM 控制台代理：物理控制台切走时退出，由宿主按新会话重拉；
+        // - UserSession：连续 2 次（约 3s 防抖）检测到锁屏时主动退出，由宿主切到 SYSTEM Winlogon 代理，
+        //   彻底解决锁屏后远程桌面黑屏超时、永久失联问题。
         let watch_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let watch_handle = if is_system_console {
+        let watch_handle = {
             let done_t = watch_done.clone();
             let child_proc_raw = pi.hProcess.0 as usize;
             Some(std::thread::spawn(move || {
+                let mut locked_streak = 0u32;
                 while !done_t.load(std::sync::atomic::Ordering::Relaxed) {
-                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
                     if done_t.load(std::sync::atomic::Ordering::Relaxed) {
                         break;
                     }
-                    if let Some(now_sid) = active_console_session_id() {
-                        if now_sid != session_id {
+                    if is_system_console {
+                        if let Some(now_sid) = active_console_session_id() {
+                            if now_sid != session_id {
+                                eprintln!(
+                                    "[rd] 物理控制台会话切换 old={session_id} new={now_sid}，终止旧 Winlogon 代理以重拉"
+                                );
+                                let h = HANDLE(child_proc_raw as *mut c_void);
+                                let _ = TerminateProcess(h, 0);
+                                break;
+                            }
+                        }
+                    } else if session_is_locked(session_id) {
+                        locked_streak += 1;
+                        if locked_streak >= 2 {
                             eprintln!(
-                                "[rd] 物理控制台会话切换 old={session_id} new={now_sid}，终止旧 Winlogon 代理以重拉"
+                                "[rd] 检测到用户会话锁屏 session={session_id}，终止用户态伴生进程以切至 SYSTEM Winlogon 代理"
                             );
                             let h = HANDLE(child_proc_raw as *mut c_void);
                             let _ = TerminateProcess(h, 0);
                             break;
                         }
+                    } else {
+                        locked_streak = 0;
                     }
                 }
             }))
-        } else {
-            None
         };
 
         // 子 stdout → 父 stdout。
@@ -1013,24 +1120,38 @@ mod pick_session_tests {
     }
 
     #[test]
-    fn pick_launch_target_uses_system_console_only_when_no_user_session_available() {
+    fn pick_launch_target_uses_system_console_when_locked_or_no_user_session() {
         use super::{pick_launch_target, LaunchTarget};
 
-        // 1) 控制台已登录 ⇒ 仍走最小权限 UserSession。
-        let logged_in = vec![cand(1, "RDP-Tcp#0", true), cand(2, "Console", true)];
+        let cand_lock =
+            |id: u32, name: &str, ok: bool, locked: bool| (id, name.to_string(), ok, locked);
+
+        // 1) 控制台已登录且未锁屏 ⇒ 走最小权限 UserSession。
+        let logged_in = vec![
+            cand_lock(1, "RDP-Tcp#0", true, false),
+            cand_lock(2, "Console", true, false),
+        ];
         assert_eq!(
             pick_launch_target(&logged_in, Some(2)),
             Some(LaunchTarget::UserSession(2))
         );
-        // 2) 控制台锁屏/LogonUI 但仍有活跃 RDP ⇒ 不抢占活跃 RDP。
-        let active_rdp = vec![cand(2, "Console", false), cand(1, "RDP-Tcp#0", true)];
+        // 2) 控制台锁屏但仍有未锁屏的活跃 RDP ⇒ 不抢占活跃 RDP。
+        let active_rdp = vec![
+            cand_lock(2, "Console", true, true),
+            cand_lock(1, "RDP-Tcp#0", true, false),
+        ];
         assert_eq!(
             pick_launch_target(&active_rdp, Some(2)),
             Some(LaunchTarget::UserSession(1))
         );
-        // 3) 物理控制台处于 LogonUI（无任何可取令牌的活跃会话，包括 Session 1 已 Disc 的场景）
-        //    ⇒ 以 SYSTEM 控制台代理进入 Winlogon。
-        let logon_only = vec![cand(2, "Console", false)];
+        // 3) 控制台已登录但处于锁屏态且无其他未锁屏会话 ⇒ 切 SYSTEM 控制台代理进入 Winlogon。
+        let locked_console = vec![cand_lock(2, "Console", true, true)];
+        assert_eq!(
+            pick_launch_target(&locked_console, Some(2)),
+            Some(LaunchTarget::SystemConsole(2))
+        );
+        // 4) 物理控制台处于 LogonUI（无任何可取令牌的活跃会话）⇒ SYSTEM 控制台代理。
+        let logon_only = vec![cand_lock(2, "Console", false, false)];
         assert_eq!(
             pick_launch_target(&logon_only, Some(2)),
             Some(LaunchTarget::SystemConsole(2))
@@ -1039,7 +1160,7 @@ mod pick_session_tests {
             pick_launch_target(&[], Some(2)),
             Some(LaunchTarget::SystemConsole(2))
         );
-        // 4) 无效控制台会话 ID（0 或 u32::MAX）绝不误拉进 session 0。
+        // 5) 无效控制台会话 ID（0 或 u32::MAX）绝不误拉进 session 0。
         assert_eq!(pick_launch_target(&[], Some(0)), None);
         assert_eq!(pick_launch_target(&[], Some(u32::MAX)), None);
         assert_eq!(pick_launch_target(&[], None), None);

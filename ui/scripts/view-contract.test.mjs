@@ -1368,3 +1368,50 @@ test('页面细节修正：无孤立分号、冻结范围、拓扑端口文本�
   assert.match(read('src/components/RelayCapacityCard.tsx'), /className=\{compact \? undefined : 'h-full'\}/);
   assert.match(read('src/api/types.ts'), /profileIcon\?: string \| null;/);
 });
+
+test('远程智能体会话工作台：设备折叠、全屏侧栏、操作菜单、向上快捷键、WebUI 凭据与 PowerShell profile 修复', () => {
+  const view = read('src/views/RemoteAgentView.tsx');
+  assert.match(view, /collapsedPeers/);
+  assert.match(view, /aria-expanded=\{!collapsed\}/);
+  assert.match(view, /remote\.collapsePeer/);
+  assert.match(view, /remote\.sessionActions/);
+  assert.match(view, /<TerminalViewer[\s\S]{0,400}?meta=\{/);
+  // 原先顶部单独的四个按钮不再作为独立工具栏渲染，统一收进标签栏右侧菜单。
+  assert.doesNotMatch(view, /disabled=\{busy \|\| status !== 'open' \|\| !writable\}\s+onClick=\{\(\) => void handleInterrupt\(\)\}/);
+  // 全屏时也保留侧栏开合按钮，并让侧栏参与全屏 flex 布局。
+  assert.doesNotMatch(view, /\{!fullscreen \? \([\s\S]{0,220}?remote\.collapseSidebar/);
+  assert.match(view, /fullscreen\s*\?\s*'flex min-h-0 flex-1 flex-col gap-4 md:flex-row'/);
+  assert.match(view, /fullscreen \? 'w-full shrink-0 overflow-y-auto md:w-\[280px\] md:max-w-\[42vw\]' : ''/);
+  assert.match(view, /onActionsChange=\{handleTuiActions\}/);
+
+  const terminal = read('src/components/TerminalViewer.tsx');
+  assert.match(terminal, /meta\?: ReactNode/);
+  assert.match(terminal, /bottom-full left-0 right-0/);
+  assert.match(terminal, /terminal\.scLeft/);
+  assert.match(terminal, /terminal\.scRight/);
+  assert.match(terminal, /left: \['\\x1b\[D', '\\x1bOD'\]/);
+  assert.match(terminal, /right: \['\\x1b\[C', '\\x1bOC'\]/);
+  for (const locale of ['zh-CN', 'en-US']) {
+    const dict = read(`src/i18n/locales/${locale}/agents.ts`);
+    assert.match(dict, /'terminal\.scLeft'/);
+    assert.match(dict, /'terminal\.scRight'/);
+    assert.match(dict, /'remote\.collapsePeer'/);
+  }
+
+  // 5. Windows 通用 Shell 默认与旧配置迁移都必须禁用 PowerShell profile。
+  const providers = read('../crates/mobihop-host/src/providers.rs');
+  assert.match(providers, /"-NoProfile"\.into\(\)/);
+  const harness = read('../crates/mobihop-host/src/harness.rs');
+  assert.match(harness, /ensure_windows_shell_no_profile/);
+  assert.match(harness, /if info\.id == "shell"[\s\S]{0,180}?ensure_windows_shell_no_profile/);
+
+  // 4. OpenCode WebUI 需要捕获启动输出里的 server password 并透传 Authorization/Cookie。
+  assert.match(harness, /"opencode" => BuiltinProfile[\s\S]{0,1400}?requires_cookie_isolation: true/);
+  const capture = read('../crates/mobihop-host/src/web_capture.rs');
+  assert.match(capture, /pub fn parse_server_password/);
+  assert.match(capture, /pub fn attach_launch_password/);
+  assert.match(capture, /PASSWORD_LINE_GRACE/);
+  const remoteHost = read('../crates/mobihop-node/src/remote_host.rs');
+  assert.match(remoteHost, /web_launch_paths/);
+  assert.match(remoteHost, /remembered_launch_path/);
+});

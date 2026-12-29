@@ -2652,6 +2652,7 @@ async fn run_streaming_session(
     #[cfg_attr(not(windows), allow(unused_variables))] privacy_image: Option<PathBuf>,
     follow_viewer_resolution: bool,
 ) {
+    let _active_session_guard = crate::enter_active_session();
     let keyframe_req = Arc::new(AtomicBool::new(true));
     let shared_dir_downloads = Arc::new(tokio::sync::Semaphore::new(2));
     let mut display_guard = layout_guard::DisplayLayoutGuard::capture();
@@ -3068,6 +3069,8 @@ async fn run_streaming_session(
     let mut last_clip_fp: Option<String> = None;
     let mut last_clip_seq: Option<u32> = crate::clipboard::clipboard_sequence_number();
     let mut last_abr_diag_ms = 0u64;
+    let mut capture_blocked_since: Option<std::time::Instant> = None;
+    let mut last_capture_status_at: Option<std::time::Instant> = None;
     // Phase 3：延迟拉取式剪贴板——复制只发清单，拉取时再按块传输。
     let mut outgoing_clip_offer: Option<Arc<crate::clipboard_offer::LocalClipboardOffer>> = None;
     let mut viewer_clip_offer: Option<crate::clipboard_offer::ClipboardOffer> = None;
@@ -4197,11 +4200,23 @@ async fn run_streaming_session(
                             continue;
                         }
                         if want_files {
-                            for entry in local.offer.files.iter().filter(|e| !e.is_dir) {
-                                let Some(path) = local.path_for(&entry.entry_id).map(PathBuf::from)
-                                else {
-                                    continue;
-                                };
+                            let file_jobs: Vec<(String, String, PathBuf, u64)> = local
+                                .offer
+                                .files
+                                .iter()
+                                .filter(|e| !e.is_dir)
+                                .filter_map(|entry| {
+                                    local.path_for(&entry.entry_id).map(|p| {
+                                        (
+                                            entry.entry_id.clone(),
+                                            entry.rel_path.clone(),
+                                            p.to_path_buf(),
+                                            entry.size,
+                                        )
+                                    })
+                                })
+                                .collect();
+                            if !file_jobs.is_empty() {
                                 let ctrl_tx = channel.ctrl_tx.clone();
                                 let qdelay = channel.queue_delay_ms.clone();
                                 let congested = net_congested.clone();
@@ -4209,24 +4224,29 @@ async fn run_streaming_session(
                                 let gstop = global_stop.clone();
                                 let control = session_control.clone();
                                 let offer_id = offer_id.clone();
-                                let entry_id = entry.entry_id.clone();
-                                let rel_path = entry.rel_path.clone();
-                                let total = entry.size;
                                 tokio::spawn(async move {
-                                    stream_clipboard_file(
-                                        ctrl_tx,
-                                        qdelay,
-                                        congested,
-                                        stop,
-                                        gstop,
-                                        control,
-                                        offer_id,
-                                        entry_id,
-                                        rel_path,
-                                        path,
-                                        total,
-                                    )
-                                    .await;
+                                    for (entry_id, rel_path, path, total) in file_jobs {
+                                        if stop.load(Ordering::Relaxed)
+                                            || gstop.load(Ordering::Relaxed)
+                                            || !control.load(Ordering::Relaxed)
+                                        {
+                                            break;
+                                        }
+                                        stream_clipboard_file(
+                                            ctrl_tx.clone(),
+                                            qdelay.clone(),
+                                            congested.clone(),
+                                            stop.clone(),
+                                            gstop.clone(),
+                                            control.clone(),
+                                            offer_id.clone(),
+                                            entry_id,
+                                            rel_path,
+                                            path,
+                                            total,
+                                        )
+                                        .await;
+                                    }
                                 });
                             }
                         }
@@ -4254,6 +4274,76 @@ async fn run_streaming_session(
                                 });
                             }
                         }
+                    }
+                    ControlMsg::ClipboardStageDirs { offer_id } => {
+                        let mut ok = false;
+                        let mut saved_path: Option<String> = None;
+                        let message;
+                        if !session_control.load(Ordering::Acquire) {
+                            message = "control permission required to write host clipboard".into();
+                        } else if let Some(offer) =
+                            viewer_clip_offer.as_ref().filter(|o| o.offer_id == offer_id)
+                        {
+                            let batch = transfer_dir.join("clipboard").join(format!(
+                                "batch-{}-{}",
+                                now_epoch_ms(),
+                                &random_token_128()[..6]
+                            ));
+                            let mut dirs_to_create = Vec::new();
+                            let mut roots = Vec::new();
+                            for e in offer.files.iter().filter(|e| e.is_dir) {
+                                let p = batch.join(e.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+                                dirs_to_create.push(p);
+                                if let Some(top) = e.rel_path.split('/').next() {
+                                    let root = batch.join(top);
+                                    if !roots.contains(&root) {
+                                        roots.push(root);
+                                    }
+                                }
+                            }
+                            if roots.is_empty() {
+                                message = "clipboard offer contains no directories".into();
+                            } else {
+                                let roots_w = roots.clone();
+                                let batch_io = batch.clone();
+                                let staged = tokio::task::spawn_blocking(move || {
+                                    std::fs::create_dir_all(&batch_io).map_err(|e| {
+                                        format!("create clipboard batch dir failed: {e}")
+                                    })?;
+                                    for p in dirs_to_create {
+                                        std::fs::create_dir_all(&p).map_err(|e| {
+                                            format!("create clipboard dir failed: {e}")
+                                        })?;
+                                    }
+                                    crate::clipboard::write_system_files(&roots_w)
+                                })
+                                .await
+                                .unwrap_or_else(|e| Err(format!("stage dirs task failed: {e}")));
+                                match staged {
+                                    Ok(()) => {
+                                        suppress_clipboard_offer_once = true;
+                                        ok = true;
+                                        saved_path = Some(batch.to_string_lossy().into_owned());
+                                        message = "clipboard directories staged".into();
+                                    }
+                                    Err(e) => {
+                                        message = e;
+                                    }
+                                }
+                            }
+                        } else {
+                            message = "clipboard stage dirs does not match a known offer".into();
+                        }
+                        let _ = channel
+                            .ctrl_tx
+                            .send(ControlMsg::ClipboardTransferDone {
+                                transfer_id: format!("dirs-{offer_id}"),
+                                offer_id,
+                                ok,
+                                saved_path,
+                                message,
+                            })
+                            .await;
                     }
                     ControlMsg::ClipboardUploadBegin {
                         transfer_id,
@@ -4471,15 +4561,31 @@ async fn run_streaming_session(
                                 return Ok(false);
                             }
                             if let Some(expected) = expected.as_deref() {
+                                use sha2::Digest;
+                                use std::io::Read as _;
                                 let expected = crate::clipboard_offer::parse_sha256_hex(expected)
                                     .map_err(|_| {
                                         "clipboard file checksum mismatch".to_string()
                                     })?;
-                                let bytes =
-                                    std::fs::read(&saved_for_check).map_err(|_| {
+                                let mut reader = std::fs::File::open(&saved_for_check)
+                                    .map_err(|_| "clipboard file checksum mismatch".to_string())?;
+                                let mut hasher = sha2::Sha256::new();
+                                let mut buf = [0u8; 64 * 1024];
+                                loop {
+                                    let n = reader.read(&mut buf).map_err(|_| {
                                         "clipboard file checksum mismatch".to_string()
                                     })?;
-                                if crate::clipboard_offer::sha256_hex(&bytes) != expected {
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    hasher.update(&buf[..n]);
+                                }
+                                let actual: String = hasher
+                                    .finalize()
+                                    .iter()
+                                    .map(|b| format!("{b:02x}"))
+                                    .collect();
+                                if actual != expected {
                                     return Err("clipboard file checksum mismatch".into());
                                 }
                             }
@@ -5614,6 +5720,23 @@ async fn run_streaming_session(
                 }
             }
             _ = abr_tick.tick() => {
+                if controls.capture_blocked.load(Ordering::Acquire) {
+                    let since = *capture_blocked_since.get_or_insert_with(std::time::Instant::now);
+                    if since.elapsed() >= Duration::from_secs(2)
+                        && last_capture_status_at
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+                    {
+                        last_capture_status_at = Some(std::time::Instant::now());
+                        let _ = channel.ctrl_tx.try_send(ControlMsg::ActionResult {
+                            action: "capture_status".into(),
+                            ok: false,
+                            message: "被控端处于锁屏/安全桌面或显示切换中，正在自动恢复…".into(),
+                        });
+                    }
+                } else {
+                    capture_blocked_since = None;
+                    last_capture_status_at = None;
+                }
                 let errs_now = video_send_errors.load(Ordering::Relaxed);
                 let send_failed = errs_now > last_send_errors;
                 last_send_errors = errs_now;

@@ -250,6 +250,7 @@ pub enum MenuItem {
     Toggle {
         cmd_id: u32,
         label: String,
+        hint: String,
         on: bool,
         disabled: bool,
     },
@@ -856,6 +857,7 @@ impl D2dUiEngine {
                     }
                     MenuItem::Toggle {
                         label,
+                        hint,
                         on,
                         disabled,
                         ..
@@ -872,6 +874,16 @@ impl D2dUiEngine {
                                 );
                             }
                         }
+                        let tr_w = 34.0f32;
+                        let tr_h = 18.0f32;
+                        let tr_r = w_dip - MENU_PAD_DIP - 10.0;
+                        let tr_l = tr_r - tr_w;
+                        let tr_t = (row.top + row.bottom - tr_h) * 0.5;
+                        let label_right = if hint.is_empty() {
+                            tr_l - 8.0
+                        } else {
+                            tr_l - 94.0
+                        };
                         let col = if *disabled {
                             palette::TEXT_MUTED
                         } else {
@@ -885,7 +897,7 @@ impl D2dUiEngine {
                                 &D2D_RECT_F {
                                     left: MENU_PAD_DIP + 12.0,
                                     top: row.top,
-                                    right: w_dip - MENU_PAD_DIP - 52.0,
+                                    right: label_right,
                                     bottom: row.bottom,
                                 },
                                 &b,
@@ -893,12 +905,25 @@ impl D2dUiEngine {
                                 DWRITE_MEASURING_MODE_NATURAL,
                             );
                         }
+                        if !hint.is_empty() {
+                            if let Some(b) = brush(palette::TEXT_MUTED) {
+                                let wide: Vec<u16> = hint.encode_utf16().collect();
+                                rt.DrawText(
+                                    &wide,
+                                    &self.font_hint_right,
+                                    &D2D_RECT_F {
+                                        left: tr_l - 96.0,
+                                        top: row.top,
+                                        right: tr_l - 8.0,
+                                        bottom: row.bottom,
+                                    },
+                                    &b,
+                                    windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                                    DWRITE_MEASURING_MODE_NATURAL,
+                                );
+                            }
+                        }
                         // 圆润 Toggle 开关轨道 + 白色圆钮
-                        let tr_w = 34.0f32;
-                        let tr_h = 18.0f32;
-                        let tr_r = w_dip - MENU_PAD_DIP - 10.0;
-                        let tr_l = tr_r - tr_w;
-                        let tr_t = (row.top + row.bottom - tr_h) * 0.5;
                         let track_col = if *on {
                             palette::TRACK_ON
                         } else {

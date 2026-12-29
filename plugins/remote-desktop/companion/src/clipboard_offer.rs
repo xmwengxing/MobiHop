@@ -13,11 +13,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// 单次剪贴板清单最多条目数（文件 + 目录）。
-pub const MAX_CLIPBOARD_ENTRIES: usize = 512;
+pub const MAX_CLIPBOARD_ENTRIES: usize = 2048;
 /// 清单最大目录深度。
-pub const MAX_CLIPBOARD_DEPTH: usize = 8;
-/// 单次清单总字节上限（与收件箱单文件上限一致）。
-pub const MAX_CLIPBOARD_OFFER_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_CLIPBOARD_DEPTH: usize = 16;
+/// 单次清单总字节上限（与收件箱单文件上限一致：2 GiB）。
+pub const MAX_CLIPBOARD_OFFER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// 剪贴板图片上限（DIB/原始 RGBA 字节）。
 pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 

@@ -11,7 +11,7 @@
  * - OSC 52 剪贴板序列在客户端解析；移动端提供底部快捷按键。
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
@@ -76,11 +76,13 @@ interface Props {
   writable: boolean;
   /** 容器自定义尺寸样式（默认 h-72）。 */
   className?: string;
+  /** 底部状态栏左侧附加信息（设备 / Harness、连接与控制状态等），由父组件组合。 */
+  meta?: ReactNode;
   onFrame?: (frame: TerminalFrame) => void;
   onHandle?: (handle: TerminalViewerHandle | null) => void;
 }
 
-export function TerminalViewer({ socket, writable, className, onFrame, onHandle }: Props) {
+export function TerminalViewer({ socket, writable, className, meta, onFrame, onHandle }: Props) {
   const { locale } = useI18n();
   const ta = (key: AgentsMessageKey, params?: MessageParams) => tAgents(key, params, locale);
   const taRef = useRef(ta);
@@ -371,24 +373,31 @@ export function TerminalViewer({ socket, writable, className, onFrame, onHandle 
     return () => socket.removeEventListener('message', onMessage);
   }, [socket, scheduleFit, copyFromTerminal]);
 
-  const shortcuts: Array<{ key: string; labelKey: AgentsMessageKey; data: string; cursor?: 'up' | 'down' }> = [
+  type ShortcutCursor = 'up' | 'down' | 'left' | 'right';
+  const shortcuts: Array<{ key: string; labelKey: AgentsMessageKey; data: string; cursor?: ShortcutCursor }> = [
     { key: 'esc', labelKey: 'terminal.scEsc', data: '\x1b' },
     { key: 'ctrl-c', labelKey: 'terminal.scCtrlC', data: '\x03' },
     { key: 'tab', labelKey: 'terminal.scTab', data: '\t' },
     { key: 'up', labelKey: 'terminal.scUp', data: '\x1b[A', cursor: 'up' },
     { key: 'down', labelKey: 'terminal.scDown', data: '\x1b[B', cursor: 'down' },
+    { key: 'left', labelKey: 'terminal.scLeft', data: '\x1b[D', cursor: 'left' },
+    { key: 'right', labelKey: 'terminal.scRight', data: '\x1b[C', cursor: 'right' },
     { key: 'yes', labelKey: 'terminal.scYes', data: 'y\r' },
     { key: 'no', labelKey: 'terminal.scNo', data: 'n\r' },
   ];
 
-  function sendShortcut(item: { data: string; cursor?: 'up' | 'down' }) {
+  function sendShortcut(item: { data: string; cursor?: ShortcutCursor }) {
     if (!writable) return;
     let data = item.data;
     if (item.cursor) {
       const appCursor = termRef.current?.modes.applicationCursorKeysMode ?? false;
-      data = item.cursor === 'up'
-        ? (appCursor ? '\x1bOA' : '\x1b[A')
-        : (appCursor ? '\x1bOB' : '\x1b[B');
+      const sequences: Record<ShortcutCursor, [string, string]> = {
+        up: ['\x1b[A', '\x1bOA'],
+        down: ['\x1b[B', '\x1bOB'],
+        left: ['\x1b[D', '\x1bOD'],
+        right: ['\x1b[C', '\x1bOC'],
+      };
+      data = sequences[item.cursor][appCursor ? 1 : 0];
     }
     handleRef.current?.sendInput(data);
     termRef.current?.focus();
@@ -403,17 +412,32 @@ export function TerminalViewer({ socket, writable, className, onFrame, onHandle 
         {/* 内层是 xterm 的唯一父级，尺寸严格等于内容区，避免终端画布溢出被裁切。 */}
         <div ref={mountRef} className="min-h-0 min-w-0 flex-1 overflow-hidden" />
       </div>
-      <div className="flex flex-wrap items-center gap-1.5 border-t border-[var(--console-border)] bg-black/20 px-2 py-1.5">
+      <div className="relative flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-[var(--console-border)] bg-black/20 px-2 py-1.5">
+        {meta ? (
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 text-[11px]">
+            {meta}
+          </div>
+        ) : null}
+        {clipboardNotice ? (
+          <span role="status" className="shrink-0 text-[11px] text-cyan-300">
+            {clipboardNotice}
+          </span>
+        ) : null}
         <button
           type="button"
           onClick={() => setShortcutsOpen((value) => !value)}
-          className="rounded border border-slate-700 px-2 py-1 text-[11px] text-slate-300 hover:border-slate-500"
+          className="shrink-0 rounded border border-slate-700 px-2 py-1 text-[11px] text-slate-300 hover:border-slate-500"
           aria-expanded={shortcutsOpen}
         >
           {shortcutsOpen ? ta('terminal.hideShortcuts') : ta('terminal.showShortcuts')}
         </button>
-        {shortcutsOpen
-          ? shortcuts.map((item) => (
+        {shortcutsOpen ? (
+          <div
+            role="group"
+            aria-label={ta('terminal.showShortcuts')}
+            className="absolute bottom-full left-0 right-0 z-20 mb-1.5 flex max-h-40 flex-wrap gap-1.5 overflow-y-auto rounded-lg border border-slate-700 bg-slate-950/95 p-2 shadow-xl backdrop-blur"
+          >
+            {shortcuts.map((item) => (
               <button
                 key={item.key}
                 type="button"
@@ -424,12 +448,8 @@ export function TerminalViewer({ socket, writable, className, onFrame, onHandle 
               >
                 {ta(item.labelKey)}
               </button>
-            ))
-          : null}
-        {clipboardNotice ? (
-          <span role="status" className="ml-auto text-[11px] text-cyan-300">
-            {clipboardNotice}
-          </span>
+            ))}
+          </div>
         ) : null}
       </div>
     </div>

@@ -11,12 +11,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
+  ChevronDown,
   ExternalLink,
   FolderOpen,
   Globe2,
   Laptop,
   Maximize2,
   Minimize2,
+  MoreVertical,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
@@ -118,6 +120,16 @@ interface WebWorkspaceTab {
 
 type WorkspaceTab = TuiWorkspaceTab | WebWorkspaceTab;
 
+/** 活跃 TUI 工作区暴露给顶部操作菜单的状态与动作（中断 / 重连 / 结束会话）。 */
+interface TuiPaneActions {
+  tabId: string;
+  busy: boolean;
+  canInterrupt: boolean;
+  interrupt: () => void;
+  reconnect: () => void;
+  terminate: () => void;
+}
+
 interface LaunchTarget {
   scope: 'local' | 'remote';
   peer: string;
@@ -203,6 +215,7 @@ function TerminalTabPane({
   sessionState,
   controller,
   onTerminate,
+  onActionsChange,
 }: {
   tab: TuiWorkspaceTab;
   active: boolean;
@@ -210,6 +223,7 @@ function TerminalTabPane({
   sessionState: string;
   controller: string | null;
   onTerminate: () => Promise<void>;
+  onActionsChange: (tabId: string, actions: Omit<TuiPaneActions, 'tabId'> | null) => void;
 }) {
   const { locale } = useI18n();
   const ta = (key: AgentsMessageKey, params?: MessageParams) => tAgents(key, params, locale);
@@ -224,6 +238,8 @@ function TerminalTabPane({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [reconnectSeq, setReconnectSeq] = useState(0);
   const [busy, setBusy] = useState(false);
+  const onTerminateRef = useRef(onTerminate);
+  onTerminateRef.current = onTerminate;
 
   useEffect(() => {
     let disposed = false;
@@ -360,78 +376,22 @@ function TerminalTabPane({
 
   const badge = stateBadge(sessionState, ta);
 
+  useEffect(() => {
+    if (!active) return;
+    onActionsChange(tab.id, {
+      busy,
+      canInterrupt: !busy && status === 'open' && writable,
+      interrupt: () => void handleInterrupt(),
+      reconnect: () => setReconnectSeq((n) => n + 1),
+      terminate: () => void onTerminateRef.current(),
+    });
+    return () => onActionsChange(tab.id, null);
+    // handleInterrupt 的闭包只依赖下方列出的稳定输入；此处避免函数身份变化触发重复注册。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, tab.id, busy, status, writable, onActionsChange]);
+
   return (
     <div className={active ? 'flex min-h-0 flex-1 flex-col gap-3' : 'hidden'}>
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2">
-        <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
-          <span className="font-semibold text-slate-100">{tab.deviceLabel}</span>
-          <span className="text-slate-500">/</span>
-          <span className="font-medium text-cyan-200">{tab.harnessLabel}</span>
-          <span className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 text-[11px] ${badge.pill}`}>
-            <span className={`h-1.5 w-1.5 rounded-full ${badge.dot}`} aria-hidden="true" />
-            {status === 'connecting' ? ta('remote.statusConnecting') : status === 'open' ? badge.label : ta('remote.statusDisconnected')}
-          </span>
-          {tab.workspace ? (
-            <span className="max-w-[260px] truncate font-mono text-[11px] text-slate-400" title={tab.workspace}>
-              {tab.workspace}
-            </span>
-          ) : null}
-          <span
-            className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] ${
-              writable
-                ? 'border-cyan-500/40 bg-cyan-500/10 text-cyan-200'
-                : 'border-amber-500/40 bg-amber-500/10 text-amber-200'
-            }`}
-          >
-            {writable
-              ? ta('remote.controlHolding')
-              : ta('remote.readOnlyObserve', { holder: controller || peerController || ta('remote.unknownHolder') })}
-          </span>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={busy || status !== 'open' || !writable}
-            onClick={() => void handleInterrupt()}
-            className="console-button"
-          >
-            {ta('remote.interrupt')}
-          </button>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => setReconnectSeq((n) => n + 1)}
-            className="console-button"
-          >
-            <RotateCw aria-hidden="true" className="h-3.5 w-3.5" />
-            {ta('remote.reconnect')}
-          </button>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void onTerminate()}
-            className="console-button console-danger"
-          >
-            <Square aria-hidden="true" className="h-3.5 w-3.5" />
-            {ta('remote.terminate')}
-          </button>
-        </div>
-      </div>
-
-      {readOnlyNotice ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
-          <span>{readOnlyNotice}</span>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void handleTakeControl()}
-            className="console-button"
-          >
-            {ta('remote.takeControl')}
-          </button>
-        </div>
-      ) : null}
-
       {errorMsg ? (
         <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
           {errorMsg}
@@ -442,7 +402,47 @@ function TerminalTabPane({
         socket={socket}
         writable={writable && status === 'open'}
         onFrame={handleFrame}
-        className={fullscreen ? 'min-h-0 flex-1' : 'h-[540px]'}
+        className={fullscreen ? 'min-h-0 flex-1' : 'h-[600px]'}
+        meta={
+          <>
+            <span className="font-semibold text-slate-100">{tab.deviceLabel}</span>
+            <span className="text-slate-500">/</span>
+            <span className="font-medium text-cyan-200">{tab.harnessLabel}</span>
+            <span className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 text-[11px] ${badge.pill}`}>
+              <span className={`h-1.5 w-1.5 rounded-full ${badge.dot}`} aria-hidden="true" />
+              {status === 'connecting' ? ta('remote.statusConnecting') : status === 'open' ? badge.label : ta('remote.statusDisconnected')}
+            </span>
+            {tab.workspace ? (
+              <span className="max-w-[220px] truncate font-mono text-slate-400" title={tab.workspace}>
+                {tab.workspace}
+              </span>
+            ) : null}
+            <span
+              className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] ${
+                writable
+                  ? 'border-cyan-500/40 bg-cyan-500/10 text-cyan-200'
+                  : 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+              }`}
+            >
+              {writable
+                ? ta('remote.controlHolding')
+                : ta('remote.readOnlyObserve', { holder: controller || peerController || ta('remote.unknownHolder') })}
+            </span>
+            {readOnlyNotice ? (
+              <span className="inline-flex flex-wrap items-center gap-1.5 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[11px] text-amber-200">
+                <span>{readOnlyNotice}</span>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleTakeControl()}
+                  className="rounded border border-amber-400/50 px-1.5 py-0.5 text-[10px] text-amber-100 hover:border-amber-300 disabled:opacity-50"
+                >
+                  {ta('remote.takeControl')}
+                </button>
+              </span>
+            ) : null}
+          </>
+        }
       />
 
       {fullscreen ? null : (
@@ -665,6 +665,53 @@ export function RemoteAgentView({ tab = 'workspace', socket }: RemoteAgentViewPr
   const [fullscreen, setFullscreen] = useState(false);
   const [openTabs, setOpenTabs] = useState<WorkspaceTab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
+  /** 组网远程设备卡片折叠集合（按 nodeId，默认全部展开）。 */
+  const [collapsedPeers, setCollapsedPeers] = useState<Set<string>>(() => new Set());
+  /** 活跃 TUI 工作区上报的操作句柄（供标签栏操作菜单调用）。 */
+  const [tuiActions, setTuiActions] = useState<TuiPaneActions | null>(null);
+  const [sessionMenuOpen, setSessionMenuOpen] = useState(false);
+  const sessionMenuRef = useRef<HTMLDivElement>(null);
+
+  const handleTuiActions = useCallback(
+    (tabId: string, actions: Omit<TuiPaneActions, 'tabId'> | null) => {
+      setTuiActions((prev) => {
+        if (!actions) return prev?.tabId === tabId ? null : prev;
+        return { tabId, ...actions };
+      });
+    },
+    [],
+  );
+
+  const togglePeerCollapsed = useCallback((nodeId: string) => {
+    setCollapsedPeers((prev) => {
+      const next = new Set(prev);
+      if (next.has(nodeId)) next.delete(nodeId);
+      else next.add(nodeId);
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    setSessionMenuOpen(false);
+  }, [activeTabId, fullscreen]);
+
+  useEffect(() => {
+    if (!sessionMenuOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (sessionMenuRef.current && !sessionMenuRef.current.contains(event.target as Node)) {
+        setSessionMenuOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setSessionMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [sessionMenuOpen]);
 
   // 启动弹窗状态
   const [launchTarget, setLaunchTarget] = useState<LaunchTarget | null>(null);
@@ -1284,6 +1331,10 @@ export function RemoteAgentView({ tab = 'workspace', socket }: RemoteAgentViewPr
     );
   }
 
+  const activeTab = openTabs.find((item) => item.id === activeTabId) ?? null;
+  const activeTuiActions =
+    activeTab?.kind === 'tui' && tuiActions?.tabId === activeTab.id ? tuiActions : null;
+
   // 页签 1：会话工作台（默认）
   return (
     <div
@@ -1330,13 +1381,19 @@ export function RemoteAgentView({ tab = 'workspace', socket }: RemoteAgentViewPr
       ) : null}
 
       <div
-        className={`grid grid-cols-1 gap-4 ${
-          sidebarOpen && !fullscreen ? 'lg:grid-cols-[290px_minmax(0,1fr)]' : ''
-        } ${fullscreen ? 'flex flex-1 flex-col min-h-0' : ''}`}
+        className={
+          fullscreen
+            ? 'flex min-h-0 flex-1 flex-col gap-4 md:flex-row'
+            : `grid grid-cols-1 gap-4 ${sidebarOpen ? 'lg:grid-cols-[290px_minmax(0,1fr)]' : ''}`
+        }
       >
         {/* 左栏：全网设备与会话树 */}
-        {sidebarOpen && !fullscreen ? (
-          <aside className="flex flex-col gap-3 rounded-xl border border-slate-800 bg-slate-950/60 p-3">
+        {sidebarOpen ? (
+          <aside
+            className={`flex flex-col gap-3 rounded-xl border border-slate-800 bg-slate-950/60 p-3 ${
+              fullscreen ? 'w-full shrink-0 overflow-y-auto md:w-[280px] md:max-w-[42vw]' : ''
+            }`}
+          >
             <div className="flex items-center gap-2">
               <div className="relative flex-1">
                 <Search
@@ -1537,13 +1594,28 @@ export function RemoteAgentView({ tab = 'workspace', socket }: RemoteAgentViewPr
                       const peerLabel = peerDisplayName(peer);
                       const pathMeta = formatPeerPath(peer.pathTier, peer.rttMs, ta);
                       const activeSessions = peer.sessions.filter((s) => isActiveSessionState(s.state));
+                      const collapsed = collapsedPeers.has(peer.nodeId);
                       return (
                         <div
                           key={peer.nodeId}
-                          className="space-y-2 rounded-lg border border-slate-800/80 bg-slate-950/40 p-2.5"
+                          className="rounded-lg border border-slate-800/80 bg-slate-950/40"
                         >
-                          <div className="flex items-start justify-between gap-2">
-                            <div className="min-w-0">
+                          <button
+                            type="button"
+                            onClick={() => togglePeerCollapsed(peer.nodeId)}
+                            aria-expanded={!collapsed}
+                            aria-label={ta(collapsed ? 'remote.expandPeer' : 'remote.collapsePeer', {
+                              device: peerLabel,
+                            })}
+                            className="flex w-full items-start gap-2 rounded-lg p-2.5 text-left transition-colors hover:bg-slate-900/40"
+                          >
+                            <ChevronDown
+                              aria-hidden="true"
+                              className={`mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400 transition-transform ${
+                                collapsed ? '-rotate-90' : ''
+                              }`}
+                            />
+                            <div className="min-w-0 flex-1">
                               <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-100">
                                 <span
                                   className={`h-2 w-2 shrink-0 rounded-full ${peer.online ? 'bg-emerald-400' : 'bg-slate-500'}`}
@@ -1556,9 +1628,11 @@ export function RemoteAgentView({ tab = 'workspace', socket }: RemoteAgentViewPr
                                 {[peer.virtualIpv4, pathMeta].filter(Boolean).join(' · ') || ta('common.online')}
                               </p>
                             </div>
-                          </div>
+                          </button>
 
-                          {peer.error ? (
+                          {!collapsed ? (
+                            <div className="space-y-2 px-2.5 pb-2.5">
+                              {peer.error ? (
                             <p className="flex flex-wrap items-start gap-1.5 rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[11px] leading-relaxed text-amber-200">
                               <AlertCircle aria-hidden="true" className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                               <span className="min-w-0 flex-1">
@@ -1680,6 +1754,8 @@ export function RemoteAgentView({ tab = 'workspace', socket }: RemoteAgentViewPr
                               )}
                             </>
                           )}
+                            </div>
+                          ) : null}
                         </div>
                       );
                     })
@@ -1699,20 +1775,19 @@ export function RemoteAgentView({ tab = 'workspace', socket }: RemoteAgentViewPr
           {/* 标签栏 + 视图控制 */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-2.5">
             <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-              {!fullscreen ? (
-                <button
-                  type="button"
-                  aria-label={sidebarOpen ? ta('remote.collapseSidebar') : ta('remote.expandSidebar')}
-                  onClick={() => setSidebarOpen((v) => !v)}
-                  className="console-button px-2.5"
-                >
-                  {sidebarOpen ? (
-                    <PanelLeftClose aria-hidden="true" className="h-4 w-4" />
-                  ) : (
-                    <PanelLeftOpen aria-hidden="true" className="h-4 w-4" />
-                  )}
-                </button>
-              ) : null}
+              <button
+                type="button"
+                aria-label={sidebarOpen ? ta('remote.collapseSidebar') : ta('remote.expandSidebar')}
+                title={sidebarOpen ? ta('remote.collapseSidebar') : ta('remote.expandSidebar')}
+                onClick={() => setSidebarOpen((v) => !v)}
+                className="console-button px-2.5"
+              >
+                {sidebarOpen ? (
+                  <PanelLeftClose aria-hidden="true" className="h-4 w-4" />
+                ) : (
+                  <PanelLeftOpen aria-hidden="true" className="h-4 w-4" />
+                )}
+              </button>
 
               {openTabs.length === 0 ? (
                 <span className="px-2 text-xs text-slate-400">{ta('remote.noTabs')}</span>
@@ -1756,23 +1831,87 @@ export function RemoteAgentView({ tab = 'workspace', socket }: RemoteAgentViewPr
               )}
             </div>
 
-            <button
-              type="button"
-              onClick={() => setFullscreen((v) => !v)}
-              className="console-button"
-            >
-              {fullscreen ? (
-                <>
-                  <Minimize2 aria-hidden="true" className="h-4 w-4" />
-                  {ta('remote.exitFullscreen')}
-                </>
-              ) : (
-                <>
-                  <Maximize2 aria-hidden="true" className="h-4 w-4" />
-                  {ta('remote.fullscreen')}
-                </>
-              )}
-            </button>
+            <div ref={sessionMenuRef} className="relative shrink-0">
+              <button
+                type="button"
+                aria-label={ta('remote.sessionActions')}
+                title={ta('remote.sessionActions')}
+                aria-haspopup="menu"
+                aria-expanded={sessionMenuOpen}
+                onClick={() => setSessionMenuOpen((v) => !v)}
+                className="console-button px-2.5"
+              >
+                <MoreVertical aria-hidden="true" className="h-4 w-4" />
+              </button>
+              {sessionMenuOpen ? (
+                <div
+                  role="menu"
+                  aria-label={ta('remote.sessionActions')}
+                  className="absolute right-0 top-full z-30 mt-1 w-56 overflow-hidden rounded-lg border border-slate-700 bg-slate-950/95 p-1 text-xs shadow-xl backdrop-blur"
+                >
+                  {activeTab?.kind === 'tui' ? (
+                    <>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={!activeTuiActions || !activeTuiActions.canInterrupt}
+                        onClick={() => {
+                          setSessionMenuOpen(false);
+                          activeTuiActions?.interrupt();
+                        }}
+                        className="flex w-full items-center gap-2 rounded px-2.5 py-2 text-left text-slate-200 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        <AlertCircle aria-hidden="true" className="h-3.5 w-3.5 text-amber-300" />
+                        {ta('remote.interrupt')}
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={!activeTuiActions || activeTuiActions.busy}
+                        onClick={() => {
+                          setSessionMenuOpen(false);
+                          activeTuiActions?.reconnect();
+                        }}
+                        className="flex w-full items-center gap-2 rounded px-2.5 py-2 text-left text-slate-200 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        <RotateCw aria-hidden="true" className="h-3.5 w-3.5 text-cyan-300" />
+                        {ta('remote.reconnect')}
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={!activeTuiActions || activeTuiActions.busy}
+                        onClick={() => {
+                          setSessionMenuOpen(false);
+                          activeTuiActions?.terminate();
+                        }}
+                        className="flex w-full items-center gap-2 rounded px-2.5 py-2 text-left text-rose-200 hover:bg-rose-950/40 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        <Square aria-hidden="true" className="h-3.5 w-3.5 text-rose-300" />
+                        {ta('remote.terminate')}
+                      </button>
+                      <div className="my-1 border-t border-slate-800" />
+                    </>
+                  ) : null}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setSessionMenuOpen(false);
+                      setFullscreen((v) => !v);
+                    }}
+                    className="flex w-full items-center gap-2 rounded px-2.5 py-2 text-left text-slate-200 hover:bg-slate-800"
+                  >
+                    {fullscreen ? (
+                      <Minimize2 aria-hidden="true" className="h-3.5 w-3.5 text-slate-300" />
+                    ) : (
+                      <Maximize2 aria-hidden="true" className="h-3.5 w-3.5 text-slate-300" />
+                    )}
+                    {fullscreen ? ta('remote.exitFullscreen') : ta('remote.fullscreen')}
+                  </button>
+                </div>
+              ) : null}
+            </div>
           </div>
 
           {/* 空态引导 */}
@@ -1844,6 +1983,7 @@ export function RemoteAgentView({ tab = 'workspace', socket }: RemoteAgentViewPr
                       : null
                   }
                   onTerminate={() => handleTerminateTab(item)}
+                  onActionsChange={handleTuiActions}
                 />
               ) : (
                 <WebTabPane

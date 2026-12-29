@@ -16,10 +16,10 @@ use sha2::{Digest, Sha256};
 
 /// 单次分块大小（48 KiB 原始字节 → base64 约 64 KiB，适配控制流与 WS 帧）。
 pub const FILE_CHUNK_BYTES: usize = 48 * 1024;
-/// 单文件上限（512 MiB）。
-pub const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
-/// 收件箱总容量配额（2 GiB，含进行中上传的已声明大小）。
-pub const MAX_INBOX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// 单文件上限（2 GiB）。
+pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// 收件箱总容量配额（8 GiB，含进行中上传的已声明大小）。
+pub const MAX_INBOX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 /// 最多同时进行的上传任务数。
 pub const MAX_CONCURRENT_UPLOADS: usize = 4;
 

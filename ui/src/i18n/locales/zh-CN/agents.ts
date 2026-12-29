@@ -341,6 +341,9 @@ export const agentsZh = {
   'remote.availableHarnesses': '可用智能体',
   'remote.collapseSidebar': '收起设备侧栏',
   'remote.expandSidebar': '展开设备侧栏',
+  'remote.collapsePeer': '折叠 {device}',
+  'remote.expandPeer': '展开 {device}',
+  'remote.sessionActions': '会话操作',
   'remote.noTabs': '会话工作台 · 未打开标签',
   'remote.closeTabAria': '关闭 {device} {harness} 标签',
   'remote.exitFullscreen': '退出全屏',
@@ -1131,6 +1134,8 @@ export const agentsZh = {
   'terminal.scTab': 'Tab',
   'terminal.scUp': '↑',
   'terminal.scDown': '↓',
+  'terminal.scLeft': '←',
+  'terminal.scRight': '→',
   'terminal.scYes': 'y ↵',
   'terminal.scNo': 'n ↵',
 

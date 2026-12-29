@@ -18,6 +18,8 @@ use crate::session::{SessionManager, SessionOutput};
 const MAX_CAPTURE_BYTES: usize = 32 * 1024;
 /// 托管 WebUI 启动默认等待时长（Node.js Harness 如 `dsh web` 带插件冷启动常需 15–25s）。
 pub const DEFAULT_WEB_LAUNCH_TIMEOUT: Duration = Duration::from_secs(40);
+/// 捕获到根路径 URL 后，等待同一启动输出中紧邻的密码行（如 OpenCode `server password ...`）的短暂宽限。
+const PASSWORD_LINE_GRACE: Duration = Duration::from_millis(500);
 
 /// 从托管 WebUI 启动输出中捕获到的本机回环入口。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,7 +28,7 @@ pub struct CapturedWebLaunch {
     pub target_origin: String,
     /// 实际监听端口。
     pub port: u16,
-    /// 首个导航路径（以 `/` 开头，可含一次性启动查询串如 `/?token=...`）。
+    /// 首个导航路径（以 `/` 开头，可含一次性启动查询串如 `/?token=...` 或 `/?password=...`）。
     pub launch_path: String,
 }
 
@@ -120,7 +122,63 @@ fn parse_single_loopback_url(url: &str) -> Option<CapturedWebLaunch> {
     })
 }
 
-/// 监听托管 WebUI 会话的启动输出，捕获监听端口与启动路径；超时后回退探测已知默认端口。
+/// 从启动输出中解析 OpenCode 等 Harness 打印的 `server password <token>`。
+///
+/// 该密码等价于一次性登录凭据：只拼入 `launch_path` 交给前端引导登录，绝不写入日志/审计。
+pub fn parse_server_password(raw: &str) -> Option<String> {
+    let clean = strip_ansi(raw);
+    for line in clean.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("server password") else {
+            continue;
+        };
+        if !rest.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let token = rest.trim();
+        if !token.is_empty() && !token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Some(token.to_string());
+        }
+    }
+    None
+}
+
+fn encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// 把捕获到的服务器密码并入 launch path 的查询串（供 OpenCode WebUI 自动登录）。
+pub fn attach_launch_password(launch: &mut CapturedWebLaunch, password: &str) {
+    let password = password.trim();
+    if password.is_empty()
+        || launch
+            .launch_path
+            .to_ascii_lowercase()
+            .contains("password=")
+    {
+        return;
+    }
+    let encoded = encode_query_component(password);
+    let (base, fragment) = match launch.launch_path.split_once('#') {
+        Some((base, fragment)) => (base, Some(fragment)),
+        None => (launch.launch_path.as_str(), None),
+    };
+    let separator = if base.contains('?') { '&' } else { '?' };
+    launch.launch_path = match fragment {
+        Some(fragment) => format!("{base}{separator}password={encoded}#{fragment}"),
+        None => format!("{base}{separator}password={encoded}"),
+    };
+}
+
+/// 监听托管 WebUI 会话的启动输出，捕获监听端口/启动路径，并在需要时合并紧邻的服务器密码。
 pub async fn wait_for_web_launch(
     sessions: &SessionManager,
     session_id: &str,
@@ -131,25 +189,56 @@ pub async fn wait_for_web_launch(
     let mut buf = String::new();
     if !history.is_empty() {
         buf.push_str(&String::from_utf8_lossy(&history));
-        if let Some(found) = parse_local_web_url(&buf) {
+    }
+    let mut pending_url: Option<CapturedWebLaunch> = None;
+    let mut pending_since: Option<tokio::time::Instant> = None;
+
+    let reconcile = |buf: &str,
+                     pending_url: &mut Option<CapturedWebLaunch>,
+                     pending_since: &mut Option<tokio::time::Instant>|
+     -> Option<CapturedWebLaunch> {
+        let mut found = parse_local_web_url(buf)?;
+        if let Some(password) = parse_server_password(buf) {
+            attach_launch_password(&mut found, &password);
             return Some(found);
         }
+        // 只有根路径可能紧跟一行 `server password ...`；带查询串的入口（如 DSH token URL）
+        // 可立即返回，避免无谓延迟。其余情况最多等待一个短宽限窗口。
+        if found.launch_path != "/" {
+            return Some(found);
+        }
+        if pending_url.is_none() {
+            *pending_url = Some(found);
+            *pending_since = Some(tokio::time::Instant::now());
+        }
+        None
+    };
+
+    if let Some(done) = reconcile(&buf, &mut pending_url, &mut pending_since) {
+        return Some(done);
     }
 
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
+        let mut wait_until = deadline;
+        if let Some(since) = pending_since {
+            wait_until = wait_until.min(since + PASSWORD_LINE_GRACE);
+        }
+        let now = tokio::time::Instant::now();
+        if wait_until <= now {
+            if let Some(url) = pending_url.take() {
+                return Some(url);
+            }
             break;
         }
-        match tokio::time::timeout(remaining, rx.recv()).await {
+        match tokio::time::timeout(wait_until - now, rx.recv()).await {
             Ok(Ok(SessionOutput::Data(bytes))) | Ok(Ok(SessionOutput::Stderr(bytes))) => {
                 if buf.len() < MAX_CAPTURE_BYTES {
                     let take = (MAX_CAPTURE_BYTES - buf.len()).min(bytes.len());
                     buf.push_str(&String::from_utf8_lossy(&bytes[..take]));
                 }
-                if let Some(found) = parse_local_web_url(&buf) {
-                    return Some(found);
+                if let Some(done) = reconcile(&buf, &mut pending_url, &mut pending_since) {
+                    return Some(done);
                 }
             }
             Ok(Ok(SessionOutput::Exit(_)))
@@ -157,7 +246,22 @@ pub async fn wait_for_web_launch(
                 break;
             }
             Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
-            Err(_) => break,
+            Err(_) => {
+                if let Some(url) = pending_url.take() {
+                    return Some(url);
+                }
+                break;
+            }
+        }
+    }
+
+    if let Some(url) = pending_url.take() {
+        return Some(url);
+    }
+    if let Some(password) = parse_server_password(&buf) {
+        if let Some(mut found) = parse_local_web_url(&buf) {
+            attach_launch_password(&mut found, &password);
+            return Some(found);
         }
     }
 
@@ -196,6 +300,43 @@ mod tests {
     fn ignores_non_loopback_urls_to_prevent_log_ssrf() {
         let log = "Docs at http://example.com:8080/docs\nEvil http://192.168.1.50:9000/\n";
         assert!(parse_local_web_url(log).is_none());
+    }
+
+    #[test]
+    fn parses_opencode_server_password_and_builds_launch_path() {
+        let log = "server listening on http://127.0.0.1:53142\nserver password abc_DEF-123.~\n";
+        let mut launch = parse_local_web_url(log).expect("应捕获 OpenCode 地址");
+        let password = parse_server_password(log).expect("应捕获 OpenCode 服务器密码");
+        assert_eq!(password, "abc_DEF-123.~");
+        attach_launch_password(&mut launch, &password);
+        assert_eq!(launch.launch_path, "/?password=abc_DEF-123.~");
+    }
+
+    #[test]
+    fn encodes_server_password_into_query_string() {
+        let mut launch = CapturedWebLaunch {
+            target_origin: "http://127.0.0.1:4096".into(),
+            port: 4096,
+            launch_path: "/".into(),
+        };
+        attach_launch_password(&mut launch, "a+b/c=中");
+        assert_eq!(launch.launch_path, "/?password=a%2Bb%2Fc%3D%E4%B8%AD");
+        // 已有查询串用 & 追加，且不重复写入。
+        let mut url = CapturedWebLaunch {
+            target_origin: "http://127.0.0.1:4096".into(),
+            port: 4096,
+            launch_path: "/app?foo=1".into(),
+        };
+        attach_launch_password(&mut url, "secret");
+        attach_launch_password(&mut url, "secret2");
+        assert_eq!(url.launch_path, "/app?foo=1&password=secret");
+    }
+
+    #[test]
+    fn ignores_malformed_server_password_lines() {
+        assert!(parse_server_password("server password\n").is_none());
+        assert!(parse_server_password("server password has space\n").is_none());
+        assert!(parse_server_password("not server password abc\n").is_none());
     }
 
     #[test]

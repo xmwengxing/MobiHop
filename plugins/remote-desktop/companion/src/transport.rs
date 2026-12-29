@@ -184,7 +184,7 @@ fn quic_transport_config() -> Arc<TransportConfig> {
     tc.datagram_send_buffer_size(4 * 1024 * 1024);
     tc.max_concurrent_uni_streams(VarInt::from_u32(128));
     tc.receive_window(VarInt::from_u32(2 * 1024 * 1024));
-    tc.stream_receive_window(VarInt::from_u32(512 * 1024));
+    tc.stream_receive_window(VarInt::from_u32(1024 * 1024));
     tc.send_window(1024 * 1024);
     Arc::new(tc)
 }
@@ -553,7 +553,11 @@ fn control_msg_priority(msg: &ControlMsg) -> u8 {
         | ControlMsg::FileDownloadChunk { .. }
         | ControlMsg::ClipboardUploadBegin { .. }
         | ControlMsg::ClipboardUploadChunk { .. }
-        | ControlMsg::ClipboardUploadFinish { .. } => 4,
+        | ControlMsg::ClipboardUploadFinish { .. }
+        | ControlMsg::ClipboardStageDirs { .. }
+        | ControlMsg::ClipboardFileChunk { .. }
+        | ControlMsg::ClipboardImageChunk { .. }
+        | ControlMsg::SharedDirChunk { .. } => 4,
         _ => 2,
     }
 }
@@ -916,9 +920,8 @@ fn spawn_quic_pumps(
                             }
                         }
                         let stream = uni.as_mut().expect("stream just opened");
-                        // 写超时按帧大小收紧到 0.6s..2.0s：在 2 Mbps 下 150KB 关键帧仍可完成，
-                        // 同时避免链路拥塞或对端解码反压时单次写卡死 2–8s。
-                        let budget_secs = ((frame.data.len() as f64) / 250_000.0).clamp(0.6, 2.0);
+                        // 写超时放宽到 1.2s..3.0s：避免显示切换/短暂抖动误重置单向流引发黑屏断链。
+                        let budget_secs = ((frame.data.len() as f64) / 250_000.0).clamp(1.2, 3.0);
                         let write_started = std::time::Instant::now();
                         let write_res =
                             tokio::time::timeout(Duration::from_secs_f64(budget_secs), async {
@@ -1094,11 +1097,16 @@ fn spawn_quic_pumps(
                     let _permit = permit;
                     let mut uni = uni;
                     let mut last_dropped = 0u64;
+                    let hdr_timeout = if fallback_reassembler.is_none() {
+                        Duration::from_secs(30)
+                    } else {
+                        Duration::from_secs(3)
+                    };
                     loop {
                         let mut hdr = [0u8; 17];
                         let read_hdr = tokio::select! {
                             _ = tx.closed() => return,
-                            r = tokio::time::timeout(Duration::from_secs(3), uni.read_exact(&mut hdr)) => r,
+                            r = tokio::time::timeout(hdr_timeout, uni.read_exact(&mut hdr)) => r,
                         };
                         match read_hdr {
                             Ok(Ok(_)) => {}
@@ -1120,7 +1128,7 @@ fn spawn_quic_pumps(
                         let mut data = vec![0u8; len];
                         let read_body = tokio::select! {
                             _ = tx.closed() => return,
-                            r = tokio::time::timeout(Duration::from_secs(3), uni.read_exact(&mut data)) => r,
+                            r = tokio::time::timeout(Duration::from_secs(5), uni.read_exact(&mut data)) => r,
                         };
                         if !matches!(read_body, Ok(Ok(_))) {
                             let _ = uni.stop(0u32.into());

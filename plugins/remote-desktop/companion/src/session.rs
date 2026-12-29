@@ -43,7 +43,7 @@ pub const MAX_AUTH_FAILURES: u32 = 3;
 pub const MAX_PASSWORD_FAILURES: u32 = 5;
 pub const PASSWORD_LOCKOUT_MS: u64 = 60_000;
 /// 控制流单条消息上限（256 KiB，兼容 48 KiB base64 文件分块与 128 KiB 剪贴板文本）。
-pub const MAX_CONTROL_MSG_BYTES: usize = 256 * 1024;
+pub const MAX_CONTROL_MSG_BYTES: usize = 1024 * 1024;
 
 /// RD20：认证模式 —— 并列的三种入网方式。
 ///
@@ -392,8 +392,11 @@ impl Drop for EphemeralCert {
     }
 }
 
-/// 常驻直连 Host 身份证书的默认落盘路径（按用户隔离，权限 0600）。
+/// 常驻直连 Host 身份证书的默认落盘路径（统一优先 MRD_DATA_DIR，保证锁屏切 SYSTEM 代理指纹不变）。
 pub fn default_identity_path() -> PathBuf {
+    if let Some(dir) = crate::companion_data_dir() {
+        return dir.join("host-identity.json");
+    }
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
@@ -1499,6 +1502,10 @@ pub enum ControlMsg {
         offer_id: String,
         rel_path: String,
         total_bytes: u64,
+    },
+    /// 纯空文件夹清单：通知对端直接按清单建齐目录树并写入剪贴板。
+    ClipboardStageDirs {
+        offer_id: String,
     },
     ClipboardUploadChunk {
         transfer_id: String,
