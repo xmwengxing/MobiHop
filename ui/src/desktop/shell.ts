@@ -598,6 +598,54 @@ export async function setDesktopLocale(locale: 'zh-CN' | 'en-US'): Promise<boole
   }
 }
 
+/** 桌面端当前用户开机启动状态（浏览器环境不适用）。 */
+export interface DesktopAutostartState {
+  supported: boolean;
+  enabled: boolean;
+}
+
+/** 读取桌面端开机启动状态；纯浏览器返回 null。 */
+export async function getDesktopAutostart(): Promise<DesktopAutostartState | null> {
+  const invoke = tauriInvoke();
+  if (!invoke) return null;
+  try {
+    return (await invoke('mh_get_autostart')) as DesktopAutostartState;
+  } catch (err) {
+    logHostError('mh_get_autostart', err);
+    throw err instanceof Error ? err : new Error(String(err));
+  }
+}
+
+/** 切换桌面端开机启动状态；纯浏览器返回 null。 */
+export async function setDesktopAutostart(enabled: boolean): Promise<DesktopAutostartState | null> {
+  const invoke = tauriInvoke();
+  if (!invoke) return null;
+  try {
+    return (await invoke('mh_set_autostart', { enabled })) as DesktopAutostartState;
+  } catch (err) {
+    logHostError('mh_set_autostart', err);
+    throw err instanceof Error ? err : new Error(String(err));
+  }
+}
+
+/** 桌面端完整控制台安装/卸载后台服务的返回值。 */
+export interface DesktopServiceTransitionResult {
+  owner: 'service' | 'foreground' | 'none';
+  installed: boolean;
+}
+
+/**
+ * 桌面壳内通过 Tauri IPC 安装或卸载后台服务。
+ * 与托盘菜单共用宿主状态机，避免在系统服务进程内直接卸载自身。
+ */
+export async function desktopServiceTransition(
+  action: 'install' | 'uninstall',
+): Promise<DesktopServiceTransitionResult> {
+  const invoke = tauriInvoke();
+  if (!invoke) throw new Error('仅在桌面端支持切换后台服务');
+  return (await invoke('mh_service_transition', { action })) as DesktopServiceTransitionResult;
+}
+
 function logHostError(action: string, err: unknown): void {
   // 浏览器预览里宿主调用必然失败，属预期；桌面端里失败则意味着 capability
   // 权限没配好（Tauri v2 会直接拒绝 invoke）——用 error 级别，便于一眼看出。

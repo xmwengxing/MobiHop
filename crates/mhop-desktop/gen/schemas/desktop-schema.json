@@ -183,6 +183,12 @@
           "markdownDescription": "Enables the mh_close_rd_window command without any pre-configured scope."
         },
         {
+          "description": "Enables the mh_get_autostart command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-mh-get-autostart",
+          "markdownDescription": "Enables the mh_get_autostart command without any pre-configured scope."
+        },
+        {
           "description": "Enables the mh_open_full_console command without any pre-configured scope.",
           "type": "string",
           "const": "allow-mh-open-full-console",
@@ -231,6 +237,18 @@
           "markdownDescription": "Enables the mh_open_webui_in_browser command without any pre-configured scope."
         },
         {
+          "description": "Enables the mh_service_transition command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-mh-service-transition",
+          "markdownDescription": "Enables the mh_service_transition command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the mh_set_autostart command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-mh-set-autostart",
+          "markdownDescription": "Enables the mh_set_autostart command without any pre-configured scope."
+        },
+        {
           "description": "Enables the mh_set_locale command without any pre-configured scope.",
           "type": "string",
           "const": "allow-mh-set-locale",
@@ -241,6 +259,12 @@
           "type": "string",
           "const": "deny-mh-close-rd-window",
           "markdownDescription": "Denies the mh_close_rd_window command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the mh_get_autostart command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-mh-get-autostart",
+          "markdownDescription": "Denies the mh_get_autostart command without any pre-configured scope."
         },
         {
           "description": "Denies the mh_open_full_console command without any pre-configured scope.",
@@ -289,6 +313,18 @@
           "type": "string",
           "const": "deny-mh-open-webui-in-browser",
           "markdownDescription": "Denies the mh_open_webui_in_browser command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the mh_service_transition command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-mh-service-transition",
+          "markdownDescription": "Denies the mh_service_transition command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the mh_set_autostart command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-mh-set-autostart",
+          "markdownDescription": "Denies the mh_set_autostart command without any pre-configured scope."
         },
         {
           "description": "Denies the mh_set_locale command without any pre-configured scope.",

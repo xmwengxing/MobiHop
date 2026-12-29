@@ -4247,6 +4247,10 @@ pub(crate) async fn run_impl_scoped(
     // 监听，既泄漏端口又让「实例已移除」与外部观测不一致。停机时必须显式 abort。
     let mut api_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut api_addr: Option<SocketAddr> = None;
+    // 停机时显式停止插件 Native Companion：后台任务（开机加载/巡检）持有 ApiState，
+    // 不能依赖 ApiState Drop 触发管理器 Drop，否则前台节点/服务停止后插件子进程可能残留。
+    #[cfg(feature = "agent")]
+    let mut native_handler_shutdown: Option<std::sync::Arc<dyn mhop_rpc::NativeCallHandler>> = None;
     #[cfg(feature = "agent")]
     let mut _mesh_gateway_handle: Option<mhop_rpc::host_mesh::MeshSessionGatewayHandle> = None;
     if let Some(listen) = config.local_api_listen {
@@ -4786,6 +4790,7 @@ pub(crate) async fn run_impl_scoped(
                             mhop_plugin_runtime::NativeCompanionManager::new(&config.data_dir),
                         ));
                     api_state.attach_native_handler(native_handler.clone());
+                    native_handler_shutdown = Some(native_handler.clone());
                     // Phase 2：注入运行时健康（native 状态 + wasm 已加载实例）。
                     api_state.attach_runtime_health(std::sync::Arc::new(NodeRuntimeHealth {
                         native: Some(native_handler),
@@ -4928,6 +4933,17 @@ pub(crate) async fn run_impl_scoped(
     #[cfg(not(target_os = "windows"))]
     {
         let _ = std::fs::remove_file(&endpoint);
+    }
+    // 显式回收插件 Native Companion（远程桌面宿主、文件传输等）并给带 shutdown 工具的
+    // Companion 一次收敛机会，确保托盘退出 / 后台服务停止后没有遗留服务进程。
+    #[cfg(feature = "agent")]
+    if let Some(handler) = native_handler_shutdown.take() {
+        match tokio::task::spawn_blocking(move || handler.stop_all()).await {
+            Ok(()) => tracing::info!("已停止全部插件 Native Companion 进程"),
+            Err(error) => {
+                tracing::warn!(%error, "停止插件 Native Companion 任务异常");
+            }
+        }
     }
     drop(tun);
     tracing::info!(%node_id, "节点已停机");

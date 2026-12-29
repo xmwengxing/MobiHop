@@ -33,6 +33,9 @@
     "allow-mh-open-viewer-in-browser",
     "allow-mh-open-webui-in-browser",
     "allow-mh-open-url-window",
-    "allow-mh-set-locale"
+    "allow-mh-set-locale",
+    "allow-mh-service-transition",
+    "allow-mh-get-autostart",
+    "allow-mh-set-autostart"
   ]
 }

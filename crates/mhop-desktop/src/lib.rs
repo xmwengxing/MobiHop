@@ -9,6 +9,7 @@
 //! - 静默启动时**不创建 WebView**，保证后台内存占用极低；
 //! - 关闭控制台窗口时**销毁 WebView 实例**（而非隐藏），释放内存。
 
+pub mod autostart;
 pub mod backend;
 pub mod daemon;
 pub mod elevate;
@@ -188,6 +189,9 @@ pub fn run(opts: DesktopOptions) -> anyhow::Result<()> {
             tray::mh_open_full_console_at,
             tray::mh_open_plugin_window,
             tray::mh_set_locale,
+            tray::mh_service_transition,
+            autostart::mh_get_autostart,
+            autostart::mh_set_autostart,
             rd_window::mh_open_rd_window,
             rd_window::mh_close_rd_window,
             rd_window::mh_open_viewer_in_browser,

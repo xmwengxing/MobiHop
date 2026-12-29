@@ -32,6 +32,7 @@ import { useApi } from '../../hooks/useApi';
 import { useCapabilities } from '../../hooks/useCapabilities';
 import { useUnsavedChanges } from '../../hooks/useUnsavedChanges';
 import { bumpRefreshVersion } from '../../api/fallback';
+import { desktopInvokeAvailable, desktopServiceTransition } from '../../desktop/shell';
 import { useI18n } from '../../i18n';
 import { tNet, type NetworkKey } from '../../i18n/network.ts';
 
@@ -56,6 +57,7 @@ export function ServiceView({ tab = 'process' }: { tab?: string }) {
   const [cloudError, setCloudError] = useState<string | null>(null);
   const [conflict, setConflict] = useState(false);
 
+  const hasDesktopBridge = desktopInvokeAvailable();
   const service = caps.get('service.control');
   const logs = caps.get('logs.read');
   const cloud = caps.get('cloud.registration');
@@ -164,9 +166,19 @@ export function ServiceView({ tab = 'process' }: { tab?: string }) {
     setActionError(null);
     setNotice(null);
     try {
-      const result = await controlService(action);
-      setNotice(result.message);
-      systemQuery.reload();
+      if ((action === 'install' || action === 'uninstall') && hasDesktopBridge) {
+        // 桌面壳：走宿主状态机与托盘共用 UAC / 停旧起新 / 所有权切换，
+        // 避免运行在系统服务里的节点自己卸载自身后失去前台回退。
+        const result = await desktopServiceTransition(action);
+        setNotice(tn(result.installed ? 'net.service.transitionInstalled' : 'net.service.transitionUninstalled'));
+        bumpRefreshVersion();
+        systemQuery.reload();
+        statusQuery.reload();
+      } else {
+        const result = await controlService(action);
+        setNotice(result.message);
+        systemQuery.reload();
+      }
     } catch (err) {
       setActionError(errorText(err));
       systemQuery.reload();
@@ -267,10 +279,12 @@ export function ServiceView({ tab = 'process' }: { tab?: string }) {
                   busyLabel={tn('net.service.running')}
                   action="uninstall"
                   busy={busy}
-                  disabled={!canControl || serviceState.mode === 'service'}
+                  disabled={!canControl || (serviceState.mode === 'service' && !hasDesktopBridge)}
                   title={
                     serviceState.mode === 'service'
-                      ? tn('net.service.uninstallTitleSvc')
+                      ? hasDesktopBridge
+                        ? tn('net.service.uninstallTitleSvcDesktop')
+                        : tn('net.service.uninstallTitleSvc')
                       : tn('net.service.uninstallTitle')
                   }
                   onClick={handleService}
@@ -280,7 +294,9 @@ export function ServiceView({ tab = 'process' }: { tab?: string }) {
             </div>
             <p className="mt-3 text-[11px] leading-relaxed text-slate-500">
               {serviceState?.mode === 'service'
-                ? tn('net.service.modeNoteSvc')
+                ? hasDesktopBridge
+                  ? tn('net.service.modeNoteSvcDesktop')
+                  : tn('net.service.modeNoteSvc')
                 : serviceState?.installed === true
                   ? tn('net.service.modeNoteInstalled')
                   : tn('net.service.modeNoteFg')}

@@ -1505,6 +1505,108 @@ pub fn mh_set_locale(app: AppHandle, locale: String) -> Result<(), String> {
     Ok(())
 }
 
+/// 完整控制台「安装 / 卸载后台服务」返回值（避免把中文文案耦合到前端语言）。
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceTransitionResult {
+    /// `service` / `foreground` / `none`
+    pub owner: String,
+    pub installed: bool,
+}
+
+/// 完整控制台直接安装或卸载后台服务：
+/// 与托盘菜单共用同一套 `switch_service` 状态机（UAC、停旧起新、所有权与托盘菜单同步），
+/// 不再让运行在服务进程内的 HTTP API 自己卸载自身。
+#[tauri::command]
+pub async fn mh_service_transition(
+    app: AppHandle,
+    action: String,
+) -> Result<ServiceTransitionResult, String> {
+    if action != "install" && action != "uninstall" {
+        return Err(format!("不支持的后台服务动作：{action}"));
+    }
+    let state = app.state::<Arc<DesktopState>>().inner().clone();
+    if state
+        .service_busy
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        return Err("另一项后台服务操作正在进行，请稍后重试".into());
+    }
+    let state_for_task = state.clone();
+    let action_for_task = action.clone();
+    let outcome = tauri::async_runtime::spawn_blocking(move || -> Result<BackendOwner, String> {
+        let installed = backend::query().is_installed();
+        if action_for_task == "install" && installed {
+            let mut owner = state_for_task
+                .owner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *owner == BackendOwner::None {
+                *owner = BackendOwner::Service;
+            }
+            return Ok(*owner);
+        }
+        if action_for_task == "uninstall" && !installed {
+            return Ok(*state_for_task
+                .owner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()));
+        }
+        let config = state_for_task.config_path.clone();
+        let api = state_for_task.api_base.clone();
+        let token = state_for_task.tokens.token();
+        let data_dir = state_for_task.tokens.path().parent().map(PathBuf::from);
+        let owner = backend::switch_service(&api, token.as_deref(), data_dir.as_deref(), &config)?;
+        *state_for_task
+            .owner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = owner;
+        Ok(owner)
+    })
+    .await;
+    state
+        .service_busy
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let (owner_result, error_result) = match outcome {
+        Ok(Ok(owner)) => (Some(owner), None),
+        Ok(Err(error)) => (None, Some(error)),
+        Err(error) => (None, Some(format!("后台服务操作任务异常：{error}"))),
+    };
+    let installed = backend::query().is_installed();
+    let owner = if let Some(owner) = owner_result {
+        owner
+    } else if installed
+        && matches!(backend::query(), backend::ServiceState::Running)
+        && backend::wait_api(&state.api_base, std::time::Duration::from_millis(600))
+    {
+        BackendOwner::Service
+    } else if backend::wait_api(&state.api_base, std::time::Duration::from_millis(600)) {
+        BackendOwner::Foreground
+    } else {
+        BackendOwner::None
+    };
+    *state.owner.lock().unwrap_or_else(|e| e.into_inner()) = owner;
+    let parts = app.state::<TrayMenuParts<tauri::Wry>>();
+    let service_item = parts.service_item.clone();
+    let locale = *state.locale.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = app.run_on_main_thread(move || {
+        let _ = service_item.set_text(service_item_label_for(locale));
+        let _ = service_item.set_enabled(installed);
+    });
+    if let Some(error) = error_result {
+        return Err(error);
+    }
+    Ok(ServiceTransitionResult {
+        owner: match owner {
+            BackendOwner::Service => "service",
+            BackendOwner::Foreground => "foreground",
+            BackendOwner::None => "none",
+        }
+        .into(),
+        installed,
+    })
+}
+
 /// 打开快速面板（IPC）：前端「打开快速面板」按钮用。
 ///
 /// 两个界面各有自己的窗口，互相切换时**不替换**当前窗口。

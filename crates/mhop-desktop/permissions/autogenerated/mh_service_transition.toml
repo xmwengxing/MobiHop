@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-mh-service-transition"
+description = "Enables the mh_service_transition command without any pre-configured scope."
+commands.allow = ["mh_service_transition"]
+
+[[permission]]
+identifier = "deny-mh-service-transition"
+description = "Denies the mh_service_transition command without any pre-configured scope."
+commands.deny = ["mh_service_transition"]

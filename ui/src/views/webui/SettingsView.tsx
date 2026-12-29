@@ -1,9 +1,10 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { DEFAULT_API_BASE, getApiBase, getToken, isMockEnabled } from '../../api/config';
 import { fetchStatus } from '../../api/client';
 import { peerDisplayName } from '../../api/peers';
 import { CopyButton, Section } from '../../components';
 import { SurfaceLink } from '../../components/SurfaceLink';
+import { desktopInvokeAvailable, getDesktopAutostart, setDesktopAutostart, type DesktopAutostartState } from '../../desktop/shell';
 import { useApi } from '../../hooks/useApi';
 import { useBackendStatus } from '../../hooks/useBackendStatus';
 import { useCapabilities } from '../../hooks/useCapabilities';
@@ -72,6 +73,7 @@ export function SettingsView({ onOpenToken, tab }: { onOpenToken: () => void; ta
         <CopyButton value={JSON.stringify(diagnostics, null, 2)} text={t('common.settings.copyAccessInfo')} label={t('common.settings.copyAccessInfoAria')} />
         <a href="#service-registration" className="console-link">{t('common.settings.viewRegistration')}</a>
       </div>
+      <AutostartSetting />
     </Section>
     <Section title={t('common.theme.title')} description={t('common.theme.description')}>
       <div className="flex flex-wrap gap-2" role="group" aria-label={t('common.theme.title')}>
@@ -107,6 +109,86 @@ export function SettingsView({ onOpenToken, tab }: { onOpenToken: () => void; ta
       </div>
     </Section>
   </div>;
+}
+
+function AutostartSetting() {
+  const { t } = useI18n();
+  const bridgeAvailable = desktopInvokeAvailable();
+  const [state, setState] = useState<DesktopAutostartState | null>(null);
+  const [loading, setLoading] = useState(bridgeAvailable);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!bridgeAvailable) return undefined;
+    let cancelled = false;
+    setLoading(true);
+    getDesktopAutostart()
+      .then((next) => {
+        if (!cancelled && next) setState(next);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [bridgeAvailable]);
+
+  async function toggle(next: boolean) {
+    if (saving) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const updated = await setDesktopAutostart(next);
+      if (updated) setState(updated);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      // 失败时回读真实状态，避免开关停在未生效的勾选状态。
+      try {
+        const current = await getDesktopAutostart();
+        if (current) setState(current);
+      } catch {
+        // 保留原始错误提示即可
+      }
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const supported = bridgeAvailable && state?.supported === true;
+  const enabled = state?.enabled === true;
+  const hint = !bridgeAvailable
+    ? t('common.settings.autostartWebHint')
+    : loading
+      ? t('common.settings.autostartLoading')
+      : state && !state.supported
+        ? t('common.settings.autostartUnsupported')
+        : t('common.settings.autostartHint');
+
+  return (
+    <div className="mt-4 rounded-md border border-slate-800 bg-slate-950/40 px-3 py-2.5">
+      <label className="flex items-center gap-2 text-sm text-slate-200">
+        <input
+          id="settings-autostart"
+          type="checkbox"
+          checked={enabled}
+          disabled={!supported || loading || saving}
+          aria-describedby="settings-autostart-hint"
+          onChange={(event) => void toggle(event.target.checked)}
+        />
+        <span>{t('common.settings.autostartLabel')}</span>
+        {saving ? <span className="text-[11px] text-slate-500">{t('common.settings.autostartSaving')}</span> : null}
+      </label>
+      <p id="settings-autostart-hint" className="mt-1 text-[11px] leading-relaxed text-slate-500">{hint}</p>
+      {error ? (
+        <p className="mt-1 text-[11px] text-rose-300">{t('common.settings.autostartError', { error })}</p>
+      ) : null}
+    </div>
+  );
 }
 
 function CheckUpdatePlaceholder({ version }: { version: string | null }) {

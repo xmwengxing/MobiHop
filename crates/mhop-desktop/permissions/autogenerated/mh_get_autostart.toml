@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-mh-get-autostart"
+description = "Enables the mh_get_autostart command without any pre-configured scope."
+commands.allow = ["mh_get_autostart"]
+
+[[permission]]
+identifier = "deny-mh-get-autostart"
+description = "Denies the mh_get_autostart command without any pre-configured scope."
+commands.deny = ["mh_get_autostart"]
