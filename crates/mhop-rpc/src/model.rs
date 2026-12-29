@@ -16,6 +16,12 @@ pub struct PeerInfo {
     /// 可选字段（旧客户端缺字段 tolerant）。
     #[serde(default)]
     pub alias: Option<String>,
+    /// 对端激活档案的图标 id（由签名描述符能力位宣告；旧对端/未设置时为 `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_icon: Option<String>,
+    /// 对端激活档案的配色（由签名描述符能力位宣告；旧对端/未设置时为 `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_color: Option<String>,
     /// P1-1：该设备名与本网络内**另一台设备**冲突（同名）。
     ///
     /// DNS 记录按 `node_id` 字典序决胜（见 `mobihop_node::dns`），落败者的名字

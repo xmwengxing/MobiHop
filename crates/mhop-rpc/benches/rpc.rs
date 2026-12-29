@@ -75,6 +75,8 @@ fn bench_rpc(c: &mut Criterion) {
                 node_id: format!("{:016x}", i),
                 hostname: format!("node-{i}"),
                 alias: None,
+                profile_icon: Some("laptop".into()),
+                profile_color: Some("#22d3ee".into()),
                 alias_conflict: false,
                 os_arch: "linux-x86_64".into(),
                 virtual_ipv4: Some(format!("10.77.0.{}", i + 1)),

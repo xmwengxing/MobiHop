@@ -94,7 +94,7 @@ export function AppHeader({ surface, status, breadcrumb, onMenu, onSearch, appro
     ) : null}
     {gui ? <SurfaceLink surface="webui" className="console-button"><ExternalLink size={15} aria-hidden="true" />{t('common.surface.openWebui')}</SurfaceLink> : null}
     {shell?.frameless ? <WindowControls mode={gui ? 'panel' : 'full'} /> : null}
-  </header>;
+  </header>
   <Modal
     open={approvalsOpen && Boolean(approvalInbox)}
     onClose={() => setApprovalsOpen(false)}

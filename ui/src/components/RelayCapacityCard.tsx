@@ -89,6 +89,7 @@ export function RelayCapacityCard({ status, compact = false }: RelayCapacityCard
   return (
     <Section
       id={compact ? 'gui-relay-capacity' : 'relay-capacity'}
+      className={compact ? undefined : 'h-full'}
       title={tn('net.relayCap.title')}
       hideHeader={compact}
       icon={<Gauge className="h-4 w-4" />}

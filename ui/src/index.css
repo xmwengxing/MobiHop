@@ -280,6 +280,7 @@ body {
 .console-subnav > a:hover, .console-subnav > [aria-current='location'] { color: var(--console-accent); }
 .console-subnav > [aria-current='location'] { border-bottom-color: var(--console-accent); }
 .console-gui-main .console-subnav { background: var(--mhop-sticky-gui-bg); }
+.console-subnav.console-subnav-static { position: static; background: transparent; backdrop-filter: none; box-shadow: none; }
 .console-sticky-banner { position: sticky; top: 43px; z-index: 15; box-shadow: 0 10px 22px -14px var(--mhop-sticky-shadow); }
 .console-sticky-banner[data-dirty='true'] { border-color: var(--console-accent); }
 .console-button, .console-link { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 40px; padding: 6px 10px; border: 1px solid var(--console-border); border-radius: 8px; background: var(--mhop-control-bg); color: var(--mhop-heading-fg); font-size: 13px; font-weight: 600; }
@@ -442,7 +443,7 @@ details.console-card > :not(summary) {
   transform: rotate(90deg);
   border-left-color: var(--console-accent);
 }
-.console-overview-grid { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); align-items: start; }
+.console-overview-grid { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); align-items: stretch; }
 .console-button:is([aria-pressed='true'], [aria-current='location']) { background: var(--console-active); color: var(--console-accent); border-color: var(--mhop-pressed-border); }
 @media (min-width: 1180px) { .console-overview-grid { grid-template-columns: minmax(0, 2.6fr) minmax(0, 1fr); } }
 .console-gui .console-card { padding: 11px; }

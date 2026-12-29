@@ -758,10 +758,11 @@ try {
     }
   }
   await click('打开设置与更多'); await namedDialog('更多');
-  for (const title of ['设备与 Token', '日志与事件', '设置']) {
+  for (const title of ['设备与 Token', '设置']) {
     await click(title, 'dialog[open] button');
     assert.equal(await page.evaluate(`document.querySelector('dialog[open] [aria-pressed=true]')?.textContent`), title);
   }
+  assert.equal(await page.evaluate(`[...document.querySelectorAll('dialog[open] button')].some((el) => el.textContent?.trim() === '日志与事件')`), false, '更多抽屉不再重复日志与事件入口');
   await page.key('Escape');
   await page.until(`document.activeElement?.getAttribute('aria-label') === '打开设置与更多'`, '关闭抽屉恢复焦点');
   await click('网络管理', '.console-gui-nav a');
@@ -775,7 +776,7 @@ try {
   await page.until(`!!document.querySelector('dialog[open] #mh-shell-error[role="alert"]')`, '跨端开窗失败保留当前窗口、在抽屉内提示');
   assert.equal(await page.evaluate('location.pathname'), '/mini');
   await page.key('Escape');
-  done('GUI 6 个入口、3 个抽屉、两套尺寸与桌面目标片段');
+  done('GUI 6 个入口、2 个抽屉、两套尺寸与桌面目标片段');
 
   // P2-6 Phase A：GUI 插件列表的真实状态夹具、启停 API 与按条件打开沙箱界面。
   catalogState = 'ready';

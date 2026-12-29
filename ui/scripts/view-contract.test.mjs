@@ -1342,3 +1342,29 @@ test('Phase 6：relay-deploy 插件 UI 引导式向导、GUI 摘要边界与逻�
   assert.match(pluginApp, /host\.open\.webui/);
   assert.match(pluginApp, /surface = L\.normalizeSurface\(params && params\.surface\)/);
 });
+
+test('页面细节修正：无孤立分号、冻结范围、拓扑端口文本与对端档案外观、抽屉收敛', () => {
+  // AppHeader 的 JSX 里遗留的分号会渲染成每页左上角的孤立文本行。
+  assert.doesNotMatch(read('src/components/AppHeader.tsx'), /<\/header>;/);
+
+  const css = read('src/index.css');
+  assert.match(css, /\.console-subnav\.console-subnav-static \{ position: static;/);
+  assert.match(css, /\.console-overview-grid \{[^}]*align-items: stretch;/);
+  const guiPages = read('src/views/gui/GuiPages.tsx');
+  assert.match(guiPages, /className="console-subnav console-subnav-static"/);
+  const profiles = read('src/components/NetworkProfiles.tsx');
+  assert.match(profiles, /const stickyBanner = tab === 'profiles' && !gui;/);
+  assert.match(profiles, /style=\{stickyBanner \? \{ display: 'contents' \} : undefined\}/);
+  assert.match(profiles, /showNote=\{!gui\}/);
+  const drawer = read('src/GuiApp.tsx');
+  assert.doesNotMatch(drawer, /\['logs', 'common\.drawer\.logs'\]/);
+
+  const canvas = read('src/components/TopologyCanvas.tsx');
+  assert.match(canvas, /const listenOverlay = listenUdpPort \|\| listenTcpPort/);
+  assert.match(canvas, /className="pointer-events-none absolute left-2\.5 top-2 z-\[1\] whitespace-nowrap text-\[11px\] leading-none text-slate-400"/);
+  assert.doesNotMatch(canvas, /node\.y \+ node\.r \+ 40/);
+  assert.match(canvas, /node\.peer\.profileIcon/);
+  assert.match(guiPages, /localListen=\{status\.error \? null : localListenFromStatus\(status\.data\)\}/);
+  assert.match(read('src/components/RelayCapacityCard.tsx'), /className=\{compact \? undefined : 'h-full'\}/);
+  assert.match(read('src/api/types.ts'), /profileIcon\?: string \| null;/);
+});

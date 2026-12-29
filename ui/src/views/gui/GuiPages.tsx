@@ -6,6 +6,7 @@ import { DOCTOR_SEVERITY_META, MANUAL_CATEGORY_LABEL, MANUAL_PRIORITY_META, comp
 import { bumpRefreshVersion } from '../../api/fallback';
 import { isRelayed, peerDisplayName, peerOsLabel, peerPath, peerPathKind } from '../../api/peers';
 import { CopyText, DataFreshness, EventStream, EventTimeline, NetworkPanel, NodeRestartingCard, RelayCapacityCard, RuntimeLogPanel, Section, StateBanner, TopologyCanvas, TopologyMetrics, useConfirm } from '../../components';
+import { localListenFromStatus } from '../../components/TopologyCanvas';
 import { formatBps } from '../../components/StatusCard';
 import { SurfaceLink } from '../../components/SurfaceLink';
 import { profileIcon } from '../../data/profileIcons';
@@ -124,7 +125,7 @@ export function GuiOverviewPage({ socket }: SocketProps) {
           rates={totalTx != null || totalRx != null ? `↑ ${formatBps(totalTx)} ↓ ${formatBps(totalRx)}` : '— / —'}
         />
       </div>
-      {devices.length ? <TopologyCanvas mode="mini" peers={devices} localId={localId ?? null} pulses={miniPulses} height={264} relayInfo={relayInfo} localAccent={accent} networkConfigured={status.data?.networkConfigured} />
+      {devices.length ? <TopologyCanvas mode="mini" peers={devices} localId={localId ?? null} pulses={miniPulses} height={264} relayInfo={relayInfo} localAccent={accent} localListen={status.error ? null : localListenFromStatus(status.data)} networkConfigured={status.data?.networkConfigured} />
         : peers.query.error ? <StateBanner kind="error" message={tPg('pg.gui.overview.topologyError', undefined, locale)} detail={backend.online ? peers.query.error : undefined} />
         : <p className="py-3 text-sm text-slate-400">{backend.online && !peers.query.loading ? tPg('pg.gui.overview.topologyEmpty', undefined, locale) : tPg('pg.gui.overview.topologyWaiting', undefined, locale)}</p>}
     </section>
@@ -182,7 +183,7 @@ export function GuiNetworkPage({ fragment }: { fragment: GuiFragment }) {
   const tab = fragment === 'network-invites' ? 'invites' : 'profiles';
   const openCreate = fragment === 'network-create';
   const subnav = (
-    <nav aria-label={tPg('pg.gui.network.subnavAria', undefined, locale)} className="console-subnav">
+    <nav aria-label={tPg('pg.gui.network.subnavAria', undefined, locale)} className="console-subnav console-subnav-static">
       <a href="#network" aria-current={tab === 'profiles' ? 'location' : undefined}>{tPg('pg.gui.network.tabProfiles', undefined, locale)}</a>
       <a href="#network-invites" aria-current={tab === 'invites' ? 'location' : undefined}>{tPg('pg.gui.network.tabInvites', undefined, locale)}</a>
     </nav>

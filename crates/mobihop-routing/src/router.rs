@@ -1718,6 +1718,23 @@ impl Router {
         Ok(())
     }
 
+    /// 宣告本机激活档案的图标与配色并向全网扩散。
+    pub async fn set_profile_appearance(
+        &self,
+        icon: Option<&str>,
+        color: Option<&str>,
+    ) -> Result<(), RoutingError> {
+        let snapshot = {
+            let mut gossip = self.inner.gossip.lock().await;
+            gossip.set_profile_appearance(icon, color, &self.inner.identity)?;
+            gossip.recompute(&self.inner.tables);
+            self.inner.recompute_count.fetch_add(1, Ordering::Relaxed);
+            gossip.snapshot()
+        };
+        self.inner.flood(snapshot, None).await;
+        Ok(())
+    }
+
     /// P1：声明本机 NAT 画像并向全网扩散（纳入签名基线）。
     pub async fn set_nat_profile(
         &self,

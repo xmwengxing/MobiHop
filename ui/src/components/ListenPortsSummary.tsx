@@ -17,10 +17,11 @@ function portOf(addr: string): string {
   return index >= 0 ? trimmed.slice(index + 1) : trimmed;
 }
 
-export function ListenPortsSummary({ status, config, className = '' }: {
+export function ListenPortsSummary({ status, config, className = '', showNote = true }: {
   status?: StatusSnapshot | null;
   config?: NodeConfigSnapshot | null;
   className?: string;
+  showNote?: boolean;
 }) {
   const { locale } = useI18n();
   const tn = (key: NetworkKey) => tNet(key, undefined, locale);
@@ -48,8 +49,8 @@ export function ListenPortsSummary({ status, config, className = '' }: {
         ? <><CopyText value={tcpPort} label={tn('net.listen.copyTcp')} className="font-semibold text-slate-100" /><span className="font-mono text-[10px] text-slate-500" title={tcpAddr ?? undefined}>{tcpAddr}</span></>
         : <span className="text-slate-500">{tn('net.listen.disabled')}</span>}
     </span>
-    <span className="text-[11px] text-slate-500">
+    {showNote ? <span className="text-[11px] text-slate-500">
       {tn('net.listen.note')}
-    </span>
+    </span> : null}
   </div>;
 }

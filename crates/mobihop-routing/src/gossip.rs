@@ -235,6 +235,22 @@ impl Gossip {
         self.refresh(identity)
     }
 
+    /// 声明本机激活档案的图标与配色（编码进能力位，保持与旧节点完全兼容）。
+    pub fn set_profile_appearance(
+        &mut self,
+        icon: Option<&str>,
+        color: Option<&str>,
+        identity: &IdentityKey,
+    ) -> Result<(), RoutingError> {
+        let next =
+            crate::descriptor::with_profile_appearance(self.local_desc.capabilities, icon, color);
+        if next == self.local_desc.capabilities {
+            return Ok(());
+        }
+        self.local_desc.capabilities = next;
+        self.refresh(identity)
+    }
+
     /// 声明本机的智能体能力宣告并续租重签（Harmony H1）。
     ///
     /// 能力宣告**纳入签名基线**（`NodeDescriptor::signing_bytes` 覆盖该字段），

@@ -277,6 +277,78 @@ pub fn os_label_from_capabilities(capabilities: u32) -> Option<&'static str> {
     }
 }
 
+/// 档案外观宣告（bits 11–18，编码进既有 `capabilities` u32，100% 兼容旧节点验签）。
+///
+/// 本机激活档案的图标与配色随签名描述符向全网宣告，供拓扑图直接绘制对端
+/// 「档案外观」；旧节点会忽略这些空闲位，不会破坏混合版本网格。
+pub const CAP_PROFILE_APPEARANCE_PRESENT: u32 = 1 << 11;
+/// bits 12–15：档案图标索引（[`NODE_PROFILE_ICONS`]）。
+pub const CAP_PROFILE_ICON_MASK: u32 = 0xF << 12;
+/// bits 16–18：档案配色索引（[`NODE_PROFILE_COLORS`]）。
+pub const CAP_PROFILE_COLOR_MASK: u32 = 0x7 << 16;
+const CAP_PROFILE_APPEARANCE_MASK: u32 =
+    CAP_PROFILE_APPEARANCE_PRESENT | CAP_PROFILE_ICON_MASK | CAP_PROFILE_COLOR_MASK;
+
+/// 与 `mhop-rpc::profiles::PROFILE_ICONS` 保持同序的图标 id（路由层不反向依赖 RPC 层）。
+pub const NODE_PROFILE_ICONS: &[&str] = &[
+    "laptop", "desktop", "server", "phone", "tablet", "router", "nas", "home", "office", "cloud",
+    "iot", "code", "game", "shield",
+];
+/// 与 `mobihop-node::profiles::PROFILE_COLORS` 保持同序的档案配色板。
+pub const NODE_PROFILE_COLORS: &[&str] = &[
+    "#22d3ee", "#a855f7", "#f472b6", "#f97316", "#22c55e", "#eab308", "#60a5fa", "#94a3b8",
+];
+
+fn nearest_profile_color_index(color: &str) -> Option<usize> {
+    let raw = color.trim().strip_prefix('#')?;
+    if raw.len() != 6 || !raw.is_ascii() {
+        return None;
+    }
+    let r = i32::from_str_radix(&raw[0..2], 16).ok()?;
+    let g = i32::from_str_radix(&raw[2..4], 16).ok()?;
+    let b = i32::from_str_radix(&raw[4..6], 16).ok()?;
+    NODE_PROFILE_COLORS
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, candidate)| {
+            let c = &candidate[1..];
+            let cr = i32::from_str_radix(&c[0..2], 16).unwrap_or(0);
+            let cg = i32::from_str_radix(&c[2..4], 16).unwrap_or(0);
+            let cb = i32::from_str_radix(&c[4..6], 16).unwrap_or(0);
+            (r - cr).pow(2) + (g - cg).pow(2) + (b - cb).pow(2)
+        })
+        .map(|(index, _)| index)
+}
+
+/// 幂等地把激活档案的图标与配色写入能力位；两者均缺省时清除外观位。
+pub fn with_profile_appearance(capabilities: u32, icon: Option<&str>, color: Option<&str>) -> u32 {
+    let base = capabilities & !CAP_PROFILE_APPEARANCE_MASK;
+    let icon = icon.map(str::trim).filter(|value| !value.is_empty());
+    let color = color.map(str::trim).filter(|value| !value.is_empty());
+    if icon.is_none() && color.is_none() {
+        return base;
+    }
+    let icon_index = icon
+        .and_then(|value| NODE_PROFILE_ICONS.iter().position(|known| *known == value))
+        .unwrap_or(0);
+    let color_index = color.and_then(nearest_profile_color_index).unwrap_or(0);
+    base | CAP_PROFILE_APPEARANCE_PRESENT
+        | ((icon_index as u32) << 12)
+        | ((color_index as u32) << 16)
+}
+
+/// 从签名能力位解码对端档案外观；未宣告或索引越界时返回 `None`。
+pub fn decode_profile_appearance(capabilities: u32) -> Option<(String, String)> {
+    if capabilities & CAP_PROFILE_APPEARANCE_PRESENT == 0 {
+        return None;
+    }
+    let icon_index = ((capabilities & CAP_PROFILE_ICON_MASK) >> 12) as usize;
+    let color_index = ((capabilities & CAP_PROFILE_COLOR_MASK) >> 16) as usize;
+    let icon = NODE_PROFILE_ICONS.get(icon_index)?;
+    let color = NODE_PROFILE_COLORS.get(color_index)?;
+    Some(((*icon).to_string(), (*color).to_string()))
+}
+
 /// 邻居声明（用于双向边确认与 Dijkstra 边权）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NeighborEntry {
@@ -1277,5 +1349,33 @@ mod budget_tests {
             decode_peer_relay_meta(overloaded).unwrap().load,
             RelayLoadTier::Overloaded
         );
+    }
+
+    #[test]
+    fn profile_appearance_capability_bits_roundtrip_without_clobbering_other_bits() {
+        let base = CAP_OS_LINUX | CAP_SUBNET_GATEWAY | CAP_EXIT_NODE | CAP_RELAY;
+        let encoded = with_profile_appearance(base, Some("server"), Some("#a855f7"));
+        assert_eq!(
+            decode_profile_appearance(encoded),
+            Some(("server".to_string(), "#a855f7".to_string()))
+        );
+        assert_eq!(encoded & CAP_OS_MASK, CAP_OS_LINUX);
+        assert_ne!(encoded & CAP_SUBNET_GATEWAY, 0);
+        assert_ne!(encoded & CAP_EXIT_NODE, 0);
+        assert_ne!(encoded & CAP_RELAY, 0);
+
+        // 未知图标回退默认图标；缺省配色回退默认色。
+        let unknown_icon = with_profile_appearance(0, Some("future-icon"), Some("not-a-color"));
+        assert_eq!(
+            decode_profile_appearance(unknown_icon),
+            Some(("laptop".to_string(), "#22d3ee".to_string()))
+        );
+        assert_eq!(with_profile_appearance(base, None, None), base);
+        assert_eq!(decode_profile_appearance(base), None);
+
+        // 幂等清除外观位后回到原始能力位。
+        let cleared = with_profile_appearance(encoded, None, None);
+        assert_eq!(cleared, base);
+        assert_eq!(decode_profile_appearance(cleared), None);
     }
 }

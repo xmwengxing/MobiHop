@@ -672,7 +672,7 @@ export function NetworkPanel({ surface, tab = 'overview', blocked = false, openC
   const restart = <button type="button" className="console-button console-primary" disabled={blocked || busy || !runtime.canAct('restart')} onClick={() => void run('restart')}>{tn('net.profiles.restartToApply')}</button>;
   const invite = <TemporaryInviteCard disabled={!canInvite} disabledReason={inviteBlockedReason} recordsReadOnly={blocked || restarting} networkRevision={config?.revision} />;
   const draftActive = Boolean(draftBar && (draftBar.dirty || draftBar.changedElsewhere));
-  const stickyBanner = tab === 'profiles';
+  const stickyBanner = tab === 'profiles' && !gui;
   const bannerStateText = draftBar?.changedElsewhere
     ? tn('net.profiles.bannerConflict')
     : draftBar?.dirty
@@ -681,7 +681,7 @@ export function NetworkPanel({ surface, tab = 'overview', blocked = false, openC
   // 选中任意档案卡片都展示操作条：切换 / 编辑 / 禁用（仅激活档案）/ 删除（完整控制台）。
   const showSelectedBar = Boolean(selected);
 
-  return <div className="space-y-3">
+  return <div className="space-y-3" style={stickyBanner ? { display: 'contents' } : undefined}>
     {(tab === 'overview' || tab === 'profiles') ? <>
       <section
         className={`console-card space-y-2 ${stickyBanner ? 'console-sticky-banner' : ''}`}
@@ -744,10 +744,11 @@ export function NetworkPanel({ surface, tab = 'overview', blocked = false, openC
             </>}
           </div>
         </div>
-        {config ? <ListenPortsSummary
+        {config && tab === 'profiles' ? <ListenPortsSummary
           className="w-full"
           config={config}
           status={backend.online && !statusQuery.error ? statusQuery.data : null}
+          showNote={!gui}
         /> : null}
         {configQuery.error && backend.online && !restarting ? <p className="w-full break-words text-sm text-rose-200">{configQuery.error}</p> : null}
         {runtime.query.error && backend.online && !restarting ? <p className="w-full break-words text-sm text-rose-200">{tn('net.profiles.runtimeLoadErr', { error: runtime.query.error })}</p> : null}

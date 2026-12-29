@@ -2183,6 +2183,20 @@ pub(crate) async fn run_impl_scoped(
         config.effective_alias(),
     )
     .context("router init")?;
+    // 激活档案的图标与配色写入签名描述符能力位，供对端拓扑展示本机档案外观。
+    let profile_file = config_path
+        .as_ref()
+        .and_then(|path| path.parent().map(|dir| dir.join("network-profiles.json")))
+        .unwrap_or_else(|| config.data_dir.join("network-profiles.json"));
+    if let Some((icon, color)) = crate::profiles::active_profile_appearance(&profile_file, &config)
+    {
+        if let Err(error) = router
+            .set_profile_appearance(Some(&icon), Some(&color))
+            .await
+        {
+            tracing::warn!(%error, "宣告本机档案外观失败");
+        }
+    }
     // PLAT-3：路由层邻居活性超时可配置（高 RTT/丢包或代理链路可调大）。
     router.set_liveness_timeout(config.liveness_timeout());
     // 未入网（idle）启动：安装后尚未创建/加入网络时，节点仍然提供本地控制 API
@@ -4458,6 +4472,20 @@ pub(crate) async fn run_impl_scoped(
                             self_alias.clone(),
                             inbound_builtin_filter.clone(),
                         )))
+                        .with_appearance(Some(std::sync::Arc::new({
+                            let router = router.clone();
+                            move |icon: Option<String>, color: Option<String>| {
+                                let router = router.clone();
+                                tokio::spawn(async move {
+                                    if let Err(error) = router
+                                        .set_profile_appearance(icon.as_deref(), color.as_deref())
+                                        .await
+                                    {
+                                        tracing::warn!(%error, "档案外观热更新失败");
+                                    }
+                                });
+                            }
+                        })))
                         .with_node_id(node_id);
                     #[cfg(feature = "agent")]
                     {

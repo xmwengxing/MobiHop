@@ -50,6 +50,10 @@ export interface PeerInfo {
    * `null`/缺省 = 未宣告，UI 回退到 `hostname`。
    */
   alias?: string | null;
+  /** 对端激活档案的图标 id（签名描述符宣告；旧对端/未设置时缺省）。 */
+  profileIcon?: string | null;
+  /** 对端激活档案的配色（签名描述符宣告；旧对端/未设置时缺省）。 */
+  profileColor?: string | null;
   /**
    * P1-1：该设备名与本网络内**另一台设备**冲突（同名）。
    *

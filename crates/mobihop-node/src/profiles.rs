@@ -695,6 +695,14 @@ pub fn active_profile_id(file: &ProfileFile, current: Option<&Config>) -> Option
         .map(|p| p.id.clone())
 }
 
+/// 读取当前生效档案的图标与配色（节点启动时写入签名描述符，供对端拓扑展示档案外观）。
+pub fn active_profile_appearance(path: &Path, config: &Config) -> Option<(String, String)> {
+    let file = ProfileStore::new(path).load().ok()?;
+    let id = active_profile_id(&file, Some(config))?;
+    let profile = file.profiles.iter().find(|p| p.id == id)?;
+    Some((profile.icon.clone(), profile.color.clone()))
+}
+
 /// 当用户通过控制面直接保存 `node.toml`（网络标识 / 凭据 / 虚拟 IPv4 / Seed / 中继）时，
 /// 若修改前配置对应某个已激活档案，则将该档案的网络级字段同步回写，避免「档案与当前生效配置漂移」。
 ///

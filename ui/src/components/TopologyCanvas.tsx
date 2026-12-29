@@ -170,6 +170,14 @@ function pathLabelText(tier: ReturnType<typeof peerPath>, locale: Locale): strin
   return tNet('net.topo.path.unknown', undefined, locale);
 }
 
+/** 把状态快照里的监听地址转换为拓扑组件所需形态（快速面板不直接出现 TCP 专业字段）。 */
+export function localListenFromStatus(status?: {
+  udpListen?: string | null;
+  tcpListen?: string | null;
+} | null) {
+  return status ? { udp: status.udpListen ?? null, tcp: status.tcpListen ?? null } : null;
+}
+
 /** 从 `host:port` / `[ipv6]:port` 中提取端口部分（供拓扑内简易端口标签使用）。 */
 function listenPortOf(addr?: string | null): string | null {
   const trimmed = addr?.trim();
@@ -655,6 +663,14 @@ export function TopologyCanvas({
   const ratesVisible = showRates ?? !small;
   const canvasHeight = height ?? (small ? 264 : 440);
   const legendVisible = showLegend ?? !small;
+  const listenUdpPort = listenPortOf(localListen?.udp);
+  const listenTcpPort = listenPortOf(localListen?.tcp);
+  const listenOverlay = listenUdpPort || listenTcpPort
+    ? `${tn('net.listen.title')} · ${tNet('net.topo.canvas.listenShort', {
+        udp: listenUdpPort ?? tn('net.topo.canvas.unreported'),
+        tcp: listenTcpPort ?? tn('net.topo.canvas.disabled'),
+      }, locale)}`
+    : null;
   // 只要有在线对端就保持活动帧率：迷你拓扑与完整控制台共用同一套链路存活
   // 活动点（无逐对端实测流量时只示意链路存活，不伪造速率数字）。
   const hasLivePerPeerTraffic = useMemo(
@@ -1101,13 +1117,16 @@ export function TopologyCanvas({
         const up = node.peer.up;
         const isExit = Boolean(exitNodeId && exitNodeId === id);
         const localColor = localAccent?.color ?? palette.localFallback;
+        const remoteColor = !isLocal && up && node.peer.profileColor && /^#[0-9a-f]{6}$/i.test(node.peer.profileColor)
+          ? node.peer.profileColor
+          : null;
         const fill = isLocal
           ? localColor
           : !up
             ? palette.nodeDown
             : node.peer.agentPathTier === 'degraded' && showAgentLayer
               ? palette.danger
-              : palette.nodeUp;
+              : remoteColor ?? palette.nodeUp;
 
         ctx.save();
         if (up || isLocal) {
@@ -1121,8 +1140,9 @@ export function TopologyCanvas({
         ctx.fill();
         ctx.restore();
 
-        // 节点内部图形：本机优先用档案设备矢量图标（清晰可辨识，不再只是一个圆点或模糊字符）；
-        // 远端按角色标 EX / GW / AI。
+        // 节点内部图形：本机使用激活档案的设备矢量图标，已连接的远端使用其签名描述符宣告的
+        // 档案图标；未宣告/离线时仍按角色标 EX / GW / AI。
+        const remoteIcon = !isLocal && up ? node.peer.profileIcon ?? null : null;
         const innerGlyph = isLocal
           ? localAccent?.glyph ?? 'M'
           : isExit
@@ -1134,6 +1154,8 @@ export function TopologyCanvas({
                 : null;
         if (isLocal && localAccent?.icon) {
           drawProfileVectorIcon(ctx, localAccent.icon, node.x, node.y, node.r * 0.62, palette.glyph);
+        } else if (remoteIcon) {
+          drawProfileVectorIcon(ctx, remoteIcon, node.x, node.y, node.r * 0.62, palette.glyph);
         } else if (innerGlyph) {
           ctx.save();
           ctx.fillStyle = palette.glyph;
@@ -1156,9 +1178,11 @@ export function TopologyCanvas({
           ? palette.warn
           : isLocal && localAccent?.color
             ? localAccent.color
-            : isHover || isSel
-              ? palette.nodeRingHover
-              : palette.nodeRing;
+            : remoteColor
+              ? remoteColor
+              : isHover || isSel
+                ? palette.nodeRingHover
+                : palette.nodeRing;
         ctx.lineWidth = isHover || isSel || hasWarn || isLocal ? 1.8 : 1;
         ctx.stroke();
         ctx.restore();
@@ -1220,22 +1244,6 @@ export function TopologyCanvas({
               : palette.meta;
           ctx.font = '9px "JetBrains Mono", monospace';
           ctx.fillText(meta, node.x, node.y + node.r + 28);
-          if (isLocal) {
-            const udpPort = listenPortOf(localListen?.udp);
-            const tcpPort = listenPortOf(localListen?.tcp);
-            if (udpPort || tcpPort) {
-              ctx.fillStyle = palette.meta;
-              ctx.font = '8.5px "JetBrains Mono", monospace';
-              ctx.fillText(
-                tNet('net.topo.canvas.listenShort', {
-                  udp: udpPort ?? tNet('net.topo.canvas.unreported', undefined, locale),
-                  tcp: tcpPort ?? tNet('net.topo.canvas.disabled', undefined, locale),
-                }, locale),
-                node.x,
-                node.y + node.r + 40,
-              );
-            }
-          }
         }
         ctx.restore();
       });
@@ -1247,7 +1255,6 @@ export function TopologyCanvas({
       small,
       positions,
       localAccent,
-      localListen,
       networkConfigured,
       selectedId,
       ratesVisible,
@@ -1598,6 +1605,16 @@ export function TopologyCanvas({
             }
           }}
         />
+
+        {listenOverlay ? (
+          <div
+            role="note"
+            aria-label={tn('net.listen.title')}
+            className="pointer-events-none absolute left-2.5 top-2 z-[1] whitespace-nowrap text-[11px] leading-none text-slate-400"
+          >
+            {listenOverlay}
+          </div>
+        ) : null}
 
         {/* full 模式右下角轻量缩放/复位控制（满足 40px 触控基线） */}
         {canDrag ? (

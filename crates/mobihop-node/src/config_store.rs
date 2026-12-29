@@ -243,6 +243,9 @@ pub type TrustHandle = ();
 pub type CapabilitiesApplier =
     Arc<dyn Fn(Option<mobihop_proto::AgentCapabilityDescriptor>) + Send + Sync>;
 
+/// 激活档案外观热改入口（图标 id、配色）；异步释放，不阻塞配置写盘。
+pub type AppearanceApplier = Arc<dyn Fn(Option<String>, Option<String>) + Send + Sync>;
+
 /// 磁盘配置文件存储。
 pub struct FileConfigStore {
     path: PathBuf,
@@ -259,6 +262,8 @@ pub struct FileConfigStore {
     trust: Option<TrustHandle>,
     /// B-7：能力宣告热改入口（`None` = 未注入，写盘后需重启才对外生效）。
     capabilities: Option<CapabilitiesApplier>,
+    /// 激活档案图标/配色热改入口（编辑当前档案外观后同步到签名描述符）。
+    appearance: Option<AppearanceApplier>,
     /// 已知已占用的虚拟 IP（生成邀请时避免重复分配）。
     peers: Option<Arc<dyn crate::live::PeerAddresses>>,
     /// 最近一次写入的热加载结果（供 `GET /api/v1/node/config` 展示）。
@@ -292,6 +297,7 @@ impl FileConfigStore {
             callers: None,
             trust: None,
             capabilities: None,
+            appearance: None,
             peers: None,
             last_apply: Mutex::new(None),
             profiles_path,
@@ -356,6 +362,28 @@ impl FileConfigStore {
     pub fn with_capabilities(mut self, applier: Option<CapabilitiesApplier>) -> Self {
         self.capabilities = applier;
         self
+    }
+
+    /// 注入激活档案外观热改入口（编辑当前档案图标/配色后同步签名描述符）。
+    pub fn with_appearance(mut self, applier: Option<AppearanceApplier>) -> Self {
+        self.appearance = applier;
+        self
+    }
+
+    fn refresh_active_appearance(
+        &self,
+        file: &crate::profiles::ProfileFile,
+        current: Option<&Config>,
+    ) {
+        let Some(applier) = &self.appearance else {
+            return;
+        };
+        let id = crate::profiles::active_profile_id(file, current);
+        let profile = id.and_then(|id| file.profiles.iter().find(|p| p.id == id));
+        applier(
+            profile.map(|p| p.icon.clone()),
+            profile.map(|p| p.color.clone()),
+        );
     }
 
     /// 同步刷新入站调用方白名单与组网信任模式热句柄（`apply_live_and_record` 与 `set_sandbox` 共用）。
@@ -2990,6 +3018,9 @@ impl NodeConfigStore for FileConfigStore {
         let (updated, was_active) =
             crate::profiles::update_profile(&mut file, current.as_ref(), &host, id, request)?;
         store.save(&file)?;
+        if was_active {
+            self.refresh_active_appearance(&file, current.as_ref());
+        }
 
         if !was_active {
             self.audit("profile:update", None, None);

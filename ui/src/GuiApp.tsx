@@ -20,7 +20,6 @@ const icons: Record<GuiViewId, LucideIcon> = {
 
 const drawerTabs = [
   ['settings', 'common.drawer.settings'],
-  ['logs', 'common.drawer.logs'],
   ['device', 'common.drawer.device'],
 ] as const;
 type DrawerTab = typeof drawerTabs[number][0];
@@ -123,7 +122,6 @@ export default function GuiApp() {
         </div>
         <SurfaceLink surface="webui" to="settings" className="console-link">{t('common.drawer.viewFullSettings')}</SurfaceLink>
       </div> : null}
-      {drawer === 'logs' ? <GuiLogsPage socket={socket} compact runtime={false} onNavigate={() => setDrawer(null)} /> : null}
       {drawer === 'device' ? <div className="space-y-2">
         <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 break-words text-sm">
           <dt className="text-slate-400">{t('common.drawer.apiAddress')}</dt><dd className="font-mono">{getApiBase() || t('common.drawer.sameOriginApi')}</dd>

@@ -4255,6 +4255,7 @@ async fn collect_peers(state: &ApiState, sample: Option<&TrafficSample>) -> Vec<
             None
         };
         let node_id = desc.node_id.to_string();
+        let appearance = mobihop_routing::descriptor::decode_profile_appearance(desc.capabilities);
         out.push(PeerInfo {
             hostname: if is_self {
                 // 本机展示名兜底：优先真实操作系统主机名，其次描述符里的设备名；
@@ -4276,6 +4277,8 @@ async fn collect_peers(state: &ApiState, sample: Option<&TrafficSample>) -> Vec<
             node_id,
             // P3.2：描述符宣告的设备名（未宣告为 null）。
             alias: desc.alias.clone(),
+            profile_icon: appearance.as_ref().map(|(icon, _)| icon.clone()),
+            profile_color: appearance.as_ref().map(|(_, color)| color.clone()),
             alias_conflict: conflict_losers.contains(&desc.node_id),
             os_arch: if is_self {
                 format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
