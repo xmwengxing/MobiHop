@@ -1,0 +1,3 @@
+# Windows native host (Win32/WGC/Winlogon full capability set).
+supported_os = ["windows"]
+entrypoint = "bin/mobihop-rd-host.exe"

@@ -2,14 +2,13 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+REPO_ROOT="$(cd "$ROOT/../.." && pwd)"
 OUT="$ROOT/dist/package-macos"
 BIN="$ROOT/plugin/bin/mobihop-relay-deploy"
 test -x "$BIN" || { echo "missing $BIN; run build-macos.sh first" >&2; exit 1; }
 rm -rf "$OUT"
 mkdir -p "$OUT/bin" "$OUT/ui"
-sed -e 's|^entrypoint = .*|entrypoint = "bin/mobihop-relay-deploy"|' \
-    -e 's|^supported_os = .*|supported_os = ["macos"]|' \
-    "$ROOT/plugin/mhop-plugin.toml" > "$OUT/mhop-plugin.toml"
+bash "$REPO_ROOT/tools/render-plugin-manifest.sh" "$ROOT" macos "$OUT/mhop-plugin.toml"
 install -m 0755 "$BIN" "$OUT/bin/mobihop-relay-deploy"
 # 复制整个 ui 目录（包含 index.html / app.js / logic.js / style.css，随包分发纯逻辑与样式）
 cp -R "$ROOT/plugin/ui/." "$OUT/ui/"

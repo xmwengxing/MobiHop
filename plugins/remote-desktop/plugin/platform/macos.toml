@@ -1,0 +1,3 @@
+# macOS package manifest override (universal Mach-O companion without .exe).
+supported_os = ["macos"]
+entrypoint = "bin/mobihop-rd-host"

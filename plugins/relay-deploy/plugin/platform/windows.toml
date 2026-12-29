@@ -1,0 +1,3 @@
+# Windows native companion.
+supported_os = ["windows"]
+entrypoint = "bin/mobihop-relay-deploy.exe"

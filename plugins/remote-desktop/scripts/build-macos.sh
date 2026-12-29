@@ -7,6 +7,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_ROOT="$(cd "${ROOT}/../.." && pwd)"
 STAGE="${ROOT}/dist/package-macos"
 CARGO="${CARGO:-$HOME/.cargo/bin/cargo}"
 TARGETS="${MHOP_MACOS_TARGETS:-x86_64-apple-darwin aarch64-apple-darwin}"
@@ -32,11 +33,8 @@ else
 fi
 cp -r "${ROOT}/plugin/ui" "${STAGE}/ui"
 
-# Generate macOS-specific manifest (entrypoint without .exe, supported_os = ["macos"]).
-sed \
-  -e 's/supported_os = \["windows"\]/supported_os = ["macos"]/' \
-  -e 's|entrypoint = "bin/mobihop-rd-host.exe"|entrypoint = "bin/mobihop-rd-host"|' \
-  "${ROOT}/plugin/mhop-plugin.toml" > "${STAGE}/mhop-plugin.toml"
+# Generate macOS-specific manifest from the shared manifest + platform fragment.
+bash "${REPO_ROOT}/tools/render-plugin-manifest.sh" "${ROOT}" macos "${STAGE}/mhop-plugin.toml"
 grep -q '^supported_os = \["macos"\]' "${STAGE}/mhop-plugin.toml"
 grep -q '^entrypoint = "bin/mobihop-rd-host"' "${STAGE}/mhop-plugin.toml"
 

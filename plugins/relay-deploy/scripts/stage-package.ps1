@@ -2,6 +2,7 @@
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
+$repoRoot = Split-Path -Parent (Split-Path -Parent $root)
 $plugin = Join-Path $root "plugin"
 $stage = Join-Path $root "dist\package"
 $exe = Join-Path $plugin "bin\mobihop-relay-deploy.exe"
@@ -9,7 +10,8 @@ $exe = Join-Path $plugin "bin\mobihop-relay-deploy.exe"
 if (-not (Test-Path -LiteralPath $exe)) { throw "missing staged companion; run scripts/build-companion.ps1 first" }
 if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
-Copy-Item -LiteralPath (Join-Path $plugin "mhop-plugin.toml") -Destination $stage
+& (Join-Path $repoRoot "tools\render-plugin-manifest.ps1") -PluginRoot $root -Os windows -Out (Join-Path $stage "mhop-plugin.toml")
+if (-not (Test-Path -LiteralPath (Join-Path $stage "mhop-plugin.toml"))) { throw "failed to render plugin manifest" }
 Copy-Item -LiteralPath (Join-Path $plugin "ui") -Destination $stage -Recurse
 New-Item -ItemType Directory -Force -Path (Join-Path $stage "bin") | Out-Null
 Copy-Item -LiteralPath $exe -Destination (Join-Path $stage "bin\mobihop-relay-deploy.exe")

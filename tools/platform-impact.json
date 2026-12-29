@@ -198,6 +198,13 @@
       "cross_checks": []
     },
     {
+      "id": "plugin-platform-manifests",
+      "summary": "Shared per-platform plugin manifest fragment renderers (bash/awk + PowerShell)",
+      "paths": ["tools/render-plugin-manifest.sh", "tools/render-plugin-manifest.ps1"],
+      "platforms": ["windows-x64", "linux-x64", "macos-universal"],
+      "cross_checks": []
+    },
+    {
       "id": "web-ui",
       "summary": "Web UI (embedded into binaries by mhop-rpc build.rs)",
       "paths": ["ui/**"],

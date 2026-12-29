@@ -1,0 +1,3 @@
+# Linux package manifest override (native ELF companion entrypoint without .exe).
+supported_os = ["linux"]
+entrypoint = "bin/mobihop-transfer"

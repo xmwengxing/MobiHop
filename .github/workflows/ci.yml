@@ -238,6 +238,23 @@ jobs:
           NODE
       - name: Check docs links, screenshots, credentials, navigation and platform matrix
         run: node scripts/check-docs.mjs
+      - name: Verify plugin manifest fragments render identically (bash + pwsh)
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          for slug in file-transfer relay-deploy remote-desktop; do
+            for os in windows linux macos; do
+              bash tools/render-plugin-manifest.sh "plugins/$slug" "$os" "$tmp/$slug-$os-sh.toml"
+              pwsh -NoProfile -File tools/render-plugin-manifest.ps1 -PluginRoot "plugins/$slug" -Os "$os" -Out "$tmp/$slug-$os-ps.toml"
+              diff -u "$tmp/$slug-$os-sh.toml" "$tmp/$slug-$os-ps.toml"
+              if [ "$os" = "windows" ]; then
+                diff -u "plugins/$slug/plugin/mhop-plugin.toml" "$tmp/$slug-$os-sh.toml"
+              fi
+            done
+          done
+          echo "plugin manifest fragments OK: 3 plugins x 3 platforms rendered identically by bash and pwsh"
       - name: Verify docs screenshot manifest
         run: node ui/scripts/capture-docs-screenshots.mjs --verify
 

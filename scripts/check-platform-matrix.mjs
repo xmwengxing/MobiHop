@@ -6,11 +6,12 @@
  *  3. 每条规则的 platforms / cross_checks 均已在真源中定义
  *  4. 关键路径必须命中预期规则（防止新代码静默落到 fallback）
  *  5. 交叉检查的 requires / hosts / cwd / args 完整有效
+ *  6. 内置插件分平台 Manifest 片段完整、与源 Manifest（Windows 基线）一致
  *
  * 用法：node scripts/check-platform-matrix.mjs
  * 同时被 scripts/check-docs.mjs 引用（validatePlatformMatrix）。
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -19,6 +20,127 @@ const DEFAULT_REPO = resolve(HERE, '..');
 const KNOWN_REQUIRES = new Set(['android-ndk', 'msvc-arm64', 'zig-linux-cross']);
 const KNOWN_HOSTS = new Set(['windows', 'linux', 'macos']);
 const KNOWN_TIERS = new Set(['A', 'B', 'C']);
+const PLUGIN_OS = ['windows', 'linux', 'macos'];
+const REQUIRED_FRAGMENT_KEYS = ['supported_os', 'entrypoint'];
+
+function parseTopLevelManifest(text) {
+  const values = new Map();
+  for (const raw of text.split(/\r?\n/)) {
+    if (/^\s*\[/.test(raw)) break;
+    const match = /^([A-Za-z0-9_]+)[ \t]*=(.*)$/.exec(raw);
+    if (!match) continue;
+    const key = match[1];
+    if (values.has(key)) return { error: `重复顶层键 ${key}` };
+    values.set(key, match[2].trim());
+  }
+  return { values };
+}
+
+function parseManifestFragment(text) {
+  const values = new Map();
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const match = /^([A-Za-z0-9_]+)[ \t]*=(.*)$/.exec(line);
+    if (!match) return { error: `非法片段行：${line}` };
+    const key = match[1];
+    if (values.has(key)) return { error: `重复键 ${key}` };
+    values.set(key, match[2].trim());
+  }
+  if (values.size === 0) return { error: '片段为空' };
+  return { values };
+}
+
+function unquoteTomlString(value) {
+  const match = /^"([^"]+)"$/.exec(value);
+  return match ? match[1] : null;
+}
+
+export function validatePluginPlatformManifests(repoDir = DEFAULT_REPO) {
+  const errors = [];
+  const pluginsDir = join(repoDir, 'plugins');
+  if (!existsSync(pluginsDir)) return ['缺少 plugins 目录'];
+  const slugs = readdirSync(pluginsDir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .sort();
+  let checked = 0;
+  for (const slug of slugs) {
+    const pluginRoot = join(pluginsDir, slug);
+    const basePath = join(pluginRoot, 'plugin', 'mhop-plugin.toml');
+    if (!existsSync(basePath)) continue;
+    checked += 1;
+    const prefix = `plugins/${slug}`;
+    const base = parseTopLevelManifest(readFileSync(basePath, 'utf8'));
+    if (base.error) {
+      errors.push(`${prefix}: 源 Manifest ${base.error}`);
+      continue;
+    }
+    const fragments = {};
+    for (const osName of PLUGIN_OS) {
+      const fragmentPath = join(pluginRoot, 'plugin', 'platform', `${osName}.toml`);
+      if (!existsSync(fragmentPath)) {
+        errors.push(`${prefix}: 缺少平台片段 plugin/platform/${osName}.toml`);
+        continue;
+      }
+      const parsed = parseManifestFragment(readFileSync(fragmentPath, 'utf8'));
+      if (parsed.error) {
+        errors.push(`${prefix}: plugin/platform/${osName}.toml ${parsed.error}`);
+        continue;
+      }
+      fragments[osName] = parsed.values;
+    }
+    if (Object.keys(fragments).length !== PLUGIN_OS.length) continue;
+    const referenceKeys = [...fragments.windows.keys()].sort();
+    for (const osName of PLUGIN_OS) {
+      const keys = [...fragments[osName].keys()].sort();
+      if (keys.join(',') !== referenceKeys.join(',')) {
+        errors.push(`${prefix}: platform/${osName}.toml 的键集合与其他平台片段不一致（${keys.join(',') || '空'} vs ${referenceKeys.join(',')}）`);
+      }
+      for (const key of keys) {
+        if (!base.values.has(key)) {
+          errors.push(`${prefix}: platform/${osName}.toml 覆盖了源 Manifest 中不存在的顶层键 ${key}`);
+        }
+      }
+      for (const required of REQUIRED_FRAGMENT_KEYS) {
+        if (!fragments[osName].has(required)) {
+          errors.push(`${prefix}: platform/${osName}.toml 缺少必需键 ${required}`);
+        }
+      }
+    }
+    for (const key of referenceKeys) {
+      if (base.values.has(key) && fragments.windows.has(key) && fragments.windows.get(key) !== base.values.get(key)) {
+        errors.push(`${prefix}: 源 Manifest 的 ${key} 与 platform/windows.toml 不一致（源 Manifest 必须保持为 Windows 包清单）`);
+      }
+    }
+    const entrypointStems = {};
+    for (const osName of PLUGIN_OS) {
+      const supported = fragments[osName].get('supported_os');
+      if (supported !== undefined && supported.replace(/\s+/g, '') !== `["${osName}"]`) {
+        errors.push(`${prefix}: platform/${osName}.toml 的 supported_os 应为 ["${osName}"]（实际 ${supported}）`);
+      }
+      const rawEntry = fragments[osName].get('entrypoint');
+      if (rawEntry === undefined) continue;
+      const entry = unquoteTomlString(rawEntry);
+      if (!entry || !entry.startsWith('bin/') || entry.includes('..') || entry.includes('\\')) {
+        errors.push(`${prefix}: platform/${osName}.toml 的 entrypoint 非法：${rawEntry}`);
+        continue;
+      }
+      if (osName === 'windows') {
+        if (!entry.endsWith('.exe')) errors.push(`${prefix}: platform/windows.toml 的 entrypoint 必须以 .exe 结尾`);
+        entrypointStems[osName] = entry.replace(/\.exe$/, '');
+      } else {
+        if (entry.endsWith('.exe')) errors.push(`${prefix}: platform/${osName}.toml 的 entrypoint 不应带 .exe`);
+        entrypointStems[osName] = entry;
+      }
+    }
+    if (entrypointStems.windows && (entrypointStems.linux !== entrypointStems.windows || entrypointStems.macos !== entrypointStems.windows)) {
+      errors.push(`${prefix}: 各平台 entrypoint 除 .exe 后缀外必须一致（${entrypointStems.windows} / ${entrypointStems.linux} / ${entrypointStems.macos}）`);
+    }
+  }
+  if (checked === 0) errors.push('plugins/ 下未发现带 plugin/mhop-plugin.toml 的内置插件');
+  return errors;
+}
 
 function globToRegex(glob) {
   let out = '^';
@@ -120,6 +242,9 @@ export function validatePlatformMatrix(repoDir = DEFAULT_REPO) {
     ['crates/mhop-android/src/lib.rs', 'android-bridge'],
     ['crates/mhop-desktop/src/main.rs', 'desktop'],
     ['plugins/remote-desktop/companion/src/lib.rs', 'plugin-remote-desktop'],
+    ['plugins/remote-desktop/plugin/platform/linux.toml', 'plugin-remote-desktop'],
+    ['tools/render-plugin-manifest.sh', 'plugin-platform-manifests'],
+    ['tools/render-plugin-manifest.ps1', 'plugin-platform-manifests'],
     ['ui/src/main.tsx', 'web-ui'],
     ['docs/PLATFORM_MATRIX.md', 'docs-and-rules'],
     ['tools/platform-impact.json', 'ci-and-gates'],
@@ -133,6 +258,8 @@ export function validatePlatformMatrix(repoDir = DEFAULT_REPO) {
     }
   }
 
+  errors.push(...validatePluginPlatformManifests(repoDir));
+
   return errors;
 }
 
@@ -143,5 +270,5 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     for (const error of errors) console.error(`  - ${error}`);
     process.exit(1);
   }
-  console.log('✓ 平台矩阵校验通过：platform-impact.json 结构与引用有效，docs/PLATFORM_MATRIX.md 覆盖全部平台标签与关键路径映射');
+  console.log('✓ 平台矩阵校验通过：platform-impact.json 结构与引用有效，docs/PLATFORM_MATRIX.md 覆盖全部平台标签，内置插件分平台 Manifest 片段一致');
 }
