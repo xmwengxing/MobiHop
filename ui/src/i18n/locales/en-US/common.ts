@@ -157,7 +157,7 @@ export const commonEn: Record<keyof typeof commonZh, string> = {
   'common.settings.copyAccessInfoAria': 'Copy access info without token',
   'common.settings.viewRegistration': 'View control plane enrollment',
   'common.settings.autostartLabel': 'Start at sign-in',
-  'common.settings.autostartHint': 'Start MobiHop automatically when you sign in to Windows: with the background service installed it only starts the tray icon (no window); without the service it starts the foreground node and the tray icon (requiring administrator approval).',
+  'common.settings.autostartHint': 'Start MobiHop automatically when you sign in: with the background service installed it only starts the tray icon (no window); without the service it starts the foreground node and the tray icon (the system may ask for approval when needed).',
   'common.settings.autostartWebHint': 'Start at sign-in can only be changed in the desktop full console; a browser page does not modify system login items.',
   'common.settings.autostartLoading': 'Reading start-at-sign-in status…',
   'common.settings.autostartUnsupported': 'This platform does not support changing start-at-sign-in from the console; use the system login items instead.',

@@ -270,6 +270,117 @@ jobs:
           if-no-files-found: error
 
   # ------------------------------------------------------------------
+  # Windows ARM64：独立原生安装包（ARM64 核心二进制 + ARM64 wintun.dll + NSIS 架构校验）。
+  windows-arm64-installer:
+    name: Windows ARM64 installer
+    needs: preflight
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            ui/package-lock.json
+            edge/cf-worker-relay/package-lock.json
+      - name: Install edge worker build dependencies
+        working-directory: edge/cf-worker-relay
+        run: npm ci
+      - name: Ensure Windows ARM64 C++ tools and clang
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $arm64Root = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath
+          if (-not $arm64Root) {
+            $vsRoot = & $vswhere -latest -products * -property installationPath
+            if (-not $vsRoot) { throw 'Visual Studio installation not found on runner' }
+            $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vs_installer.exe"
+            $installerArgs = "modify --installPath `"$vsRoot`" --add Microsoft.VisualStudio.Component.VC.Tools.ARM64 --quiet --norestart"
+            $proc = Start-Process -FilePath $installer -ArgumentList $installerArgs -PassThru -Wait
+            if ($proc.ExitCode -ne 0) { throw "VS ARM64 tools install failed with exit code $($proc.ExitCode)" }
+          }
+          if (-not (Get-Command clang.exe -ErrorAction SilentlyContinue)) {
+            choco install llvm --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw 'LLVM (clang) install failed' }
+            $env:Path = "${env:ProgramFiles}\LLVM\bin;$env:Path"
+          }
+          clang --version
+      - name: Install Rust toolchain and ARM64 target
+        run: |
+          rustup toolchain install --profile minimal
+          rustup target add aarch64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-release-arm64
+          workspaces: |
+            . -> target
+            crates/mhop-desktop -> target
+      - name: Install NSIS
+        shell: pwsh
+        run: choco install nsis --no-progress -y
+      - name: Build Windows ARM64 installer
+        shell: pwsh
+        env:
+          MHOP_PLUGIN_SIGN_KEY: ${{ secrets.MHOP_PLUGIN_SIGN_KEY }}
+          MHOP_ALLOW_UNSIGNED_BUNDLED_PLUGINS: ${{ secrets.MHOP_PLUGIN_SIGN_KEY == '' && '1' || '' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '${{ needs.preflight.outputs.version }}'
+          & pwsh -NoProfile -File tools/build-installers.ps1 -Version $version -SkipLinux -WindowsArch arm64
+          if ($LASTEXITCODE -ne 0) { throw "build-installers.ps1 (arm64) failed with exit code $LASTEXITCODE" }
+          $installer = "dist/installers/MobiHop-$version-windows-arm64-setup.exe"
+          if (-not (Test-Path -LiteralPath $installer)) { throw "missing $installer" }
+      - name: Optional Authenticode signing (ARM64, only when certificate secrets are configured)
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:WINDOWS_CERT_PFX_BASE64) {
+            Write-Host "::notice::WINDOWS_CERT_PFX_BASE64 not configured; ARM64 Windows artifacts remain unsigned."
+            exit 0
+          }
+          if (-not $env:WINDOWS_CERT_PASSWORD) { throw 'WINDOWS_CERT_PASSWORD is required when WINDOWS_CERT_PFX_BASE64 is set' }
+          $version = '${{ needs.preflight.outputs.version }}'
+          $pfx = Join-Path $env:RUNNER_TEMP 'mobihop-arm64-signing.pfx'
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+            $signtool = Get-Command signtool.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
+            if (-not $signtool) {
+              $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+            }
+            if (-not $signtool) { throw 'signtool.exe not found (Windows SDK missing)' }
+            $targets = @(
+              'target/aarch64-pc-windows-msvc/release/mobihop.exe',
+              'crates/mhop-desktop/target/aarch64-pc-windows-msvc/release/mhop-desktop.exe',
+              "dist/installers/MobiHop-$version-windows-arm64-setup.exe"
+            )
+            foreach ($file in $targets) {
+              if (-not (Test-Path -LiteralPath $file)) { throw "signing target missing: $file" }
+              & $signtool sign /fd SHA256 /f $pfx /p $env:WINDOWS_CERT_PASSWORD /tr http://timestamp.digicert.com /td SHA256 $file
+              if ($LASTEXITCODE -ne 0) { throw "signtool failed for $file" }
+            }
+          } finally {
+            if (Test-Path -LiteralPath $pfx) { Remove-Item -LiteralPath $pfx -Force }
+          }
+      - name: Copy ARM64 installer to release assets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '${{ needs.preflight.outputs.version }}'
+          New-Item -ItemType Directory -Force -Path 'dist/release' | Out-Null
+          Copy-Item -LiteralPath "dist/installers/MobiHop-$version-windows-arm64-setup.exe" -Destination 'dist/release/' -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-arm64-installer
+          path: dist/release/MobiHop-${{ needs.preflight.outputs.version }}-windows-arm64-setup.exe
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------
   # Linux amd64 完整体（原生 Ubuntu 24.04 / glibc 2.39）：deb + 便携 tar.gz。
   linux-amd64-full:
     name: Linux amd64 full desktop + CLI
@@ -677,6 +788,7 @@ jobs:
     needs:
       - preflight
       - windows-installer
+      - windows-arm64-installer
       - linux-amd64-full
       - linux-cli-cross
       - macos-universal
@@ -709,6 +821,7 @@ jobs:
           version='${{ needs.preflight.outputs.version }}'
           expected=(
             "MobiHop-$version-windows-setup.exe"
+            "MobiHop-$version-windows-arm64-setup.exe"
             "MobiHop-$version-windows-x64.zip"
             "MobiHop-$version-linux-amd64.deb"
             "MobiHop-$version-linux-x64.tar.gz"
@@ -762,6 +875,7 @@ jobs:
             --channel "$channel" \
             --notes dist/release-notes.md \
             --artifact "windows,x86_64,setup-exe,dist/release/MobiHop-$version-windows-setup.exe" \
+            --artifact "windows,aarch64,setup-exe,dist/release/MobiHop-$version-windows-arm64-setup.exe" \
             --artifact "linux,x86_64,deb,dist/release/MobiHop-$version-linux-amd64.deb" \
             --artifact "linux,armv7,deb,dist/release/MobiHop-$version-linux-armhf.deb" \
             --sign-key "@$key_file" \

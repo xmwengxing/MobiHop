@@ -2,12 +2,19 @@
 param(
   [Parameter(Mandatory = $true)] [string]$Destination,
   [Parameter(Mandatory = $true)] [string]$BundleVersion,
+  [ValidateSet('amd64', 'arm64')] [string]$Architecture = 'amd64',
   [string]$Archive = ''
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$pin = Get-Content -LiteralPath (Join-Path $root 'packaging/windows/wintun-amd64.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+$pinPath = Join-Path $root "packaging/windows/wintun-$Architecture.json"
+if (-not (Test-Path -LiteralPath $pinPath)) { throw "Missing Wintun pin metadata: $pinPath" }
+$pin = Get-Content -LiteralPath $pinPath -Raw -Encoding UTF8 | ConvertFrom-Json
+if ($pin.architecture -ne $Architecture) {
+  throw "Wintun pin architecture mismatch: requested $Architecture, metadata has $($pin.architecture)"
+}
+$expectedMachine = if ($Architecture -eq 'arm64') { 0xAA64 } else { 0x8664 }
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.Net.Http
 
@@ -16,6 +23,19 @@ function Assert-Sha256([byte[]]$Bytes, [string]$Expected, [string]$Name) {
   try { $actual = [BitConverter]::ToString($sha.ComputeHash($Bytes)).Replace('-', '').ToLowerInvariant() }
   finally { $sha.Dispose() }
   if ($actual -ne $Expected) { throw "$Name SHA256 mismatch: expected $Expected, got $actual" }
+}
+
+function Assert-PeMachine([byte[]]$Bytes, [int]$ExpectedMachine, [string]$Name) {
+  if ($Bytes.Length -lt 0x40 -or $Bytes[0] -ne 0x4D -or $Bytes[1] -ne 0x5A) {
+    throw "$Name is not a valid PE binary"
+  }
+  $peOffset = [BitConverter]::ToUInt32($Bytes, 0x3C)
+  if ($peOffset -lt 0 -or ($peOffset + 6) -gt $Bytes.Length) { throw "$Name has an invalid PE header offset" }
+  if ([BitConverter]::ToUInt32($Bytes, $peOffset) -ne 0x00004550) { throw "$Name is missing the PE signature" }
+  $machine = [BitConverter]::ToUInt16($Bytes, $peOffset + 4)
+  if ($machine -ne $ExpectedMachine) {
+    throw ("{0} PE machine mismatch: expected 0x{1:X4} ({2}), got 0x{3:X4}" -f $Name, $ExpectedMachine, $Architecture, $machine)
+  }
 }
 
 function Read-PinnedZipEntry($Zip, [string]$EntryPath, [string]$Expected) {
@@ -57,6 +77,7 @@ try {
     $license = Read-PinnedZipEntry $zip $pin.licenseEntry $pin.licenseSha256
   } finally { $zip.Dispose() }
 } finally { $memory.Dispose() }
+Assert-PeMachine $dll $expectedMachine $pin.dllEntry
 
 if ($download) {
   New-Item -ItemType Directory -Force -Path (Split-Path -Parent $archivePath) | Out-Null

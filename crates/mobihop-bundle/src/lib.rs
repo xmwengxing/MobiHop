@@ -41,6 +41,56 @@ impl Target {
 /// Phase E：签名升级清单与健康检查回滚。
 pub mod update;
 
+/// Windows 安装包目标架构。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowsArch {
+    Amd64,
+    Arm64,
+}
+
+impl WindowsArch {
+    /// 接受 `amd64` / `x64` / `arm64`（大小写不敏感）。
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "amd64" | "x64" | "x86_64" => Some(Self::Amd64),
+            "arm64" | "aarch64" => Some(Self::Arm64),
+            _ => None,
+        }
+    }
+
+    /// 用于文件名与 Wintun 固定清单的规范架构名。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Amd64 => "amd64",
+            Self::Arm64 => "arm64",
+        }
+    }
+
+    /// 产物文件名中的架构后缀（AMD64 保持既有文件名兼容）。
+    pub fn artifact_suffix(self) -> &'static str {
+        match self {
+            Self::Amd64 => "",
+            Self::Arm64 => "-arm64",
+        }
+    }
+
+    /// Windows 环境变量 `PROCESSOR_ARCHITECTURE` 的取值。
+    pub fn env_arch(self) -> &'static str {
+        match self {
+            Self::Amd64 => "AMD64",
+            Self::Arm64 => "ARM64",
+        }
+    }
+
+    /// PE 头里的 Machine 字段。
+    pub fn pe_machine(self) -> u16 {
+        match self {
+            Self::Amd64 => 0x8664,
+            Self::Arm64 => 0xaa64,
+        }
+    }
+}
+
 /// 打包规格。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BundleSpec {
@@ -50,6 +100,8 @@ pub struct BundleSpec {
     pub version: String,
     /// 目标平台。
     pub target: Target,
+    /// Windows 目标架构（AMD64 / ARM64）；Linux/macOS 构建忽略该字段。
+    pub windows_arch: WindowsArch,
     /// 主可执行文件名（与 CLI 的 `[[bin]] name = "mobihop"` 严格一致）。
     ///
     /// ADR-0008 裁决：守护进程沿用 `mobihop up`，不再使用 `mobihopd` 别名。
@@ -94,6 +146,7 @@ impl BundleSpec {
             product: product.into(),
             version: version.into(),
             target,
+            windows_arch: WindowsArch::Amd64,
             binary_name: "mobihop".into(),
             extra_binaries: BTreeMap::new(),
             extra_files: BTreeMap::new(),
@@ -112,7 +165,17 @@ impl BundleSpec {
 
     /// 产物文件名（不含扩展名）。
     pub fn artifact_stem(&self) -> String {
-        format!("{}-{}-{}", self.product, self.version, self.target.name())
+        let arch_suffix = match self.target {
+            Target::Windows => self.windows_arch.artifact_suffix(),
+            Target::Linux => "",
+        };
+        format!(
+            "{}-{}-{}{}",
+            self.product,
+            self.version,
+            self.target.name(),
+            arch_suffix
+        )
     }
 }
 
@@ -226,6 +289,36 @@ pub fn default_client_config() -> String {
 ///
 /// 结果：先检测，再让用户确认（明确说明会断开现有隧道），然后强制结束并轮询等待；
 /// 端口若是自己残留就按 PID 杀掉，若是别人的程序就弹出「谁占着、要不要继续」。
+fn nsis_architecture_guard(arch: WindowsArch) -> String {
+    let expected = arch.env_arch();
+    let mismatch_message = match arch {
+        WindowsArch::Amd64 => {
+            "This installer is for 64-bit x86 (AMD64) Windows. Download the ARM64 installer for ARM64 Windows."
+        }
+        WindowsArch::Arm64 => {
+            "This installer is for ARM64 Windows. Download the AMD64 installer for 64-bit x86 Windows."
+        }
+    };
+    format!(
+        r#"; Refuse installing a package built for a different CPU architecture.
+Function MobiHopCheckArchitecture
+  ReadEnvStr $R0 "PROCESSOR_ARCHITEW6432"
+  StrCmp $R0 "" mh_arch_native
+  Goto mh_arch_check
+mh_arch_native:
+  ReadEnvStr $R0 "PROCESSOR_ARCHITECTURE"
+mh_arch_check:
+  StrCmp $R0 "{expected}" mh_arch_ok
+  MessageBox MB_ICONSTOP|MB_OK "{mismatch_message}" /SD IDOK
+  Abort
+mh_arch_ok:
+FunctionEnd
+"#,
+        expected = expected,
+        mismatch_message = mismatch_message,
+    )
+}
+
 fn nsis_preflight(binary: &str, desktop: &str) -> String {
     let script = nsis_port_check_script();
     let maintenance = nsis_embed_ps_file(
@@ -237,6 +330,7 @@ fn nsis_preflight(binary: &str, desktop: &str) -> String {
 Var MhPortConflict
 
 Function .onInit
+  Call MobiHopCheckArchitecture
   StrCpy $MhPortConflict ""
   ; Keep the user's previous install directory on upgrade/reinstall. InstallDirRegKey
   ; already adopts InstallLocation when present; installers before 0.2.0 only recorded
@@ -640,9 +734,19 @@ pub fn nsis_script(spec: &BundleSpec) -> String {
         None => "mhop-nonexistent.exe".to_string(),
     };
     let preflight = nsis_preflight(&format!("{}.exe", spec.binary_name), &desktop_image);
+    let arch_guard = nsis_architecture_guard(spec.windows_arch);
+    let win_arch = spec.windows_arch.label();
+    let wintun_pin_json = match spec.windows_arch {
+        WindowsArch::Amd64 => include_str!("../../../packaging/windows/wintun-amd64.json"),
+        WindowsArch::Arm64 => include_str!("../../../packaging/windows/wintun-arm64.json"),
+    };
     let wintun_pin: serde_json::Value =
-        serde_json::from_str(include_str!("../../../packaging/windows/wintun-amd64.json"))
-            .expect("valid Wintun packaging metadata");
+        serde_json::from_str(wintun_pin_json).expect("valid Wintun packaging metadata");
+    assert_eq!(
+        wintun_pin["architecture"].as_str(),
+        Some(spec.windows_arch.label()),
+        "Wintun packaging metadata architecture must match installer architecture"
+    );
     let wintun_sha256 = wintun_pin["dllSha256"].as_str().expect("Wintun SHA256");
     assert!(wintun_sha256.len() == 64 && wintun_sha256.bytes().all(|c| c.is_ascii_hexdigit()));
     format!(
@@ -666,6 +770,7 @@ RequestExecutionLevel admin
 !include "FileFunc.nsh"
 !include "LogicLib.nsh"
 
+{arch_guard}
 {preflight}
 
 !define MUI_ABORTWARNING
@@ -799,6 +904,7 @@ Section "MobiHop Core" SecCore
   skip_docs_shortcut:
   ; install.ini: human-readable install record for support (no secrets).
   WriteINIStr "$INSTDIR\install.ini" "install" "version" "${{VERSION}}"
+  WriteINIStr "$INSTDIR\install.ini" "install" "arch" "{win_arch}"
   WriteINIStr "$INSTDIR\install.ini" "install" "configDir" "{config_dir}"
   WriteINIStr "$INSTDIR\install.ini" "install" "dataDir" "{data_dir}"
   WriteINIStr "$INSTDIR\install.ini" "install" "installedAt" "${{__DATE__}} ${{__TIME__}}"
@@ -858,6 +964,8 @@ SectionEnd
         bundled_delete = bundled_delete,
         shortcut_target = shortcut_target,
         wintun_sha256 = wintun_sha256,
+        win_arch = win_arch,
+        arch_guard = arch_guard,
         finish_run = finish_run,
         preflight = preflight,
         service_section = if spec.register_service {
@@ -1188,6 +1296,35 @@ pub fn deb_autostart_entry(spec: &BundleSpec) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nsis_script_for_arm64_uses_arm64_payload_and_arch_guard() {
+        let mut spec = BundleSpec::new("MobiHop", "0.0.1", Target::Windows);
+        spec.windows_arch = WindowsArch::Arm64;
+        let s = nsis_script(&spec);
+        assert!(s.contains("OutFile \"MobiHop-0.0.1-windows-arm64-setup.exe\""));
+        assert!(s.contains("f7ba89005544be9d85231a9e0d5f23b2d15b3311667e2dad0debd344918a3f80"));
+        assert!(!s.contains("e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce"));
+        assert!(s.contains("Function MobiHopCheckArchitecture"));
+        assert!(s.contains("StrCmp $R0 \"ARM64\" mh_arch_ok"));
+        assert!(s.contains("This installer is for ARM64 Windows"));
+        assert!(s.contains("WriteINIStr \"$INSTDIR\\install.ini\" \"install\" \"arch\" \"arm64\""));
+        assert!(s.is_ascii(), "NSIS 脚本必须全 ASCII/英文");
+        assert_eq!(spec.artifact_stem(), "MobiHop-0.0.1-windows-arm64");
+    }
+
+    #[test]
+    fn windows_arch_labels_parse_and_match_pe_machine() {
+        assert_eq!(WindowsArch::parse("AMD64"), Some(WindowsArch::Amd64));
+        assert_eq!(WindowsArch::parse("x64"), Some(WindowsArch::Amd64));
+        assert_eq!(WindowsArch::parse("arm64"), Some(WindowsArch::Arm64));
+        assert_eq!(WindowsArch::parse("aarch64"), Some(WindowsArch::Arm64));
+        assert_eq!(WindowsArch::parse("mips"), None);
+        assert_eq!(WindowsArch::Amd64.pe_machine(), 0x8664);
+        assert_eq!(WindowsArch::Arm64.pe_machine(), 0xaa64);
+        assert_eq!(WindowsArch::Arm64.artifact_suffix(), "-arm64");
+        assert_eq!(WindowsArch::Amd64.artifact_suffix(), "");
+    }
 
     #[test]
     fn nsis_script_contains_required_parts() {

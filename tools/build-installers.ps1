@@ -9,15 +9,21 @@
 #
 # 用法（仓库根目录，PowerShell）：
 #   powershell -File tools/build-installers.ps1
+#   powershell -File tools/build-installers.ps1 -WindowsArch amd64,arm64 -SkipLinux  # Windows 双架构矩阵
+#   powershell -File tools/build-installers.ps1 -WindowsArch all -SkipLinux
 #   powershell -File tools/build-installers.ps1 -Version 0.1.0 -SkipWindows  # 只建 Linux
 #
-# 产出：dist/installers/MobiHop-<ver>-windows-setup.exe 与 MobiHop-<ver>-linux-amd64.deb
+# 产出：
+#   dist/installers/MobiHop-<ver>-windows-setup.exe        (amd64)
+#   dist/installers/MobiHop-<ver>-windows-arm64-setup.exe  (arm64)
+#   dist/installers/MobiHop-<ver>-linux-amd64.deb
 param(
   [string]$Version = '',
   [string]$WslDistro = 'Ubuntu',
   [string]$WslUser = '',
   [switch]$SkipWindows,
   [switch]$SkipLinux,
+  [string[]]$WindowsArch = @(),
   [string]$WintunArchive = ''
 )
 
@@ -117,98 +123,263 @@ bash tools/build-linux.sh --version $Version --out $wslOut
 
 # ------------------------------------------------------------------ Windows NSIS
 if (-not $SkipWindows) {
-  if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -ne 'X64') {
-    throw 'The current Windows installer and Wintun payload target AMD64 only.'
+  function Get-HostWindowsArch {
+    $osArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+    if ($osArch -eq 'Arm64') { return 'arm64' }
+    if ($osArch -eq 'X64') { return 'amd64' }
+    throw "Unsupported Windows host architecture: $osArch (supported: amd64, arm64)"
   }
-  Write-Host "`n== [Windows] prepare verified Wintun payload =="
-  $winDir = Join-Path $root "target\build-installers\win\$([guid]::NewGuid().ToString('N'))"
-  & (Join-Path $PSScriptRoot 'stage-wintun.ps1') -Destination $winDir -Archive $WintunArchive -BundleVersion $Version
 
-  # 重新构建 Windows release 二进制：上面刚重建了 ui/dist，
-  # 直接复用旧 exe 会把旧界面打进安装包。
-  Write-Host "`n== [Windows] cargo build --release (embed fresh UI) =="
-  & cargo build --release --bin mobihop
-  if ($LASTEXITCODE -ne 0) { throw 'cargo build (windows) failed' }
-
-  Write-Host "`n== [Windows] prepare NSIS materials =="
-  $desktopDir = Join-Path $root 'crates\mhop-desktop'
-  $desktopExe = Join-Path $desktopDir 'target\release\mhop-desktop.exe'
-  # **托盘 exe 必须和 Rust 源码同步**：窗口比例、工作区上限、托盘菜单都在 Rust 里。
-  # 旧脚本只检查两个前端文件并在过期时「警告但不重编」，结果安装包里可能是旧窗口壳
-  # （本次真机就是这样漏的）。这里改成检测到缺失/过期就**自动重编**。
-  $desktopInputs = @()
-  if (Test-Path (Join-Path $desktopDir 'src')) {
-    $desktopInputs += Get-ChildItem (Join-Path $desktopDir 'src') -Recurse -File -Filter '*.rs'
-  }
-  # ACL / 权限清单也必须参与过期判断：只改 capabilities 或 build.rs 时
-  # Tauri 会重新生成 ACL，但 exe 时间戳仍是旧的；漏掉就会把「按钮被 ACL 拒绝」
-  # 的旧壳打进安装包。
-  foreach ($name in @('Cargo.toml', 'tauri.conf.json', 'build.rs')) {
-    $p = Join-Path $desktopDir $name
-    if (Test-Path $p) { $desktopInputs += Get-Item $p }
-  }
-  foreach ($dirName in @('capabilities', 'permissions')) {
-    $p = Join-Path $desktopDir $dirName
-    if (Test-Path $p) { $desktopInputs += Get-ChildItem $p -Recurse -File }
-  }
-  $needDesktopBuild = -not (Test-Path $desktopExe)
-  if (-not $needDesktopBuild) {
-    $exeTime = (Get-Item $desktopExe).LastWriteTime
-    $newest = $desktopInputs | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    if ($newest -and $newest.LastWriteTime -gt $exeTime) {
-      Write-Host "  desktop shell source newer than exe ($($newest.Name)) -> rebuild"
-      $needDesktopBuild = $true
+  function Normalize-WindowsArchList([string[]]$Requested, [string]$NativeArch) {
+    $items = @()
+    if (-not $Requested -or $Requested.Count -eq 0) {
+      $items = @($NativeArch)
+    } else {
+      foreach ($raw in $Requested) {
+        foreach ($part in ($raw -split ',')) {
+          $value = $part.Trim().ToLowerInvariant()
+          if (-not $value) { continue }
+          if ($value -in @('all', 'both')) {
+            $items += 'amd64'
+            $items += 'arm64'
+          } elseif ($value -in @('amd64', 'x64', 'x86_64')) {
+            $items += 'amd64'
+          } elseif ($value -in @('arm64', 'aarch64')) {
+            $items += 'arm64'
+          } else {
+            throw "Unsupported Windows architecture: $part (supported: amd64, arm64, all)"
+          }
+        }
+      }
+      $items = @($items | Select-Object -Unique)
+      if ($items.Count -eq 0) { $items = @($NativeArch) }
     }
+    return $items
   }
-  if ($needDesktopBuild) {
-    Push-Location $desktopDir
+
+  function Assert-PeMachine([string]$Path, [string]$ExpectedArch) {
+    if (-not (Test-Path -LiteralPath $Path)) { throw "Missing PE file: $Path" }
+    $expected = if ($ExpectedArch -eq 'arm64') { 0xAA64 } else { 0x8664 }
+    $stream = [IO.File]::OpenRead($Path)
     try {
-      & cargo build --release --bin mhop-desktop
-      if ($LASTEXITCODE -ne 0) { throw 'cargo build (desktop) failed' }
-    } finally { Pop-Location }
+      $reader = [IO.BinaryReader]::new($stream)
+      try {
+        if ($stream.Length -lt 0x40 -or $reader.ReadUInt16() -ne 0x5A4D) {
+          throw "$Path is not a PE executable"
+        }
+        $stream.Position = 0x3C
+        $peOffset = $reader.ReadUInt32()
+        if (($peOffset + 6) -gt $stream.Length) { throw "$Path has an invalid PE header offset" }
+        $stream.Position = $peOffset
+        if ($reader.ReadUInt32() -ne 0x4550) { throw "$Path is missing the PE signature" }
+        $machine = $reader.ReadUInt16()
+        if ($machine -ne $expected) {
+          throw ("{0} is not {1} (expected PE machine 0x{2:X4}, got 0x{3:X4})" -f $Path, $ExpectedArch, $expected, $machine)
+        }
+      } finally { $reader.Dispose() }
+    } finally { $stream.Dispose() }
   }
-  # 内置插件目录（Windows 包）：由 stage-bundled-plugins.ps1 用官方私钥就地签名（D7），
-  # 安装后按本地信任库严格校验；这里把 catalog.json + 已签名包放进安装目录。
-  Write-Host "`n== [Windows] stage bundled plugins =="
-  $stageBundled = Join-Path $PSScriptRoot 'stage-bundled-plugins.ps1'
-  & pwsh -NoProfile -File $stageBundled -OutDir (Join-Path $winDir 'plugins-bundled') `
-      -Mobihop (Join-Path $root 'target\release\mobihop.exe')
-  if ($LASTEXITCODE -ne 0) { throw 'bundled plugin staging failed' }
-  if (Test-Path $desktopExe) {
-    # 客户端套装：守护进程(mobihop.exe) + 托盘 GUI(mhop-desktop.exe)。
-    & cargo run -q -p mobihop-bundle -- --target windows --version $Version --desktop-exe mhop-desktop.exe --out $winDir --docs $root --bundled-dir plugins-bundled | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'Windows bundle generation failed' }
-    Copy-Item $desktopExe (Join-Path $winDir 'mhop-desktop.exe') -Force
-    Write-Host "  client bundle: daemon + desktop tray"
-  } else {
-    & cargo run -q -p mobihop-bundle -- --target windows --version $Version --out $winDir --docs $root --bundled-dir plugins-bundled | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'Windows bundle generation failed' }
-    Write-Host "  daemon-only bundle (desktop exe not built)"
-  }
-  $daemon = Join-Path $root 'target\release\mobihop.exe'
-  $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($daemon))
-  try {
-    if ($reader.ReadUInt16() -ne 0x5A4D) { throw 'mobihop.exe is not a PE executable' }
-    $reader.BaseStream.Position = 0x3C
-    $reader.BaseStream.Position = $reader.ReadUInt32()
-    if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) {
-      throw 'mobihop.exe is not AMD64; refuse to package it with the AMD64 Wintun DLL'
-    }
-  } finally { $reader.Dispose() }
-  Copy-Item -LiteralPath $daemon -Destination (Join-Path $winDir 'mobihop.exe') -Force
-  # node.toml.default 已由 mobihop-bundle 按 spec 直接写出（客户端套装含 local_api_listen），
-  # 不再从 Linux 打包树拷贝，避免覆盖成守护进程版配置。
 
-  Write-Host "== [Windows] makensis compile =="
+  function Resolve-ClangDir {
+    $cmd = Get-Command clang.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd) { return Split-Path -Parent $cmd.Source }
+    $candidates = @()
+    if (${env:ProgramFiles}) { $candidates += (Join-Path ${env:ProgramFiles} 'LLVM\bin') }
+    if (${env:ProgramFiles(x86)}) { $candidates += (Join-Path ${env:ProgramFiles(x86)} 'LLVM\bin') }
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (Test-Path -LiteralPath $vswhere) {
+      $vsRoot = & $vswhere -latest -products * -property installationPath
+      if ($vsRoot) {
+        $candidates += (Join-Path $vsRoot 'VC\Tools\Llvm\x64\bin')
+        $candidates += (Join-Path $vsRoot 'VC\Tools\Llvm\bin')
+      }
+    }
+    $androidSdk = if ($env:ANDROID_HOME) {
+      $env:ANDROID_HOME
+    } elseif ($env:ANDROID_SDK_ROOT) {
+      $env:ANDROID_SDK_ROOT
+    } elseif ($env:LOCALAPPDATA) {
+      Join-Path $env:LOCALAPPDATA 'Android\Sdk'
+    } else {
+      ''
+    }
+    if ($androidSdk -and (Test-Path -LiteralPath (Join-Path $androidSdk 'ndk'))) {
+      Get-ChildItem (Join-Path $androidSdk 'ndk') -Directory | Sort-Object Name -Descending | ForEach-Object {
+        $candidates += (Join-Path $_.FullName 'toolchains\llvm\prebuilt\windows-x86_64\bin')
+      }
+    }
+    foreach ($dir in $candidates) {
+      if ($dir -and (Test-Path -LiteralPath (Join-Path $dir 'clang.exe'))) { return $dir }
+    }
+    throw 'ARM64 cross build requires clang.exe (install the Visual Studio LLVM component or LLVM, or keep Android NDK available).'
+  }
+
+  function Resolve-VcVarsAll {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (-not (Test-Path -LiteralPath $vswhere)) { throw 'vswhere.exe not found; Visual Studio Build Tools are required.' }
+    $vsRoot = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath
+    if (-not $vsRoot) { $vsRoot = & $vswhere -latest -products * -property installationPath }
+    if (-not $vsRoot) { throw 'Visual Studio Build Tools installation not found.' }
+    $vcvars = Join-Path $vsRoot 'VC\Auxiliary\Build\vcvarsall.bat'
+    if (-not (Test-Path -LiteralPath $vcvars)) { throw "vcvarsall.bat not found under $vsRoot" }
+    return $vcvars
+  }
+
+  function Invoke-CrossCargo([string]$Arch, [string]$WorkingDir, [string[]]$CargoArgs, [string]$VcVarsAll, [string]$ClangDir) {
+    $vcvarsArg = if ($Arch -eq 'arm64') { 'x64_arm64' } else { 'arm64_x64' }
+    # 在子 shell 中加载 ARM64 MSVC 头文件/库，并把 clang 放到 PATH 最前（ring/blake3 需要）。
+    $cmdLine = "call `"$VcVarsAll`" $vcvarsArg >nul && set `"PATH=$ClangDir;%PATH%`" && cd /d `"$WorkingDir`" && cargo " + ($CargoArgs -join ' ')
+    & cmd.exe /d /s /c $cmdLine
+    if ($LASTEXITCODE -ne 0) { throw "cross cargo failed ($Arch, exit $LASTEXITCODE)" }
+  }
+
+  $nativeArch = Get-HostWindowsArch
+  $archList = Normalize-WindowsArchList $WindowsArch $nativeArch
+  Write-Host "`n== [Windows] target matrix: $($archList -join ', ') (host: $nativeArch) =="
+  $needsCross = @($archList | Where-Object { $_ -ne $nativeArch }).Count -gt 0
+  $vcvarsAll = $null
+  $clangDir = $null
+  if ($needsCross) {
+    $vcvarsAll = Resolve-VcVarsAll
+    $clangDir = Resolve-ClangDir
+    Write-Host "  cross toolchain: vcvars=$vcvarsAll"
+    Write-Host "  cross toolchain: clang=$clangDir"
+  }
+
+  # 交叉构建 ARM64 时，内置插件签名/哈希仍必须由本机可运行的 host 版 mobihop 执行；
+  # 这里统一先构建 host 版 CLI 并把插件目录暂存一次，供各架构安装包复用。
+  Write-Host "`n== [Windows] build host helper and stage bundled plugins =="
+  & cargo build --release --bin mobihop
+  if ($LASTEXITCODE -ne 0) { throw 'cargo build (windows host helper) failed' }
+  $hostCliExe = Join-Path $root 'target\release\mobihop.exe'
+  $bundledStage = Join-Path $root "target\build-installers\plugins-bundled-$Version"
+  if (Test-Path -LiteralPath $bundledStage) { Remove-Item -LiteralPath $bundledStage -Recurse -Force }
+  $stageBundled = Join-Path $PSScriptRoot 'stage-bundled-plugins.ps1'
+  & pwsh -NoProfile -File $stageBundled -OutDir $bundledStage -Mobihop $hostCliExe
+  if ($LASTEXITCODE -ne 0) { throw 'bundled plugin staging failed' }
+
   $makensis = 'C:\Program Files (x86)\NSIS\makensis.exe'
   if (-not (Test-Path $makensis)) { throw 'NSIS not found (winget install NSIS.NSIS)' }
-  Push-Location $winDir
-  try {
-    & $makensis /V1 "MobiHop-$Version-windows-setup.nsi" 2>&1 | Select-Object -Last 3
-    if ($LASTEXITCODE -ne 0) { throw 'makensis failed' }
-  } finally { Pop-Location }
-  Copy-Item (Join-Path $winDir "MobiHop-$Version-windows-setup.exe") (Join-Path $outDir "MobiHop-$Version-windows-setup.exe") -Force
-  Write-Host "  -> $outDir\MobiHop-$Version-windows-setup.exe"
+  $desktopDir = Join-Path $root 'crates\mhop-desktop'
+
+  foreach ($arch in $archList) {
+    $targetTriple = if ($arch -eq 'arm64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
+    $isCross = $arch -ne $nativeArch
+    if ($isCross) {
+      $installedTargets = @(& rustup target list --installed)
+      if ($LASTEXITCODE -ne 0) { throw 'rustup target list failed' }
+      if ($installedTargets -notcontains $targetTriple) {
+        throw "Rust target $targetTriple is not installed. Run: rustup target add $targetTriple"
+      }
+    }
+    $stem = if ($arch -eq 'arm64') { "MobiHop-$Version-windows-arm64" } else { "MobiHop-$Version-windows" }
+    Write-Host "`n== [Windows $arch] cargo build --release (embed fresh UI) =="
+    $cliArgs = @('build', '--release', '--bin', 'mobihop')
+    if ($isCross) {
+      $cliArgs += @('--target', $targetTriple)
+      Invoke-CrossCargo $arch $root $cliArgs $vcvarsAll $clangDir
+      $code = 0
+    } else {
+      & cargo @cliArgs
+      $code = $LASTEXITCODE
+    }
+    if ($code -ne 0) { throw "cargo build (windows $arch) failed" }
+    $daemon = if ($isCross) {
+      Join-Path $root "target\$targetTriple\release\mobihop.exe"
+    } else {
+      Join-Path $root 'target\release\mobihop.exe'
+    }
+
+    $desktopExe = if ($isCross) {
+      Join-Path $desktopDir "target\$targetTriple\release\mhop-desktop.exe"
+    } else {
+      Join-Path $desktopDir 'target\release\mhop-desktop.exe'
+    }
+    # **托盘 exe 必须和 Rust 源码同步**：窗口比例、工作区上限、托盘菜单都在 Rust 里。
+    # 旧脚本只检查两个前端文件并在过期时「警告但不重编」，结果安装包里可能是旧窗口壳
+    # （本次真机就是这样漏的）。这里改成检测到缺失/过期就**自动重编**。
+    $desktopInputs = @()
+    if (Test-Path (Join-Path $desktopDir 'src')) {
+      $desktopInputs += Get-ChildItem (Join-Path $desktopDir 'src') -Recurse -File -Filter '*.rs'
+    }
+    # ACL / 权限清单也必须参与过期判断：只改 capabilities 或 build.rs 时
+    # Tauri 会重新生成 ACL，但 exe 时间戳仍是旧的；漏掉就会把「按钮被 ACL 拒绝」
+    # 的旧壳打进安装包。
+    foreach ($name in @('Cargo.toml', 'tauri.conf.json', 'build.rs')) {
+      $p = Join-Path $desktopDir $name
+      if (Test-Path $p) { $desktopInputs += Get-Item $p }
+    }
+    foreach ($dirName in @('capabilities', 'permissions')) {
+      $p = Join-Path $desktopDir $dirName
+      if (Test-Path $p) { $desktopInputs += Get-ChildItem $p -Recurse -File }
+    }
+    $needDesktopBuild = -not (Test-Path $desktopExe)
+    if (-not $needDesktopBuild) {
+      $exeTime = (Get-Item $desktopExe).LastWriteTime
+      $newest = $desktopInputs | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+      if ($newest -and $newest.LastWriteTime -gt $exeTime) {
+        Write-Host "  desktop shell source newer than $arch exe ($($newest.Name)) -> rebuild"
+        $needDesktopBuild = $true
+      }
+    }
+    if ($needDesktopBuild) {
+      Write-Host "`n== [Windows $arch] cargo build --release --bin mhop-desktop =="
+      $desktopArgs = @('build', '--release', '--bin', 'mhop-desktop')
+      if ($isCross) {
+        $desktopArgs += @('--target', $targetTriple)
+        Invoke-CrossCargo $arch $desktopDir $desktopArgs $vcvarsAll $clangDir
+        $code = 0
+      } else {
+        Push-Location $desktopDir
+        try {
+          & cargo @desktopArgs
+          $code = $LASTEXITCODE
+        } finally { Pop-Location }
+      }
+      if ($code -ne 0) { throw "cargo build (desktop $arch) failed" }
+    }
+    if (-not (Test-Path -LiteralPath $desktopExe)) {
+      throw "Desktop shell exe missing for $arch build: $desktopExe"
+    }
+
+    Write-Host "`n== [Windows $arch] prepare verified Wintun payload =="
+    $winDir = Join-Path $root "target\build-installers\win-$arch\$([guid]::NewGuid().ToString('N'))"
+    & (Join-Path $PSScriptRoot 'stage-wintun.ps1') -Destination $winDir -Architecture $arch -Archive $WintunArchive -BundleVersion $Version
+    if ($LASTEXITCODE -ne 0) { throw "stage-wintun ($arch) failed" }
+    Copy-Item -LiteralPath $bundledStage -Destination (Join-Path $winDir 'plugins-bundled') -Recurse -Force
+
+    Write-Host "`n== [Windows $arch] prepare NSIS materials =="
+    if (Test-Path -LiteralPath $desktopExe) {
+      # 客户端套装：守护进程(mobihop.exe) + 托盘 GUI(mhop-desktop.exe)。
+      & cargo run -q -p mobihop-bundle -- --target windows --windows-arch $arch --version $Version --desktop-exe mhop-desktop.exe --out $winDir --docs $root --bundled-dir plugins-bundled | Out-Null
+      if ($LASTEXITCODE -ne 0) { throw "Windows $arch bundle generation failed" }
+      Copy-Item -LiteralPath $desktopExe -Destination (Join-Path $winDir 'mhop-desktop.exe') -Force
+      Write-Host "  client bundle: daemon + desktop tray ($arch)"
+    } else {
+      & cargo run -q -p mobihop-bundle -- --target windows --windows-arch $arch --version $Version --out $winDir --docs $root --bundled-dir plugins-bundled | Out-Null
+      if ($LASTEXITCODE -ne 0) { throw "Windows $arch bundle generation failed" }
+      Write-Host "  daemon-only bundle (desktop exe not built for $arch)"
+    }
+    Copy-Item -LiteralPath $daemon -Destination (Join-Path $winDir 'mobihop.exe') -Force
+    # node.toml.default 已由 mobihop-bundle 按 spec 直接写出（客户端套装含 local_api_listen），
+    # 不再从 Linux 打包树拷贝，避免覆盖成守护进程版配置。
+
+    # 打包前逐个校验 PE 架构：核心守护进程、桌面托盘和 Wintun 必须与目标架构一致。
+    Assert-PeMachine (Join-Path $winDir 'mobihop.exe') $arch
+    Assert-PeMachine (Join-Path $winDir 'wintun.dll') $arch
+    if (Test-Path -LiteralPath (Join-Path $winDir 'mhop-desktop.exe')) {
+      Assert-PeMachine (Join-Path $winDir 'mhop-desktop.exe') $arch
+    }
+
+    Write-Host "== [Windows $arch] makensis compile =="
+    Push-Location $winDir
+    try {
+      & $makensis /V1 "$stem-setup.nsi" 2>&1 | Select-Object -Last 3
+      if ($LASTEXITCODE -ne 0) { throw "makensis ($arch) failed" }
+    } finally { Pop-Location }
+    Copy-Item (Join-Path $winDir "$stem-setup.exe") (Join-Path $outDir "$stem-setup.exe") -Force
+    Write-Host "  -> $outDir\$stem-setup.exe"
+  }
 }
 
 Write-Host "`n== Done =="

@@ -13,7 +13,7 @@
 
 use std::path::{Path, PathBuf};
 
-use mobihop_bundle::{BundleSpec, Target};
+use mobihop_bundle::{BundleSpec, Target, WindowsArch};
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -62,6 +62,13 @@ fn main() -> anyhow::Result<()> {
 
     let docs_dir = get("--docs").map(PathBuf::from);
     let mut spec = BundleSpec::new("MobiHop", &version, target);
+    if let Some(value) = get("--windows-arch") {
+        if !matches!(target, Target::Windows) {
+            anyhow::bail!("--windows-arch 仅适用于 --target windows");
+        }
+        spec.windows_arch = WindowsArch::parse(&value)
+            .ok_or_else(|| anyhow::anyhow!("未知 Windows 架构: {value}（支持 amd64 / arm64）"))?;
+    }
     if let Some(p) = get("--config") {
         spec.default_config = std::fs::read_to_string(&p)?;
     }
@@ -137,7 +144,11 @@ fn main() -> anyhow::Result<()> {
             std::fs::write(&cfg, &spec.default_config)?;
             println!("已生成 NSIS 脚本（UTF-8 BOM，全英文）: {}", path.display());
             println!("已写出默认配置: {}", cfg.display());
-            println!("  Windows AMD64: 先用 tools/stage-wintun.ps1 准备随包 DLL、许可证和 SBOM");
+            println!(
+                "  Windows {}: 先用 tools/stage-wintun.ps1 -Architecture {} 准备随包 DLL、许可证和 SBOM",
+                spec.windows_arch.label().to_ascii_uppercase(),
+                spec.windows_arch.label()
+            );
             println!("  下一步: makensis {} （需安装 NSIS）", path.display());
         }
         Target::Linux => {

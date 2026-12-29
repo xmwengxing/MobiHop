@@ -155,7 +155,7 @@ export const commonZh = {
   'common.settings.copyAccessInfoAria': '复制不含 Token 的访问信息',
   'common.settings.viewRegistration': '查看控制面注册',
   'common.settings.autostartLabel': '开机启动',
-  'common.settings.autostartHint': '登录 Windows 时自动启动 MobiHop：已安装后台服务时仅启动托盘图标（默认不弹窗）；未安装后台服务时会拉起前台节点与托盘图标（需要通过管理员授权）。',
+  'common.settings.autostartHint': '登录系统时自动启动 MobiHop：已安装后台服务时仅启动托盘图标（默认不弹窗）；未安装后台服务时会拉起前台节点与托盘图标（必要时会请求系统授权）。',
   'common.settings.autostartWebHint': '仅桌面端完整控制台可设置开机启动；当前浏览器页面不会修改系统登录项。',
   'common.settings.autostartLoading': '正在读取开机启动状态…',
   'common.settings.autostartUnsupported': '当前平台暂不支持在控制台设置开机启动，请使用系统自带的登录项设置。',

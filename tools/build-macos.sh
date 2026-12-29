@@ -399,6 +399,11 @@ if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" 
   if [ -n "$HOME_DIR" ] && [ -n "$UID_NUM" ]; then
     LA_DIR="$HOME_DIR/Library/LaunchAgents"
     LA_PLIST="$LA_DIR/dev.mobihop.desktop.plist"
+    AUTOSTART_MARKER="$HOME_DIR/Library/Application Support/MobiHop/autostart-disabled"
+    if [ -f "$AUTOSTART_MARKER" ]; then
+      rm -f "$LA_PLIST"
+      echo "MobiHop: desktop LaunchAgent disabled by user setting; keeping it disabled"
+    else
     mkdir -p "$LA_DIR"
     cat > "$LA_PLIST" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -426,6 +431,7 @@ PLIST
       launchctl asuser "$UID_NUM" launchctl load -w "$LA_PLIST" >/dev/null 2>&1 || true
     }
     echo "MobiHop: desktop LaunchAgent installed for $CONSOLE_USER"
+    fi
   fi
 fi
 
@@ -504,6 +510,8 @@ for home in /Users/*; do
     launchctl asuser "$uid" launchctl bootout "gui/$uid/dev.mobihop.desktop" >/dev/null 2>&1 || true
   fi
   rm -f "$plist"
+  rm -f "$home/Library/Application Support/MobiHop/autostart-disabled"
+  rmdir "$home/Library/Application Support/MobiHop" 2>/dev/null || true
 done
 
 echo "== 删除应用与命令行 =="
@@ -534,6 +542,7 @@ MobiHop $VER · macOS ($ARCH)
    - 写入默认配置 /Library/Application Support/MobiHop/node.toml（已存在则保留）
    - 注册并启动后台服务 LaunchDaemon：dev.mobihop.node（开机自启）
    - 为当前登录用户安装桌面托盘登录项：~/Library/LaunchAgents/dev.mobihop.desktop.plist
+     （可在完整控制台「设置 → 系统设置 → 开机启动」关闭；关闭后升级不会强制恢复）
 
    未签名/无公证的分发包首次打开可能被 Gatekeeper 拦截：在「安装 MobiHop.pkg」上右键 → 打开；
    或执行：sudo installer -pkg "/Volumes/MobiHop $VER/安装 MobiHop.pkg" -target /

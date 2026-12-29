@@ -246,7 +246,10 @@ test('设置页：本机访问更名为系统设置，外观迁移、语言切�
   assert.match(system, /THEME_OPTIONS\.map/);
   assert.match(system, /<Section title=\{t\('common\.language\.title'\)\}/);
   assert.match(system, /id="settings-language"/);
-  assert.doesNotMatch(system, /id="settings-language"[\s\S]*?disabled/);
+  const languageStart = system.indexOf('id="settings-language"');
+  const languageEnd = system.indexOf('</select>', languageStart);
+  assert.ok(languageStart >= 0 && languageEnd > languageStart, 'language select block must exist');
+  assert.doesNotMatch(system.slice(languageStart, languageEnd), /disabled/);
   assert.match(system, /value="system"/);
   assert.match(system, /value="zh-CN"/);
   assert.match(system, /value="en-US"/);
