@@ -9,8 +9,8 @@ This document is the source of truth for MobiHop's per-platform and per-architec
 
 | Tier | Meaning |
 |---|---|
-| A | Exercised by CI compile/test and shipped in releases |
-| B | Shipped in releases (built by the release workflow) but not covered by pull-request CI |
+| A | Exercised by PR CI compile/test (blocking, or advisory during the ratchet transition) and shipped in releases |
+| B | Shipped in releases; PR CI coverage is limited to cross-target checks or absent (release workflow only) |
 | C | Not supported |
 
 ## Platform matrix
@@ -18,13 +18,13 @@ This document is the source of truth for MobiHop's per-platform and per-architec
 | Platform / architecture | Tier | PR CI compile/test | Release artifacts | Notes |
 |---|---|---|---|---|
 | Windows x64 | A | `ci.yml`: main workspace (`windows-latest`), desktop, plugins | NSIS installer, portable zip, `@mobihop/cli-win32-x64`, Wintun | Primary local verification host; `tools/gate.ps1` covers the full local gate |
-| Windows ARM64 | B | None (release workflow only) | ARM64 NSIS installer (`aarch64-pc-windows-msvc` core + desktop) | No `@mobihop/cli` win32-arm64 package; bundled plugins in the ARM64 installer are the Windows x64 packages |
+| Windows ARM64 | B | `ci.yml`: `windows-arm64-cross` (advisory) | ARM64 NSIS installer (`aarch64-pc-windows-msvc` core + desktop) | No `@mobihop/cli` win32-arm64 package; bundled plugins in the ARM64 installer are the Windows x64 packages |
 | Linux x64 | A | `ci.yml`: main workspace and plugins (`ubuntu-latest`) | Full deb (CLI + desktop tray + 3 bundled plugins), portable tar.gz, Docker `linux/amd64`, DSM amd64, `@mobihop/cli-linux-x64` | Full agent build; kernel NAT and exit proxy supported |
-| Linux arm64 | B | None (release workflow only) | Minimal CLI (`--no-default-features`), Docker `linux/arm64`, DSM arm64, `@mobihop/cli-linux-arm64` | No desktop shell, no bundled plugins, no agent executors |
-| Linux armv7 (armhf) | B | None (release workflow only) | Minimal CLI (`--no-default-features`), armhf deb, Docker `linux/arm/v7`, DSM armv7, `@mobihop/cli-linux-armv7` | Same scope as Linux arm64; glibc ceiling 2.28 |
-| macOS Universal (x86_64 + arm64) | A | None in `ci.yml` (release workflow builds it) | DMG, portable tar.gz, `@mobihop/cli-darwin-x64` / `@mobihop/cli-darwin-arm64` | Desktop shell, all 3 bundled plugins and LaunchDaemon packaging are built by the macOS release job |
-| Android arm64-v8a | A | `ci.yml`: `android` (host clippy, `aarch64-linux-android` check/clippy, Gradle unit tests + lint) | APK arm64-v8a | Native core uses the `android` feature of `mobihop-node` |
-| Android x86_64 | B | None (release workflow only) | APK x86_64 | Same native bridge, emulator-oriented ABI |
+| Linux arm64 | B | `ci.yml`: `platform-gate` strict minimal-CLI cross check (when affected) | Minimal CLI (`--no-default-features`), Docker `linux/arm64`, DSM arm64, `@mobihop/cli-linux-arm64` | No desktop shell, no bundled plugins, no agent executors |
+| Linux armv7 (armhf) | B | `ci.yml`: `platform-gate` strict minimal-CLI cross check (when affected) | Minimal CLI (`--no-default-features`), armhf deb, Docker `linux/arm/v7`, DSM armv7, `@mobihop/cli-linux-armv7` | Same scope as Linux arm64; glibc ceiling 2.28 |
+| macOS Universal (x86_64 + arm64) | A | `ci.yml`: `macos-core` + plugin macOS rows (advisory) | DMG, portable tar.gz, `@mobihop/cli-darwin-x64` / `@mobihop/cli-darwin-arm64` | Desktop shell, all 3 bundled plugins and LaunchDaemon packaging are built by the macOS release job |
+| Android arm64-v8a | A | `ci.yml`: `android` (host clippy, `aarch64-linux-android` check/clippy, Gradle unit tests + lint) + `platform-gate` | APK arm64-v8a | Native core uses the `android` feature of `mobihop-node` |
+| Android x86_64 | A | `ci.yml`: `android` (`x86_64-linux-android` check/clippy) + `platform-gate` | APK x86_64 | Same native bridge, emulator-oriented ABI |
 | Platform-neutral (WebUI / Edge worker / docs) | A | `ci.yml`: `ui`, `edge`, `docs`, `npm-package`, `mcp` | Embedded in installers or deployed as a Worker | No OS-specific code |
 | iOS / HarmonyOS / OpenWrt | C | — | — | Not supported |
 
@@ -35,9 +35,9 @@ This document is the source of truth for MobiHop's per-platform and per-architec
 | Core workspace (`mobihop-node`, `mobihop-cli`, ...) | CI + release | Release | CI + release | Minimal CLI in release | Release | node via `android` feature |
 | Agent executors / remote agent | CI + release | Release | CI + release | Not built (minimal CLI) | Release | Not built (cropped) |
 | Desktop shell (`crates/mhop-desktop`, separate workspace) | CI + release | Release | CI + release | Not built | Release | — |
-| File Transfer plugin | CI + release | Release (x64 plugin package) | CI + release | Not built | Release | — |
-| Relay Deploy plugin | CI + release | Release (x64 plugin package) | CI + release | Not built | Release | — |
-| Remote Desktop plugin | CI + release (full) | Release (x64 plugin package) | CI + release (X11 only) | Not built | Release (permissions required) | — |
+| File Transfer plugin | CI + release | Release (x64 plugin package) | CI + release | Not built | CI (advisory) + release | — |
+| Relay Deploy plugin | CI + release | Release (x64 plugin package) | CI + release | Not built | CI (advisory) + release | — |
+| Remote Desktop plugin | CI + release (full) | Release (x64 plugin package) | CI + release (X11 only) | Not built | CI (advisory) + release (permissions required) | — |
 | Web UI (`ui/dist`, embedded by `mhop-rpc`) | Release | Release | CI + release | Minimal CLI + release | Release | WebView console |
 
 ## Remote Desktop plugin platform scope
@@ -77,11 +77,11 @@ The table summarizes [`tools/platform-impact.json`](../tools/platform-impact.jso
 
 | Changed paths | Affected platforms | Local / CI verification |
 |---|---|---|
-| `crates/mobihop-proto`, `crypto`, `transport`, `routing`, `dataplane`, `node`, `host`, `agent`, `mhop-rpc`, `mhop-plugin*`, `mhop-relay-contract`, `vendor/tappers` | Windows x64/ARM64, Linux x64/arm64/armv7, macOS Universal, Android arm64/x86_64 | Host `phase-gate`; cross checks for affected platforms when the toolchain is installed; CI on ubuntu/windows; Android CI |
-| `crates/mobihop-cli`, `bundle`, `control`, `relay` | Windows x64/ARM64, Linux x64/arm64/armv7, macOS Universal | Host `phase-gate`; cross checks; CI on ubuntu/windows |
-| `crates/mhop-android`, `android/**` | Android arm64/x86_64 | Host `phase-gate` (host clippy + Gradle); Android CI; x86_64 cross check |
-| `crates/mhop-desktop` | Windows x64/ARM64, Linux x64, macOS Universal | Desktop CI (ubuntu/windows); cross check for ARM64 when toolchain is installed |
-| `plugins/remote-desktop`, `plugins/file-transfer`, `plugins/relay-deploy` | Windows x64, Linux x64, macOS Universal | Plugin CI (ubuntu/windows); macOS coverage only in the release workflow |
+| `crates/mobihop-proto`, `crypto`, `transport`, `routing`, `dataplane`, `node`, `host`, `agent`, `mhop-rpc`, `mhop-plugin*`, `mhop-relay-contract`, `vendor/tappers` | Windows x64/ARM64, Linux x64/arm64/armv7, macOS Universal, Android arm64/x86_64 | Host `phase-gate`; `ci.yml` `platform-gate` (strict, ubuntu) + `windows-arm64-cross` (advisory) + `macos-core` (advisory); `test` job on ubuntu/windows |
+| `crates/mobihop-cli`, `bundle`, `control`, `relay` | Windows x64/ARM64, Linux x64/arm64/armv7, macOS Universal | Host `phase-gate`; `ci.yml` `platform-gate` + `windows-arm64-cross` (advisory) + `macos-core` (advisory) |
+| `crates/mhop-android`, `android/**` | Android arm64/x86_64 | Host `phase-gate` (host clippy + Gradle); `android` CI (arm64 + x86_64) + `platform-gate` |
+| `crates/mhop-desktop` | Windows x64/ARM64, Linux x64, macOS Universal | Desktop CI (ubuntu/windows); ARM64 cross check locally when toolchain is installed; macOS desktop only in the release workflow |
+| `plugins/remote-desktop`, `plugins/file-transfer`, `plugins/relay-deploy` | Windows x64, Linux x64, macOS Universal | Plugin CI (ubuntu/windows blocking; macOS advisory) |
 | `ui/**` | Platform-neutral | UI CI + embedded build |
 | `edge/**` | Platform-neutral | Edge CI |
 | `docs/**`, `README*.md`, `AGENTS.md` | Platform-neutral | `node scripts/check-docs.mjs` |
@@ -100,12 +100,14 @@ The table summarizes [`tools/platform-impact.json`](../tools/platform-impact.jso
   - Linux/macOS host with zig + installed Rust target: minimal CLI cross check for Linux arm64/armv7.
 - Installed toolchains run automatically and their failures fail the gate. Missing toolchains on an applicable host are reported as **unverified** and do not block by default; pass `-StrictPlatforms` to make those missing prerequisites fail. Cross checks that require another host OS (for example Linux zig cross checks on a Windows host) are reported as **cross-host** and never become strict failures on the current host.
 - Use `-VerifyPlatforms off` to skip cross-check execution (for example fast host-only runs). `-DryRun` prints the plan without executing anything.
+- `-PlatformOnly` skips host-side checks (fmt/check/clippy/test, UI, Edge, desktop) and runs only the platform-impact analysis plus cross checks. CI job `platform-gate` (ubuntu) provisions NDK + zig + Rust cross targets and runs `phase-gate.ps1 -PlatformOnly -StrictPlatforms`, so affected Android and Linux cross checks are blocking there; `windows-arm64-cross`, `macos-core` and the macOS plugin matrix rows are advisory (`continue-on-error`) until their baselines are green.
 - Platforms that cannot be verified on the current host (for example macOS on a Windows host) stay listed as "not locally verified" and must be named as such in the phase report.
 
 ## Maintenance rules
 
 1. New or changed platform support, target triples, release artifacts or CI jobs: update the matrix and `tools/platform-impact.json` in the same change.
 2. New `#[cfg(target_os / target_arch / unix / windows)]` branches or platform-specific dependencies: register the affected paths and platforms in the impact map.
-3. Historical platform debt is reduced monotonically (ratchet): new changes must not widen the set of unverified platforms, and missing platform checks stay advisory only until CI coverage exists.
-4. Plugin manifests: source manifests declare `supported_os = ["windows"]` with the `.exe` entrypoint; Linux and macOS package manifests are generated by the per-platform staging scripts with `sed` rewrites plus `grep` assertions. Changing `supported_os`, `entrypoint` or companion binary names requires updating every staging script in the same change. Consolidating these rewrites into per-platform manifest fragments is a future cleanup, not yet done.
-5. Keep this document free of machine-specific details (local paths, device names, internal records); describe only platforms, architectures, toolchains and repository-relative paths.
+3. Historical platform debt is reduced monotonically (ratchet): new changes must not widen the set of unverified platforms. New CI jobs start advisory (`continue-on-error`) and become blocking once their baseline is green; the PR CI column above must state blocking vs advisory.
+4. `node scripts/check-docs.mjs` (and the standalone `node scripts/check-platform-matrix.mjs`) validates this document against `tools/platform-impact.json`: platform labels, rule references, cross-check definitions, and key path coverage.
+5. Plugin manifests: source manifests declare `supported_os = ["windows"]` with the `.exe` entrypoint; Linux and macOS package manifests are generated by the per-platform staging scripts with `sed` rewrites plus `grep` assertions. Changing `supported_os`, `entrypoint` or companion binary names requires updating every staging script in the same change. Consolidating these rewrites into per-platform manifest fragments is a future cleanup, not yet done.
+6. Keep this document free of machine-specific details (local paths, device names, internal records); describe only platforms, architectures, toolchains and repository-relative paths.

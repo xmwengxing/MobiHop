@@ -12,6 +12,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { validatePlatformMatrix } from './check-platform-matrix.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, '..');
@@ -266,6 +267,7 @@ if (existsSync(join(GUIDE, 'README.md'))) {
 }
 checkScreenshotsExistInManifest();
 checkRequiredAnchorsAndMeta();
+errors.push(...validatePlatformMatrix(REPO));
 
 if (errors.length) {
   console.error(`文档校验失败（${errors.length} 项）：`);
@@ -274,4 +276,4 @@ if (errors.length) {
 }
 const zhCount = walk(ZH).filter((file) => file.endsWith('.md')).length;
 const enCount = walk(EN).filter((file) => file.endsWith('.md')).length;
-console.log(`✓ 文档校验通过：中文 ${zhCount} 篇 / 英文 ${enCount} 篇（各含 29 篇正文 + README + _sidebar），镜像一致、链接与锚点有效、截图已登记、无凭据泄露`);
+console.log(`✓ 文档校验通过：中文 ${zhCount} 篇 / 英文 ${enCount} 篇（各含 29 篇正文 + README + _sidebar），镜像一致、链接与锚点有效、截图已登记、无凭据泄露、平台矩阵一致`);

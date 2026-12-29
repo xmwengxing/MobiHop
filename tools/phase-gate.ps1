@@ -13,6 +13,7 @@
 #   pwsh -File tools/phase-gate.ps1 -Base HEAD -ExtraTestPackages mobihop-dataplane
 #   pwsh -File tools/phase-gate.ps1 -Base HEAD -VerifyPlatforms off   # 只跑宿主机检查
 #   pwsh -File tools/phase-gate.ps1 -Base HEAD -StrictPlatforms        # 交叉检查缺工具链即失败
+#   pwsh -File tools/phase-gate.ps1 -Base HEAD -PlatformOnly -StrictPlatforms  # CI：只跑平台影响与交叉检查
 #
 # -Base 是“比较基线”：git diff <Base> 会同时纳入已提交、已暂存和未暂存改动；
 # 未跟踪文件默认也纳入。Base=HEAD 表示只看当前工作区改动。
@@ -33,7 +34,8 @@ param(
     [string[]]$ExtraTestPackages = @(),
     [ValidateSet('auto', 'off')]
     [string]$VerifyPlatforms = 'auto',
-    [switch]$StrictPlatforms
+    [switch]$StrictPlatforms,
+    [switch]$PlatformOnly
 )
 
 $ErrorActionPreference = 'Continue'
@@ -212,6 +214,10 @@ function Get-ZigCrossPrereq($def) {
     if (-not $ar) { $ar = Get-Command ar -ErrorAction SilentlyContinue }
     if (-not $ar) { return @{ Available = $false; Reason = '未找到 ar 归档器' } }
     $wrap = Join-Path $root 'tools/zigcc.sh'
+    if (-not $IsWindows -and (Test-Path -LiteralPath $wrap)) {
+        # 仓库内脚本模式位可能不是 100755（与 tools/build-linux-cli.sh 一致，先补可执行位）。
+        try { & chmod +x $wrap 2>$null } catch { }
+    }
     $lower = $target.Replace('-', '_')
     $upper = $target.ToUpperInvariant().Replace('-', '_')
     $envMap = @{}
@@ -401,6 +407,9 @@ if ($impact) {
     }
     Write-Host ""
     Write-Host "=== 平台影响（tools/platform-impact.json -> docs/PLATFORM_MATRIX.md） ===" -ForegroundColor Cyan
+    if ($PlatformOnly) {
+        Write-Host "模式：-PlatformOnly（仅平台影响分析与交叉检查，跳过宿主机检查）" -ForegroundColor Cyan
+    }
     if ($matchedRuleIds.Count -gt 0) {
         Write-Host "命中规则：$([string]::Join(', ', @($matchedRuleIds.Keys)))"
     }
@@ -456,7 +465,7 @@ if ($impact) {
 # ---------- 包名映射 ----------
 $packageArgs = @()
 $testPackages = @()
-if ($rustChanged) {
+if ($rustChanged -and -not $PlatformOnly) {
     $metadataText = & cargo metadata --no-deps --format-version 1
     if ($LASTEXITCODE -ne 0) {
         Write-Host "FAILED: cargo metadata --no-deps" -ForegroundColor Red
@@ -523,7 +532,7 @@ if ($psChanged.Count -gt 0) {
 Step 'git diff --check' { git diff --check $Base }
 
 # ---------- Rust ----------
-if ($rustChanged) {
+if ($rustChanged -and -not $PlatformOnly) {
     Step 'fmt' { cargo fmt --all -- --check }
 
     Step 'check (workspace)' { cargo check -j 2 --workspace }
@@ -566,14 +575,14 @@ if ($impact -and $VerifyPlatforms -ne 'off' -and $crossCheckPlan.Count -gt 0) {
 }
 
 # ---------- 插件特性 ----------
-if ($pluginWasmFeature -and -not $script:hardFail) {
+if ($pluginWasmFeature -and -not $script:hardFail -and -not $PlatformOnly) {
     Step 'test (plugin-wasm)' {
         cargo test -j 2 -p mhop-plugin-host --features plugin-wasm,host-bridge
     }
 }
 
 # 官方内置插件 relay-deploy（独立 workspace）的 fmt / clippy / test；不能只看 cargo test 的退出码掩盖前序失败。
-if ($relayCompanionChanged -and -not $script:hardFail) {
+if ($relayCompanionChanged -and -not $script:hardFail -and -not $PlatformOnly) {
     $relayDir = Join-Path $root 'plugins/relay-deploy/companion'
     if (Test-Path (Join-Path $relayDir 'Cargo.toml')) {
         Step 'fmt (relay companion)' {
@@ -596,7 +605,7 @@ if ($relayCompanionChanged -and -not $script:hardFail) {
 }
 
 # ---------- UI ----------
-if ($uiChanged -and -not $script:hardFail) {
+if ($uiChanged -and -not $script:hardFail -and -not $PlatformOnly) {
     if (-not (Test-Path (Join-Path $root 'ui\node_modules'))) {
         Write-Host "FAILED: ui/node_modules 缺失；先运行 cd ui && npm ci。" -ForegroundColor Red
         $script:failures += 'ui node_modules missing'
@@ -628,7 +637,7 @@ if ($uiChanged -and -not $script:hardFail) {
 }
 
 # ---------- Edge ----------
-if ($edgeChanged -and -not $script:hardFail) {
+if ($edgeChanged -and -not $script:hardFail -and -not $PlatformOnly) {
     $edgeDir = Join-Path $root 'edge\cf-worker-relay'
     if (-not (Test-Path (Join-Path $edgeDir 'node_modules'))) {
         Write-Host "FAILED: edge/cf-worker-relay/node_modules 缺失。" -ForegroundColor Red
@@ -649,7 +658,7 @@ if ($edgeChanged -and -not $script:hardFail) {
 }
 
 # ---------- 桌面端（独立 workspace） ----------
-if ($desktopChanged -and -not $script:hardFail) {
+if ($desktopChanged -and -not $script:hardFail -and -not $PlatformOnly) {
     Step 'desktop fmt/clippy/test' {
         Push-Location (Join-Path $root 'crates\mhop-desktop')
         try {

@@ -13,7 +13,7 @@
     "windows-arm64": {
       "label": "Windows ARM64",
       "tier": "B",
-      "ci": "none (release workflow only)",
+      "ci": "ci.yml: windows-arm64-cross (advisory)",
       "release": "ARM64 NSIS installer (aarch64-pc-windows-msvc core + desktop; bundled plugins are the Windows x64 packages)"
     },
     "linux-x64": {
@@ -25,31 +25,31 @@
     "linux-arm64": {
       "label": "Linux arm64",
       "tier": "B",
-      "ci": "none (release workflow only)",
+      "ci": "ci.yml: platform-gate (strict minimal-CLI cross check when affected)",
       "release": "minimal CLI (--no-default-features), Docker arm64, DSM arm64, npm linux-arm64"
     },
     "linux-armv7": {
       "label": "Linux armv7 (armhf)",
       "tier": "B",
-      "ci": "none (release workflow only)",
+      "ci": "ci.yml: platform-gate (strict minimal-CLI cross check when affected)",
       "release": "minimal CLI (--no-default-features), armhf deb, Docker arm/v7, DSM armv7, npm linux-armv7"
     },
     "macos-universal": {
       "label": "macOS Universal (x86_64 + arm64)",
       "tier": "A",
-      "ci": "none in ci.yml (release workflow only)",
+      "ci": "ci.yml: macos-core + plugin macOS rows (advisory); release workflow builds DMG",
       "release": "DMG, portable tar.gz, npm darwin-x64 / darwin-arm64"
     },
     "android-arm64": {
       "label": "Android arm64-v8a",
       "tier": "A",
-      "ci": "ci.yml: android (host clippy, aarch64-linux-android check/clippy, Gradle unit tests + lint)",
+      "ci": "ci.yml: android (aarch64-linux-android check/clippy, Gradle unit tests + lint) + platform-gate",
       "release": "APK arm64-v8a"
     },
     "android-x86_64": {
       "label": "Android x86_64",
-      "tier": "B",
-      "ci": "none (release workflow only)",
+      "tier": "A",
+      "ci": "ci.yml: android (x86_64-linux-android check/clippy) + platform-gate",
       "release": "APK x86_64"
     },
     "neutral": {
@@ -214,7 +214,7 @@
     {
       "id": "docs-and-rules",
       "summary": "Documentation, agent rules and docs gate",
-      "paths": ["docs/**", "README.md", "README.zh-CN.md", "AGENTS.md", "scripts/check-docs.mjs"],
+      "paths": ["docs/**", "README.md", "README.zh-CN.md", "AGENTS.md", "scripts/**"],
       "platforms": ["neutral"],
       "cross_checks": []
     },

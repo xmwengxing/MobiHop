@@ -67,6 +67,41 @@ jobs:
         run: cargo test --workspace
 
   # ------------------------------------------------------------------
+  # macOS 主 workspace：ratchet 过渡期先以非阻塞方式收集基线，连续通过后移除 continue-on-error。
+  macos-core:
+    name: test (macos-latest, advisory)
+    runs-on: macos-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Build web UI (embedded into node/rpc)
+        working-directory: ui
+        run: npm ci && npm run build
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install --profile minimal --component rustfmt --component clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: workspace-macos
+          workspaces: '. -> target'
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace
+
+  # ------------------------------------------------------------------
   # plugin-wasm 特性：默认 workspace 测试不引入 Wasmtime，固定独立作业覆盖。
   plugin-wasm:
     name: feature plugin-wasm
@@ -201,7 +236,7 @@ jobs:
           JSON.parse(fs.readFileSync(schema, 'utf8'));
           console.log(`bilingual guide mirror OK: ${zh.length} files per locale (${md.length} markdown), plugin schema valid`);
           NODE
-      - name: Check docs links, screenshots, credentials and navigation
+      - name: Check docs links, screenshots, credentials, navigation and platform matrix
         run: node scripts/check-docs.mjs
       - name: Verify docs screenshot manifest
         run: node ui/scripts/capture-docs-screenshots.mjs --verify
@@ -211,6 +246,8 @@ jobs:
   plugins:
     name: plugin ${{ matrix.plugin }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    # macOS 列在 ratchet 过渡期非阻塞；Linux/Windows 保持阻塞。
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -221,16 +258,25 @@ jobs:
           - os: windows-latest
             plugin: relay-deploy
             dir: plugins/relay-deploy/companion
+          - os: macos-latest
+            plugin: relay-deploy
+            dir: plugins/relay-deploy/companion
           - os: ubuntu-latest
             plugin: file-transfer
             dir: plugins/file-transfer/companion
           - os: windows-latest
+            plugin: file-transfer
+            dir: plugins/file-transfer/companion
+          - os: macos-latest
             plugin: file-transfer
             dir: plugins/file-transfer/companion
           - os: ubuntu-latest
             plugin: remote-desktop
             dir: plugins/remote-desktop
           - os: windows-latest
+            plugin: remote-desktop
+            dir: plugins/remote-desktop
+          - os: macos-latest
             plugin: remote-desktop
             dir: plugins/remote-desktop
     steps:
@@ -380,10 +426,10 @@ jobs:
       - name: Build embedded web UI
         working-directory: ui
         run: npm ci && npm run build
-      - name: Install Rust toolchain and Android target
+      - name: Install Rust toolchain and Android targets
         run: |
           rustup toolchain install --profile minimal --component clippy
-          rustup target add aarch64-linux-android
+          rustup target add aarch64-linux-android x86_64-linux-android
       - uses: Swatinem/rust-cache@v2
         with:
           key: android
@@ -394,22 +440,151 @@ jobs:
           set -euo pipefail
           ndk_bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           test -x "$ndk_bin/aarch64-linux-android26-clang"
+          test -x "$ndk_bin/x86_64-linux-android26-clang"
           echo "CC_aarch64_linux_android=$ndk_bin/aarch64-linux-android26-clang" >> "$GITHUB_ENV"
           echo "AR_aarch64_linux_android=$ndk_bin/llvm-ar" >> "$GITHUB_ENV"
           echo "RANLIB_aarch64_linux_android=$ndk_bin/llvm-ranlib" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$ndk_bin/aarch64-linux-android26-clang" >> "$GITHUB_ENV"
+          echo "CC_x86_64_linux_android=$ndk_bin/x86_64-linux-android26-clang" >> "$GITHUB_ENV"
+          echo "AR_x86_64_linux_android=$ndk_bin/llvm-ar" >> "$GITHUB_ENV"
+          echo "RANLIB_x86_64_linux_android=$ndk_bin/llvm-ranlib" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER=$ndk_bin/x86_64-linux-android26-clang" >> "$GITHUB_ENV"
       - name: Clippy (mhop-android host)
         run: cargo clippy -j 2 -p mhop-android --all-targets -- -D warnings
       - name: Check mobihop-node for aarch64-linux-android
         run: cargo check -j 2 -p mobihop-node --target aarch64-linux-android --no-default-features --features android
       - name: Clippy (mhop-android aarch64-linux-android)
         run: cargo clippy -j 2 -p mhop-android --target aarch64-linux-android -- -D warnings
+      - name: Check mobihop-node for x86_64-linux-android
+        run: cargo check -j 2 -p mobihop-node --target x86_64-linux-android --no-default-features --features android
+      - name: Clippy (mhop-android x86_64-linux-android)
+        run: cargo clippy -j 2 -p mhop-android --target x86_64-linux-android -- -D warnings
       - uses: gradle/actions/setup-gradle@v4
       - name: Gradle unit tests and lint
         working-directory: android
         run: |
           chmod +x gradlew
           ./gradlew --no-daemon :core-native:testDebugUnitTest :core-api:test :app:testDebugUnitTest :app:lintDebug
+
+  # ------------------------------------------------------------------
+  # 平台门禁（ratchet）：ubuntu 上以 -PlatformOnly -StrictPlatforms 运行 phase-gate，
+  # 仅当改动命中平台影响映射时执行对应交叉 check（Android aarch64/x86_64 + Linux arm64/armv7）。
+  platform-gate:
+    name: platform gate (strict cross checks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Install Android NDK 27
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --install "ndk;27.2.12479018" >/dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Build embedded web UI
+        working-directory: ui
+        run: npm ci && npm run build
+      - name: Install zig (cross C compiler/linker)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y python3-pip
+          python3 -m pip install --user --break-system-packages ziglang
+          python3 -m ziglang version
+      - name: Install Rust toolchain and cross targets
+        run: |
+          rustup toolchain install --profile minimal --component clippy
+          rustup target add aarch64-linux-android x86_64-linux-android aarch64-unknown-linux-gnu armv7-unknown-linux-gnueabihf
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: platform-gate
+          workspaces: '. -> target'
+      - name: Run platform gate (strict cross checks)
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="${{ github.event.pull_request.base.sha }}"
+          if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            base="$(git rev-parse HEAD~1 2>/dev/null || echo HEAD)"
+          fi
+          pwsh -NoProfile -File tools/phase-gate.ps1 -Base "$base" -PlatformOnly -StrictPlatforms
+
+  # ------------------------------------------------------------------
+  # Windows ARM64 交叉 check：ratchet 过渡期非阻塞，收集 MSVC ARM64 基线。
+  windows-arm64-cross:
+    name: windows arm64 cross (advisory)
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Build web UI (embedded into node/rpc)
+        working-directory: ui
+        run: npm ci && npm run build
+      - name: Ensure Windows ARM64 C++ tools and clang
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $arm64Root = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath
+          if (-not $arm64Root) {
+            $vsRoot = & $vswhere -latest -products * -property installationPath
+            if (-not $vsRoot) { throw 'Visual Studio installation not found on runner' }
+            $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vs_installer.exe"
+            $installerArgs = "modify --installPath `"$vsRoot`" --add Microsoft.VisualStudio.Component.VC.Tools.ARM64 --quiet --norestart"
+            $proc = Start-Process -FilePath $installer -ArgumentList $installerArgs -PassThru -Wait
+            if ($proc.ExitCode -ne 0) { throw "VS ARM64 tools install failed with exit code $($proc.ExitCode)" }
+          }
+          if (-not (Get-Command clang.exe -ErrorAction SilentlyContinue)) {
+            choco install llvm --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw 'LLVM (clang) install failed' }
+            $env:Path = "${env:ProgramFiles}\LLVM\bin;$env:Path"
+          }
+          clang --version
+      - name: Install Rust toolchain and ARM64 target
+        run: |
+          rustup toolchain install --profile minimal
+          rustup target add aarch64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-arm64-cross
+          workspaces: '. -> target'
+      - name: Cross check mobihop-node and mobihop-cli (aarch64-pc-windows-msvc)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsRoot = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath | Select-Object -First 1
+          if (-not $vsRoot) { throw 'VS ARM64 tools not found' }
+          $vcvars = Join-Path $vsRoot 'VC\Auxiliary\Build\vcvarsall.bat'
+          $clangCandidates = @()
+          $clangCmd = Get-Command clang.exe -ErrorAction SilentlyContinue
+          if ($clangCmd) { $clangCandidates += (Split-Path -Parent $clangCmd.Source) }
+          $clangCandidates += (Join-Path $vsRoot 'VC\Tools\Llvm\x64\bin')
+          $clangCandidates += (Join-Path $vsRoot 'VC\Tools\Llvm\bin')
+          $clangCandidates += (Join-Path ${env:ProgramFiles} 'LLVM\bin')
+          $clangDir = $clangCandidates | Where-Object { $_ -and (Test-Path -LiteralPath (Join-Path $_ 'clang.exe')) } | Select-Object -First 1
+          if (-not $clangDir) { throw 'clang.exe not found' }
+          $cmdLine = "call `"$vcvars`" x64_arm64 >nul && set `"PATH=$clangDir;%PATH%`" && cargo check -j 2 -p mobihop-node --target aarch64-pc-windows-msvc && cargo check -j 2 -p mobihop-cli --target aarch64-pc-windows-msvc"
+          & cmd.exe /d /s /c $cmdLine
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   deny:
     name: supply-chain deny
