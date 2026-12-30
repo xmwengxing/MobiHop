@@ -228,9 +228,24 @@ if (-not $SkipWindows) {
   function Invoke-CrossCargo([string]$Arch, [string]$WorkingDir, [string[]]$CargoArgs, [string]$VcVarsAll, [string]$ClangDir) {
     $vcvarsArg = if ($Arch -eq 'arm64') { 'x64_arm64' } else { 'arm64_x64' }
     # 在子 shell 中加载 ARM64 MSVC 头文件/库，并把 clang 放到 PATH 最前（ring/blake3 需要）。
-    $cmdLine = "call `"$VcVarsAll`" $vcvarsArg >nul && set `"PATH=$ClangDir;%PATH%`" && cd /d `"$WorkingDir`" && cargo " + ($CargoArgs -join ' ')
-    & cmd.exe /d /s /c $cmdLine
-    if ($LASTEXITCODE -ne 0) { throw "cross cargo failed ($Arch, exit $LASTEXITCODE)" }
+    # 必须写成临时批处理逐行执行：单行 `call vcvars && set PATH=...;%PATH%` 会在 call 执行前就
+    # 展开 %PATH%，覆盖掉 vcvars 注入的 MSVC 路径，导致 rustc/link 误用 PATH 中更早的 Git link.exe。
+    $bat = Join-Path ([IO.Path]::GetTempPath()) ("mobihop-cross-" + [guid]::NewGuid().ToString('N') + ".cmd")
+    $lines = @(
+      '@echo off',
+      "call `"$VcVarsAll`" $vcvarsArg >nul",
+      'if errorlevel 1 exit /b %errorlevel%',
+      "set `"PATH=$ClangDir;%PATH%`"",
+      "cd /d `"$WorkingDir`"",
+      ('cargo ' + ($CargoArgs -join ' '))
+    )
+    try {
+      Set-Content -LiteralPath $bat -Value $lines -Encoding ascii
+      & cmd.exe /d /c $bat
+      if ($LASTEXITCODE -ne 0) { throw "cross cargo failed ($Arch, exit $LASTEXITCODE)" }
+    } finally {
+      if (Test-Path -LiteralPath $bat) { Remove-Item -LiteralPath $bat -Force }
+    }
   }
 
   $nativeArch = Get-HostWindowsArch
