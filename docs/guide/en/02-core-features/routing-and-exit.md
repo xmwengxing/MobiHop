@@ -7,7 +7,7 @@ Your virtual subnet already works and you now want to expose a physical LAN behi
 ## Prerequisites
 
 - At least two online nodes with an established session.
-- A subnet gateway needs the corresponding interface and forwarding privileges; enabling exit capability requires understanding the risks and extra permissions (proxy exit on Linux needs a proxy process).
+- A subnet gateway needs the corresponding interface and forwarding privileges; enabling exit capability requires understanding the risks and extra permissions (proxy exit is currently Linux-only and needs a proxy process).
 - Changing local exit capability, fail policy, or quotas may require a node restart; selecting a remote exit and granting access normally take effect immediately.
 
 ## Route table
@@ -23,13 +23,13 @@ The gateway must also allow IP forwarding and pass traffic through its firewall,
 **Routing & subnets → Exit node** (`#routing-exit`) steers non-mesh traffic through a remote exit:
 
 1. **Remote exit**: choose an online device with exit capability; saving applies immediately. The card shows its capability, gateway/direct/relay badges, and online state. If the exit goes offline, the default is fail-closed—it will not silently leak via direct internet.
-2. **Local exit capability**: off / direct / proxy. Direct uses kernel NAT to forward authorized peers' non-mesh traffic; proxy exits through a local proxy and follows the fail-mode when the proxy is unavailable. Changing this requires a restart.
+2. **Local exit capability**: off / direct / proxy. Direct uses kernel NAT to forward authorized peers' non-mesh traffic; proxy exits through a local proxy (Linux only) and follows the fail-mode when the proxy is unavailable. Changing this requires a restart.
 3. **Advanced policy**: whether to fail open to direct on exit failure (exposes your real IP—use with care), proxy listen address, and default byte / concurrent flow quotas.
 4. **Per-device grants**: choose an online peer and set byte quota, flow quota, and TTL. Grants are in-memory and must be reissued after a restart.
 
 ![Exit node and grants](../../../assets/screenshots/en/10-routing-exit.webp)
 
-> **Security note**: an exit node forwards part of your network traffic through another device. Grant only trusted devices, prefer proxy exit with fail-closed, and check which options are actually offered on your platform.
+> **Security note**: an exit node forwards part of your network traffic through another device. Grant only trusted devices, prefer proxy exit with fail-closed; proxy exit is currently Linux-only, and Windows / macOS configurations are rejected explicitly.
 
 ## Transport policy
 

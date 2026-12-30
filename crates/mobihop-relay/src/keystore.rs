@@ -5,6 +5,8 @@
 //! 否则会造成身份漂移、让已钉住信任锚的对端把本机判为冒充。
 //!
 //! 纪律：私钥明文只写这两个文件、绝不进日志/错误；`Display` 里只有文件名与原因。
+//! 权限：Unix 下文件为 `0600`；Windows 下用显式 DACL 限制为当前用户 / Administrators /
+//! SYSTEM（收紧失败降级为告警，不阻断启动）。
 
 use std::path::Path;
 
@@ -23,17 +25,80 @@ fn to_array(bytes: Vec<u8>, label: &str) -> Result<[u8; 32], RelayError> {
         .map_err(|_| RelayError::KeyStore(format!("{label} 必须为 32 字节，文件疑似损坏")))
 }
 
-/// Unix 下把密钥文件权限收紧为 0600（best-effort）。
-///
-/// Windows 下为空实现：本轮不调用 `icacls`（避免起子进程），ACL 收紧留待部署层；
-/// 这是明确的剩余边界，不是「已加固」。
+/// 把密钥文件权限收紧（best-effort）：Unix 为 `0600`；Windows 用 `icacls` 设置显式 DACL。
 #[cfg(unix)]
 fn harden(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn harden(path: &Path) {
+    // 与节点 keystore 同一策略：SYSTEM 只读 + Administrators / 当前用户完全控制。
+    let mut attempts: Vec<Vec<String>> = Vec::new();
+    if let Some(sid) = current_user_sid() {
+        attempts.push(vec![
+            "/inheritance:r".into(),
+            "/grant:r".into(),
+            format!("*{sid}:F"),
+            "*S-1-5-32-544:F".into(),
+            "*S-1-5-18:R".into(),
+        ]);
+    }
+    if let Ok(user) = std::env::var("USERNAME") {
+        if !user.is_empty() {
+            attempts.push(vec![
+                "/inheritance:r".into(),
+                "/grant:r".into(),
+                format!("{user}:F"),
+                "*S-1-5-32-544:F".into(),
+                "*S-1-5-18:R".into(),
+            ]);
+        }
+    }
+    attempts.push(vec![
+        "/inheritance:r".into(),
+        "/grant".into(),
+        "*S-1-5-18:R".into(),
+        "*S-1-5-32-544:F".into(),
+    ]);
+    let mut last_error = String::new();
+    for args in attempts {
+        match std::process::Command::new("icacls")
+            .arg(path)
+            .args(&args)
+            .output()
+        {
+            Ok(output) if output.status.success() => return,
+            Ok(output) => {
+                last_error = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            }
+            Err(error) => last_error = error.to_string(),
+        }
+    }
+    tracing::warn!(
+        path = %path.display(),
+        error = %last_error,
+        "icacls 收紧中继密钥 ACL 失败（已降级，请检查部署目录权限）"
+    );
+}
+
+#[cfg(windows)]
+fn current_user_sid() -> Option<String> {
+    let output = std::process::Command::new("whoami")
+        .arg("/user")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .find(|t| t.starts_with("S-1-"))
+        .map(str::to_string)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn harden(_path: &Path) {}
 
 /// 首次落盘密钥：Unix 下**创建时即 0600**（不经过「先按 umask 创建再 chmod」的可读窗口），

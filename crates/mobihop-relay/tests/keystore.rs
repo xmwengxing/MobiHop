@@ -67,3 +67,36 @@ fn different_data_dirs_produce_different_node_ids() {
     let _ = std::fs::remove_dir_all(&a);
     let _ = std::fs::remove_dir_all(&b);
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_key_files_have_restricted_dacl() {
+    let dir = tmp_dir("win-acl");
+    load_or_generate_keys(&dir).unwrap();
+    for name in [IDENTITY_FILE, TUNNEL_FILE] {
+        let path = dir.join(name);
+        let out = std::process::Command::new("icacls")
+            .arg(&path)
+            .output()
+            .expect("icacls");
+        assert!(out.status.success(), "icacls 查询失败：{out:?}");
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        let explicit: Vec<&str> = text.lines().filter(|line| line.contains(":(")).collect();
+        assert_eq!(explicit.len(), 3, "{name} 应仅有三个显式 ACE：{text}");
+        assert!(
+            !explicit.iter().any(|line| line.contains("(I)")),
+            "{name} 不应保留继承 ACE：{text}"
+        );
+        assert_eq!(
+            explicit.iter().filter(|line| line.contains(":(F)")).count(),
+            2,
+            "{name} 应仅当前用户与 Administrators 具有 Full：{text}"
+        );
+        assert_eq!(
+            explicit.iter().filter(|line| line.contains(":(R)")).count(),
+            1,
+            "{name} 应仅 SYSTEM 具有 Read：{text}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

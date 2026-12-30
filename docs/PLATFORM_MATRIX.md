@@ -64,12 +64,12 @@ These are intentional platform differences, not bugs. They are surfaced in the p
 |---|---|---|---|---|
 | Kernel NAT gateway | Returns `kernel-nat 仅支持 Linux` | nftables / iptables backend | Not supported | `crates/mobihop-dataplane/src/platform.rs` |
 | user-nat physical LAN gateway | Not supported | Supported | Not supported | `crates/mobihop-dataplane/src/platform.rs` |
-| Exit proxy mode (redirect to local proxy) | Not verified in product docs | Supported (nft / iptables redirect) | Not verified in product docs | `docs/guide/*/05-security-and-reference/compatibility.md` |
+| Exit proxy mode (redirect to local proxy) | Not supported (Linux-only; config validation rejects `proxy`) | Supported (nft / iptables redirect) | Not supported (Linux-only; config validation rejects `proxy`) | `crates/mobihop-node/src/config.rs`, `crates/mobihop-dataplane/src/platform.rs`, `docs/guide/*/05-security-and-reference/compatibility.md` |
 | GSO/GRO, `recvmmsg` batching | Fallback path | Supported | Unix fallback | `crates/mobihop-transport/src/batch.rs`, `hub.rs` |
 | TUN device | Wintun (`wintun.dll`) | `/dev/net/tun` | utun | `crates/mobihop-dataplane/src/tun.rs`, `utun.rs` |
 | Service manager | Windows Service | systemd unit / rc.d script (DSM) | LaunchDaemon plist | `crates/mobihop-node/src/service.rs` |
 | Desktop autostart | Supported | XDG autostart | LaunchAgent | `crates/mhop-desktop/src/autostart.rs` |
-| Token / key file permissions | ACL tightening not automated | `0600` | `0600` | `crates/mobihop-node/src/keystore.rs` |
+| Token / key file permissions | Explicit DACL via `icacls` (current user / Administrators / SYSTEM); doctor verifies token ACL | `0600` (`0640` with access group) | `0600` (`0640` with access group) | `crates/mobihop-node/src/keystore.rs`, `crates/mobihop-relay/src/keystore.rs`, `crates/mhop-rpc/src/auth.rs`, `crates/mobihop-node/src/doctor.rs` |
 
 ## Change impact map
 

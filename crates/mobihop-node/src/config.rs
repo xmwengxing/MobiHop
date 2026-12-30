@@ -1455,8 +1455,14 @@ impl Config {
                 anyhow::bail!("exit_fail_mode 非法: {s}（可用 closed / open）");
             }
         }
-        if self.exit_capability() == ExitCapability::Proxy && self.exit_proxy_endpoint.is_none() {
-            anyhow::bail!("exit_capability = proxy 需要 exit_proxy_endpoint（代理内核入站地址）");
+        if self.exit_capability() == ExitCapability::Proxy {
+            if self.exit_proxy_endpoint.is_none() {
+                anyhow::bail!(
+                    "exit_capability = proxy 需要 exit_proxy_endpoint（代理内核入站地址）"
+                );
+            }
+            #[cfg(not(target_os = "linux"))]
+            anyhow::bail!("exit_capability = proxy 仅支持 Linux（当前平台不支持出口代理模式）");
         }
         if self.unified_tunnel {
             self.dispatch_policy()
@@ -2165,7 +2171,13 @@ node_id = "0102030405060708"
              exit_quota_bytes = 1048576\n",
         ))
         .unwrap();
+        #[cfg(target_os = "linux")]
         good.validate().unwrap();
+        #[cfg(not(target_os = "linux"))]
+        {
+            let err = good.validate().unwrap_err().to_string();
+            assert!(err.contains("仅支持 Linux"), "{err}");
+        }
         let policy = good.exit_policy();
         assert_eq!(policy.capability, ExitCapability::Proxy);
         assert_eq!(policy.fail_mode, FailMode::Open);

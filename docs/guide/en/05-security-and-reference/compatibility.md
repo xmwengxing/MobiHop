@@ -19,7 +19,7 @@ Open **Compatibility** in the full WebUI sidebar to see each capability's state,
 | Bundled plugins (File Transfer / Relay Deploy / Remote Desktop) | Supported | Supported (Remote Desktop depends on platform capabilities) | Supported (Remote Desktop may be limited) | Not included |
 | Agent executor / Remote agent | Supported | Supported | Supported | Not included (API returns 503 gating message) |
 | Direct exit node | Supported | Supported | Supported | Needs host forwarding and privileges |
-| Proxy exit node | Not verified | Supported (needs proxy) | Not verified | Depends on proxy and host privileges |
+| Proxy exit node | Not supported (Linux-only) | Supported (needs proxy) | Not supported (Linux-only) | Requires a Linux host and proxy |
 | WSS edge room | Supported | Supported | Supported | Supported |
 
 > This is an overview. Check the console page and current release notes for exact switches, rollout, and limits. The container image received full networking validation on amd64; arm64/armv7 focused on build and startup, so verify on your actual NAS model. For per-platform / architecture support tiers, build artifacts and known capability degradations (such as kernel NAT, user-nat and GSO/GRO differences), see the [Platform support matrix](../../../PLATFORM_MATRIX.md).

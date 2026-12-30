@@ -1135,7 +1135,7 @@ export const networkEn: Record<keyof typeof networkZh, string> = {
   'net.exit.cap.direct.label': 'Direct egress',
   'net.exit.cap.direct.hint': 'Forward authorized non-mesh traffic via kernel NAT',
   'net.exit.cap.proxy.label': 'Proxy egress',
-  'net.exit.cap.proxy.hint': 'Route via local proxy endpoint; obeys fail-mode when down',
+  'net.exit.cap.proxy.hint': 'Route via local proxy endpoint (Linux only); obeys fail-mode when down',
   'net.exit.errNonNeg': '{label} must be a non-negative integer (blank or 0 = unlimited).',
   'net.exit.errOptNonNeg': '{label} must be a non-negative integer (blank = default, 0 = unlimited).',
   'net.exit.errPosInt': '{label} must be a positive integer in seconds (blank = no expiry).',

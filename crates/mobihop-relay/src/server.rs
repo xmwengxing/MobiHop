@@ -33,7 +33,8 @@
 //! - `set_path_overrides` 是整表替换，故本任务维护一份累计 map；过期（心跳超时）
 //!   会话的覆盖项不会自动清除，仅 `Disconnect` 会移除——残留项只会导致向已无链路的
 //!   邻居静默丢包，不影响安全。
-//! - Windows 下密钥文件未做 ACL 收紧（见 `keystore` 模块头）。
+//! - Windows 下密钥文件通过 `icacls` 收紧为显式 DACL（当前用户 / Administrators / SYSTEM），
+//!   Unix 下为 0600（见 `keystore` 模块头）。
 //!
 //! # WSS 入站（P4.1 遗留补齐）
 //!

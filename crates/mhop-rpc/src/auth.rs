@@ -2,8 +2,8 @@
 //!
 //! 规范：本地控制服务器默认监听 `127.0.0.1:19900`，通过**本地自动生成的
 //! Bearer Token** 鉴权。Token 由 `data_dir/mhop-rpc.token` 持久化（原子写；
-//! macOS/Linux 上按设计设为 0644 供同机桌面托盘读取，其他 Unix 为 0600），
-//! 重启保持不变；文件权限不足时降级为尽力设置。
+//! Unix 默认 `0600`，配置访问组时 `0640`；Windows 使用显式 DACL，仅当前用户 /
+//! Administrators / SYSTEM 可访问），重启保持不变；文件权限收紧失败时降级为告警。
 //!
 //! **热重载（撤销语义）**：Token 来自文件时，每次校验都会重新读取该文件，
 //! 因此运维把 `mhop-rpc.token` 换成新值即刻生效，**旧 Token 立即失效**
@@ -394,7 +394,8 @@ fn harden_token_file(path: &Path) {
     #[cfg(windows)]
     {
         // SYSTEM + Administrators + 当前登录用户 SID 的显式 DACL（移除继承）。
-        let sid = std::process::Command::new("whoami")
+        let mut attempts: Vec<Vec<String>> = Vec::new();
+        if let Some(sid) = std::process::Command::new("whoami")
             .arg("/user")
             .output()
             .ok()
@@ -404,18 +405,52 @@ fn harden_token_file(path: &Path) {
                     .split_whitespace()
                     .find(|t| t.starts_with("S-1-"))
                     .map(str::to_string)
-            });
-        let Some(sid) = sid else {
-            return;
-        };
-        let _ = std::process::Command::new("icacls")
-            .arg(path)
-            .arg("/inheritance:r")
-            .arg("/grant:r")
-            .arg(format!("*{sid}:F"))
-            .arg("*S-1-5-32-544:F")
-            .arg("*S-1-5-18:F")
-            .output();
+            })
+        {
+            attempts.push(vec![
+                "/inheritance:r".into(),
+                "/grant:r".into(),
+                format!("*{sid}:F"),
+                "*S-1-5-32-544:F".into(),
+                "*S-1-5-18:F".into(),
+            ]);
+        }
+        if let Ok(user) = std::env::var("USERNAME") {
+            if !user.is_empty() {
+                attempts.push(vec![
+                    "/inheritance:r".into(),
+                    "/grant:r".into(),
+                    format!("{user}:F"),
+                    "*S-1-5-32-544:F".into(),
+                    "*S-1-5-18:F".into(),
+                ]);
+            }
+        }
+        attempts.push(vec![
+            "/inheritance:r".into(),
+            "/grant".into(),
+            "*S-1-5-18:F".into(),
+            "*S-1-5-32-544:F".into(),
+        ]);
+        let mut last_error = String::new();
+        for args in attempts {
+            match std::process::Command::new("icacls")
+                .arg(path)
+                .args(&args)
+                .output()
+            {
+                Ok(output) if output.status.success() => return,
+                Ok(output) => {
+                    last_error = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                }
+                Err(error) => last_error = error.to_string(),
+            }
+        }
+        tracing::warn!(
+            path = %path.display(),
+            error = %last_error,
+            "icacls 收紧控制 API Token ACL 失败（doctor 将校验并报告该文件 ACL）"
+        );
     }
     #[cfg(not(any(unix, windows)))]
     let _ = path;

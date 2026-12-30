@@ -50,7 +50,8 @@
 //!   TLS/WebSocket 端口，供 UDP 被阻断的节点主动拨号；链路接入后与 UDP 链路完全同权
 //!   （同一 `Router`、同一 `RelayAdmission`）。盲中继支持 UDP 与 TCP（`tcp_listen`），
 //!   暂不支持 WSS（房间 pump 按真实入站地址工作）。
-//! - Windows 下密钥文件未做 ACL 收紧（Unix 下为 0600），见 [`keystore`] 模块头。
+//! - Windows 下密钥文件通过 `icacls` 收紧为显式 DACL（当前用户 / Administrators / SYSTEM），
+//!   Unix 下为 0600，见 [`keystore`] 模块头。
 //! - 令牌摘要为 `BLAKE3(token)`，未绑定 `node_id`；跨节点重放防护可后续加固为
 //!   `BLAKE3(token || node_id)`。
 //! - 节点侧 RelayMgmt 注册/心跳驱动、PathManager 选路覆盖与 Exit Node 数据面属于

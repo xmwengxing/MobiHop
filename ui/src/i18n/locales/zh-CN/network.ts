@@ -1133,7 +1133,7 @@ export const networkZh = {
   'net.exit.cap.direct.label': '直连出网',
   'net.exit.cap.direct.hint': '授权设备的非 mesh 流量由本机内核 NAT 转发',
   'net.exit.cap.proxy.label': '代理出网',
-  'net.exit.cap.proxy.hint': '经本机代理内核出网；代理不可用时按 fail-mode 处置',
+  'net.exit.cap.proxy.hint': '经本机代理内核出网（仅 Linux）；代理不可用时按 fail-mode 处置',
   'net.exit.errNonNeg': '{label}必须是非负整数，留空或 0 表示不限。',
   'net.exit.errOptNonNeg': '{label}必须是非负整数；留空沿用默认，0 表示不限。',
   'net.exit.errPosInt': '{label}必须是正整数（秒），留空表示不过期。',

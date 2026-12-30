@@ -1868,8 +1868,9 @@ fn security_check(config: &Config, facts: &PlatformFacts) -> DoctorCheck {
         if mode & 0o077 != 0 {
             problems.push("控制 API Token 文件对组 / 其他用户可读".to_string());
         }
-    } else if cfg!(windows) {
-        evidence.push("Windows 未校验 Token 文件 ACL".into());
+    } else if let Some(acl) = &facts.token_acl {
+        evidence.push(acl.summary.clone());
+        problems.extend(acl.issues.iter().cloned());
     }
     if config.acl_require_default_deny == Some(false) {
         problems.push("ACL 未要求默认拒绝".to_string());
@@ -3101,6 +3102,13 @@ fn probe_path_mtu(target: Ipv4Addr) -> Option<PmtuProbeResult> {
 // 平台探测
 // ---------------------------------------------------------------------------
 
+/// Windows Token 文件 DACL 校验结论（仅体检展示，不包含 Token 内容）。
+#[derive(Debug, Clone)]
+struct TokenAclReport {
+    summary: String,
+    issues: Vec<String>,
+}
+
 /// 平台探测结果；只包含体检所需的只读网络事实。
 #[derive(Debug, Default)]
 struct PlatformFacts {
@@ -3125,6 +3133,7 @@ struct PlatformFacts {
     tun_path: Option<String>,
     is_admin: Option<bool>,
     token_mode: Option<u32>,
+    token_acl: Option<TokenAclReport>,
     nameservers: Option<usize>,
     firewall: Option<String>,
     firewall_error: Option<String>,
@@ -3480,13 +3489,13 @@ pub(crate) use platform::windows_network_snapshot;
 
 #[cfg(windows)]
 mod platform {
-    use super::{is_global_ipv6, PlatformFacts};
+    use super::{is_global_ipv6, PlatformFacts, TokenAclReport};
     use crate::network::NetworkSnapshot;
     use std::mem::MaybeUninit;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::path::Path;
 
-    use windows_sys::Win32::Foundation::NO_ERROR;
+    use windows_sys::Win32::Foundation::{LocalFree, NO_ERROR};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_INCLUDE_PREFIX,
         IP_ADAPTER_ADDRESSES_LH,
@@ -3495,6 +3504,11 @@ mod platform {
         IpDadStatePreferred, AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
         SOCKET_ADDRESS,
     };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
+        SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD,
     };
@@ -3602,8 +3616,20 @@ mod platform {
             }
         }
 
-        // Windows 上 token 文件 ACL 不在此处校验（明确写进证据，避免假通过）。
-        let _ = token;
+        facts.token_acl = Some(if token.exists() {
+            match inspect_windows_token_acl(&token) {
+                Ok(report) => report,
+                Err(error) => TokenAclReport {
+                    summary: "控制 API Token 文件 ACL 校验失败".into(),
+                    issues: vec![format!("无法校验控制 API Token 文件 ACL：{error}")],
+                },
+            }
+        } else {
+            TokenAclReport {
+                summary: "控制 API Token 文件尚未生成（首次启动时创建）".into(),
+                issues: Vec::new(),
+            }
+        });
 
         match firewall_enabled() {
             Ok(profiles) => {
@@ -3797,6 +3823,144 @@ mod platform {
             out.push((name.to_string(), enabled));
         }
         Ok(out)
+    }
+
+    /// 读取 Token 文件 DACL（SDDL）并判断是否只允许当前用户 / Administrators / SYSTEM。
+    pub(super) fn inspect_windows_token_acl(path: &Path) -> Result<TokenAclReport, String> {
+        let wide = to_wide(&path.to_string_lossy());
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let rc = unsafe {
+            GetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if rc != NO_ERROR {
+            return Err(format!("GetNamedSecurityInfoW 失败（Win32 错误 {rc}）"));
+        }
+        let mut raw: *mut u16 = std::ptr::null_mut();
+        let mut raw_len: u32 = 0;
+        let ok = unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd,
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &mut raw,
+                &mut raw_len,
+            )
+        };
+        let sddl = if ok != 0 && !raw.is_null() {
+            let mut len = 0usize;
+            while unsafe { *raw.add(len) } != 0 {
+                len += 1;
+            }
+            let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(raw, len) });
+            Some(text)
+        } else {
+            None
+        };
+        let last_error = std::io::Error::last_os_error();
+        if !raw.is_null() {
+            unsafe { LocalFree(raw as *mut core::ffi::c_void) };
+        }
+        unsafe { LocalFree(sd) };
+        let Some(sddl) = sddl else {
+            return Err(format!(
+                "ConvertSecurityDescriptorToStringSecurityDescriptorW 失败（{last_error}）"
+            ));
+        };
+        let Some(current_sid) = crate::keystore::current_user_sid() else {
+            return Err("无法解析当前用户 SID".into());
+        };
+        Ok(analyze_windows_token_acl(&sddl, &current_sid))
+    }
+
+    fn analyze_windows_token_acl(sddl: &str, current_sid: &str) -> TokenAclReport {
+        let Some(rest) = sddl.strip_prefix("D:") else {
+            return TokenAclReport {
+                summary: "控制 API Token 文件未设置 DACL".into(),
+                issues: vec!["控制 API Token 文件未设置 DACL（任何用户可访问）".into()],
+            };
+        };
+        let flags_end = rest.find('(').unwrap_or(rest.len());
+        let flags = &rest[..flags_end];
+        if flags.contains("NO_ACCESS_CONTROL") {
+            return TokenAclReport {
+                summary: "控制 API Token 文件未设置 DACL".into(),
+                issues: vec!["控制 API Token 文件 DACL 为空（任何用户可访问）".into()],
+            };
+        }
+        let mut issues = Vec::new();
+        if !flags.contains('P') {
+            issues.push("控制 API Token 文件 ACL 未禁用继承（应移除父目录继承）".into());
+        }
+        let mut allowed = Vec::new();
+        let mut unexpected: Vec<String> = Vec::new();
+        let mut remaining = &rest[flags_end..];
+        while let Some(start) = remaining.find('(') {
+            let after = &remaining[start + 1..];
+            let Some(end) = after.find(')') else {
+                break;
+            };
+            let ace = &after[..end];
+            remaining = &after[end + 1..];
+            let fields: Vec<&str> = ace.split(';').collect();
+            if fields.len() < 6 || !matches!(fields[0], "A" | "OA") {
+                continue;
+            }
+            let rights = fields[2].trim();
+            if rights.is_empty() || rights == "0" || rights.eq_ignore_ascii_case("0x0") {
+                continue;
+            }
+            let trustee = fields[5].trim();
+            if trustee.is_empty() {
+                continue;
+            }
+            if is_allowed_windows_token_trustee(trustee, current_sid) {
+                allowed.push(trustee.to_string());
+            } else if !unexpected
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(trustee))
+            {
+                unexpected.push(trustee.to_string());
+            }
+        }
+        if !unexpected.is_empty() {
+            issues.push(format!(
+                "控制 API Token 文件 ACL 允许了额外主体：{}",
+                unexpected.join("、")
+            ));
+        }
+        if allowed.is_empty() {
+            issues.push(
+                "控制 API Token 文件 ACL 未授予当前用户 / Administrators / SYSTEM 访问权限".into(),
+            );
+        }
+        let summary = if issues.is_empty() {
+            "控制 API Token 文件 ACL 已限制为当前用户 / Administrators / SYSTEM".into()
+        } else if unexpected.is_empty() && flags.contains('P') {
+            "控制 API Token 文件 ACL 未包含可用访问权限".into()
+        } else {
+            "控制 API Token 文件 ACL 过宽或未移除继承".into()
+        };
+        TokenAclReport { summary, issues }
+    }
+
+    fn is_allowed_windows_token_trustee(trustee: &str, current_sid: &str) -> bool {
+        let upper = trustee.trim().to_ascii_uppercase();
+        if upper == current_sid.to_ascii_uppercase() {
+            return true;
+        }
+        matches!(
+            upper.as_str(),
+            "SY" | "BA" | "OW" | "CO" | "LA" | "S-1-5-18" | "S-1-5-32-544" | "S-1-3-4" | "S-1-3-0"
+        )
     }
 
     fn to_wide(text: &str) -> Vec<u16> {
@@ -4081,6 +4245,53 @@ data_dir = "."
         assert_eq!(check.severity, DoctorSeverity::Warning);
         assert!(check.actions.is_empty(), "中等风险动作不得自动执行");
         assert!(check.suggestion.unwrap().contains("安全加固"));
+    }
+
+    #[test]
+    fn security_check_flags_wide_windows_token_acl() {
+        let mut facts = empty_facts();
+        facts.token_acl = Some(TokenAclReport {
+            summary: "控制 API Token 文件 ACL 过宽".into(),
+            issues: vec!["控制 API Token 文件 ACL 允许了额外主体：WD".into()],
+        });
+        let check = security_check(&base_config(), &facts);
+        assert_eq!(check.severity, DoctorSeverity::Warning);
+        assert!(check.summary.contains("ACL"), "{}", check.summary);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_token_acl_is_hardened_and_verified() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp");
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = base.join(format!(
+            "mobihop-doctor-token-acl-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        let _auth = mhop_rpc::TokenAuth::load_or_generate(&dir).expect("token");
+        let token = dir.join("mhop-rpc.token");
+        let report = platform::inspect_windows_token_acl(&token).expect("inspect ACL");
+        assert!(
+            report.issues.is_empty(),
+            "收紧后的 token ACL 应通过：{report:?}"
+        );
+        let status = std::process::Command::new("icacls")
+            .arg(&token)
+            .arg("/grant")
+            .arg("*S-1-1-0:R")
+            .status()
+            .expect("icacls");
+        assert!(status.success(), "给测试文件补授 Everyone 权限失败");
+        let widened = platform::inspect_windows_token_acl(&token).expect("inspect widened ACL");
+        assert!(
+            !widened.issues.is_empty(),
+            "Everyone 可读必须被检出：{widened:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
