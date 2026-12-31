@@ -48,7 +48,7 @@ The source manifest (`plugins/remote-desktop/plugin/mhop-plugin.toml`) stays a v
 |---|---|---|---|
 | Capture | Windows Graphics Capture / DXGI | X11 only (Wayland-only sessions unsupported) | ScreenCaptureKit (Screen Recording permission required) |
 | Hardware encoders | NVENC, AMF, Media Foundation | Software encode path | VideoToolbox H.264 |
-| Native viewer | Win32 + D3D11/DXGI + Media Foundation (H.264/HEVC/AV1, 4:4:4, HDR10) | Browser / Chromium `--app` WebCodecs | AppKit + VideoToolbox + Metal `CAMetalLayer` subprocess (H.264/HEVC, CGImage fallback, EDR/HDR10, Opus AudioQueue, `NSPasteboard`) |
+| Native viewer | Win32 + D3D11/DXGI + Media Foundation (H.264/HEVC/AV1, 4:4:4, HDR10) | GTK3/Cairo + GStreamer (`dlopen` subprocess, H.264/HEVC, `pw-cat`/`pacat`/`aplay` audio; browser fallback when headless/missing libs) | AppKit + VideoToolbox + Metal `CAMetalLayer` subprocess (H.264/HEVC, CGImage fallback, EDR/HDR10, Opus AudioQueue, `NSPasteboard`) |
 | Input injection | Supported | Supported (X11) | Requires Accessibility permission |
 | System session / Winlogon / lock-screen proxy | Supported | — | — |
 | Clipboard / file transfer / audio / microphone | Supported | Platform permissions apply | Text/file/folder/PNG image via `NSPasteboard`; platform permissions apply |

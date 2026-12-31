@@ -768,41 +768,34 @@ impl Capturer {
             .map_err(|e| os_err("IDXGIOutput1 cast", e))?;
         // HDR 显示器优先 DuplicateOutput1 请求 FP16 scRGB 桌面纹理（DWM 高级颜色合成输出）；
         // 系统/显卡不支持时回退经典 DuplicateOutput（SDR BGRA8，HDR→SDR 由 DWM 完成）。
+        let is_system = crate::win::session::current_process_is_system();
+        let dup_err = |e: windows::core::Error| {
+            if is_system
+                && (e.code() == E_ACCESSDENIED || e.code() == DXGI_ERROR_SESSION_DISCONNECTED)
+            {
+                CaptureError::AccessLost
+            } else if e.code() == E_ACCESSDENIED {
+                CaptureError::SecureDesktop(
+                    input_desktop_name().unwrap_or_else(|| "input desktop unavailable".into()),
+                )
+            } else if e.code() == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE {
+                CaptureError::Busy("too many desktop duplications for this output".into())
+            } else if e.code() == DXGI_ERROR_SESSION_DISCONNECTED {
+                CaptureError::NotInteractiveSession
+            } else {
+                os_err("DuplicateOutput", e)
+            }
+        };
         let duplication = if raw.info.hdr.is_hdr {
             let fp16 = raw.output.cast::<IDXGIOutput5>().ok().and_then(|o5| {
                 unsafe { o5.DuplicateOutput1(&device, 0, &[DXGI_FORMAT_R16G16B16A16_FLOAT]) }.ok()
             });
             match fp16 {
                 Some(d) => Some(d),
-                None => Some(unsafe { output1.DuplicateOutput(&device) }.map_err(|e| {
-                    if e.code() == E_ACCESSDENIED {
-                        CaptureError::SecureDesktop(
-                            input_desktop_name()
-                                .unwrap_or_else(|| "input desktop unavailable".into()),
-                        )
-                    } else if e.code() == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE {
-                        CaptureError::Busy("too many desktop duplications for this output".into())
-                    } else if e.code() == DXGI_ERROR_SESSION_DISCONNECTED {
-                        CaptureError::NotInteractiveSession
-                    } else {
-                        os_err("DuplicateOutput", e)
-                    }
-                })?),
+                None => Some(unsafe { output1.DuplicateOutput(&device) }.map_err(dup_err)?),
             }
         } else {
-            Some(unsafe { output1.DuplicateOutput(&device) }.map_err(|e| {
-                if e.code() == E_ACCESSDENIED {
-                    CaptureError::SecureDesktop(
-                        input_desktop_name().unwrap_or_else(|| "input desktop unavailable".into()),
-                    )
-                } else if e.code() == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE {
-                    CaptureError::Busy("too many desktop duplications for this output".into())
-                } else if e.code() == DXGI_ERROR_SESSION_DISCONNECTED {
-                    CaptureError::NotInteractiveSession
-                } else {
-                    os_err("DuplicateOutput", e)
-                }
-            })?)
+            Some(unsafe { output1.DuplicateOutput(&device) }.map_err(dup_err)?)
         }
         .expect("duplication selected");
 
@@ -894,7 +887,10 @@ impl Capturer {
                 return Err(CaptureError::AccessLost)
             }
             Err(e) if e.code() == DXGI_ERROR_SESSION_DISCONNECTED => {
-                return Err(CaptureError::NotInteractiveSession)
+                if crate::win::session::current_process_is_system() {
+                    return Err(CaptureError::AccessLost);
+                }
+                return Err(CaptureError::NotInteractiveSession);
             }
             Err(e) => return Err(os_err("AcquireNextFrame", e)),
         }

@@ -312,6 +312,8 @@ pub struct ViewerHandle {
     native: Option<Arc<crate::win::viewer::NativeViewerHandle>>,
     #[cfg(target_os = "macos")]
     native: Option<Arc<crate::macos::viewer::NativeViewerHandle>>,
+    #[cfg(target_os = "linux")]
+    native: Option<Arc<crate::linux::viewer::NativeViewerHandle>>,
 }
 
 /// 浏览器连接计数守卫：进入会话作用域 +1，析构 -1。
@@ -425,7 +427,7 @@ impl ViewerHandle {
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         self.stats.connected.store(false, Ordering::SeqCst);
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         if let Some(native) = self.native.take() {
             native.notify_stop();
         }
@@ -488,7 +490,7 @@ impl ViewerHandle {
                 present_wait_p95_ms: Mutex::new(None),
             }),
             task: None,
-            #[cfg(any(windows, target_os = "macos"))]
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             native: None,
         }
     }
@@ -503,9 +505,11 @@ impl Drop for ViewerHandle {
 /// 解析邀请串、连接 Host、完成 SPKI Pin + Token 认证，并启动本地 `127.0.0.1` 查看器服务（默认无头，供测试兼容）。
 fn build_viewer_caps(window_mode: WindowLaunchMode) -> crate::session::NegotiationCaps {
     let mut caps = crate::session::NegotiationCaps::h264_baseline(3840, 2160, 120, 1);
-    // 浏览器查看器仅实现 IMA-ADPCM 实时音频解码；非 Windows 平台无原生查看器，
-    // 即使调用方传入 native 也不要提前协商 Opus（避免回退后误发 Opus 帧）。
-    if cfg!(any(windows, target_os = "macos")) && window_mode == WindowLaunchMode::Native {
+    // 浏览器查看器仅实现 IMA-ADPCM 实时音频解码；只有原生查看器支持 Opus 实时播放，
+    // 未启用原生查看器时不要提前协商 Opus（避免回退后误发 Opus 帧）。
+    if cfg!(any(windows, target_os = "macos", target_os = "linux"))
+        && window_mode == WindowLaunchMode::Native
+    {
         caps = caps.with_opus_audio();
     }
     if let Some(nits) = std::env::var("MRD_TARGET_PEAK_NITS")
@@ -589,7 +593,13 @@ fn build_viewer_caps(window_mode: WindowLaunchMode) -> crate::session::Negotiati
             caps = caps.with_p010_codec(codec);
         }
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    if window_mode == WindowLaunchMode::Native
+        && crate::linux::dec::probe_hevc_hardware_decode_verified()
+    {
+        caps = caps.with_verified_hevc(3840, 2160, 120);
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     let _ = window_mode;
     caps
 }
@@ -692,7 +702,7 @@ fn verify_or_pin_host_key(addr: &std::net::SocketAddr, peer_fp: &str) -> Result<
                 lock_file = Some(f);
                 break;
             }
-            Err(_) => {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 if let Ok(meta) = std::fs::metadata(&lock_path) {
                     if meta
                         .modified()
@@ -705,6 +715,12 @@ fn verify_or_pin_host_key(addr: &std::net::SocketAddr, peer_fp: &str) -> Result<
                     }
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "host_key_store: cannot create known-hosts lock ({}): {e}",
+                    lock_path.display()
+                ));
             }
         }
     }
@@ -1151,7 +1167,7 @@ async fn finish_viewer_handshake(
             Ok(started) => {
                 let handle_ctrl_tx = channel.ctrl_tx.clone();
                 let datagrams_received = channel.datagrams_received.clone();
-                #[cfg(any(windows, target_os = "macos"))]
+                #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
                 let (native_handle, task) = {
                     let (native_handle, metrics) = started;
                     let native_for_task = native_handle.clone();
@@ -1163,7 +1179,7 @@ async fn finish_viewer_handshake(
                     });
                     (Some(native_handle), Some(task))
                 };
-                #[cfg(not(any(windows, target_os = "macos")))]
+                #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
                 let task: Option<tokio::task::JoinHandle<()>> = {
                     #[allow(clippy::let_unit_value)]
                     let _ = started;
@@ -1189,7 +1205,7 @@ async fn finish_viewer_handshake(
                     stop,
                     stats,
                     task,
-                    #[cfg(any(windows, target_os = "macos"))]
+                    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
                     native: native_handle,
                 });
             }
@@ -1285,7 +1301,7 @@ async fn finish_viewer_handshake(
         stop,
         stats,
         task: Some(task),
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         native: None,
     })
 }
@@ -1294,6 +1310,8 @@ async fn finish_viewer_handshake(
 type PlatformNativeHandle = crate::win::viewer::NativeViewerHandle;
 #[cfg(target_os = "macos")]
 type PlatformNativeHandle = crate::macos::viewer::NativeViewerHandle;
+#[cfg(target_os = "linux")]
+type PlatformNativeHandle = crate::linux::viewer::NativeViewerHandle;
 
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
@@ -1505,7 +1523,110 @@ fn try_start_native_viewer(
     Ok((Arc::new(handle), metrics))
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn try_start_native_viewer(
+    remote_addr: SocketAddr,
+    codec: crate::video::VideoCodec,
+    width: u32,
+    height: u32,
+    permissions: &[String],
+    channel: &PeerChannel,
+    stop: Arc<AtomicBool>,
+    stats: Arc<ViewerStats>,
+    initial_preset: Option<&'static str>,
+    welcome_fmt: &str,
+    welcome_color: &str,
+    welcome_hdr: bool,
+    host_opus_audio: bool,
+) -> Result<
+    (
+        Arc<crate::linux::viewer::NativeViewerHandle>,
+        Arc<crate::native_viewer_shared::NativeViewerMetrics>,
+    ),
+    String,
+> {
+    if std::env::var_os("MRD_DISABLE_NATIVE_VIEWER").is_some() {
+        return Err("disabled_by_env".into());
+    }
+    let allow_control = permissions.iter().any(|p| p == "control");
+    let yuv444_decode_supported = crate::linux::dec::supports_yuv444_decode();
+    let p010_decode_supported = crate::linux::dec::probe_hevc_p010_decode_verified();
+    let metrics = Arc::new(crate::native_viewer_shared::NativeViewerMetrics {
+        rendered_fps: Mutex::new(None),
+        decode_queue: Mutex::new(None),
+        dropped_by_backpressure: AtomicU64::new(0),
+        decode_p95_ms: Mutex::new(None),
+        present_wait_p95_ms: Mutex::new(None),
+        rtt_ms: Mutex::new(None),
+        allow_control: AtomicBool::new(allow_control),
+        audio_control: Arc::new(crate::audio::PlayerControl::new()),
+        active_windows: AtomicU32::new(0),
+        displays: Mutex::new(Vec::new()),
+        active_display: Mutex::new(None),
+        preset: Mutex::new(initial_preset.map(str::to_string)),
+        resolution_mode: Mutex::new(None),
+        pixel_format: Mutex::new(if welcome_fmt.is_empty() {
+            None
+        } else {
+            Some(welcome_fmt.to_string())
+        }),
+        stream_hdr_active: AtomicBool::new(welcome_hdr),
+        remote_display_hdr: AtomicBool::new(welcome_hdr),
+        stream_color_space: Mutex::new(if welcome_color.is_empty() {
+            None
+        } else {
+            Some(welcome_color.to_string())
+        }),
+        hdr_presenting: AtomicBool::new(false),
+        target_fps: Mutex::new(None),
+        bitrate_bps: Mutex::new(None),
+        transport: Mutex::new(None),
+        clipboard: Mutex::new((String::new(), 0)),
+        file_list: Mutex::new((String::new(), Vec::new(), 0)),
+        upload_ack: Mutex::new(std::collections::HashMap::new()),
+        action_hint: Mutex::new(String::new()),
+        audio_state_text: Mutex::new(String::new()),
+        mic_state_text: Mutex::new(String::new()),
+        download_requests: Mutex::new(Vec::new()),
+        shared_dir_download_requests: Mutex::new(Vec::new()),
+        remote_clipboard_offer: Mutex::new(None),
+        shared_dirs: Mutex::new(Vec::new()),
+        local_clipboard_offer: Mutex::new(None),
+        clipboard_paste_seq: AtomicU64::new(0),
+        clipboard_paste_meta: AtomicBool::new(false),
+        clipboard_pull_seq: AtomicU64::new(0),
+        clipboard_rescan_seq: AtomicU64::new(0),
+        last_seen_clip_seq: AtomicU32::new(
+            crate::clipboard::clipboard_sequence_number().unwrap_or(0),
+        ),
+        yuv444_decode_supported: AtomicBool::new(yuv444_decode_supported),
+        p010_decode_supported: AtomicBool::new(p010_decode_supported),
+    });
+    let host_dead = Arc::new(AtomicBool::new(false));
+    let handle = crate::linux::viewer::launch_native_viewer(
+        crate::linux::viewer::LinuxNativeViewerLaunch {
+            title: format!("MobiHop 远程桌面 · {}", remote_addr.ip()),
+            codec,
+            width,
+            height,
+            ctrl_tx: channel.ctrl_tx.clone(),
+            stop,
+            host_dead,
+            metrics: metrics.clone(),
+            pixel_format: welcome_fmt.to_string(),
+            color_space: welcome_color.to_string(),
+            hdr_active: welcome_hdr,
+            host_opus_audio,
+            yuv444_decode_supported,
+            p010_decode_supported,
+        },
+    )?;
+    let _ = stats;
+    Ok((Arc::new(handle), metrics))
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 #[allow(clippy::too_many_arguments)]
 fn try_start_native_viewer(
     _remote_addr: SocketAddr,
@@ -1526,10 +1647,13 @@ fn try_start_native_viewer(
 }
 
 /// 原生面板下载/截图与远端文件剪贴板的本地落盘目录：
-/// Windows 优先 `%USERPROFILE%\Downloads\MobiHop`，macOS 优先 `$HOME/Downloads/MobiHop`。
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+/// Windows 优先 `%USERPROFILE%\Downloads\MobiHop`，macOS/Linux 优先 `$HOME/Downloads/MobiHop`。
+#[cfg_attr(
+    not(any(windows, target_os = "macos", target_os = "linux")),
+    allow(dead_code)
+)]
 pub(crate) fn download_dir() -> Option<std::path::PathBuf> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         if let Some(home) = std::env::var_os("HOME") {
             return Some(
@@ -1540,7 +1664,7 @@ pub(crate) fn download_dir() -> Option<std::path::PathBuf> {
         }
         Some(std::env::temp_dir().join("MobiHop").join("Downloads"))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         if let Some(profile) = std::env::var_os("USERPROFILE") {
             let lower = profile.to_string_lossy().to_ascii_lowercase();
@@ -1561,7 +1685,7 @@ pub(crate) fn download_dir() -> Option<std::path::PathBuf> {
     }
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 struct NativeDownload {
     name: String,
     next_offset: u64,
@@ -1569,7 +1693,7 @@ struct NativeDownload {
 }
 
 /// P0-A1：原生查看器本地发起的共享目录下载状态（仅接受菜单已请求的 transfer_id）。
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 struct NativeSharedDownload {
     rel_path: String,
     name: String,
@@ -1577,7 +1701,7 @@ struct NativeSharedDownload {
     next_offset: u64,
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 struct NativeClipPullFile {
     rel_path: String,
     file: std::fs::File,
@@ -1585,7 +1709,7 @@ struct NativeClipPullFile {
     next_offset: u64,
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 struct NativeClipPullImage {
     width: u32,
     height: u32,
@@ -1596,7 +1720,7 @@ struct NativeClipPullImage {
 }
 
 /// Phase 3：原生查看器按需拉取远端剪贴板文件/图片的会话内状态。
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 struct NativeClipPull {
     offer: crate::clipboard_offer::ClipboardOffer,
     want_files: bool,
@@ -1607,7 +1731,7 @@ struct NativeClipPull {
     image: Option<NativeClipPullImage>,
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 impl NativeClipPull {
     fn new(
         offer: crate::clipboard_offer::ClipboardOffer,
@@ -1860,7 +1984,7 @@ impl NativeClipPull {
 }
 
 /// Phase 3：真正粘贴时把本机剪贴板清单内容按块上传到被控端（Ctrl+V 触发）。
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 fn clipboard_auto_pull_limit_bytes() -> u64 {
     std::env::var("MRD_CLIP_AUTO_PULL_MB")
         .ok()
@@ -1869,11 +1993,11 @@ fn clipboard_auto_pull_limit_bytes() -> u64 {
         .unwrap_or(256 * 1024 * 1024)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 type ClipUploadAckSlot =
     Arc<Mutex<Option<(String, tokio::sync::oneshot::Sender<Result<(), String>>)>>>;
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 async fn upload_local_clipboard_offer(
     ctrl_tx: tokio::sync::mpsc::Sender<ControlMsg>,
     stop: Arc<AtomicBool>,
@@ -2072,7 +2196,7 @@ async fn upload_local_clipboard_offer(
 }
 
 /// 判断路径是否符号链接 / Windows Reparse Point（含目录联接）。
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn path_is_link(path: &std::path::Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
@@ -2092,7 +2216,7 @@ fn path_is_link(path: &std::path::Path) -> bool {
 }
 
 /// 以阻塞方式把一块下载数据写入 `<name>.part`，EOF 时校验总长度与 SHA-256 后原子重命名。
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn native_download_chunk(
     dir: std::path::PathBuf,
     name: &str,
@@ -2187,7 +2311,7 @@ fn native_download_chunk(
 }
 
 /// 共享目录下载专用的 .part 文件名（按 transfer_id 隔离，避免并发下载同名文件互覆盖）。
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn native_shared_part_path(
     root: &std::path::Path,
     tid: &str,
@@ -2202,7 +2326,7 @@ fn native_shared_part_path(
 }
 
 /// 目标文件重名时追加 ` (n)` 序号，绝不覆盖用户已有文件。
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn unique_final_download_path(root: &std::path::Path, safe_name: &str) -> std::path::PathBuf {
     let candidate = root.join(safe_name);
     if !candidate.exists() && !path_is_link(&candidate) {
@@ -2229,7 +2353,7 @@ fn unique_final_download_path(root: &std::path::Path, safe_name: &str) -> std::p
 
 /// P0-A1：共享目录分块真实落盘。每块按 offset 写入独立 `.part`，EOF 时强制校验总长度与
 /// SHA-256（缺失/格式错误/不匹配一律 fail-closed 并删除 `.part`），成功后原子重命名。
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 #[allow(clippy::too_many_arguments)]
 fn native_shared_download_chunk(
     dir: std::path::PathBuf,
@@ -2342,7 +2466,7 @@ fn native_shared_download_chunk(
 }
 
 /// Wave 5：把同步 Win32 剪贴板读取、路径指纹与文件元数据扫描统一放到 blocking 线程池。
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 async fn read_local_clipboard_snapshot() -> (
     Option<String>,
     Vec<std::path::PathBuf>,
@@ -2367,7 +2491,7 @@ async fn read_local_clipboard_snapshot() -> (
     })
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 async fn finalize_native_clip_pull(pull: NativeClipPull) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
         let want_files = pull.want_files;
@@ -2378,7 +2502,7 @@ async fn finalize_native_clip_pull(pull: NativeClipPull) -> Result<(), String> {
     .unwrap_or_else(|e| Err(format!("clipboard finalize task failed: {e}")))
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 async fn run_native_session(
     channel: PeerChannel,
     native: Arc<PlatformNativeHandle>,
@@ -3451,6 +3575,13 @@ async fn run_native_session(
                                         stop.clone(),
                                         rx,
                                         Some(metrics.audio_control.clone()),
+                                    );
+                                #[cfg(target_os = "linux")]
+                                let start_res =
+                                    crate::linux::audio::spawn_audio_player_with_control(
+                                        stop.clone(),
+                                        rx,
+                                        metrics.audio_control.clone(),
                                     );
                                 match start_res {
                                     Ok(_) => {
@@ -5483,9 +5614,9 @@ mod tests {
         let mut viewer = res.unwrap();
         assert_eq!(viewer.launched_mode, "fallback_browser");
         assert!(viewer.viewer_url.starts_with("http://127.0.0.1:"));
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         assert_eq!(viewer.fallback_reason.as_deref(), Some("disabled_by_env"));
-        #[cfg(not(any(windows, target_os = "macos")))]
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         assert_eq!(
             viewer.fallback_reason.as_deref(),
             Some("unsupported_platform_non_windows")

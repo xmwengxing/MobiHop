@@ -184,9 +184,130 @@ mod linux_main {
 
     pub fn run() -> Result<(), String> {
         let raw: Vec<String> = std::env::args().skip(1).collect();
+        if raw.first().map(String::as_str) == Some("--linux-viewer") {
+            if let Some(sock) = raw.get(1) {
+                std::process::exit(mrd_companion::linux::viewer::run_viewer_subprocess(sock));
+            }
+            return Err("missing unix socket path after --linux-viewer".into());
+        }
         let cmd = raw.first().cloned().unwrap_or_default();
         let args = Args(raw);
         match cmd.as_str() {
+            "decode-caps" => {
+                use mrd_companion::linux::{audio, dec};
+                use mrd_companion::video::VideoCodec;
+                let all_decs = dec::enumerate_decoders();
+                let h264_decs: Vec<&str> = all_decs
+                    .iter()
+                    .filter(|d| d.codec == VideoCodec::H264)
+                    .map(|d| d.element)
+                    .collect();
+                let hevc_decs: Vec<&str> = all_decs
+                    .iter()
+                    .filter(|d| d.codec == VideoCodec::Hevc)
+                    .map(|d| d.element)
+                    .collect();
+                let value = json!({
+                    "platform": "linux",
+                    "gtkAvailable": mrd_companion::linux::gtk_ui::gtk_available(),
+                    "gstAvailable": dec::gst_available(),
+                    "h264Decoders": h264_decs,
+                    "hevcDecoders": hevc_decs,
+                    "hevcHwDecode": dec::probe_hevc_hardware_decode_verified(),
+                    "hevcYuv444Decode": dec::supports_yuv444_decode(),
+                    "hevcP010Decode": dec::probe_hevc_p010_decode_verified(),
+                    "av1HwDecode": dec::probe_av1_decode_verified(false),
+                    "audioPlayback": audio::probe_audio_playback_available(),
+                    "audioBackend": audio::playback_backend_name(),
+                });
+                println!("{}", serde_json::to_string_pretty(&value).unwrap());
+                Ok(())
+            }
+            "native-viewer-smoke" => {
+                struct NoopInput;
+                impl mrd_companion::input::InputBackend for NoopInput {
+                    fn apply(&mut self, _event: &mrd_companion::input::InputEvent) -> Result<(), String> {
+                        Ok(())
+                    }
+                }
+                let seconds: u64 = args.num("--seconds", 5)?;
+                let width: u32 = args.num("--width", 1280)?;
+                let height: u32 = args.num("--height", 720)?;
+                let fps: u32 = args.num("--fps", 30)?;
+                let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+                rt.block_on(async {
+                    let opts = HostOptions {
+                        bind_addr: "127.0.0.1:0".parse().unwrap(),
+                        width,
+                        height,
+                        fps,
+                        bitrate_bps: 4_000_000,
+                        allow_control: true,
+                        transport: TransportMode::Quic,
+                        audit_path: None,
+                        enable_consent_panel: false,
+                        access_password: Some("SmokeTest#1".into()),
+                        persistent: true,
+                        ..Default::default()
+                    };
+                    let mut host_handle = host::start_host(
+                        opts,
+                        host::HostBackends {
+                            make_source: Box::new(move || {
+                                Ok(Box::new(super::SyntheticSource::new(width, height)))
+                            }),
+                            make_encoder: Box::new(|c: &EncoderConfig| encode::open_encoder(c)),
+                            input_backend: Box::new(NoopInput),
+                            displays: vec![mrd_companion::session::DisplayDescriptor {
+                                index: 0,
+                                name: "Synthetic".into(),
+                                width,
+                                height,
+                                primary: true,
+                                hdr: false,
+                            }],
+                            switch_display: None,
+                            active_hdr: None,
+                            live_displays: false,
+                        },
+                    )
+                    .await?;
+                    let port = host_handle.listen_addr.port();
+                    let mut v = viewer::open_viewer_direct(
+                        "127.0.0.1",
+                        port,
+                        &viewer::DirectAuth {
+                            password: "SmokeTest#1".into(),
+                            username: None,
+                            mode: mrd_companion::session::AuthMode::Legacy,
+                            watch_only: false,
+                        },
+                        TransportMode::Quic,
+                        viewer::WindowLaunchMode::Native,
+                        None,
+                    )
+                    .await?;
+                    tokio::time::sleep(Duration::from_secs(seconds.max(1))).await;
+                    let snap = v.snapshot();
+                    v.stop();
+                    host_handle.stop();
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "launchedMode": snap.launched_mode,
+                            "fallbackReason": snap.fallback_reason,
+                            "framesReceived": snap.frames_received,
+                            "bytesReceived": snap.bytes_received,
+                            "renderedFps": snap.rendered_fps,
+                            "decodeP95Ms": snap.decode_p95_ms,
+                            "presentWaitP95Ms": snap.present_wait_p95_ms,
+                            "rttMs": snap.rtt_ms,
+                        }))
+                        .unwrap()
+                    );
+                    Ok(())
+                })
+            }
             "displays" => {
                 let displays = x11::list_displays().map_err(|e| format!("{}: {e}", e.code()))?;
                 let value = json!({
@@ -442,7 +563,7 @@ mod linux_main {
                 })
             }
             _ => Err(
-                "usage: mrd-probe displays | encoders | chromas | gamepad [--pulse-ms 600] | record ... | host ... | viewer ... | bench-convert [--width 2560 --height 1440 --iters 30]".into(),
+                "usage: mrd-probe displays | encoders | chromas | decode-caps | native-viewer-smoke [--seconds 5] | gamepad [--pulse-ms 600] | record ... | host ... | viewer ... | bench-convert [--width 2560 --height 1440 --iters 30]".into(),
             ),
         }
     }

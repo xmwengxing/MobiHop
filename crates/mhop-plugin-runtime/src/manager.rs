@@ -25,6 +25,10 @@ const MAX_AUTO_RESTARTS: u32 = 5;
 /// Companion 稳定运行超过该时长后发生异常退出时，清零重启计数，避免长期使用后被永久锁死。
 const RESTART_COUNTER_RESET_AFTER: Duration = Duration::from_secs(15);
 
+fn should_count_restart(exited_cleanly: bool) -> bool {
+    !exited_cleanly
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompanionStatus {
     Stopped,
@@ -161,7 +165,14 @@ impl NativeCompanionManager {
         let needs_start = match guard.companion.as_mut() {
             Some(comp) => {
                 if comp.is_running() {
-                    if guard
+                    if comp.session_drifted() {
+                        info!(
+                            plugin_id,
+                            "desktop session changed; restarting companion without counting crash"
+                        );
+                        guard.stop();
+                        true
+                    } else if guard
                         .identity
                         .as_ref()
                         .is_some_and(|id| id.matches(&loaded.plugin))
@@ -182,45 +193,57 @@ impl NativeCompanionManager {
                         true
                     }
                 } else {
+                    let clean_exit = comp.exited_cleanly();
                     let exit_info = comp.last_exit_summary();
                     guard.companion = None;
                     guard.identity = None;
                     guard.tools.clear();
-                    if guard
-                        .last_started_at
-                        .is_some_and(|t| t.elapsed() >= RESTART_COUNTER_RESET_AFTER)
-                    {
+                    if !should_count_restart(clean_exit) {
                         guard.restarts = 0;
-                    }
-                    if guard.restarts >= MAX_AUTO_RESTARTS {
-                        tracing::error!(
+                        info!(
                             plugin_id,
                             tool,
                             exit = %exit_info,
-                            max_restarts = MAX_AUTO_RESTARTS,
-                            "native companion crashed repeatedly; giving up auto-restart"
+                            "native companion exited cleanly (session handoff); restarting immediately"
                         );
-                        guard.status = CompanionStatus::Failed;
-                        return Err(RuntimeError::Backend(format!(
-                            "companion for {plugin_id} crashed repeatedly ({MAX_AUTO_RESTARTS} restarts); stop/re-enable plugin to retry"
-                        )));
-                    }
-                    guard.restarts += 1;
-                    let backoff = if guard.restarts == 1 {
-                        Duration::from_millis(300)
+                        true
                     } else {
-                        Duration::from_secs(1)
-                    };
-                    warn!(
-                        plugin_id,
-                        tool,
-                        attempt = guard.restarts,
-                        backoff_ms = backoff.as_millis() as u64,
-                        exit = %exit_info,
-                        "native companion exited unexpectedly; scheduling auto-restart"
-                    );
-                    std::thread::sleep(backoff);
-                    true
+                        if guard
+                            .last_started_at
+                            .is_some_and(|t| t.elapsed() >= RESTART_COUNTER_RESET_AFTER)
+                        {
+                            guard.restarts = 0;
+                        }
+                        if guard.restarts >= MAX_AUTO_RESTARTS {
+                            tracing::error!(
+                                plugin_id,
+                                tool,
+                                exit = %exit_info,
+                                max_restarts = MAX_AUTO_RESTARTS,
+                                "native companion crashed repeatedly; giving up auto-restart"
+                            );
+                            guard.status = CompanionStatus::Failed;
+                            return Err(RuntimeError::Backend(format!(
+                                "companion for {plugin_id} crashed repeatedly ({MAX_AUTO_RESTARTS} restarts); stop/re-enable plugin to retry"
+                            )));
+                        }
+                        guard.restarts += 1;
+                        let backoff = if guard.restarts == 1 {
+                            Duration::from_millis(300)
+                        } else {
+                            Duration::from_secs(1)
+                        };
+                        warn!(
+                            plugin_id,
+                            tool,
+                            attempt = guard.restarts,
+                            backoff_ms = backoff.as_millis() as u64,
+                            exit = %exit_info,
+                            "native companion exited unexpectedly; scheduling auto-restart"
+                        );
+                        std::thread::sleep(backoff);
+                        true
+                    }
                 }
             }
             None => {
@@ -515,5 +538,11 @@ native_rpc = true
         );
         mgr.stop_plugin("com.mobihop.disabled-native");
         mgr.stop_all();
+    }
+
+    #[test]
+    fn clean_exit_does_not_consume_auto_restart_budget() {
+        assert!(!should_count_restart(true));
+        assert!(should_count_restart(false));
     }
 }

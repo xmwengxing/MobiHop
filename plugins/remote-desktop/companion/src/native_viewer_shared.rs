@@ -6,12 +6,15 @@
 //! - `annexb_to_avcc_hvcc` Annex-B → AVCC/HVCC 长度前缀与参数集拆分；
 //! - `ViewportMode` / `ViewportRect` / `plan_viewport` / `client_to_norm` 视口几何规划。
 
+use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex};
 
+use serde::{Deserialize, Serialize};
+
 use crate::annexb;
 use crate::audio::PlayerControl;
-use crate::video::VideoCodec;
+use crate::video::{CursorShapeUpdate, PixelFormat, VideoCodec};
 
 /// 收件箱列表状态：(目录, [(文件名, 字节数)], 版本号)。
 pub type FileListState = (String, Vec<(String, u64)>, u64);
@@ -282,6 +285,209 @@ pub fn plan_viewport(
     )
 }
 
+// ---------------------------------------------------------------------------
+// Unix Domain Socket IPC Protocol (shared by macOS & Linux isolated viewers)
+// ---------------------------------------------------------------------------
+
+pub const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_INFLIGHT_FRAMES: usize = 16;
+
+pub const TAG_VIDEO_FRAME: u8 = 1;
+pub const TAG_CURSOR_SHAPE: u8 = 2;
+pub const TAG_STATE_SNAPSHOT: u8 = 3;
+pub const TAG_STOP: u8 = 4;
+
+pub const TAG_READY: u8 = 10;
+pub const TAG_INPUT_EVENTS: u8 = 11;
+pub const TAG_CONTROL_ACTION: u8 = 12;
+pub const TAG_TELEMETRY: u8 = 13;
+pub const TAG_WINDOW_CLOSED: u8 = 14;
+
+pub fn ipc_write_frame(w: &mut impl Write, tag: u8, payload: &[u8]) -> std::io::Result<()> {
+    let body_len = payload
+        .len()
+        .checked_add(1)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame too large"))?;
+    if body_len > MAX_IPC_FRAME_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "ipc frame exceeds max size",
+        ));
+    }
+    w.write_all(&(body_len as u32).to_le_bytes())?;
+    w.write_all(&[tag])?;
+    if !payload.is_empty() {
+        w.write_all(payload)?;
+    }
+    w.flush()
+}
+
+pub fn ipc_read_frame(r: &mut impl Read) -> std::io::Result<(u8, Vec<u8>)> {
+    let mut len_buf = [0u8; 4];
+    r.read_exact(&mut len_buf)?;
+    let body_len = u32::from_le_bytes(len_buf) as usize;
+    if body_len == 0 || body_len > MAX_IPC_FRAME_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid ipc frame length {body_len}"),
+        ));
+    }
+    let mut tag_buf = [0u8; 1];
+    r.read_exact(&mut tag_buf)?;
+    let mut payload = vec![0u8; body_len - 1];
+    if !payload.is_empty() {
+        r.read_exact(&mut payload)?;
+    }
+    Ok((tag_buf[0], payload))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IpcVideoPacket {
+    pub codec: VideoCodec,
+    pub pixel_format: PixelFormat,
+    pub hdr_active: bool,
+    pub keyframe: bool,
+    pub color_space: u8, // 0=bt709, 1=bt2020_pq, 2=bt2020_hlg
+    pub width: u32,
+    pub height: u32,
+    pub pts_us: i64,
+    pub frame_id: u32,
+    pub data: Vec<u8>,
+}
+
+const VIDEO_HDR_LEN: usize = 25;
+
+pub fn encode_video_packet(p: &IpcVideoPacket) -> Vec<u8> {
+    let mut out = Vec::with_capacity(VIDEO_HDR_LEN + p.data.len());
+    out.push(match p.codec {
+        VideoCodec::H264 => 0,
+        VideoCodec::Hevc => 1,
+        VideoCodec::Av1 => 2,
+    });
+    out.push(match p.pixel_format {
+        PixelFormat::Nv12 => 0,
+        PixelFormat::Yuv444 => 1,
+        PixelFormat::P010 => 2,
+    });
+    out.push(u8::from(p.hdr_active));
+    out.push(u8::from(p.keyframe));
+    out.push(p.color_space);
+    out.extend_from_slice(&p.width.to_le_bytes());
+    out.extend_from_slice(&p.height.to_le_bytes());
+    out.extend_from_slice(&p.pts_us.to_le_bytes());
+    out.extend_from_slice(&p.frame_id.to_le_bytes());
+    out.extend_from_slice(&p.data);
+    out
+}
+
+pub fn decode_video_packet(buf: &[u8]) -> Option<IpcVideoPacket> {
+    if buf.len() < VIDEO_HDR_LEN {
+        return None;
+    }
+    let codec = match buf[0] {
+        1 => VideoCodec::Hevc,
+        2 => VideoCodec::Av1,
+        _ => VideoCodec::H264,
+    };
+    let pixel_format = match buf[1] {
+        1 => PixelFormat::Yuv444,
+        2 => PixelFormat::P010,
+        _ => PixelFormat::Nv12,
+    };
+    let hdr_active = buf[2] != 0;
+    let keyframe = buf[3] != 0;
+    let color_space = buf[4];
+    let width = u32::from_le_bytes(buf[5..9].try_into().ok()?);
+    let height = u32::from_le_bytes(buf[9..13].try_into().ok()?);
+    let pts_us = i64::from_le_bytes(buf[13..21].try_into().ok()?);
+    let frame_id = u32::from_le_bytes(buf[21..25].try_into().ok()?);
+    Some(IpcVideoPacket {
+        codec,
+        pixel_format,
+        hdr_active,
+        keyframe,
+        color_space,
+        width,
+        height,
+        pts_us,
+        frame_id,
+        data: buf[VIDEO_HDR_LEN..].to_vec(),
+    })
+}
+
+pub fn encode_cursor_packet(c: &CursorShapeUpdate) -> Vec<u8> {
+    let rgba = c.rgba.as_deref().unwrap_or(&[]);
+    let mut out = Vec::with_capacity(29 + rgba.len());
+    out.push(u8::from(c.visible));
+    out.extend_from_slice(&c.width.to_le_bytes());
+    out.extend_from_slice(&c.height.to_le_bytes());
+    out.extend_from_slice(&c.hotspot_x.to_le_bytes());
+    out.extend_from_slice(&c.hotspot_y.to_le_bytes());
+    out.extend_from_slice(&c.shape_hash.to_le_bytes());
+    out.extend_from_slice(&(rgba.len() as u32).to_le_bytes());
+    out.extend_from_slice(rgba);
+    out
+}
+
+pub fn decode_cursor_packet(buf: &[u8]) -> Option<CursorShapeUpdate> {
+    if buf.len() < 29 {
+        return None;
+    }
+    let visible = buf[0] != 0;
+    let width = u32::from_le_bytes(buf[1..5].try_into().ok()?);
+    let height = u32::from_le_bytes(buf[5..9].try_into().ok()?);
+    let hotspot_x = i32::from_le_bytes(buf[9..13].try_into().ok()?);
+    let hotspot_y = i32::from_le_bytes(buf[13..17].try_into().ok()?);
+    let shape_hash = u64::from_le_bytes(buf[17..25].try_into().ok()?);
+    let rgba_len = u32::from_le_bytes(buf[25..29].try_into().ok()?) as usize;
+    if buf.len() < 29 + rgba_len {
+        return None;
+    }
+    let rgba = if rgba_len > 0 {
+        Some(buf[29..29 + rgba_len].to_vec())
+    } else {
+        None
+    };
+    Some(CursorShapeUpdate {
+        visible,
+        width,
+        height,
+        hotspot_x,
+        hotspot_y,
+        shape_hash,
+        rgba,
+    })
+}
+
+pub fn color_space_code(s: &str) -> u8 {
+    let lower = s.to_ascii_lowercase();
+    if lower.contains("hlg") {
+        2
+    } else if lower.contains("2020") || lower.contains("pq") || lower.contains("2084") {
+        1
+    } else {
+        0
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadyMsg {
+    pub ok: bool,
+    pub error: Option<String>,
+    pub local_hdr: bool,
+    pub max_edr: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelemetryMsg {
+    pub rendered_fps: Option<u32>,
+    pub decode_queue: Option<u32>,
+    pub dropped_by_backpressure: u64,
+    pub decode_p95_ms: Option<f64>,
+    pub present_wait_p95_ms: Option<f64>,
+    pub hdr_presenting: bool,
+}
+
 /// 将客户区左上角原点坐标映射为被控端归一化坐标 `[0.0, 1.0]`。
 #[allow(clippy::too_many_arguments)]
 pub fn client_to_norm(
@@ -403,5 +609,43 @@ mod tests {
         );
         assert!((dst_f.width - 2000.0).abs() < 0.01);
         assert!(src_f.height < 1080.0);
+    }
+
+    #[test]
+    fn ipc_video_and_cursor_packets_roundtrip() {
+        let vp = IpcVideoPacket {
+            codec: VideoCodec::Hevc,
+            pixel_format: PixelFormat::P010,
+            hdr_active: true,
+            keyframe: true,
+            color_space: 1,
+            width: 2560,
+            height: 1440,
+            pts_us: 33_333,
+            frame_id: 42,
+            data: vec![0, 0, 0, 1, 0x40, 0x01],
+        };
+        let mut wire = Vec::new();
+        ipc_write_frame(&mut wire, TAG_VIDEO_FRAME, &encode_video_packet(&vp)).unwrap();
+        let (tag, body) = ipc_read_frame(&mut wire.as_slice()).unwrap();
+        assert_eq!(tag, TAG_VIDEO_FRAME);
+        assert_eq!(decode_video_packet(&body).unwrap(), vp);
+
+        let cp = CursorShapeUpdate {
+            visible: true,
+            shape_hash: 0xdead_beef_cafe_babe,
+            width: 2,
+            height: 2,
+            hotspot_x: 1,
+            hotspot_y: 0,
+            rgba: Some(vec![255; 16]),
+        };
+        let mut cwire = Vec::new();
+        ipc_write_frame(&mut cwire, TAG_CURSOR_SHAPE, &encode_cursor_packet(&cp)).unwrap();
+        let (ctag, cbody) = ipc_read_frame(&mut cwire.as_slice()).unwrap();
+        assert_eq!(ctag, TAG_CURSOR_SHAPE);
+        let got = decode_cursor_packet(&cbody).unwrap();
+        assert_eq!(got.shape_hash, cp.shape_hash);
+        assert_eq!(got.rgba, cp.rgba);
     }
 }

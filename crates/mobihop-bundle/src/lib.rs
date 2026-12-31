@@ -1210,7 +1210,8 @@ exit 0
 ///
 /// Linux 完整版设计：服务以 **root** 运行（与 Windows LocalSystem /
 /// macOS root LaunchDaemon 一致），这样 remote-desktop 插件才能以已登录桌面用户
-/// 身份进入 X11 会话；保留 ProtectSystem/ProtectHome/PrivateTmp 等加固。
+/// 身份进入 X11 会话；保留 ProtectSystem/PrivateTmp 加固，但关闭 ProtectHome
+/// 以便降权后的插件子进程读写该用户自己的 `$HOME`（known-hosts、偏好设置与下载目录）。
 pub fn deb_systemd_unit(spec: &BundleSpec) -> String {
     format!(
         r#"[Unit]
@@ -1230,7 +1231,7 @@ Restart=always
 RestartSec=5s
 PrivateTmp=true
 ProtectSystem=strict
-ProtectHome=read-only
+ProtectHome=false
 ReadWritePaths={data} {config} {log}
 StandardOutput=append:{log}/node.log
 StandardError=append:{log}/node.err.log
@@ -1832,6 +1833,7 @@ mod tests {
         assert!(u.contains("StandardError=append:/var/log/mobihop/node.err.log"));
         assert!(u.contains("ReadWritePaths=/var/lib/mobihop /etc/mobihop /var/log/mobihop"));
         assert!(u.contains("ProtectSystem=strict"));
+        assert!(u.contains("ProtectHome=false"));
         assert!(u.contains("Restart=always"));
     }
 

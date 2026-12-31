@@ -260,13 +260,14 @@ fn should_attach_input_desktop(input_name: &str, can_access_secure_desktop: bool
         || (can_access_secure_desktop && input_name.eq_ignore_ascii_case("winlogon"))
 }
 
-/// 供采集线程在 `SYSTEM` 模式下同步附着到当前允许的输入桌面（`Default` 或 `Winlogon`）。
+/// 供采集线程在 `SYSTEM` 模式下无条件重新附着到当前允许的输入桌面（`Default` 或 `Winlogon`），
+/// 防止登录切换瞬间受 250ms 节流影响仍挂在旧桌面上导致重建采集失败。
 pub fn ensure_capture_thread_desktop() {
     if !crate::win::session::current_process_is_system() {
         return;
     }
     if let Some(a) = api() {
-        ensure_thread_on_input_desktop(a);
+        let _ = reattach_thread_on_input_desktop(a);
     }
 }
 

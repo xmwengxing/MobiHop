@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_void, CString};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -16,30 +16,20 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::mpsc::Sender;
 
 use crate::input::{InputEvent, MouseButton};
-use crate::native_viewer_shared::NativeViewerMetrics;
+pub use crate::native_viewer_shared::{
+    color_space_code, decode_cursor_packet, decode_video_packet, encode_cursor_packet,
+    encode_video_packet, ipc_read_frame, ipc_write_frame, IpcVideoPacket, NativeViewerMetrics,
+    ReadyMsg, TelemetryMsg, MAX_INFLIGHT_FRAMES, MAX_IPC_FRAME_BYTES, TAG_CONTROL_ACTION,
+    TAG_CURSOR_SHAPE, TAG_INPUT_EVENTS, TAG_READY, TAG_STATE_SNAPSHOT, TAG_STOP, TAG_TELEMETRY,
+    TAG_VIDEO_FRAME, TAG_WINDOW_CLOSED,
+};
 use crate::session::{ControlMsg, SystemActionKind};
 use crate::transport::WireVideoFrame;
 use crate::video::{CursorShapeUpdate, PixelFormat, VideoCodec};
-
-const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
-const MAX_INFLIGHT_FRAMES: usize = 16;
-
-// IPC frame tags
-const TAG_VIDEO_FRAME: u8 = 1;
-const TAG_CURSOR_SHAPE: u8 = 2;
-const TAG_STATE_SNAPSHOT: u8 = 3;
-const TAG_STOP: u8 = 4;
-
-const TAG_READY: u8 = 10;
-const TAG_INPUT_EVENTS: u8 = 11;
-const TAG_CONTROL_ACTION: u8 = 12;
-const TAG_TELEMETRY: u8 = 13;
-const TAG_WINDOW_CLOSED: u8 = 14;
 
 /// macOS `CGEventFlags` 修饰键位掩码。
 const NSEVENT_MOD_SHIFT: u64 = 1 << 17;
@@ -137,6 +127,43 @@ pub fn macos_vk_to_dom_code(vk: u16) -> Option<&'static str> {
     })
 }
 
+/// macOS `NSEvent::scrollWheel` 到远端滚轮事件的统一换算（纯函数，便于单测）。
+/// - 精密滚动（触控板/Magic Mouse）：按浏览器 CSS 像素口径（100px = 1 格，+dy 向下，+dx 向右），
+///   放大 1.5 倍抵消 macOS 轻量滑动过慢的问题；
+/// - 有级滚轮（USB/蓝牙鼠标）：优先取物理格数 `cg_axis * 120`，否则最小保底 ±1 格。
+pub fn convert_macos_scroll(
+    precise: bool,
+    scrolling_dx: f64,
+    scrolling_dy: f64,
+    cg_axis_y: i64,
+    cg_axis_x: i64,
+) -> Option<(f64, f64, bool)> {
+    let (dx, dy) = if precise {
+        (-scrolling_dx * 1.5, -scrolling_dy * 1.5)
+    } else {
+        let vy = if cg_axis_y != 0 {
+            (cg_axis_y as f64) * 120.0
+        } else if scrolling_dy != 0.0 {
+            scrolling_dy.abs().max(1.0).copysign(scrolling_dy) * 120.0
+        } else {
+            0.0
+        };
+        let hx = if cg_axis_x != 0 {
+            -(cg_axis_x as f64) * 120.0
+        } else if scrolling_dx != 0.0 {
+            -scrolling_dx.abs().max(1.0).copysign(scrolling_dx) * 120.0
+        } else {
+            0.0
+        };
+        (hx, vy)
+    };
+    if dx == 0.0 && dy == 0.0 {
+        None
+    } else {
+        Some((dx, dy, precise))
+    }
+}
+
 /// 跨平台键码映射：`swap_cmd_ctrl` 开启时将左右 `Meta(Cmd)` 映射为 `Control`，对齐 Windows 快捷键直觉。
 pub fn map_viewer_dom_code(vk: u16, swap_cmd_ctrl: bool) -> Option<&'static str> {
     let code = macos_vk_to_dom_code(vk)?;
@@ -150,194 +177,7 @@ pub fn map_viewer_dom_code(vk: u16, swap_cmd_ctrl: bool) -> Option<&'static str>
     Some(code)
 }
 
-// ---------------------------------------------------------------------------
-// Unix Socket Binary/JSON IPC Framing
-// ---------------------------------------------------------------------------
-
-pub fn ipc_write_frame(w: &mut impl Write, tag: u8, payload: &[u8]) -> std::io::Result<()> {
-    let body_len = payload
-        .len()
-        .checked_add(1)
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame too large"))?;
-    if body_len > MAX_IPC_FRAME_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "ipc frame exceeds max size",
-        ));
-    }
-    w.write_all(&(body_len as u32).to_le_bytes())?;
-    w.write_all(&[tag])?;
-    if !payload.is_empty() {
-        w.write_all(payload)?;
-    }
-    w.flush()
-}
-
-pub fn ipc_read_frame(r: &mut impl Read) -> std::io::Result<(u8, Vec<u8>)> {
-    let mut len_buf = [0u8; 4];
-    r.read_exact(&mut len_buf)?;
-    let body_len = u32::from_le_bytes(len_buf) as usize;
-    if body_len == 0 || body_len > MAX_IPC_FRAME_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("invalid ipc frame length {body_len}"),
-        ));
-    }
-    let mut tag_buf = [0u8; 1];
-    r.read_exact(&mut tag_buf)?;
-    let mut payload = vec![0u8; body_len - 1];
-    if !payload.is_empty() {
-        r.read_exact(&mut payload)?;
-    }
-    Ok((tag_buf[0], payload))
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IpcVideoPacket {
-    pub codec: VideoCodec,
-    pub pixel_format: PixelFormat,
-    pub hdr_active: bool,
-    pub keyframe: bool,
-    pub color_space: u8, // 0=bt709, 1=bt2020_pq, 2=bt2020_hlg
-    pub width: u32,
-    pub height: u32,
-    pub pts_us: i64,
-    pub frame_id: u32,
-    pub data: Vec<u8>,
-}
-
-const VIDEO_HDR_LEN: usize = 25;
-
-pub fn encode_video_packet(p: &IpcVideoPacket) -> Vec<u8> {
-    let mut out = Vec::with_capacity(VIDEO_HDR_LEN + p.data.len());
-    out.push(match p.codec {
-        VideoCodec::H264 => 0,
-        VideoCodec::Hevc => 1,
-        VideoCodec::Av1 => 2,
-    });
-    out.push(match p.pixel_format {
-        PixelFormat::Nv12 => 0,
-        PixelFormat::Yuv444 => 1,
-        PixelFormat::P010 => 2,
-    });
-    out.push(u8::from(p.hdr_active));
-    out.push(u8::from(p.keyframe));
-    out.push(p.color_space);
-    out.extend_from_slice(&p.width.to_le_bytes());
-    out.extend_from_slice(&p.height.to_le_bytes());
-    out.extend_from_slice(&p.pts_us.to_le_bytes());
-    out.extend_from_slice(&p.frame_id.to_le_bytes());
-    out.extend_from_slice(&p.data);
-    out
-}
-
-pub fn decode_video_packet(buf: &[u8]) -> Option<IpcVideoPacket> {
-    if buf.len() < VIDEO_HDR_LEN {
-        return None;
-    }
-    let codec = match buf[0] {
-        1 => VideoCodec::Hevc,
-        2 => VideoCodec::Av1,
-        _ => VideoCodec::H264,
-    };
-    let pixel_format = match buf[1] {
-        1 => PixelFormat::Yuv444,
-        2 => PixelFormat::P010,
-        _ => PixelFormat::Nv12,
-    };
-    let hdr_active = buf[2] != 0;
-    let keyframe = buf[3] != 0;
-    let color_space = buf[4];
-    let width = u32::from_le_bytes(buf[5..9].try_into().ok()?);
-    let height = u32::from_le_bytes(buf[9..13].try_into().ok()?);
-    let pts_us = i64::from_le_bytes(buf[13..21].try_into().ok()?);
-    let frame_id = u32::from_le_bytes(buf[21..25].try_into().ok()?);
-    Some(IpcVideoPacket {
-        codec,
-        pixel_format,
-        hdr_active,
-        keyframe,
-        color_space,
-        width,
-        height,
-        pts_us,
-        frame_id,
-        data: buf[VIDEO_HDR_LEN..].to_vec(),
-    })
-}
-
-pub fn encode_cursor_packet(c: &CursorShapeUpdate) -> Vec<u8> {
-    let rgba = c.rgba.as_deref().unwrap_or(&[]);
-    let mut out = Vec::with_capacity(29 + rgba.len());
-    out.push(u8::from(c.visible));
-    out.extend_from_slice(&c.width.to_le_bytes());
-    out.extend_from_slice(&c.height.to_le_bytes());
-    out.extend_from_slice(&c.hotspot_x.to_le_bytes());
-    out.extend_from_slice(&c.hotspot_y.to_le_bytes());
-    out.extend_from_slice(&c.shape_hash.to_le_bytes());
-    out.extend_from_slice(&(rgba.len() as u32).to_le_bytes());
-    out.extend_from_slice(rgba);
-    out
-}
-
-pub fn decode_cursor_packet(buf: &[u8]) -> Option<CursorShapeUpdate> {
-    if buf.len() < 29 {
-        return None;
-    }
-    let visible = buf[0] != 0;
-    let width = u32::from_le_bytes(buf[1..5].try_into().ok()?);
-    let height = u32::from_le_bytes(buf[5..9].try_into().ok()?);
-    let hotspot_x = i32::from_le_bytes(buf[9..13].try_into().ok()?);
-    let hotspot_y = i32::from_le_bytes(buf[13..17].try_into().ok()?);
-    let shape_hash = u64::from_le_bytes(buf[17..25].try_into().ok()?);
-    let rgba_len = u32::from_le_bytes(buf[25..29].try_into().ok()?) as usize;
-    if buf.len() < 29 + rgba_len {
-        return None;
-    }
-    let rgba = if rgba_len > 0 {
-        Some(buf[29..29 + rgba_len].to_vec())
-    } else {
-        None
-    };
-    Some(CursorShapeUpdate {
-        visible,
-        width,
-        height,
-        hotspot_x,
-        hotspot_y,
-        shape_hash,
-        rgba,
-    })
-}
-
-fn color_space_code(s: &str) -> u8 {
-    let lower = s.to_ascii_lowercase();
-    if lower.contains("hlg") {
-        2
-    } else if lower.contains("2020") || lower.contains("pq") || lower.contains("2084") {
-        1
-    } else {
-        0
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct ReadyMsg {
-    ok: bool,
-    error: Option<String>,
-    local_hdr: bool,
-    max_edr: f64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct TelemetryMsg {
-    rendered_fps: Option<u32>,
-    decode_queue: Option<u32>,
-    dropped_by_backpressure: u64,
-    decode_p95_ms: Option<f64>,
-    present_wait_p95_ms: Option<f64>,
-    hdr_presenting: bool,
-}
+// IPC framing & packet types are shared via `crate::native_viewer_shared`.
 
 // ---------------------------------------------------------------------------
 // Parent-side Handle
@@ -1853,40 +1693,22 @@ mod tests {
     }
 
     #[test]
-    fn ipc_video_and_cursor_packets_roundtrip() {
-        let vp = IpcVideoPacket {
-            codec: VideoCodec::Hevc,
-            pixel_format: PixelFormat::P010,
-            hdr_active: true,
-            keyframe: true,
-            color_space: 1,
-            width: 2560,
-            height: 1440,
-            pts_us: 33_333,
-            frame_id: 42,
-            data: vec![0, 0, 0, 1, 0x40, 0x01],
-        };
-        let mut wire = Vec::new();
-        ipc_write_frame(&mut wire, TAG_VIDEO_FRAME, &encode_video_packet(&vp)).unwrap();
-        let (tag, body) = ipc_read_frame(&mut wire.as_slice()).unwrap();
-        assert_eq!(tag, TAG_VIDEO_FRAME);
-        assert_eq!(decode_video_packet(&body).unwrap(), vp);
-
-        let cp = CursorShapeUpdate {
-            visible: true,
-            shape_hash: 0xdead_beef_cafe_babe,
-            width: 2,
-            height: 2,
-            hotspot_x: 1,
-            hotspot_y: 0,
-            rgba: Some(vec![255; 16]),
-        };
-        let mut cwire = Vec::new();
-        ipc_write_frame(&mut cwire, TAG_CURSOR_SHAPE, &encode_cursor_packet(&cp)).unwrap();
-        let (ctag, cbody) = ipc_read_frame(&mut cwire.as_slice()).unwrap();
-        assert_eq!(ctag, TAG_CURSOR_SHAPE);
-        let got = decode_cursor_packet(&cbody).unwrap();
-        assert_eq!(got.shape_hash, cp.shape_hash);
-        assert_eq!(got.rgba, cp.rgba);
+    fn macos_scroll_conversion_matches_windows_units_and_direction() {
+        // Trackpad precise scroll: +scrolling_dy (up) -> negative CSS deltaY (up); scaled 1.5x.
+        assert_eq!(
+            convert_macos_scroll(true, 10.0, 20.0, 0, 0),
+            Some((-15.0, -30.0, true))
+        );
+        // Discrete wheel: exact physical notches map directly to 120 units/notch.
+        assert_eq!(
+            convert_macos_scroll(false, 0.0, 0.1, -1, 0),
+            Some((0.0, -120.0, false))
+        );
+        // Discrete wheel fallback when CG axis is 0 but scrollingDelta is tiny (0.1).
+        assert_eq!(
+            convert_macos_scroll(false, 0.1, -0.1, 0, 0),
+            Some((-120.0, -120.0, false))
+        );
+        assert_eq!(convert_macos_scroll(true, 0.0, 0.0, 0, 0), None);
     }
 }

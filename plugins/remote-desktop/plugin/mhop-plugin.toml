@@ -1,8 +1,8 @@
 manifest_version = 1
 id = "com.mobihop.remote-desktop"
 name = "远程桌面"
-version = "0.11.86"
-description = "MobiHop 官方远程桌面插件（v0.11.86：修复设置页部分勾选项容器嵌套导致的横向溢出问题，并为远程桌面静态页面文案补齐中英文双语切换；保留 macOS 原生查看器零拷贝呈像、老核显 HEVC 拦截回退 H.264、覆盖层重入修复、剪贴板同步、锁屏代理与传输优化）。"
+version = "0.11.88"
+description = "MobiHop 官方远程桌面插件（v0.11.88：新增 Linux 原生查看器独立子进程〔dlopen GTK3/Cairo + GStreamer H.264/HEVC 解码 + pw-cat/pacat/aplay 音频与音量静音控制 + 控制中心六大菜单 + HUD 持久化 + 剪贴板/拖放上传〕，无 GUI 或缺少依赖时显式回退浏览器；保留 macOS 滚轮与 HUD 设置、冷开机登录页防卡死、双语文案与传输优化）。"
 author = "MobiHop"
 license = "AGPL-3.0-only"
 supported_os = ["windows"]

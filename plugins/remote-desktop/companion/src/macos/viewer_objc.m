@@ -188,6 +188,8 @@ static void mrd_plan_viewport(double aw,
 
 @interface MrdHudView : NSView
 @property(nonatomic, assign) int hudMode; // 0=compact, 1=detail, 2=hidden
+@property(nonatomic, assign) int hudCorner; // 0=top-left, 1=top-right, 2=bottom-left, 3=bottom-right
+@property(nonatomic, assign) int hudOpacity; // 20..=100
 @property(nonatomic, copy) NSString *summaryText;
 @property(nonatomic, copy) NSString *detailText;
 @property(nonatomic, copy) NSString *hintText;
@@ -216,6 +218,8 @@ static void mrd_plan_viewport(double aw,
     if (self) {
         self.wantsLayer = YES;
         _hudMode = 0;
+        _hudCorner = 1; // top-right default
+        _hudOpacity = 85;
 
         _hudPill = [[NSView alloc] initWithFrame:NSZeroRect];
         _hudPill.wantsLayer = YES;
@@ -223,6 +227,7 @@ static void mrd_plan_viewport(double aw,
         _hudPill.layer.borderColor = mrd_color_rgba(56, 189, 248, 0.28).CGColor;
         _hudPill.layer.borderWidth = 1.0;
         _hudPill.layer.cornerRadius = 8.0;
+        _hudPill.alphaValue = 0.85;
         [self addSubview:_hudPill];
 
         _hudLabel = [NSTextField labelWithString:@"连接中…"];
@@ -269,6 +274,12 @@ static void mrd_plan_viewport(double aw,
 
 - (void)refreshLayout {
     NSRect b = self.bounds;
+    const CGFloat margin = 12.0;
+    BOOL isLeft = (self.hudCorner == 0 || self.hudCorner == 2);
+    BOOL isBottom = (self.hudCorner == 2 || self.hudCorner == 3);
+    CGFloat op = mrd_viewport_clamp((double)self.hudOpacity, 20.0, 100.0) / 100.0;
+    self.hudPill.alphaValue = op;
+
     if (self.hudMode == 2) {
         self.hudPill.hidden = YES;
     } else {
@@ -282,7 +293,9 @@ static void mrd_plan_viewport(double aw,
                                      attributes:@{ NSFontAttributeName : self.hudLabel.font }].size;
         CGFloat pw = ceil(fit.width) + 20.0;
         CGFloat ph = ceil(fit.height) + 12.0;
-        self.hudPill.frame = NSMakeRect(fmax(12.0, b.size.width - pw - 12.0), 12.0, pw, ph);
+        CGFloat px = isLeft ? margin : fmax(margin, b.size.width - pw - margin);
+        CGFloat py = isBottom ? fmax(margin, b.size.height - ph - margin) : margin;
+        self.hudPill.frame = NSMakeRect(px, py, pw, ph);
         self.hudLabel.frame = NSMakeRect(10.0, 6.0, ceil(fit.width) + 2.0, ceil(fit.height) + 2.0);
         self.hudPill.hidden = NO;
     }
@@ -293,8 +306,15 @@ static void mrd_plan_viewport(double aw,
                                               attributes:@{ NSFontAttributeName : self.hintLabel.font }].size;
         CGFloat hw = ceil(fit.width) + 22.0;
         CGFloat hh = ceil(fit.height) + 12.0;
-        CGFloat top = self.hudPill.hidden ? 12.0 : NSMaxY(self.hudPill.frame) + 8.0;
-        self.hintPill.frame = NSMakeRect(fmax(12.0, b.size.width - hw - 12.0), top, hw, hh);
+        CGFloat hx = isLeft ? margin : fmax(margin, b.size.width - hw - margin);
+        CGFloat hy;
+        if (isBottom) {
+            CGFloat baseBottom = self.hudPill.hidden ? (b.size.height - margin) : (self.hudPill.frame.origin.y - 8.0);
+            hy = fmax(margin, baseBottom - hh);
+        } else {
+            hy = self.hudPill.hidden ? margin : (NSMaxY(self.hudPill.frame) + 8.0);
+        }
+        self.hintPill.frame = NSMakeRect(hx, hy, hw, hh);
         self.hintLabel.frame = NSMakeRect(11.0, 6.0, ceil(fit.width) + 2.0, ceil(fit.height) + 2.0);
     }
 }
@@ -780,15 +800,31 @@ static NSString *const MRD_METAL_SHADER_SRC = @
     if (!_cbs || !_cbs->on_mouse_wheel) {
         return;
     }
-    double dx = event.scrollingDeltaX;
-    double dy = event.scrollingDeltaY;
     int smooth = event.hasPreciseScrollingDeltas ? 1 : 0;
+    double dx = 0.0;
+    double dy = 0.0;
     if (smooth) {
-        dx = dx / 20.0;
-        dy = dy / 20.0;
+        // Align with Windows/browser CSS px convention (100px = 1 notch, +dy=down, +dx=right).
+        dx = -event.scrollingDeltaX * 1.5;
+        dy = -event.scrollingDeltaY * 1.5;
     } else {
-        dx = dx * 120.0;
-        dy = dy * 120.0;
+        // Discrete mouse wheel: prefer exact integer physical notches so slow spins never stall.
+        CGEventRef cg = event.CGEvent;
+        int64_t vy = cg ? CGEventGetIntegerValueField(cg, kCGScrollWheelEventDeltaAxis1) : 0;
+        int64_t hx = cg ? CGEventGetIntegerValueField(cg, kCGScrollWheelEventDeltaAxis2) : 0;
+        if (vy != 0) {
+            dy = (double)vy * 120.0;
+        } else if (event.scrollingDeltaY != 0.0) {
+            dy = copysign(fmax(1.0, fabs(event.scrollingDeltaY)), event.scrollingDeltaY) * 120.0;
+        }
+        if (hx != 0) {
+            dx = -(double)hx * 120.0;
+        } else if (event.scrollingDeltaX != 0.0) {
+            dx = -copysign(fmax(1.0, fabs(event.scrollingDeltaX)), event.scrollingDeltaX) * 120.0;
+        }
+    }
+    if (dx == 0.0 && dy == 0.0) {
+        return;
     }
     _cbs->on_mouse_wheel(_cbs->user_data, dx, dy, smooth);
 }
@@ -1177,6 +1213,8 @@ static NSString *const MRD_METAL_SHADER_SRC = @
     MrdMacCallbacks _cbs;
     NSDictionary *_state;
     int _localHudMode;
+    int _localHudCorner;
+    int _localHudOpacity;
     int _viewportMode;
     int _zoomPct;
     BOOL _relativeMouse;
@@ -1243,6 +1281,14 @@ static MrdViewerController *g_controller = nil;
     _swapCmdCtrl = YES;
     _state = @{};
 
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    id savedHudMode = [defaults objectForKey:@"mrd_hud_mode"];
+    _localHudMode = savedHudMode ? (int)mrd_viewport_clamp([savedHudMode intValue], 0, 2) : 0;
+    id savedHudCorner = [defaults objectForKey:@"mrd_hud_corner"];
+    _localHudCorner = savedHudCorner ? (int)mrd_viewport_clamp([savedHudCorner intValue], 0, 3) : 1;
+    id savedHudOpacity = [defaults objectForKey:@"mrd_hud_opacity"];
+    _localHudOpacity = savedHudOpacity ? (int)mrd_viewport_clamp([savedHudOpacity intValue], 20, 100) : 85;
+
     NSScreen *screen = [NSScreen mainScreen] ?: NSScreen.screens.firstObject;
     NSRect vis = screen ? screen.visibleFrame : NSMakeRect(0, 0, 1440, 900);
     CGFloat maxW = vis.size.width * 0.85;
@@ -1287,6 +1333,9 @@ static MrdViewerController *g_controller = nil;
     [content addSubview:_videoView];
 
     _hudView = [[MrdHudView alloc] initWithFrame:_videoView.frame];
+    _hudView.hudMode = _localHudMode;
+    _hudView.hudCorner = _localHudCorner;
+    _hudView.hudOpacity = _localHudOpacity;
     _hudView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     [content addSubview:_hudView];
 
@@ -1485,8 +1534,23 @@ static MrdViewerController *g_controller = nil;
         return;
     }
     if ([t isEqualToString:@"hud_mode"]) {
-        _localHudMode = [dict[@"mode"] intValue];
+        _localHudMode = (int)mrd_viewport_clamp([dict[@"mode"] intValue], 0, 2);
         self.hudView.hudMode = _localHudMode;
+        [[NSUserDefaults standardUserDefaults] setInteger:_localHudMode forKey:@"mrd_hud_mode"];
+        [self.hudView refreshLayout];
+        return;
+    }
+    if ([t isEqualToString:@"hud_corner"]) {
+        _localHudCorner = (int)mrd_viewport_clamp([dict[@"corner"] intValue], 0, 3);
+        self.hudView.hudCorner = _localHudCorner;
+        [[NSUserDefaults standardUserDefaults] setInteger:_localHudCorner forKey:@"mrd_hud_corner"];
+        [self.hudView refreshLayout];
+        return;
+    }
+    if ([t isEqualToString:@"hud_opacity"]) {
+        _localHudOpacity = (int)mrd_viewport_clamp([dict[@"opacity"] intValue], 20, 100);
+        self.hudView.hudOpacity = _localHudOpacity;
+        [[NSUserDefaults standardUserDefaults] setInteger:_localHudOpacity forKey:@"mrd_hud_opacity"];
         [self.hudView refreshLayout];
         return;
     }
@@ -1748,6 +1812,31 @@ static MrdViewerController *g_controller = nil;
                           action:@{ @"type" : @"hud_mode", @"mode" : @1 }]];
         [menu addItem:[self item:@"HUD：隐藏" checked:(_localHudMode == 2) enabled:YES
                           action:@{ @"type" : @"hud_mode", @"mode" : @2 }]];
+        {
+            NSMenuItem *posItem = [[NSMenuItem alloc] initWithTitle:@"HUD 位置" action:nil keyEquivalent:@""];
+            NSMenu *posMenu = [[NSMenu alloc] initWithTitle:@"HUD 位置"];
+            NSArray<NSString *> *cornerNames = @[ @"左上角", @"右上角", @"左下角", @"右下角" ];
+            for (NSInteger ci = 0; ci < (NSInteger)cornerNames.count; ci++) {
+                [posMenu addItem:[self item:cornerNames[(NSUInteger)ci]
+                                    checked:(_localHudCorner == (int)ci)
+                                    enabled:YES
+                                     action:@{ @"type" : @"hud_corner", @"corner" : @(ci) }]];
+            }
+            posItem.submenu = posMenu;
+            [menu addItem:posItem];
+        }
+        {
+            NSMenuItem *opItem = [[NSMenuItem alloc] initWithTitle:@"HUD 透明度" action:nil keyEquivalent:@""];
+            NSMenu *opMenu = [[NSMenu alloc] initWithTitle:@"HUD 透明度"];
+            for (NSNumber *opVal in @[ @30, @50, @70, @85, @100 ]) {
+                [opMenu addItem:[self item:[NSString stringWithFormat:@"%@%%", opVal]
+                                   checked:(_localHudOpacity == opVal.intValue)
+                                   enabled:YES
+                                    action:@{ @"type" : @"hud_opacity", @"opacity" : opVal }]];
+            }
+            opItem.submenu = opMenu;
+            [menu addItem:opItem];
+        }
     } else if (tag == 5) {
         // 系统
         [menu addItem:[self item:@"防窥：关闭显示" checked:NO enabled:allowCtrl

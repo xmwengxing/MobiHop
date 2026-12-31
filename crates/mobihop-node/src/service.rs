@@ -105,10 +105,11 @@ WorkingDirectory={wd}
 # 正常退出同样拉起（服务语义：常驻守护）。
 Restart=always
 RestartSec=5s
-# 加固：服务不需要写根目录之外的权限（数据/日志目录单独授权）。
+# 保留 ProtectSystem/PrivateTmp 加固，但关闭 ProtectHome 以便降权后的插件子进程
+# 读写桌面用户自己的 $HOME（known-hosts、偏好设置与下载目录）。
 PrivateTmp=true
 ProtectSystem=strict
-ProtectHome=read-only
+ProtectHome=false
 # 数据/日志目录必须可写（密钥/descriptor-seq/审计，systemd 追加写 node*.log）。
 ReadWritePaths={config_path} {data_dir} {log_dir}
 StandardOutput=append:{log_dir}/node.log
@@ -1342,8 +1343,9 @@ mod tests {
             unit.contains(
                 "ReadWritePaths=/etc/mobihop/node.toml /var/lib/mobihop /var/log/mobihop"
             ),
-            "数据/日志目录必须可写（否则 ProtectHome 会锁死密钥与 seq 文件）：{unit}"
+            "数据/日志目录必须可写：{unit}"
         );
+        assert!(unit.contains("ProtectHome=false"));
         assert!(unit.contains("StandardOutput=append:/var/log/mobihop/node.log"));
         assert!(unit.contains("StandardError=append:/var/log/mobihop/node.err.log"));
     }

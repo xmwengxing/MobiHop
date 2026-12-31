@@ -218,6 +218,8 @@ pub struct CGEventInputBackend {
     cursor: CGPoint,
     flags: u64,
     pressed: Option<MouseButton>,
+    wheel_accum_x: f64,
+    wheel_accum_y: f64,
 }
 
 impl CGEventInputBackend {
@@ -247,6 +249,8 @@ impl CGEventInputBackend {
             active,
             flags: 0,
             pressed: None,
+            wheel_accum_x: 0.0,
+            wheel_accum_y: 0.0,
         })
     }
 
@@ -383,12 +387,19 @@ impl InputBackend for CGEventInputBackend {
                 }
             }
             InputEvent::WheelSmooth { dx, dy } => {
-                // 平滑滚动按 120 单位折算为整格，避免 macOS 原生回退路径丢弃事件。
-                let wheel = InputEvent::MouseWheel {
-                    dx: (*dx * 120.0).round() as i32,
-                    dy: (*dy * 120.0).round() as i32,
-                };
-                return self.apply(&wheel);
+                // 统一按浏览器 CSS 像素口径（100px = 120 滚轮单位，+dy 向下、+dx 向右）累积后转整格。
+                const PX_PER_NOTCH: f64 = 100.0;
+                let ux = self.wheel_accum_x + dx.clamp(-2000.0, 2000.0) * 120.0 / PX_PER_NOTCH;
+                let uy = self.wheel_accum_y + dy.clamp(-2000.0, 2000.0) * 120.0 / PX_PER_NOTCH;
+                let ix = ux.trunc() as i32;
+                let iy = uy.trunc() as i32;
+                self.wheel_accum_x = ux - ix as f64;
+                self.wheel_accum_y = uy - iy as f64;
+                if ix != 0 || iy != 0 {
+                    // MouseWheel 约定 dy>0 为向上；浏览器/WheelSmooth dy>0 为向下，故垂直轴取负。
+                    let wheel = InputEvent::MouseWheel { dx: ix, dy: -iy };
+                    return self.apply(&wheel);
+                }
             }
             InputEvent::Pointer { .. } => {
                 // macOS 原生后端尚未接入触控/笔注入。

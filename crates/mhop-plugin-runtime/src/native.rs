@@ -1,4 +1,4 @@
-﻿//! Native Companion 运行时（Phase 5）。
+//! Native Companion 运行时（Phase 5）。
 //!
 //! Companion 是**独立进程**，通过 stdin/stdout 上的逐行 JSON-RPC 通信：
 //! - 不加载动态库、不共享 Core 地址空间；
@@ -29,8 +29,28 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 /// 而不是靠逐行重置的超时被无限拖住（见 `request` 的绝对截止）。
 const MAX_UNMATCHED_LINES: u32 = 128;
 
+/// macOS：当前进程是否以 root 运行（LaunchDaemon）。结果进程内缓存。
+#[cfg(target_os = "macos")]
+fn macos_is_root() -> bool {
+    static IS_ROOT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS_ROOT.get_or_init(|| {
+        Command::new("/usr/bin/id")
+            .arg("-u")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+            })
+            .is_some_and(|uid| uid == 0)
+    })
+}
+
 /// macOS：解析当前登录到图形控制台（Aqua 会话）的用户 `(uid, 用户名, HOME)`。
-/// 没有图形登录用户（纯 SSH / 无人登录）时返回 `None`，调用方回退直接拉起。
+/// 没有图形登录用户（纯 SSH / `loginwindow` 登录界面）时返回 `None`。
 #[cfg(target_os = "macos")]
 fn macos_console_session() -> Option<(String, String, String)> {
     use std::os::unix::fs::MetadataExt;
@@ -62,13 +82,91 @@ fn macos_console_session() -> Option<(String, String, String)> {
     Some((uid_s, user, home))
 }
 
-/// Linux：一个已登录图形会话（X11/XWayland）的用户与最小环境。
-#[cfg(target_os = "linux")]
+/// Linux：一个已登录图形会话（X11/XWayland）或 X11 登录界面 greeter。
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LinuxGraphicalSession {
     user: String,
     home: String,
     env: Vec<(String, String)>,
+    is_greeter: bool,
+    session_key: String,
+}
+
+/// 系统显示管理器 greeter 账号黑名单：优先匹配真实登录用户，绝不被 greeter 抢占。
+#[cfg(any(target_os = "linux", test))]
+const LINUX_GREETER_USERS: &[&str] = &[
+    "lightdm",
+    "gdm",
+    "gdm3",
+    "debian-gdm",
+    "sddm",
+    "mdm",
+    "lxdm",
+    "xdm",
+    "greetd",
+];
+
+#[cfg(any(target_os = "linux", test))]
+fn is_greeter_user(user: &str) -> bool {
+    let lower = user.to_ascii_lowercase();
+    LINUX_GREETER_USERS.iter().any(|&g| g == lower)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_session_key(is_greeter: bool, user: &str, env: &[(String, String)]) -> String {
+    let get = |k: &str| {
+        env.iter()
+            .find(|(ek, _)| ek == k)
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("")
+    };
+    let disp = get("DISPLAY");
+    let xauth = get("XAUTHORITY");
+    if is_greeter {
+        format!("greeter:{disp}:{xauth}")
+    } else {
+        format!("user:{user}:{disp}:{xauth}")
+    }
+}
+
+/// 解析 `/proc/<pid>/cmdline`（NUL 分隔）识别活跃 Xorg/X 进程的 `(DISPLAY, XAUTHORITY)`。
+#[cfg(any(target_os = "linux", test))]
+fn parse_xorg_cmdline(raw: &[u8]) -> Option<(String, String)> {
+    let args: Vec<&str> = raw
+        .split(|b| *b == 0)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| std::str::from_utf8(s).ok())
+        .collect();
+    let exe = args.first()?;
+    let base = exe.rsplit('/').next().unwrap_or(exe);
+    if !matches!(base, "Xorg" | "Xorg.bin" | "X") {
+        return None;
+    }
+    let mut display: Option<String> = None;
+    let mut xauth: Option<String> = None;
+    let mut i = 1usize;
+    while i < args.len() {
+        let a = args[i];
+        if a == "-auth" {
+            if let Some(&val) = args.get(i + 1) {
+                if !val.is_empty() {
+                    xauth = Some(val.to_string());
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if display.is_none()
+            && a.starts_with(':')
+            && a.len() >= 2
+            && a[1..].chars().next().is_some_and(|c| c.is_ascii_digit())
+        {
+            display = Some(a.to_string());
+        }
+        i += 1;
+    }
+    Some((display?, xauth?))
 }
 
 /// 从会话进程环境里保留的变量（其余变量一律不继承）。
@@ -145,21 +243,35 @@ fn is_root() -> bool {
         .unwrap_or(false)
 }
 
-/// 解析 `/proc` 扫描结果：在候选进程环境里优先选 `XDG_SESSION_TYPE=x11`，
-/// 否则退回第一个带 DISPLAY/WAYLAND_DISPLAY 的非 root 会话。
-#[cfg(target_os = "linux")]
-fn pick_linux_session(
+/// 解析 `/proc` 扫描结果：忽略系统 greeter 账号，优先选 `XDG_SESSION_TYPE=x11` 的普通用户，
+/// 否则退回第一个带 DISPLAY/WAYLAND_DISPLAY 的普通登录用户会话。
+#[cfg(any(target_os = "linux", test))]
+fn pick_linux_session_with<F>(
     candidates: Vec<(u32, Vec<(String, String)>)>,
-) -> Option<LinuxGraphicalSession> {
+    lookup_user: F,
+) -> Option<LinuxGraphicalSession>
+where
+    F: Fn(u32) -> Option<(String, String)>,
+{
     let mut fallback: Option<LinuxGraphicalSession> = None;
     for (uid, env) in candidates {
-        let Some((user, passwd_home)) = passwd_entry(uid) else {
+        let Some((user, passwd_home)) = lookup_user(uid) else {
             continue;
         };
+        if is_greeter_user(&user) {
+            continue;
+        }
         let env_value = |key: &str| env.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
         let home = env_value("HOME").unwrap_or(passwd_home);
         let session_type = env_value("XDG_SESSION_TYPE");
-        let session = LinuxGraphicalSession { user, home, env };
+        let session_key = linux_session_key(false, &user, &env);
+        let session = LinuxGraphicalSession {
+            user,
+            home,
+            env,
+            is_greeter: false,
+            session_key,
+        };
         if session_type.as_deref() == Some("x11") {
             return Some(session);
         }
@@ -170,15 +282,17 @@ fn pick_linux_session(
     fallback
 }
 
-/// Linux：查找当前已登录的图形会话（root 服务调用；普通用户 dev 模式不调用）。
-///
-/// 扫描 `/proc/<pid>/environ`：服务以 root 运行时能读到桌面会话进程的环境
-/// （`DISPLAY` / `XAUTHORITY` / `DBUS_SESSION_BUS_ADDRESS` / `XDG_RUNTIME_DIR`）。
-/// 没有图形登录用户（纯 SSH / 无人登录）时返回 `None`。
 #[cfg(target_os = "linux")]
-fn linux_graphical_session() -> Option<LinuxGraphicalSession> {
-    use std::os::unix::fs::MetadataExt;
-    let mut candidates: Vec<(u32, Vec<(String, String)>)> = Vec::new();
+fn pick_linux_session(
+    candidates: Vec<(u32, Vec<(String, String)>)>,
+) -> Option<LinuxGraphicalSession> {
+    pick_linux_session_with(candidates, passwd_entry)
+}
+
+/// Linux 登录期（LightDM / SDDM / GDM X11）兜底：扫描活跃 Xorg 进程，
+/// 取出显示号与 `-auth` 文件路径，以便在未登录用户时仍可于登录界面采集与输入密码。
+#[cfg(target_os = "linux")]
+fn linux_greeter_xorg_session() -> Option<LinuxGraphicalSession> {
     for entry in std::fs::read_dir("/proc").ok()? {
         let Ok(entry) = entry else { continue };
         let name = entry.file_name();
@@ -186,22 +300,86 @@ fn linux_graphical_session() -> Option<LinuxGraphicalSession> {
         if !name.bytes().all(|byte| byte.is_ascii_digit()) {
             continue;
         }
-        let pid_dir = entry.path();
-        let Ok(meta) = std::fs::metadata(&pid_dir) else {
+        let Ok(raw) = std::fs::read(entry.path().join("cmdline")) else {
             continue;
         };
-        let uid = meta.uid();
-        if uid == 0 {
+        let Some((display, xauth)) = parse_xorg_cmdline(&raw) else {
+            continue;
+        };
+        if !std::path::Path::new(&xauth).exists() {
             continue;
         }
-        let Ok(raw) = std::fs::read(pid_dir.join("environ")) else {
-            continue;
-        };
-        if let Some(env) = parse_session_environ(&raw) {
-            candidates.push((uid, env));
+        let env = vec![
+            ("DISPLAY".to_string(), display),
+            ("XAUTHORITY".to_string(), xauth),
+            ("HOME".to_string(), "/root".to_string()),
+        ];
+        let session_key = linux_session_key(true, "root", &env);
+        return Some(LinuxGraphicalSession {
+            user: "root".to_string(),
+            home: "/root".to_string(),
+            env,
+            is_greeter: true,
+            session_key,
+        });
+    }
+    None
+}
+
+/// Linux：查找当前已登录的图形会话（普通用户优先，无普通用户时回退 X11 greeter 登录界面）。
+///
+/// 扫描 `/proc/<pid>/environ`：服务以 root 运行时能读到桌面会话进程的环境
+/// （`DISPLAY` / `XAUTHORITY` / `DBUS_SESSION_BUS_ADDRESS` / `XDG_RUNTIME_DIR`）。
+#[cfg(target_os = "linux")]
+fn linux_graphical_session() -> Option<LinuxGraphicalSession> {
+    use std::os::unix::fs::MetadataExt;
+    let mut candidates: Vec<(u32, Vec<(String, String)>)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if !name.bytes().all(|byte| byte.is_ascii_digit()) {
+                continue;
+            }
+            let pid_dir = entry.path();
+            let Ok(meta) = std::fs::metadata(&pid_dir) else {
+                continue;
+            };
+            let uid = meta.uid();
+            if uid == 0 {
+                continue;
+            }
+            let Ok(raw) = std::fs::read(pid_dir.join("environ")) else {
+                continue;
+            };
+            if let Some(env) = parse_session_environ(&raw) {
+                candidates.push((uid, env));
+            }
         }
     }
-    pick_linux_session(candidates)
+    pick_linux_session(candidates).or_else(linux_greeter_xorg_session)
+}
+
+/// 计算当前 `com.mobihop.remote-desktop` 应附着的图形会话标识，用于检测登录/切换用户漂移。
+fn current_desktop_session_key() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        if is_root() && std::env::var_os("DISPLAY").is_none() {
+            return linux_graphical_session().map(|s| s.session_key);
+        }
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if macos_is_root() {
+            return macos_console_session().map(|(uid, _, _)| format!("macos:uid={uid}"));
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
 }
 
 /// Companion stderr 的保留上限（只留尾部）。
@@ -362,6 +540,8 @@ pub struct NativeCompanion {
     next_id: u64,
     timeout: Duration,
     alive: bool,
+    /// 启动时绑定的图形会话标识（Linux greeter/user 或 macOS Aqua uid），用于检测登录后平滑切换。
+    session_key: Option<String>,
     /// 授权快照；每次请求前复核，撤销后立即停用。
     plugin: LoadedPlugin,
 }
@@ -385,16 +565,29 @@ impl NativeCompanion {
         // 仍是 MobiHop.app（沿用用户已授予的屏幕录制/辅助功能权限）。
         #[cfg(target_os = "macos")]
         let mac_console = if plugin.manifest().id == "com.mobihop.remote-desktop" {
-            macos_console_session()
+            match macos_console_session() {
+                Some(sess) => Some(sess),
+                None if macos_is_root() => {
+                    // root LaunchDaemon 在 loginwindow 未登录态无法进入 Aqua 采集，
+                    // 返回可恢复错误，等待上层快速巡检在用户登录后自动切入 Aqua 会话。
+                    return Err(RuntimeError::Backend(
+                        "console_loginwindow: waiting for macOS console user login".into(),
+                    ));
+                }
+                None => None,
+            }
         } else {
             None
         };
         #[cfg(not(target_os = "macos"))]
         let mac_console: Option<(String, String, String)> = None;
-        // Linux：remote-desktop 采集/注入必须运行在已登录用户的图形会话里。root 服务
-        // 自身没有 DISPLAY/XAUTHORITY：与 macOS launchctl asuser 对应，解析图形会话后
-        // 经 runuser 以该用户身份、带会话最小环境拉起 companion。普通用户 dev 模式
-        // （非 root 或自身已有 DISPLAY）走直接拉起，沿用继承的会话环境。
+        #[cfg(target_os = "macos")]
+        let launched_session_key: Option<String> = mac_console
+            .as_ref()
+            .map(|(uid, _, _)| format!("macos:uid={uid}"));
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let launched_session_key: Option<String> = None;
+        // Linux：remote-desktop 采集/注入必须运行在已登录用户的图形会话或 X11 greeter 登录界面。
         #[cfg(target_os = "linux")]
         let linux_session = if plugin.manifest().id == "com.mobihop.remote-desktop"
             && is_root()
@@ -404,8 +597,7 @@ impl NativeCompanion {
                 Some(session) => Some(session),
                 None => {
                     return Err(RuntimeError::Backend(
-                        "remote-desktop 需要已登录的图形会话（未找到带 DISPLAY 的用户会话进程）；\
-                         请在目标机器的桌面会话登录后重试"
+                        "remote-desktop 需要已登录的图形会话或活跃 X11 登录界面（未找到 DISPLAY）"
                             .into(),
                     ));
                 }
@@ -413,6 +605,9 @@ impl NativeCompanion {
         } else {
             None
         };
+        #[cfg(target_os = "linux")]
+        let launched_session_key: Option<String> =
+            linux_session.as_ref().map(|s| s.session_key.clone());
 
         let mut command = if let Some((uid, user, home)) = mac_console {
             let self_exe = std::env::current_exe().map_err(|e| {
@@ -450,6 +645,15 @@ impl NativeCompanion {
             #[cfg(target_os = "linux")]
             {
                 match linux_session {
+                    Some(session) if session.is_greeter => {
+                        // X11 greeter 登录界面（LightDM/SDDM/GDM X11）：以 root + DISPLAY + XAUTHORITY 拉起。
+                        let mut cmd = direct_companion_command(plugin, &executable);
+                        cmd.env("HOME", &session.home);
+                        for (key, value) in &session.env {
+                            cmd.env(key, value);
+                        }
+                        cmd
+                    }
                     Some(session) => {
                         let mut cmd = Command::new("/usr/sbin/runuser");
                         cmd.current_dir(&plugin.root)
@@ -572,6 +776,7 @@ impl NativeCompanion {
             next_id: 1,
             timeout: DEFAULT_TIMEOUT,
             alive: true,
+            session_key: launched_session_key,
             plugin: plugin.clone(),
         };
         // 握手失败必须失败即失败：补上子进程退出码与 stderr，再把进程收干净。
@@ -801,6 +1006,22 @@ impl NativeCompanion {
             }
             return Ok(value.get("result").cloned().unwrap_or(Value::Null));
         }
+    }
+
+    /// 子进程是否已正常退出（退出码 0，例如会话切换主动退出交回宿主重拉）。
+    pub(crate) fn exited_cleanly(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(Some(status)) if status.success())
+    }
+
+    /// 检查当前实时图形会话是否与启动时不同（仅对远程桌面生效，用于登录后平滑切换）。
+    pub(crate) fn session_drifted(&self) -> bool {
+        if self.plugin.manifest().id != "com.mobihop.remote-desktop" {
+            return false;
+        }
+        let Some(ref launched) = self.session_key else {
+            return false;
+        };
+        matches!(current_desktop_session_key(), Some(ref now) if now != launched)
     }
 
     /// 子进程是否仍在运行（诊断 / 测试用）。
@@ -1079,5 +1300,49 @@ mod guard_tests {
         );
         assert_eq!(parse_passwd_line(line, 0), None);
         assert_eq!(parse_passwd_line("broken", 1000), None);
+    }
+
+    #[test]
+    fn linux_xorg_cmdline_parses_display_and_auth() {
+        let raw = b"/usr/lib/xorg/Xorg\0-core\0:0\0-seat\0seat0\0-auth\0/var/run/lightdm/root/:0\0-nolisten\0tcp\0";
+        assert_eq!(
+            parse_xorg_cmdline(raw),
+            Some((":0".into(), "/var/run/lightdm/root/:0".into()))
+        );
+        assert_eq!(
+            parse_xorg_cmdline(b"/usr/bin/bash\0:0\0-auth\0/tmp/x\0"),
+            None
+        );
+        assert_eq!(parse_xorg_cmdline(b"/usr/lib/xorg/Xorg\0:0\0"), None);
+    }
+
+    #[test]
+    fn pick_linux_session_skips_greeter_and_prefers_x11_user() {
+        let candidates = vec![
+            (
+                110u32,
+                vec![
+                    ("DISPLAY".into(), ":0".into()),
+                    ("XDG_SESSION_TYPE".into(), "x11".into()),
+                ],
+            ),
+            (
+                1000u32,
+                vec![
+                    ("DISPLAY".into(), ":0".into()),
+                    ("XAUTHORITY".into(), "/home/alice/.Xauthority".into()),
+                    ("XDG_SESSION_TYPE".into(), "x11".into()),
+                ],
+            ),
+        ];
+        let picked = pick_linux_session_with(candidates, |uid| match uid {
+            110 => Some(("lightdm".into(), "/var/lib/lightdm".into())),
+            1000 => Some(("alice".into(), "/home/alice".into())),
+            _ => None,
+        })
+        .expect("should pick alice over lightdm");
+        assert_eq!(picked.user, "alice");
+        assert!(!picked.is_greeter);
+        assert_eq!(picked.session_key, "user:alice::0:/home/alice/.Xauthority");
     }
 }

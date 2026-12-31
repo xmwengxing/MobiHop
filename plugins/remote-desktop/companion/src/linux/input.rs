@@ -259,18 +259,19 @@ impl InputBackend for X11InputBackend {
                     }
                 }
                 InputEvent::WheelSmooth { dx, dy } => {
-                    let px = (*dx * 120.0).round() as i32;
-                    let py = (*dy * 120.0).round() as i32;
-                    if py != 0 {
-                        let btn = if py < 0 { 4 } else { 5 };
-                        for _ in 0..((py.abs() / 120).clamp(1, 10)) {
+                    // 统一按浏览器 CSS 像素口径（100px = 1 格，+dy 向下、+dx 向右）。
+                    if dy.abs() > 0.01 {
+                        let btn = if *dy < 0.0 { 4 } else { 5 };
+                        let steps = (dy.abs() / 100.0).ceil().clamp(1.0, 10.0) as usize;
+                        for _ in 0..steps {
                             (api.fake_button)(self.dpy, btn, 1, 0);
                             (api.fake_button)(self.dpy, btn, 0, 0);
                         }
                     }
-                    if px != 0 {
-                        let btn = if px < 0 { 7 } else { 6 };
-                        for _ in 0..((px.abs() / 120).clamp(1, 10)) {
+                    if dx.abs() > 0.01 {
+                        let btn = if *dx < 0.0 { 6 } else { 7 };
+                        let steps = (dx.abs() / 100.0).ceil().clamp(1.0, 10.0) as usize;
+                        for _ in 0..steps {
                             (api.fake_button)(self.dpy, btn, 1, 0);
                             (api.fake_button)(self.dpy, btn, 0, 0);
                         }

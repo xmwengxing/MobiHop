@@ -4,7 +4,10 @@
 //! 也不把任何 Linux 专属依赖带入 Windows 包。
 
 pub mod audio;
+pub mod dec;
 pub mod device_account;
 pub mod encode;
+pub mod gtk_ui;
 pub mod input;
+pub mod viewer;
 pub mod x11;

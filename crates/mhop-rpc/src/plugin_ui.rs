@@ -1552,16 +1552,21 @@ pub(crate) fn spawn_remote_desktop_autostart(state: Arc<ApiState>) {
     });
 }
 
-/// 后台周期巡检（15s）：仅当 `com.mobihop.remote-desktop` 已启用、开机加载开关开启且节点运行中时，
-/// 确保被控端已自动启动且新加入组网的对端 IP 自动同步到信任集；插件未装/已停用时零开销跳过。
+/// 后台自适应巡检：仅当 `com.mobihop.remote-desktop` 已启用、开机加载开关开启且节点运行中时，
+/// 确保被控端已自动启动且新加入组网的对端 IP 自动同步到信任集；
+/// 未就绪/刚切出会话/重启中按 3s 快速重试，稳定运行后按 15s 低开销巡检。
 pub(crate) fn spawn_remote_desktop_watcher(state: Arc<ApiState>) {
     tokio::spawn(async move {
         // 启动后先等 2s 让节点虚拟 IP 与 peer 列表初步就绪
         tokio::time::sleep(Duration::from_secs(2)).await;
-        let mut tick = tokio::time::interval(Duration::from_secs(15));
         loop {
-            tick.tick().await;
-            let _ = ensure_remote_desktop_host_synced(&state, false).await;
+            let synced = ensure_remote_desktop_host_synced(&state, false).await;
+            let delay = if synced {
+                Duration::from_secs(15)
+            } else {
+                Duration::from_secs(3)
+            };
+            tokio::time::sleep(delay).await;
         }
     });
 }
@@ -1572,8 +1577,8 @@ pub(crate) fn spawn_remote_desktop_watcher(state: Arc<ApiState>) {
 /// 远程桌面 / 文件传输调用各自的服务启动逻辑，其它插件通用预启动 Companion 进程。
 pub(crate) fn spawn_plugin_boot_loader(state: Arc<ApiState>) {
     tokio::spawn(async move {
-        // 节点刚启动时虚拟 IP 可能晚几秒就绪，最多重试 6 次（间隔 2s）。
-        for attempt in 0..6 {
+        // 节点刚启动时虚拟 IP 或显示服务可能较慢就绪，最多重试 15 次（间隔 2s，共 30s）。
+        for attempt in 0..15 {
             let Some(lifecycle) = state.plugins.lifecycle() else {
                 return;
             };
@@ -1596,7 +1601,7 @@ pub(crate) fn spawn_plugin_boot_loader(state: Arc<ApiState>) {
             if !pending {
                 return;
             }
-            if attempt < 5 {
+            if attempt < 14 {
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
         }

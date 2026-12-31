@@ -662,6 +662,69 @@ fn find_env_var(utf16: &[u16], want_key: &str) -> Option<String> {
     None
 }
 
+const LAST_USER_DATA_DIR_FILE: &str = "last-user-data-dir.txt";
+
+fn machine_data_dir() -> std::path::PathBuf {
+    let base = std::env::var_os("ProgramData")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"));
+    base.join("MobiHop").join("remote-desktop")
+}
+
+fn last_user_data_dir_path(machine_dir: &std::path::Path) -> std::path::PathBuf {
+    machine_dir.join(LAST_USER_DATA_DIR_FILE)
+}
+
+fn record_last_user_data_dir(machine_dir: &std::path::Path, user_dir: &str) {
+    let trimmed = user_dir.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if std::fs::create_dir_all(machine_dir).is_err() {
+        return;
+    }
+    let dest = last_user_data_dir_path(machine_dir);
+    let tmp = dest.with_extension(format!("txt.tmp-{}", std::process::id()));
+    if std::fs::write(&tmp, trimmed).is_ok() {
+        if std::fs::rename(&tmp, &dest).is_err() {
+            let _ = std::fs::copy(&tmp, &dest);
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// 解析 `SYSTEM` 控制台登录代理应使用的共享数据目录（纯逻辑，便于单测）：
+/// 1) 当前已登录锁屏会话的 `<LOCALAPPDATA>\MobiHop\remote-desktop`；
+/// 2) 冷开机尚未登录时，回退 `last-user-data-dir.txt` 中记录且存在的目录；
+/// 3) 全新装机无记录时回退 `%ProgramData%\MobiHop\remote-desktop`。
+fn resolve_system_console_data_dir_with(
+    locked_session_dir: Option<String>,
+    machine_dir: &std::path::Path,
+) -> String {
+    if let Some(dir) = locked_session_dir {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string(last_user_data_dir_path(machine_dir)) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && std::path::Path::new(trimmed).is_dir() {
+            return trimmed.to_string();
+        }
+    }
+    machine_dir.to_string_lossy().into_owned()
+}
+
+fn resolve_system_console_data_dir(session_id: u32) -> String {
+    let locked = unsafe { shared_data_dir_for_locked_session(session_id) };
+    let machine_dir = machine_data_dir();
+    resolve_system_console_data_dir_with(locked, &machine_dir)
+}
+
 /// 当以 `SYSTEM` 代理接管一个已登录但锁屏的用户会话时，提取该用户的
 /// `<LOCALAPPDATA>\MobiHop\remote-desktop` 作为共享 `MRD_DATA_DIR`，
 /// 确保锁屏切换后 TLS 指纹（host-identity.json）、自启配置与日志完全一致。
@@ -846,13 +909,15 @@ pub fn relaunch_in_interactive_session() -> Result<(), String> {
         };
         let mut pi = PROCESS_INFORMATION::default();
         // 基于目标交互用户环境块合并 MHOP_*/MRD_*，确保子进程收到 MHOP_COMPANION=1 等标识。
-        // 锁屏切到 SYSTEM Winlogon 代理时，同步注入原登录用户的 MRD_DATA_DIR 保持指纹与配置一致。
+        // - UserSession：记录该用户的数据目录到 ProgramData 指针文件，供下次冷开机未登录时复用 TLS 指纹与配置；
+        // - SystemConsole：依次复用锁屏会话目录 → 上次用户目录 → ProgramData 机器目录。
         let mut extra_overlays: Vec<(String, String)> = Vec::new();
         if is_system_console {
-            if let Some(dir) = shared_data_dir_for_locked_session(session_id) {
-                eprintln!("[rd] SYSTEM Winlogon 代理复用用户数据目录：{dir}");
-                extra_overlays.push(("MRD_DATA_DIR".into(), dir));
-            }
+            let dir = resolve_system_console_data_dir(session_id);
+            eprintln!("[rd] SYSTEM Winlogon 代理复用数据目录：{dir}");
+            extra_overlays.push(("MRD_DATA_DIR".into(), dir));
+        } else if let Some(user_dir) = shared_data_dir_for_locked_session(session_id) {
+            record_last_user_data_dir(&machine_data_dir(), &user_dir);
         }
         let merged_env = build_interactive_env_block(primary.get(), &extra_overlays);
         let env_arg = merged_env.as_ref().map(|b| b.as_ptr() as *const _);
@@ -1001,9 +1066,9 @@ pub fn relaunch_in_interactive_session() -> Result<(), String> {
             });
         }
 
-        // 双向会话监控（1.5s 轮询）：
-        // - SYSTEM 控制台代理：物理控制台切走时退出，由宿主按新会话重拉；
-        // - UserSession：连续 2 次（约 3s 防抖）检测到锁屏时主动退出，由宿主切到 SYSTEM Winlogon 代理，
+        // 双向会话监控（1.5s 轮询，均带 2 次 = 3s 防抖）：
+        // - SYSTEM 控制台代理：物理控制台持续切走后才退出，防止登录瞬间会话 ID 抖动误杀推流；
+        // - UserSession：连续 2 次检测到锁屏时主动退出，由宿主切到 SYSTEM Winlogon 代理，
         //   彻底解决锁屏后远程桌面黑屏超时、永久失联问题。
         let watch_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let watch_handle = {
@@ -1011,6 +1076,7 @@ pub fn relaunch_in_interactive_session() -> Result<(), String> {
             let child_proc_raw = pi.hProcess.0 as usize;
             Some(std::thread::spawn(move || {
                 let mut locked_streak = 0u32;
+                let mut switch_streak = 0u32;
                 while !done_t.load(std::sync::atomic::Ordering::Relaxed) {
                     std::thread::sleep(std::time::Duration::from_millis(1500));
                     if done_t.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1019,13 +1085,20 @@ pub fn relaunch_in_interactive_session() -> Result<(), String> {
                     if is_system_console {
                         if let Some(now_sid) = active_console_session_id() {
                             if now_sid != session_id {
-                                eprintln!(
-                                    "[rd] 物理控制台会话切换 old={session_id} new={now_sid}，终止旧 Winlogon 代理以重拉"
-                                );
-                                let h = HANDLE(child_proc_raw as *mut c_void);
-                                let _ = TerminateProcess(h, 0);
-                                break;
+                                switch_streak += 1;
+                                if switch_streak >= 2 {
+                                    eprintln!(
+                                        "[rd] 物理控制台会话持续切换 old={session_id} new={now_sid}，终止旧 Winlogon 代理以重拉"
+                                    );
+                                    let h = HANDLE(child_proc_raw as *mut c_void);
+                                    let _ = TerminateProcess(h, 0);
+                                    break;
+                                }
+                            } else {
+                                switch_streak = 0;
                             }
+                        } else {
+                            switch_streak = 0;
                         }
                     } else if session_is_locked(session_id) {
                         locked_streak += 1;
@@ -1215,5 +1288,47 @@ mod pick_session_tests {
         );
 
         assert_eq!(merge_env_block(&[0, 0], &[]), vec![0, 0]);
+    }
+
+    #[test]
+    fn resolve_system_console_data_dir_prefers_locked_then_last_user_then_machine() {
+        use super::{record_last_user_data_dir, resolve_system_console_data_dir_with};
+        let tmp = std::env::temp_dir().join(format!(
+            "mrd-sess-dir-test-{}-{}",
+            std::process::id(),
+            crate::session::now_epoch_ms()
+        ));
+        let machine = tmp.join("machine");
+        let last_user = tmp.join("last-user");
+        let locked_user = tmp.join("locked-user");
+        std::fs::create_dir_all(&last_user).unwrap();
+        std::fs::create_dir_all(&locked_user).unwrap();
+
+        // 1) No locked session, no pointer file -> falls back to machine dir.
+        assert_eq!(
+            resolve_system_console_data_dir_with(None, &machine),
+            machine.to_string_lossy()
+        );
+        // 2) Pointer file points to an existing dir -> reuses last user dir on cold boot.
+        record_last_user_data_dir(&machine, &last_user.to_string_lossy());
+        assert_eq!(
+            resolve_system_console_data_dir_with(None, &machine),
+            last_user.to_string_lossy()
+        );
+        // 3) Locked session dir takes highest precedence over pointer file.
+        assert_eq!(
+            resolve_system_console_data_dir_with(
+                Some(locked_user.to_string_lossy().into_owned()),
+                &machine
+            ),
+            locked_user.to_string_lossy()
+        );
+        // 4) Stale pointer file -> falls back to machine dir.
+        record_last_user_data_dir(&machine, &tmp.join("missing").to_string_lossy());
+        assert_eq!(
+            resolve_system_console_data_dir_with(None, &machine),
+            machine.to_string_lossy()
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

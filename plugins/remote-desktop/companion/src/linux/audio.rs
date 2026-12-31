@@ -241,3 +241,163 @@ pub fn spawn_mic_player(
         }
     }
 }
+
+fn find_playback_backend() -> Option<(&'static str, Vec<String>, &'static str)> {
+    let which = |name: &str| -> bool {
+        if let Ok(path_var) = std::env::var("PATH") {
+            for dir in path_var.split(':') {
+                if !dir.is_empty() && std::path::Path::new(dir).join(name).exists() {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    if which("pw-cat") {
+        Some((
+            "pw-cat",
+            vec![
+                "--playback".into(),
+                "--raw".into(),
+                format!("--rate={AUDIO_SAMPLE_RATE}"),
+                "--channels=2".into(),
+                "--format=s16".into(),
+            ],
+            "pw-cat",
+        ))
+    } else if which("pacat") {
+        Some((
+            "pacat",
+            vec![
+                "--playback".into(),
+                "--raw".into(),
+                format!("--rate={AUDIO_SAMPLE_RATE}"),
+                "--channels=2".into(),
+                "--format=s16le".into(),
+                "--latency-msec=20".into(),
+            ],
+            "pacat",
+        ))
+    } else if which("aplay") {
+        Some((
+            "aplay",
+            vec![
+                "-t".into(),
+                "raw".into(),
+                "-f".into(),
+                "S16_LE".into(),
+                "-r".into(),
+                AUDIO_SAMPLE_RATE.to_string(),
+                "-c".into(),
+                "2".into(),
+            ],
+            "aplay",
+        ))
+    } else {
+        None
+    }
+}
+
+/// 探测当前 Linux 宿主是否具备可用音频播放后端（`pw-cat` / `pacat` / `aplay`）。
+pub fn probe_audio_playback_available() -> bool {
+    find_playback_backend().is_some()
+}
+
+pub fn playback_backend_name() -> Option<&'static str> {
+    find_playback_backend().map(|(_, _, name)| name)
+}
+
+/// 启动带会话级音量/静音控制的 Linux 远程音频播放线程（原生查看器使用）。
+pub fn spawn_audio_player_with_control(
+    stop: Arc<AtomicBool>,
+    rx: std::sync::mpsc::Receiver<AudioPacket>,
+    control: Arc<crate::audio::PlayerControl>,
+) -> Result<std::thread::JoinHandle<()>, String> {
+    let (cmd, args, label) = find_playback_backend().ok_or_else(|| {
+        "no audio playback backend found (need pw-cat, pacat, or aplay) on this Linux host"
+            .to_string()
+    })?;
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    let stop_thread = Arc::clone(&stop);
+    let handle = std::thread::Builder::new()
+        .name("mrd-linux-audio-play".into())
+        .spawn(move || {
+            let mut child = match Command::new(cmd)
+                .args(&args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(c) => {
+                    let _ = ready_tx.send(Ok(()));
+                    c
+                }
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("spawn {cmd} failed: {e}")));
+                    return;
+                }
+            };
+            let mut stdin = match child.stdin.take() {
+                Some(s) => s,
+                None => {
+                    let _ = ready_tx.send(Err(format!("{cmd} stdin unavailable")));
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+            };
+            use std::io::Write as _;
+            let mut decoder = AudioPlaybackDecoder::new();
+            let mut bytes = Vec::with_capacity(AUDIO_FRAME_SAMPLES * 4);
+            loop {
+                if stop_thread.load(Ordering::Relaxed) {
+                    break;
+                }
+                match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                    Ok(pkt) => {
+                        if let Ok(mut samples) =
+                            decoder.decode(&pkt, AUDIO_FRAME_SAMPLES, 2, AUDIO_SAMPLE_RATE)
+                        {
+                            if samples.len() > AUDIO_FRAME_SAMPLES * 2 {
+                                samples.truncate(AUDIO_FRAME_SAMPLES * 2);
+                            }
+                            let muted = control.is_muted();
+                            let vol = control.volume().min(100) as i32;
+                            bytes.clear();
+                            for s in &samples {
+                                let out = if muted || vol == 0 {
+                                    0i16
+                                } else if vol >= 100 {
+                                    *s
+                                } else {
+                                    ((*s as i32 * vol) / 100) as i16
+                                };
+                                bytes.extend_from_slice(&out.to_le_bytes());
+                            }
+                            if stdin.write_all(&bytes).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            drop(stdin);
+            let _ = child.kill();
+            let _ = child.wait();
+        })
+        .map_err(|e| format!("spawn linux audio player ({label}) failed: {e}"))?;
+    match ready_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+        Ok(Ok(())) => Ok(handle),
+        Ok(Err(e)) => {
+            let _ = handle.join();
+            Err(e)
+        }
+        Err(_) => {
+            stop.store(true, Ordering::Relaxed);
+            Err(format!("linux audio playback ({label}) startup timed out"))
+        }
+    }
+}

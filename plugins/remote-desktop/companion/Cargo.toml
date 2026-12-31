@@ -1,9 +1,9 @@
 [package]
 name = "mobihop-rd-companion"
-version = "0.11.86"
+version = "0.11.88"
 edition = "2021"
 license = "AGPL-3.0-only"
-description = "MobiHop remote desktop native companion (v0.11.86: fixes malformed nested containers in the settings page that caused horizontal overflow, and adds bilingual static HTML text switching; retains macOS zero-copy Metal viewer, legacy/hybrid HEVC fallback to H.264, overlay re-entry fix, clipboard sync, lock-screen Winlogon proxy and transport tuning)"
+description = "MobiHop remote desktop native companion (v0.11.88: Linux native viewer subprocess via dlopen GTK3/Cairo + GStreamer H.264/HEVC decode + pw-cat/pacat/aplay Opus/PCM audio with volume/mute + shared IPC framing with macOS; retains macOS scroll/HUD settings, cold-boot login-screen resilience, bilingual UI, legacy/hybrid HEVC fallback, clipboard sync, and transport tuning)"
 publish = false
 
 [lib]
