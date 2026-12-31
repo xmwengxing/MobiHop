@@ -199,9 +199,9 @@ async fn main() -> Result<()> {
             println!("revoke resp   = {resp}");
         }
         "udp-check" => {
-            // 验证 UDP 51820 的 MobiHop 帧能否到达服务器（不经控制面）。
+            // 验证 UDP 52018 的 MobiHop 帧能否到达服务器（不经控制面）。
             let (hub, _incoming) = UdpHub::bind("0.0.0.0:0".parse().unwrap()).await?;
-            let addr = arg(&args, "--peer").unwrap_or_else(|| "8.8.8.8:51820".into());
+            let addr = arg(&args, "--peer").unwrap_or_else(|| "8.8.8.8:52018".into());
             let peer: std::net::SocketAddr = addr.parse()?;
             hub.send_probe_to(peer, bytes::Bytes::from_static(b"probe"))
                 .await?;

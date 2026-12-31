@@ -1971,6 +1971,7 @@ fn open_url_window<R: Runtime>(app: &AppHandle<R>, spec: WindowSpec<'_>) {
     let window = builder.build();
     match window {
         Ok(window) => {
+            crate::webview_memory::attach(&window);
             // 插件窗口：先隐藏建窗 → 写入 AppUserModelID 与大小图标 → 再显示，
             // 避免任务栏先落入主程序分组/主图标后再跳变。
             if let Some(identity) = identity {

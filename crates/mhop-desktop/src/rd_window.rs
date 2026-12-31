@@ -183,6 +183,7 @@ pub fn open<R: Runtime>(
         .build()
         .map_err(|e| format!("创建远程桌面窗口失败: {e}"))?;
     let _ = window.set_decorations(true);
+    crate::webview_memory::attach(&window);
     // 显示前写入独立任务栏分组与专用大/小图标。
     crate::taskbar_identity::apply(&window, identity);
     Ok(window)
@@ -347,6 +348,7 @@ fn open_app_window<R: Runtime>(
         .build()
         .map_err(|e| format!("创建应用窗口失败: {e}"))?;
     let _ = window.set_decorations(true);
+    crate::webview_memory::attach(&window);
     crate::taskbar_identity::apply(&window, identity);
     Ok(window)
 }

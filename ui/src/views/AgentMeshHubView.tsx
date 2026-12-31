@@ -64,19 +64,21 @@ import type {
   McpClient,
 } from '../api/types';
 import {
-  AgentCallTimelineCard,
-  AgentHealthCard,
-  AgentStatsCard,
   CopyButton,
   EventStream,
-  McpClientDiscoveryCard,
-  McpClientsCard,
   SearchInput,
   Section,
   StateBanner,
   ToolBadge,
   useConfirm,
 } from '../components';
+import {
+  AgentCallTimelineCard,
+  AgentHealthCard,
+  AgentStatsCard,
+  McpClientDiscoveryCard,
+  McpClientsCard,
+} from '../components/AgentOpsCards';
 import { useApi } from '../hooks/useApi';
 import { useCapabilities } from '../hooks/useCapabilities';
 import { useUnsavedChanges } from '../hooks/useUnsavedChanges';

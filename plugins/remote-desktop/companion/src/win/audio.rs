@@ -39,32 +39,8 @@ use crate::audio::{
 pub static PLAYER_VOLUME_PERCENT: AtomicU32 = AtomicU32::new(100);
 pub static PLAYER_MUTED: AtomicBool = AtomicBool::new(false);
 
-/// P1-11：按会话实例持有的播放增益状态，避免多个原生查看器窗口互相覆盖音量/静音。
-#[derive(Default)]
-pub struct PlayerControl {
-    volume: AtomicU32,
-    muted: AtomicBool,
-}
-impl PlayerControl {
-    pub fn new() -> Self {
-        Self {
-            volume: AtomicU32::new(100),
-            muted: AtomicBool::new(false),
-        }
-    }
-    pub fn set_volume(&self, percent: u32) {
-        self.volume.store(percent.min(100), Ordering::Relaxed);
-    }
-    pub fn set_muted(&self, muted: bool) {
-        self.muted.store(muted, Ordering::Relaxed);
-    }
-    pub fn volume(&self) -> u32 {
-        self.volume.load(Ordering::Relaxed)
-    }
-    pub fn is_muted(&self) -> bool {
-        self.muted.load(Ordering::Relaxed)
-    }
-}
+/// P1-11：复用跨平台 `crate::audio::PlayerControl`。
+pub use crate::audio::PlayerControl;
 
 pub fn set_player_volume(percent: u32) {
     PLAYER_VOLUME_PERCENT.store(percent.min(100), Ordering::Relaxed);

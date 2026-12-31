@@ -1,8 +1,8 @@
 manifest_version = 1
 id = "com.mobihop.remote-desktop"
 name = "远程桌面"
-version = "0.11.83"
-description = "MobiHop 官方远程桌面插件（v0.11.83：拦截老核显/混合 HEVC 驱动误判并要求 DXVA Main10，自动回退 H.264 消除高延迟与闪退；保留覆盖层重入修复、2 GiB/2048 项剪贴板同步、锁屏自动切入 SYSTEM Winlogon 代理、HEVC/4:4:4/HDR10 与公网直连传输优化）。"
+version = "0.11.85"
+description = "MobiHop 官方远程桌面插件（v0.11.85：修复 macOS 原生查看器黑屏，呈像管线切换为零拷贝 Metal CAMetalLayer（含 CGImage 回退），优化 VideoToolbox Metal 纹理兼容与 HEVC 硬解实测探测并补全子进程诊断日志；保留老核显 HEVC 拦截回退 H.264、覆盖层重入修复、2 GiB/2048 项剪贴板同步、锁屏自动切入 SYSTEM Winlogon 代理与公网直连传输优化）。"
 author = "MobiHop"
 license = "AGPL-3.0-only"
 supported_os = ["windows"]

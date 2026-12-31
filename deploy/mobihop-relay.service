@@ -38,7 +38,7 @@ RestrictAddressFamilies=AF_INET AF_INET6
 ReadWritePaths=/var/lib/mobihop-relay
 LimitNOFILE=65536
 
-# 默认监听 51820（> 1024），本不需要特权；这里仍以 root 跑是为了避免
+# 默认监听 52018（> 1024），本不需要特权；这里仍以 root 跑是为了避免
 # 「data_dir 属主 / 端口 / 文件权限」三类问题在首次部署时互相打架。
 # 要降权：打开下面两行，并把 /var/lib/mobihop-relay 与 /etc/default/mobihop-relay
 # 的属主改给该用户（install-relay.sh 默认不降权）。

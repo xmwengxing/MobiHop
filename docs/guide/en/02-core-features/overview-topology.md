@@ -13,7 +13,7 @@ You want a quick health check: which devices are online, whether traffic takes a
 
 Under **Overview** in the sidebar you get three layers:
 
-1. **Active network card**: network name, running state, virtual IP, listen ports (for example UDP 51820 / TCP 51820), invite button, and pause-traffic control.
+1. **Active network card**: network name, running state, virtual IP, listen ports (for example UDP 52018 / TCP 52018), invite button, and pause-traffic control.
 2. **Network topology**: nodes and links with gateway/relay badges, online state, RTT, packet loss, aggregate up/down throughput, and per-second frame paths. Filter buttons show only online / direct / relayed / gateway / agent-capable nodes.
 3. **Relay & path panel**: current relay, reported rate (Mbps), outbound frame destination (direct / relay / relay-forwarded / edge room), and link quality.
 

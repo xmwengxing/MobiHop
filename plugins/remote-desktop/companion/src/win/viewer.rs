@@ -1184,69 +1184,8 @@ impl LatencyWindow {
     }
 }
 
-/// 原生查看器向 `ViewerHandle` 汇报的实时统计共享结构。
-/// 收件箱列表状态：(目录, [(文件名, 字节数)], 版本号)。
-pub type FileListState = (String, Vec<(String, u64)>, u64);
-
-pub struct NativeViewerMetrics {
-    pub rendered_fps: Mutex<Option<u32>>,
-    pub decode_queue: Mutex<Option<u32>>,
-    pub dropped_by_backpressure: AtomicU64,
-    pub decode_p95_ms: Mutex<Option<f64>>,
-    pub present_wait_p95_ms: Mutex<Option<f64>>,
-    pub rtt_ms: Mutex<Option<u64>>,
-    pub allow_control: AtomicBool,
-    /// P1-11：本会话独立的播放音量/静音控制，跨窗口互不污染。
-    pub audio_control: Arc<crate::win::audio::PlayerControl>,
-    pub active_windows: AtomicU32,
-    /// Host 上报的显示器列表 `(index, width, height)`（控制中心菜单切屏用），
-    /// 由 `run_native_session` 收到 `DisplaysList` 时写入。
-    pub displays: Mutex<Vec<(u32, u32, u32)>>,
-    pub active_display: Mutex<Option<u32>>,
-    /// Host 实际生效的画质预设名（菜单勾选）与像素格式（HUD 显示），
-    /// 由 `StreamConfigApplied` 写入；Host 未回报时为 None（菜单不勾选）。
-    pub preset: Mutex<Option<String>>,
-    /// 分辨率跟随模式：`Some("local")` = 跟随本机屏幕；`Some("remote")` = 跟随被控端；
-    /// `None` = 固定档位/自定义分辨率。用于显示菜单两项的勾选状态并互斥。
-    pub resolution_mode: Mutex<Option<String>>,
-    pub pixel_format: Mutex<Option<String>>,
-    /// Phase 1：Host 实际生效的 HDR 状态与色彩空间（StreamConfigApplied 写入）。
-    pub stream_hdr_active: AtomicBool,
-    /// Host 当前活动显示器是否具备 HDR 能力（Welcome / DisplaysList / StreamConfigApplied 写入）。
-    pub remote_display_hdr: AtomicBool,
-    pub stream_color_space: Mutex<Option<String>>,
-    /// 当前帧是否正以本地 HDR10 交换链呈现（HUD/诊断用）。
-    pub hdr_presenting: AtomicBool,
-    /// HUD 补全字段：目标帧率/码率/通道（同由 StreamConfigApplied 写入）。
-    pub target_fps: Mutex<Option<u32>>,
-    pub bitrate_bps: Mutex<Option<u32>>,
-    pub transport: Mutex<Option<String>>,
-    /// 面板工具页状态：远端剪贴板文本+版本、收件箱列表+版本、上传续传回执、动作提示、音频/麦克风状态行。
-    pub clipboard: Mutex<(String, u64)>,
-    pub file_list: Mutex<FileListState>,
-    /// 按 transfer_id 保存的上传续传回执，避免多文件并发上传互相覆盖。
-    pub upload_ack: Mutex<std::collections::HashMap<String, u64>>,
-    pub action_hint: Mutex<String>,
-    pub audio_state_text: Mutex<String>,
-    pub mic_state_text: Mutex<String>,
-    /// 原生查看器本地发起的文件下载请求 `(transfer_id, name)`，供会话泵按请求归属校验来包。
-    pub download_requests: Mutex<Vec<(String, String)>>,
-    /// 原生查看器本地发起的共享目录下载请求 `(transfer_id, rel_path)`，供会话泵校验归属后落盘。
-    pub shared_dir_download_requests: Mutex<Vec<(String, String)>>,
-    /// Phase 3：远端剪贴板清单（延迟拉取）与受控共享目录列表。
-    pub remote_clipboard_offer: Mutex<Option<crate::clipboard_offer::ClipboardOffer>>,
-    pub shared_dirs: Mutex<Vec<crate::shared_dirs::SharedDirSummary>>,
-    /// Phase 3：本机剪贴板清单（复制时只发清单，Ctrl+V 时才上传真实内容）。
-    pub local_clipboard_offer: Mutex<Option<Arc<crate::clipboard_offer::LocalClipboardOffer>>>,
-    /// 原生窗口收到 Ctrl+V 时递增，由会话泵读走并在上传完成后补发 Ctrl+V。
-    pub clipboard_paste_seq: AtomicU64,
-    /// 原生面板点击“拉取远端剪贴板”时递增，由会话泵发起延迟拉取。
-    pub clipboard_pull_seq: AtomicU64,
-    /// 窗口重新获焦时递增，通知会话泵立即重扫本机剪贴板（避免切窗瞬间错过 600ms 轮询）。
-    pub clipboard_rescan_seq: AtomicU64,
-    /// 会话泵最近一次观察到的 Windows 剪贴板序号（用于快速 Ctrl+C -> Ctrl+V 检测）。
-    pub last_seen_clip_seq: AtomicU32,
-}
+/// 原生查看器向 `ViewerHandle` 汇报的实时统计共享结构（复用跨平台定义）。
+pub use crate::native_viewer_shared::{FileListState, NativeViewerMetrics};
 
 /// 启动原生查看器所需的上下文。
 pub struct NativeViewerLaunch {

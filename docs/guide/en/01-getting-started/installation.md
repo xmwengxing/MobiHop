@@ -26,9 +26,20 @@ You are installing a MobiHop node on Windows, Linux, macOS, Synology DSM, or a D
 - Or build from source: build the UI first with `cd ui && npm ci && npm run build`, then `cargo build --release -p mobihop`; the binary is `target/release/mobihop`.
 - On Linux containers, use `deploy/docker-compose.node.yml` directly.
 
-### Option C: NAS and containers
+### Option C: Synology DSM root package / NAS and containers
 
-- On Synology DSM 7.x use the root package or load the offline image in Container Manager. See [Docker & NAS](../04-self-hosting-and-ops/docker-and-nas.md) for step-by-step instructions.
+Synology DSM 7.x has two options:
+
+- Models with Container Manager: use the Docker offline image / Compose. See [Docker & NAS](../04-self-hosting-and-ops/docker-and-nas.md) for the container steps.
+- Models without Container Manager (often low-end armv7 models): use the DSM root package. After logging in to the NAS over SSH, run:
+
+  ```sh
+  tar xzf MobiHop-<version>-dsm-<arch>.tar.gz
+  cd MobiHop-<version>-dsm-<arch>
+  sudo sh install.sh
+  ```
+
+  Then open `http://<nas-ip>:19900/` (the token is at `/volume1/mobihop/data/mhop-rpc.token`), or edit `/volume1/mobihop/node.toml` and run `sudo sh /usr/local/etc/rc.d/mobihop.sh restart`. See [Docker & NAS](../04-self-hosting-and-ops/docker-and-nas.md) for the full install steps, file paths, service control, and Seed/WSS network examples.
 
 ## Expected result and verification
 

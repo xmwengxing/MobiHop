@@ -153,6 +153,114 @@ pub fn validate_image_bytes(
     }
 }
 
+/// 将 24/32bpp 无压缩 `BITMAPINFOHEADER` DIB 转换为紧排 RGBA8（供 macOS 图片剪贴板互通）。
+pub fn dib_to_rgba(dib: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let (w, h, bpp) = dib_dimensions(dib).ok_or_else(|| "invalid DIB header".to_string())?;
+    let header_size = u32::from_le_bytes(dib[0..4].try_into().unwrap()) as usize;
+    let compression = u32::from_le_bytes(dib[16..20].try_into().unwrap());
+    let raw_height = i32::from_le_bytes(dib[8..12].try_into().unwrap());
+    let top_down = raw_height < 0;
+    if !matches!(bpp, 24 | 32) || (compression != 0 && compression != 3) {
+        return Err(format!(
+            "unsupported DIB format (bpp={bpp}, compression={compression})"
+        ));
+    }
+    let pixel_off = header_size
+        .checked_add(if compression == 3 && header_size == 40 {
+            12
+        } else {
+            0
+        })
+        .ok_or_else(|| "DIB header offset overflow".to_string())?;
+    let bytes_per_px = (bpp as usize) / 8;
+    let stride = (w as usize)
+        .checked_mul(bytes_per_px)
+        .and_then(|v| v.checked_add(3))
+        .map(|v| v & !3)
+        .ok_or_else(|| "DIB row stride overflow".to_string())?;
+    let total = stride
+        .checked_mul(h as usize)
+        .and_then(|v| v.checked_add(pixel_off))
+        .ok_or_else(|| "DIB buffer overflow".to_string())?;
+    if dib.len() < total {
+        return Err("DIB buffer truncated".into());
+    }
+    let mut out = vec![0u8; w as usize * h as usize * 4];
+    for y in 0..h as usize {
+        let src_y = if top_down { y } else { h as usize - 1 - y };
+        let src_row = &dib[pixel_off + src_y * stride..pixel_off + (src_y + 1) * stride];
+        let dst_row = &mut out[y * w as usize * 4..(y + 1) * w as usize * 4];
+        for x in 0..w as usize {
+            let s = x * bytes_per_px;
+            let d = x * 4;
+            dst_row[d] = src_row[s + 2];
+            dst_row[d + 1] = src_row[s + 1];
+            dst_row[d + 2] = src_row[s];
+            dst_row[d + 3] = 255;
+        }
+    }
+    Ok((w, h, out))
+}
+
+/// 将紧排 RGBA8 像素编码为标准 PNG（供 macOS 图片剪贴板写入；使用 zlib 压缩）。
+pub fn rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| "PNG row overflow".to_string())?;
+    let expected = row_bytes
+        .checked_mul(height as usize)
+        .ok_or_else(|| "PNG size overflow".to_string())?;
+    if width == 0 || height == 0 || rgba.len() != expected {
+        return Err("PNG dimensions/length mismatch".into());
+    }
+    let mut raw = Vec::with_capacity((row_bytes + 1) * height as usize);
+    for y in 0..height as usize {
+        raw.push(0); // filter: none
+        raw.extend_from_slice(&rgba[y * row_bytes..(y + 1) * row_bytes]);
+    }
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(&raw).map_err(|e| format!("zlib: {e}"))?;
+    let zdata = enc.finish().map_err(|e| format!("zlib finish: {e}"))?;
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+    fn push_chunk(out: &mut Vec<u8>, typ: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(typ);
+        out.extend_from_slice(data);
+        let mut crc_in = Vec::with_capacity(4 + data.len());
+        crc_in.extend_from_slice(typ);
+        crc_in.extend_from_slice(data);
+        out.extend_from_slice(&crc32(&crc_in).to_be_bytes());
+    }
+
+    let mut out = Vec::with_capacity(zdata.len() + 64);
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+    push_chunk(&mut out, b"IHDR", &ihdr);
+    push_chunk(&mut out, b"IDAT", &zdata);
+    push_chunk(&mut out, b"IEND", &[]);
+    Ok(out)
+}
+
 /// 把原始 RGBA 像素转换为 32bpp bottom-up `BITMAPINFOHEADER` DIB，供 Windows `CF_DIB` 使用。
 pub fn rgba_to_dib(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
     if width == 0 || height == 0 || width > 16384 || height > 16384 {
@@ -357,7 +465,11 @@ pub fn read_system_clipboard_paths() -> Result<Vec<std::path::PathBuf>, String> 
     {
         win_clip::read_paths(true)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_clip::read_paths(true)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         read_system_files()
     }
@@ -394,27 +506,36 @@ pub fn write_system_files(paths: &[std::path::PathBuf]) -> Result<(), String> {
     }
 }
 
-/// 读取当前系统剪贴板中的图片（Windows 优先 `CF_DIBV5`，其次 `CF_DIB`）。
+/// 读取当前系统剪贴板中的图片（Windows 优先 `CF_DIBV5`，其次 `CF_DIB`；macOS 读 PNG/TIFF）。
 /// 不存在图片时返回 `Ok(None)`。
 pub fn read_system_image() -> Result<Option<crate::clipboard_offer::ClipboardImageData>, String> {
     #[cfg(windows)]
     {
         win_clip::read_image()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_clip::read_image()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         Ok(None)
     }
 }
 
-/// 将图片写入系统剪贴板（Windows `CF_DIB`）。支持 `image/bmp`（DIB 字节）与 `raw_rgba`。
+/// 将图片写入系统剪贴板（Windows `CF_DIB`；macOS `NSPasteboardTypePNG`）。
+/// 支持 `image/bmp`/`image/dib`（DIB 字节）、`raw_rgba` 与 `image/png`。
 pub fn write_system_image(img: &crate::clipboard_offer::ClipboardImageData) -> Result<(), String> {
     validate_image_bytes(&img.mime, img.width, img.height, &img.data)?;
     #[cfg(windows)]
     {
         win_clip::write_image(img)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_clip::write_image(img)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = img;
         Err("system image clipboard is not supported on this platform".into())
@@ -1261,9 +1382,28 @@ mod linux_clip {
 
 #[cfg(target_os = "macos")]
 mod macos_clip {
+    use std::ffi::{c_char, c_int, c_void, CString};
     use std::path::PathBuf;
 
     const CLIP_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+
+    unsafe extern "C" {
+        fn mrd_macos_pasteboard_read_paths(
+            include_dirs: c_int,
+            out_buf: *mut c_char,
+            cap: usize,
+            out_len: *mut usize,
+        ) -> c_int;
+        fn mrd_macos_pasteboard_write_paths(paths: *const *const c_char, count: usize) -> c_int;
+        fn mrd_macos_pasteboard_read_png(
+            out_data: *mut *mut u8,
+            out_len: *mut usize,
+            out_w: *mut u32,
+            out_h: *mut u32,
+        ) -> c_int;
+        fn mrd_macos_pasteboard_write_png(data: *const u8, len: usize) -> c_int;
+        fn mrd_macos_free_buf(ptr: *mut c_void);
+    }
 
     fn run_clip(
         program: &str,
@@ -1303,12 +1443,41 @@ mod macos_clip {
         }
     }
 
-    // 通过 osascript 读取 NSPasteboard 上的文件 URL（与 Finder Cmd+C 兼容）。
-    // 返回以换行分隔的 POSIX 路径列表，路径中若含换行符会被上层过滤掉。
-    pub fn read_files() -> Result<Vec<PathBuf>, String> {
-        // 通过 osascript 读取 NSPasteboard 上的文件 URL（与 Finder Cmd+C 兼容）。
-        // 单文件时剪贴板是 «class furl»，多文件/本模块写入时是 list；`as list` 两种都能遍历，
-        // 非文件文本会被上层 `is_file()` 过滤掉。
+    /// 优先通过 NSPasteboard 原生 C-ABI 读取文件/文件夹路径（无 osascript 延迟，支持目录）。
+    pub fn read_paths(include_dirs: bool) -> Result<Vec<PathBuf>, String> {
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut out_len = 0usize;
+        let rc = unsafe {
+            mrd_macos_pasteboard_read_paths(
+                i32::from(include_dirs),
+                buf.as_mut_ptr() as *mut c_char,
+                buf.len(),
+                &mut out_len,
+            )
+        };
+        if rc >= 0 {
+            let text = String::from_utf8_lossy(&buf[..out_len.min(buf.len())]);
+            let mut paths = Vec::new();
+            for line in text.lines() {
+                let p = line.trim();
+                if p.is_empty() {
+                    continue;
+                }
+                let pb = PathBuf::from(p);
+                if include_dirs {
+                    if pb.exists() {
+                        paths.push(pb);
+                    }
+                } else if pb.is_file() {
+                    paths.push(pb);
+                }
+                if paths.len() >= super::MAX_CLIPBOARD_FILES {
+                    break;
+                }
+            }
+            return Ok(paths);
+        }
+        // Fallback: osascript (files only).
         let script = r#"use scripting additions
 set resultText to ""
 try
@@ -1346,8 +1515,30 @@ return resultText"#;
         Ok(paths)
     }
 
+    pub fn read_files() -> Result<Vec<PathBuf>, String> {
+        read_paths(false)
+    }
+
     pub fn write_files(paths: &[PathBuf]) -> Result<(), String> {
-        // P1-22：通过 `osascript -- argv` 传参，避免路径拼接进 AppleScript 字符串产生语法/注入风险。
+        let mut cstrings = Vec::with_capacity(paths.len());
+        for p in paths {
+            let Some(s) = p.to_str() else { continue };
+            if s.contains('\n') || s.contains('\r') || s.contains('\0') {
+                continue;
+            }
+            if let Ok(cs) = CString::new(s) {
+                cstrings.push(cs);
+            }
+        }
+        if cstrings.is_empty() {
+            return Err("no encodable file paths for clipboard".into());
+        }
+        let ptrs: Vec<*const c_char> = cstrings.iter().map(|s| s.as_ptr()).collect();
+        let rc = unsafe { mrd_macos_pasteboard_write_paths(ptrs.as_ptr(), ptrs.len()) };
+        if rc == 0 {
+            return Ok(());
+        }
+        // Fallback: osascript
         let script = r#"use scripting additions
 on run argv
   set itemsList to {}
@@ -1357,28 +1548,58 @@ on run argv
   set the clipboard to itemsList
   return "ok"
 end run"#;
-        let mut valid_paths = Vec::new();
-        for p in paths {
-            let Some(s) = p.to_str() else { continue };
-            if s.contains('\n') || s.contains('\r') {
-                continue;
-            }
-            valid_paths.push(s.to_string());
-        }
-        if valid_paths.is_empty() {
-            return Err("no encodable file paths for clipboard".into());
-        }
+        let valid_paths: Vec<&str> = cstrings.iter().filter_map(|s| s.to_str().ok()).collect();
         let mut args: Vec<&str> = vec!["-e", script];
-        args.extend(valid_paths.iter().map(|s| s.as_str()));
+        args.extend(valid_paths);
         let out = run_clip("osascript", &args, None)
             .map_err(|e| format!("osascript unavailable: {e}"))?;
         if out.status.success() {
             Ok(())
         } else {
             Err(format!(
-                "osascript failed to write macOS file clipboard: {}",
+                "failed to write macOS file clipboard: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
             ))
+        }
+    }
+
+    pub fn read_image() -> Result<Option<crate::clipboard_offer::ClipboardImageData>, String> {
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut len = 0usize;
+        let mut w = 0u32;
+        let mut h = 0u32;
+        let rc = unsafe { mrd_macos_pasteboard_read_png(&mut ptr, &mut len, &mut w, &mut h) };
+        if rc <= 0 || ptr.is_null() || len == 0 {
+            return Ok(None);
+        }
+        let data = unsafe { std::slice::from_raw_parts(ptr, len).to_vec() };
+        unsafe { mrd_macos_free_buf(ptr as *mut c_void) };
+        if data.len() > crate::clipboard_offer::MAX_CLIPBOARD_IMAGE_BYTES {
+            return Ok(None);
+        }
+        Ok(Some(crate::clipboard_offer::ClipboardImageData {
+            mime: "image/png".into(),
+            width: w,
+            height: h,
+            data,
+        }))
+    }
+
+    pub fn write_image(img: &crate::clipboard_offer::ClipboardImageData) -> Result<(), String> {
+        let png_bytes = match img.mime.as_str() {
+            "image/png" => img.data.clone(),
+            "raw_rgba" => super::rgba_to_png(img.width, img.height, &img.data)?,
+            "image/bmp" | "image/dib" => {
+                let (w, h, rgba) = super::dib_to_rgba(&img.data)?;
+                super::rgba_to_png(w, h, &rgba)?
+            }
+            other => return Err(format!("unsupported macOS clipboard image mime: {other}")),
+        };
+        let rc = unsafe { mrd_macos_pasteboard_write_png(png_bytes.as_ptr(), png_bytes.len()) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err("failed to write PNG image to macOS pasteboard".into())
         }
     }
 }
@@ -1416,6 +1637,22 @@ mod tests {
         assert_eq!(i32::from_le_bytes(blob[16..20].try_into().unwrap()), 1);
         // 结尾为两个 UTF-16 NUL（4 个 0 字节）
         assert_eq!(&blob[blob.len() - 4..], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn rgba_to_png_and_dib_to_rgba_roundtrip_pixel_values() {
+        // 2x2 RGBA image: red, green, blue, white
+        let rgba: Vec<u8> = vec![
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        let dib = rgba_to_dib(2, 2, &rgba).expect("rgba_to_dib");
+        let (w, h, back) = dib_to_rgba(&dib).expect("dib_to_rgba");
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(back, rgba);
+
+        let png = rgba_to_png(2, 2, &rgba).expect("rgba_to_png");
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert!(png.windows(4).any(|w| w == b"IEND"));
     }
 
     #[test]

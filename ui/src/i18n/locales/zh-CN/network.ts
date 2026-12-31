@@ -639,7 +639,7 @@ export const networkZh = {
   'net.profiles.createRelayAddrLabel': '初始 UDP/TCP 盲中继地址（可选，对应自建云服务器中继）',
   'net.profiles.createRelayTipAria': 'UDP/TCP 盲中继说明',
   'net.profiles.createRelayTip': '填写自建中继的公网 IP:端口；默认同时启用 TCP 回退，UDP 受限时仍可经同一条中继转发。',
-  'net.profiles.relayAddrPlaceholder': '如 203.0.113.10:51820',
+  'net.profiles.relayAddrPlaceholder': '如 203.0.113.10:52018',
   'net.profiles.createRelayTcp': '同时支持 TCP 传输（UDP 受限时回退）',
   'net.profiles.nameLabel': '网络名称',
   'net.profiles.nameTipAria': '网络名称说明',

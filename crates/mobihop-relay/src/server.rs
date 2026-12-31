@@ -84,7 +84,7 @@ pub struct RelaySeed {
 }
 
 impl RelaySeed {
-    /// 解析 `127.0.0.1:51820=0102030405060708` 形式。
+    /// 解析 `127.0.0.1:52018=0102030405060708` 形式。
     pub fn parse(text: &str) -> Result<Self, RelayError> {
         let (addr, hex) = text.split_once('=').ok_or_else(|| {
             RelayError::InvalidConfig("seed 格式应为 <addr>=<16 位十六进制 NodeId>".into())

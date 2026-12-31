@@ -85,6 +85,7 @@ struct PlayerState {
     stop: Arc<AtomicBool>,
     /// 残余不足一帧的样本，由回调跨帧拼接
     pending: std::collections::VecDeque<i16>,
+    control: Option<Arc<crate::audio::PlayerControl>>,
     cb_count: u64,
 }
 
@@ -146,28 +147,50 @@ unsafe extern "C" fn audio_queue_callback(
         ptr::write_bytes(buf_ptr.add(written), 0, zeros);
         written = target;
     }
+    if let Some(ctrl) = &state.control {
+        if ctrl.is_muted() {
+            ptr::write_bytes(buf_ptr, 0, written);
+        } else {
+            let vol = ctrl.volume().min(100);
+            if vol < 100 {
+                let sample_count = written / 2;
+                let samples = std::slice::from_raw_parts_mut(buf_ptr as *mut i16, sample_count);
+                for s in samples {
+                    *s = ((*s as i32 * vol as i32) / 100) as i16;
+                }
+            }
+        }
+    }
     (*buffer).audio_data_byte_size = written as u32;
     state.cb_count += 1;
     // 重新入队
     let _ = AudioQueueEnqueueBuffer(state.queue, buffer, 0, ptr::null());
 }
 
-/// 启动远程麦克风音频播放线程（macOS）：接收主控端上行的强类型音频包（Opus / 旧 IMA / PCM）
-/// 并在被控端经 AudioQueue 实时输出。返回 `(播放线程句柄, 模式标签)`。
+/// 启动远程麦克风音频播放线程（macOS）：兼容旧调用入口（无独立音量控制）。
 pub fn spawn_mic_player(
     stop: Arc<AtomicBool>,
     rx: std::sync::mpsc::Receiver<AudioPacket>,
 ) -> Result<(std::thread::JoinHandle<()>, &'static str), String> {
+    spawn_audio_player_with_control(stop, rx, None)
+}
+
+/// 启动带独立音量/静音控制的 AudioQueue 播放线程（macOS 远程桌面主控听音与麦克风共用）。
+pub fn spawn_audio_player_with_control(
+    stop: Arc<AtomicBool>,
+    rx: std::sync::mpsc::Receiver<AudioPacket>,
+    control: Option<Arc<crate::audio::PlayerControl>>,
+) -> Result<(std::thread::JoinHandle<()>, &'static str), String> {
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
     let stop_thread = stop.clone();
     let handle = std::thread::Builder::new()
-        .name("mrd-macos-mic-play".into())
+        .name("mrd-macos-audio-play".into())
         .spawn(move || {
-            if let Err(e) = run_mic_playback(stop_thread, rx, ready_tx) {
-                eprintln!("[rd-macos-audio] mic playback exited: {e}");
+            if let Err(e) = run_mic_playback(stop_thread, rx, ready_tx, control) {
+                eprintln!("[rd-macos-audio] playback exited: {e}");
             }
         })
-        .map_err(|e| format!("spawn macOS mic player thread failed: {e}"))?;
+        .map_err(|e| format!("spawn macOS audio player thread failed: {e}"))?;
     match ready_rx.recv_timeout(Duration::from_secs(2)) {
         Ok(Ok(())) => Ok((handle, "audioqueue_render")),
         Ok(Err(e)) => {
@@ -177,7 +200,7 @@ pub fn spawn_mic_player(
         }
         Err(_) => {
             stop.store(true, Ordering::SeqCst);
-            Err("macOS mic playback backend startup timed out".into())
+            Err("macOS audio playback backend startup timed out".into())
         }
     }
 }
@@ -186,6 +209,7 @@ fn run_mic_playback(
     stop: Arc<AtomicBool>,
     rx: std::sync::mpsc::Receiver<AudioPacket>,
     ready: std::sync::mpsc::SyncSender<Result<(), String>>,
+    control: Option<Arc<crate::audio::PlayerControl>>,
 ) -> Result<(), String> {
     unsafe {
         let desc = AudioStreamBasicDescription {
@@ -239,6 +263,7 @@ fn run_mic_playback(
             rx: pcm_rx,
             stop: stop.clone(),
             pending: std::collections::VecDeque::new(),
+            control,
             cb_count: 0,
         });
         let rc = AudioQueueNewOutput(

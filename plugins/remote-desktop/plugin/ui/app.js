@@ -1,4 +1,4 @@
-/* 远程桌面插件 UI — RD21 (v0.11.83)，独立窗左导航四页重写。
+/* 远程桌面插件 UI — RD21 (v0.11.85)，独立窗左导航四页重写。
  *
  * 1. 回应宿主 plugin.hello / plugin.ping 握手；host.ready 后读配置并自动按设置启被控（D6）；
  * 2. 左导航四页：桌面墙（收藏巡检，单击观看 / 双击控制）、设备（组网列表直控 + 入站会话卡片）、
@@ -90,10 +90,10 @@
     return { ok: true, value: `${width}x${height}@${hz}`, error: "" };
   }
 
-  // 非 Windows 平台无 D3D11/MF 原生查看器：默认走 app 独立浏览器窗口（避免 Safari/Edge 异步弹窗拦截与 WKWebView WebCodecs 兼容性问题）。
+  // Windows 与 macOS 均已提供原生查看器（D3D11/MF 与 AppKit/VideoToolbox）；Linux 默认走 app 独立浏览器窗口。
   function preferredViewerMode(opts, platformText) {
     if (opts && opts.viaBrowser) return "browser";
-    return /Win/i.test(String(platformText || "")) ? "native" : "app";
+    return /Win|Mac/i.test(String(platformText || "")) ? "native" : "app";
   }
   // ==== MHOP_RD_HOST_START_PURE_END ====
 
@@ -728,7 +728,7 @@
       ? "宿主已连接 · 协议 v" + (state.protocol || "?") + (state.nodeRunning ? " · 节点运行中" : " · 节点未运行")
       : "等待宿主握手…";
     $("plugin-version").textContent =
-      "v" + ((state.plugin && state.plugin.version) || "0.11.83") +
+      "v" + ((state.plugin && state.plugin.version) || "0.11.85") +
       (state.plugin ? " · " + (state.plugin.state === "enabled" ? "已启用" : String(state.plugin.state || "")) : "");
     $("local-vip").textContent = state.virtualIp || "—";
     $("inbound-count").textContent = String(inboundSessions().length);

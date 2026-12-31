@@ -332,10 +332,10 @@ test("设置页补齐 Phase 2~4 启动项入口：多端观摩、分辨率跟随
   assert.ok(appJs.includes("args.zakoDisplayMode = zako.value"), "被控启动参数缺少 zakoDisplayMode");
   assert.ok(appJs.includes("liveHost.shared_dir_names"), "设置页未对比运行中共享目录");
   assert.ok(appJs.includes("liveHost.zako_display_mode"), "设置页未对比运行中 ZakoDisplay 模式");
-  assert.ok(manifest.includes('version = "0.11.83"'), "插件版本应统一为 0.11.83");
-  assert.ok(html.includes("v0.11.83") && !html.includes("0.11.82"), "UI 版本号未刷新");
+  assert.ok(manifest.includes('version = "0.11.85"'), "插件版本应统一为 0.11.85");
+  assert.ok(html.includes("v0.11.85") && !html.includes("0.11.84"), "UI 版本号未刷新");
   assert.equal(preferredViewerMode({}, "Win32"), "native");
-  assert.equal(preferredViewerMode({}, "MacIntel"), "app");
+  assert.equal(preferredViewerMode({}, "MacIntel"), "native");
   assert.equal(preferredViewerMode({}, "Linux x86_64"), "app");
   assert.equal(preferredViewerMode({ viaBrowser: true }, "MacIntel"), "browser");
   assert.ok(appJs.includes('res.launchedMode === "app" || res.launchedMode === "browser"'), "app/browser 已由 companion 拉起时不应重复调 hostOpenViewer");

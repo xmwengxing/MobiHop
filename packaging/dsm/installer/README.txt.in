@@ -31,7 +31,13 @@ MobiHop @VERSION@ 群晖 DSM 7.x 安装包（@ARCH@）
 
 注意：
   - rc.d 脚本没有崩溃自动重启（DSM 开机启动一次；进程异常退出后需手工 start）。
-  - DSM 上 Tailscale 只通 TCP 时，跨机数据面需走 WSS（[[ws_listen]] + seed.ws），
-    详见仓库 部署说明 §4.1b。
+  - 受限网络（例如 DSM 上 Tailscale 只通 TCP）：
+    * 优先使用 TCP Seed：本机保持 tcp_listen_enabled = true，其它节点在 [[seeds]]
+      中填写本机可达地址并设置 tcp = true；
+    * 或启用 WSS：本机配置 [[ws_listen]]（证书/私钥由管理员自备），其它节点配置
+      ws、ws_only = true 与 ws_fingerprint。
+    组网配置步骤见公开指南：
+    docs/guide/zh/04-self-hosting-and-ops/docker-and-nas.md
+    docs/guide/en/04-self-hosting-and-ops/docker-and-nas.md
   - x86_64 包已构建但未在 x86_64 DSM 实机验证；arm64 需要 64 位用户态（armv8 平台位
     数需实机确认）；armv7 安装包已通过安装、启停、升级与卸载流程验证。

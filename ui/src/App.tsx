@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import {
   Bot, ExternalLink, FileText, LayoutDashboard, ListChecks, Network, Puzzle,
   Route, Server, Settings, ShieldCheck, Stethoscope, TerminalSquare,
@@ -26,17 +26,18 @@ import {
   type WebRoute,
   type WebViewId,
 } from './navigation';
-import { AgentMeshHubView } from './views/AgentMeshHubView';
-import { PluginCenterView } from './views/PluginCenterView';
-import { RemoteAgentView } from './views/RemoteAgentView';
-import { RoutingDoctorView } from './views/RoutingDoctorView';
-import { CompatMatrixView } from './views/webui/CompatMatrixView';
-import { DiagnosticsView } from './views/webui/DiagnosticsView';
-import { NodeSettingsView } from './views/webui/NodeSettingsView';
 import { OverviewView } from './views/webui/OverviewView';
-import { SecurityView } from './views/webui/SecurityView';
-import { ServiceView } from './views/webui/ServiceView';
-import { SettingsView } from './views/webui/SettingsView';
+
+const AgentMeshHubView = lazy(() => import('./views/AgentMeshHubView').then((m) => ({ default: m.AgentMeshHubView })));
+const PluginCenterView = lazy(() => import('./views/PluginCenterView').then((m) => ({ default: m.PluginCenterView })));
+const RemoteAgentView = lazy(() => import('./views/RemoteAgentView').then((m) => ({ default: m.RemoteAgentView })));
+const RoutingDoctorView = lazy(() => import('./views/RoutingDoctorView').then((m) => ({ default: m.RoutingDoctorView })));
+const CompatMatrixView = lazy(() => import('./views/webui/CompatMatrixView').then((m) => ({ default: m.CompatMatrixView })));
+const DiagnosticsView = lazy(() => import('./views/webui/DiagnosticsView').then((m) => ({ default: m.DiagnosticsView })));
+const NodeSettingsView = lazy(() => import('./views/webui/NodeSettingsView').then((m) => ({ default: m.NodeSettingsView })));
+const SecurityView = lazy(() => import('./views/webui/SecurityView').then((m) => ({ default: m.SecurityView })));
+const ServiceView = lazy(() => import('./views/webui/ServiceView').then((m) => ({ default: m.ServiceView })));
+const SettingsView = lazy(() => import('./views/webui/SettingsView').then((m) => ({ default: m.SettingsView })));
 
 const icons: Record<WebViewId, LucideIcon> = {
   overview: LayoutDashboard, network: Network, optimize: Stethoscope, routing: Route,
@@ -198,7 +199,9 @@ export default function App() {
             {page.tabs.length > 0 ? <nav className="console-subnav" data-console-subnav="true" aria-label={t('common.header.subNav')}>
               {page.tabs.map(([id, label]) => <a key={id} href={`#${route.view}-${id}`} aria-current={route.tab === id ? 'location' : undefined}>{t(webTabLabelKey(route.view, id) as MessageKey) || label}</a>)}
             </nav> : null}
-            <WebPage route={route} socket={socket} onOpenToken={openToken} />
+            <Suspense fallback={<div className="p-6 text-sm text-slate-400" role="status">{t('common.loading')}</div>}>
+              <WebPage route={route} socket={socket} onOpenToken={openToken} />
+            </Suspense>
           </div>
         </main>
       </div>

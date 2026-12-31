@@ -2607,6 +2607,8 @@ dependencies = [
  "tokio-tungstenite 0.24.0",
  "tracing",
  "tracing-subscriber",
+ "webview2-com",
+ "windows-core",
  "windows-sys 0.59.0",
 ]
 

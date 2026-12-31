@@ -224,6 +224,17 @@ fn install_panic_hook() {
 }
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    {
+        let mut args = std::env::args().skip(1);
+        if args.next().as_deref() == Some("--macos-viewer") {
+            if let Some(sock) = args.next() {
+                std::process::exit(mrd_companion::macos::viewer::run_viewer_subprocess(&sock));
+            }
+            std::process::exit(2);
+        }
+    }
+
     if std::env::var("MHOP_COMPANION").as_deref() != Ok("1") {
         eprintln!("mobihop-rd-host is a MobiHop native companion, not a standalone CLI.");
         eprintln!("Set MHOP_COMPANION=1 and speak line-delimited JSON-RPC on stdin/stdout.");

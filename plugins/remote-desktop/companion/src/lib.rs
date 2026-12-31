@@ -29,6 +29,7 @@ pub mod interop;
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+pub mod native_viewer_shared;
 pub mod peripherals;
 pub mod pipeline;
 pub mod power;

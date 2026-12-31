@@ -19,6 +19,7 @@ pub mod single_instance;
 pub mod taskbar_identity;
 pub mod token;
 pub mod tray;
+pub mod webview_memory;
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -337,6 +338,20 @@ pub fn run(opts: DesktopOptions) -> anyhow::Result<()> {
                     }
                     // 托盘「退出」已在后台线程按所有者停好前台节点，并明确不停止系统服务。
                     // 这里绝不能在主事件循环同步等待进程退出（会触发 Windows AppHangB1）。
+                }
+                // 最后一个窗口销毁后，不在事件栈内同步操作：后台延迟 5 秒再次确认
+                // 仍然没有打开的窗口后，整理主进程堆并裁剪工作集（主要降低 WS/专用工作集）。
+                RunEvent::WindowEvent {
+                    event: tauri::WindowEvent::Destroyed,
+                    ..
+                } if app.webview_windows().is_empty() => {
+                    let handle = app.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_secs(5));
+                        if handle.webview_windows().is_empty() {
+                            webview_memory::trim_process_memory();
+                        }
+                    });
                 }
                 // macOS：应用已在后台常驻（LSUIElement）时，用户再次从 Finder / Dock / `open -a`
                 // 打开会触发 Reopen 而不是新进程；应显示/聚焦快速面板，否则看起来毫无反应。

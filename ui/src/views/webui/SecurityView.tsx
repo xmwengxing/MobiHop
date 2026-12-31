@@ -1,6 +1,5 @@
 import {
   AclSimulatorCard,
-  AgentPolicySimCard,
   ApprovalQueueCard,
   AuditIntegrityCard,
   AuthorizationPolicyCard,
@@ -11,6 +10,7 @@ import {
   Section,
   TrustModeCard,
 } from '../../components';
+import { AgentPolicySimCard } from '../../components/AgentOpsCards';
 import { useDeviceAdmission } from '../../hooks/useDeviceAdmission';
 import { useI18n, type MessageParams } from '../../i18n';
 import { tAgents, type AgentsMessageKey } from '../../i18n/agents';

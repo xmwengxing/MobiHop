@@ -32,15 +32,18 @@ fn main() {
     }
     if target_os == "macos" {
         println!("cargo:rerun-if-changed=src/macos/sck_capture.m");
-        // macOS 后端（`src/macos/*.rs`）直接声明 CoreFoundation / CoreGraphics /
-        // CoreMedia / CoreVideo / VideoToolbox / AudioToolbox 的 C 符号，需要显式
-        // 链接系统框架（macOS 上系统框架不会默认参与链接）。
+        println!("cargo:rerun-if-changed=src/macos/vt_bridge.m");
+        println!("cargo:rerun-if-changed=src/macos/viewer_objc.m");
+        // macOS 后端（`src/macos/*.rs`）直接声明系统框架符号，需要显式链接。
         for framework in [
             "AppKit",
+            "AVFoundation",
             "CoreFoundation",
             "CoreGraphics",
             "CoreMedia",
             "CoreVideo",
+            "Metal",
+            "QuartzCore",
             "VideoToolbox",
             "AudioToolbox",
             "Foundation",
@@ -52,7 +55,6 @@ fn main() {
         println!("cargo:rustc-link-lib=objc");
 
         let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
-        let obj = out_dir.join("sck_capture.o");
         let lib = out_dir.join("libmrd_sck.a");
         let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
         let clang_arch = match target_arch.as_str() {
@@ -73,33 +75,43 @@ fn main() {
             .trim()
             .to_string();
 
-        let status = std::process::Command::new("clang")
-            .args([
-                "-c",
-                "-fobjc-arc",
-                "-O2",
-                "-Wall",
-                "-Wextra",
-                "-Wno-unused-parameter",
-                "-target",
-                &clang_target,
-                "-isysroot",
-                &sdk_path,
-                "-o",
-            ])
-            .arg(&obj)
-            .arg("src/macos/sck_capture.m")
-            .status()
-            .expect("failed to invoke clang for sck_capture.m");
-        assert!(status.success(), "clang failed to compile sck_capture.m");
+        let sources = [
+            ("src/macos/sck_capture.m", "sck_capture.o"),
+            ("src/macos/vt_bridge.m", "vt_bridge.o"),
+            ("src/macos/viewer_objc.m", "viewer_objc.o"),
+        ];
+        let mut objs = Vec::with_capacity(sources.len());
+        for (src, obj_name) in sources {
+            let obj = out_dir.join(obj_name);
+            let status = std::process::Command::new("clang")
+                .args([
+                    "-c",
+                    "-fobjc-arc",
+                    "-O2",
+                    "-Wall",
+                    "-Wextra",
+                    "-Wno-unused-parameter",
+                    "-target",
+                    &clang_target,
+                    "-isysroot",
+                    &sdk_path,
+                    "-o",
+                ])
+                .arg(&obj)
+                .arg(src)
+                .status()
+                .unwrap_or_else(|e| panic!("failed to invoke clang for {src}: {e}"));
+            assert!(status.success(), "clang failed to compile {src}");
+            objs.push(obj);
+        }
 
         let _ = std::fs::remove_file(&lib);
-        let ar_status = std::process::Command::new("ar")
-            .arg("rcs")
-            .arg(&lib)
-            .arg(&obj)
-            .status()
-            .expect("failed to invoke ar for libmrd_sck.a");
+        let mut ar = std::process::Command::new("ar");
+        ar.arg("rcs").arg(&lib);
+        for obj in &objs {
+            ar.arg(obj);
+        }
+        let ar_status = ar.status().expect("failed to invoke ar for libmrd_sck.a");
         assert!(ar_status.success(), "ar failed to create libmrd_sck.a");
 
         println!("cargo:rustc-link-search=native={}", out_dir.display());

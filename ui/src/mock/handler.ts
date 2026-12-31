@@ -241,7 +241,7 @@ const state = {
         evidence: {
           relay: null,
           addr: null,
-          candidate: '198.51.100.9:51820',
+          candidate: '198.51.100.9:52018',
           dualEntry: true,
           hasDescriptor: null,
           configuredPeer: null,
@@ -256,7 +256,7 @@ const state = {
         detail: '直连失效：已回退中继腿',
         evidence: {
           relay: '203.0.113.7:41651',
-          addr: '198.51.100.9:51820',
+          addr: '198.51.100.9:52018',
           candidate: null,
           dualEntry: false,
           hasDescriptor: true,
@@ -2268,7 +2268,7 @@ export async function handleMockRequest(path: string, init: RequestInit): Promis
         {
           id: sessionId,
           networkName: invite.networkName,
-          seedAddr: '203.0.113.10:51820',
+          seedAddr: '203.0.113.10:52018',
           createdAtMs: Date.now(),
           expiresAtMs: invite.expiresAtMs ?? 0,
           revoked: false,
@@ -2394,7 +2394,7 @@ export async function handleMockRequest(path: string, init: RequestInit): Promis
     case 'GET /api/v1/logs': {
       const limit = Number(new URLSearchParams(path.split('?')[1] ?? '').get('limit') ?? 200) || 200;
       const all = [
-        '2026-11-28 10:00:01 INFO mobihop_node: 节点已启动（接口 mh0，listen 0.0.0.0:51820）',
+        '2026-11-28 10:00:01 INFO mobihop_node: 节点已启动（接口 mh0，listen 0.0.0.0:52018）',
         '2026-11-28 10:00:02 INFO mobihop_node: 本地控制 API 已启动 127.0.0.1:19900',
         '2026-11-28 10:00:05 INFO mobihop_routing: 邻居上线 node=b71d9e42 path=direct',
         '2026-11-28 10:00:08 WARN mobihop_transport: 传输降级为 relay，原因=探测超时',
@@ -2866,7 +2866,7 @@ export async function handleMockRequest(path: string, init: RequestInit): Promis
         virtualIpv4: '10.77.0.2/24',
         seeds: [
           {
-            addr: '203.0.113.10:51820',
+            addr: '203.0.113.10:52018',
             nodeId: 'aabbccddeeff0011',
             identityPubkey: null,
             ws: null,

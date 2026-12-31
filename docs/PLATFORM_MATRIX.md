@@ -47,10 +47,11 @@ The source manifest (`plugins/remote-desktop/plugin/mhop-plugin.toml`) stays a v
 | Capability | Windows | Linux | macOS |
 |---|---|---|---|
 | Capture | Windows Graphics Capture / DXGI | X11 only (Wayland-only sessions unsupported) | ScreenCaptureKit (Screen Recording permission required) |
-| Hardware encoders | NVENC, AMF, Media Foundation | Software encode path | Software encode path |
+| Hardware encoders | NVENC, AMF, Media Foundation | Software encode path | VideoToolbox H.264 |
+| Native viewer | Win32 + D3D11/DXGI + Media Foundation (H.264/HEVC/AV1, 4:4:4, HDR10) | Browser / Chromium `--app` WebCodecs | AppKit + VideoToolbox + Metal `CAMetalLayer` subprocess (H.264/HEVC, CGImage fallback, EDR/HDR10, Opus AudioQueue, `NSPasteboard`) |
 | Input injection | Supported | Supported (X11) | Requires Accessibility permission |
 | System session / Winlogon / lock-screen proxy | Supported | — | — |
-| Clipboard / file transfer / audio / microphone | Supported | Platform permissions apply | Platform permissions apply |
+| Clipboard / file transfer / audio / microphone | Supported | Platform permissions apply | Text/file/folder/PNG image via `NSPasteboard`; platform permissions apply |
 | Gamepad injection | Supported (64-bit) | Supported (64-bit) | Not advertised |
 | Audit / consent / one-time assistance codes | Supported | Supported | Supported |
 
@@ -69,6 +70,7 @@ These are intentional platform differences, not bugs. They are surfaced in the p
 | TUN device | Wintun (`wintun.dll`) | `/dev/net/tun` | utun | `crates/mobihop-dataplane/src/tun.rs`, `utun.rs` |
 | Service manager | Windows Service | systemd unit / rc.d script (DSM) | LaunchDaemon plist | `crates/mobihop-node/src/service.rs` |
 | Desktop autostart | Supported | XDG autostart | LaunchAgent | `crates/mhop-desktop/src/autostart.rs` |
+| WebView minimize memory trim / post-close working-set trim | Supported (WebView2 `SetIsVisible` + `ICoreWebView2_19::SetMemoryUsageTargetLevel`, heap compact + working-set trim after last window closes) | No-op (managed by system WebKit) | No-op (managed by system WebKit) | `crates/mhop-desktop/src/webview_memory.rs`, `crates/mhop-desktop/src/lib.rs` |
 | Token / key file permissions | Explicit DACL via `icacls` (current user / Administrators / SYSTEM); doctor verifies token ACL | `0600` (`0640` with access group) | `0600` (`0640` with access group) | `crates/mobihop-node/src/keystore.rs`, `crates/mobihop-relay/src/keystore.rs`, `crates/mhop-rpc/src/auth.rs`, `crates/mobihop-node/src/doctor.rs` |
 
 ## Change impact map

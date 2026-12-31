@@ -1156,7 +1156,7 @@ impl RpcState {
                 continue;
             }
             let via_relay = self.router.is_relayed_link(desc.node_id).await;
-            let next = self.router.tables().next_hop(desc.node_id);
+            let next = self.router.next_hop(desc.node_id).await;
             let tier = classify_peer_tier(
                 PeerTier {
                     next,
@@ -1216,7 +1216,7 @@ impl RpcState {
             let via_relay = self.router.is_relayed_link(desc.node_id).await;
             match classify_peer_tier(
                 PeerTier {
-                    next: self.router.tables().next_hop(desc.node_id),
+                    next: self.router.next_hop(desc.node_id).await,
                     relayed_link: via_relay,
                 },
                 desc.node_id,
@@ -1414,7 +1414,7 @@ impl RpcState {
             let declared = desc.neighbor_measurement(self.node_id);
             let declared_rtt = declared.map(|n| n.rtt_ms);
             let declared_loss = declared.map(|n| n.loss_rate);
-            let next_hop = self.router.tables().next_hop(desc.node_id);
+            let next_hop = self.router.next_hop(desc.node_id).await;
             let relayed_link = self.router.is_relayed_link(desc.node_id).await;
             // P2.7：本机 **Ping/Pong 实测**优先，声明值回退（并单列 `rtt_declared_ms` 对照）。
             let rtt_ms = self

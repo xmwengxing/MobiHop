@@ -1,9 +1,9 @@
 [package]
 name = "mobihop-rd-companion"
-version = "0.11.83"
+version = "0.11.85"
 edition = "2021"
 license = "AGPL-3.0-only"
-description = "MobiHop 远程桌面 native companion (v0.11.83: block legacy/hybrid HEVC iGPUs and require DXVA HEVC Main10 to prevent viewer crashes and high decode latency, async overlay command dispatch and pre-probed decode caps, 2 GiB/2048-entry clipboard sync with ack & auto-pull & empty-dir support, automatic lock-screen UserSession<->SYSTEM Winlogon switching with shared MRD_DATA_DIR, QUIC BBR/MTU1300/GSO=0 transport tuning, NVENC bounded VBR+VBV+AQ, HDR/AV1/4:4:4 streaming)"
+description = "MobiHop 远程桌面 native companion (v0.11.85: macOS native viewer switches from AVSampleBufferDisplayLayer to zero-copy Metal CAMetalLayer with CGImage fallback, VideoToolbox Metal-compatible BGRA/NV12/P010 output, serialized static HEVC HW probe without VTIsHardwareDecodeSupported false-negative gating, and subprocess diagnostic logging; retains legacy/hybrid HEVC GPU gating, async overlay command dispatch, 2 GiB/2048-entry clipboard sync, lock-screen Winlogon switching, QUIC BBR/MTU1300/GSO=0 transport tuning)"
 publish = false
 
 [lib]

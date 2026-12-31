@@ -641,7 +641,7 @@ export const networkEn: Record<keyof typeof networkZh, string> = {
   'net.profiles.createRelayAddrLabel': 'Initial UDP/TCP blind relay address (optional, self-hosted)',
   'net.profiles.createRelayTipAria': 'UDP/TCP blind relay info',
   'net.profiles.createRelayTip': 'Public IP:port of your self-hosted relay. TCP fallback is enabled by default when UDP is blocked.',
-  'net.profiles.relayAddrPlaceholder': 'e.g. 203.0.113.10:51820',
+  'net.profiles.relayAddrPlaceholder': 'e.g. 203.0.113.10:52018',
   'net.profiles.createRelayTcp': 'Also enable TCP transport (fallback when UDP is blocked)',
   'net.profiles.nameLabel': 'Network name',
   'net.profiles.nameTipAria': 'Network name info',

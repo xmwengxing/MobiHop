@@ -807,6 +807,13 @@ impl PeerLink for RoomLink {
         true
     }
 
+    fn is_transit_capable(&self) -> bool {
+        // CF Worker 校验 header.src == 本连接 peer_id：边缘链路只能承载本机
+        // 直发帧，不能成为他人多跳路径的中继跳。声明为不可中转后，路由层
+        // 不会把它写进邻居声明，也不会把第三方帧选到这条链路上。
+        false
+    }
+
     fn has_fallback(&self) -> bool {
         // 边缘房间本身就是低带宽兜底；不应被路由层按「无兜底」拆链。
         true

@@ -67,6 +67,11 @@ pub fn adaptive_ping_interval_ticks(idle_ms: u64, power_save: bool) -> u64 {
 /// P1.5b：直连入口的**双向**活性窗口 —— 对端 Pong 超过它未到，出口回落中继。
 /// 取 2s：与 Ping 周期（200ms）相比留足 10 个往返，又不至于让切断后的空洞过长。
 const LINK_PROBE_TIMEOUT: Duration = Duration::from_millis(2000);
+/// 直连优先保护阈值：直连链路样本充足且丢包 > 20% 或 RTT > 300ms 时视为
+/// 明显劣化，允许 Dijkstra 改走多跳；健康直连不被仅因更低延迟的多跳路径挤走。
+/// 与传输策略默认阈值（loss_bad = 0.2 / rtt_bad_ms = 300）保持一致。
+const DIRECT_PREFER_MAX_LOSS: f64 = 0.2;
+const DIRECT_PREFER_MAX_RTT_MS: u32 = 300;
 /// P1.5b：有中继兜底的对端，对端级活性降到 30s 兜底（真死亡的真正判定交给 Pong
 /// 双向活性 + 出口自愈；短时间内拆链只会造成抖动）。
 const FALLBACK_LIVENESS_TIMEOUT: Duration = Duration::from_secs(30);
@@ -2457,7 +2462,26 @@ impl Inner {
     ///
     /// 覆盖生效时，备用取转发表里与覆盖不同的那个首跳（先用表主用，再退表备用）；
     /// 覆盖与表都没给出时可退，返回 `None`。
+    async fn direct_link_preferred(&self, dst: NodeId) -> bool {
+        let (samples, loss) = {
+            let windows = self.loss_windows.lock().await;
+            match windows.get(&dst) {
+                Some(w) => (w.samples(), w.loss_rate()),
+                None => (0, 0.0),
+            }
+        };
+        if samples < LOSS_MIN_SAMPLES {
+            return true;
+        }
+        let rtt = self.measurements.lock().await.get(&dst).copied();
+        loss <= DIRECT_PREFER_MAX_LOSS && rtt.is_none_or(|r| r <= DIRECT_PREFER_MAX_RTT_MS)
+    }
+
     async fn route_decision(&self, dst: NodeId) -> Option<RouteDecision> {
+        self.route_decision_for(dst, true).await
+    }
+
+    async fn route_decision_for(&self, dst: NodeId, local_origin: bool) -> Option<RouteDecision> {
         // 无锁快照读：中继节点每帧都要走这里，不再抢 path_overrides 互斥锁。
         let override_next = self.path_overrides.load().get(&dst).copied();
         match override_next {
@@ -2473,25 +2497,64 @@ impl Inner {
                     backup,
                 })
             }
-            // 直连邻居兜底：盲中继（`mobihop-relay --relay-only`）只处理 `0x06`、
-            // 永不发送自身描述符，因此 LSDB / Dijkstra 里永远查不到它。但它确实是
-            // 本机一条真实的 UDP 直连链路，首帧 `RelayMgmt Register` 必须发得出去，
-            // 否则节点永远注册不上（症状：`出站丢弃 无路由` 持续增长、中继 `rooms=0`）。
-            // 仅在**完全没有路由**时兜底：有表项时一律以 Dijkstra 为准，H0-2b
-            // 「恒等覆盖不得遮蔽选路」的约束仍然成立。
-            None => match self.tables.route(dst) {
-                Some(decision) => Some(decision),
-                None => {
-                    if self.links.lock().await.contains_key(&dst) {
-                        Some(RouteDecision {
-                            primary: dst,
-                            backup: None,
-                        })
-                    } else {
-                        None
+            // 本机直发的不可中转链路（边缘房间）：它不进入邻居声明，因此
+            // Dijkstra 看不到它；但对本机而言它是一条真实可用的单跳中继，
+            // 应优先于「经其它对端多跳 peer-relay」承载本机到该对端的流量。
+            // 第三方转发帧绝不能选它（Worker 会因 src != 连接身份断链），
+            // 仅在 local_origin 时生效，且发送失败会回退到转发表的备用首跳。
+            //
+            // 先查转发表：Dijkstra 已给出直连（primary == dst）时不取
+            // links 的异步锁，避免给常见数据面热路径增加每帧互斥开销。
+            None => {
+                let table_decision = self.tables.route(dst);
+                if local_origin && table_decision.is_none_or(|d| d.primary != dst) {
+                    // 先看本机是否直接持有到 dst 的链路：
+                    // - 不可中转链路（边缘房间）：单跳中继优先于经第三方多跳；
+                    // - 健康直连链路：直连优先，避免另一条低延迟多跳路径把直连
+                    //   挤成 peer-relay（链路仍在，但路径档位与数据实际绕行）。
+                    // 直连明显劣化（丢包 > 20% 或 RTT > 300ms，样本充足时）则
+                    // 不抢回，仍由 Dijkstra 走更优的多跳/中继路径（H0-2b）。
+                    let local_link = {
+                        let links = self.links.lock().await;
+                        links
+                            .get(&dst)
+                            .map(|l| (!l.is_transit_capable(), !l.is_relayed()))
+                    };
+                    if let Some((non_transit, direct)) = local_link {
+                        if non_transit {
+                            return Some(RouteDecision {
+                                primary: dst,
+                                backup: table_decision.map(|d| d.primary).filter(|p| *p != dst),
+                            });
+                        }
+                        if direct && self.direct_link_preferred(dst).await {
+                            return Some(RouteDecision {
+                                primary: dst,
+                                backup: table_decision.map(|d| d.primary).filter(|p| *p != dst),
+                            });
+                        }
                     }
                 }
-            },
+                // 直连邻居兜底：盲中继（`mobihop-relay --relay-only`）只处理 `0x06`、
+                // 永不发送自身描述符，因此 LSDB / Dijkstra 里永远查不到它。但它确实是
+                // 本机一条真实的 UDP 直连链路，首帧 `RelayMgmt Register` 必须发得出去，
+                // 否则节点永远注册不上（症状：`出站丢弃 无路由` 持续增长、中继 `rooms=0`）。
+                // 仅在**完全没有路由**时兜底：有表项时一律以 Dijkstra 为准，H0-2b
+                // 「恒等覆盖不得遮蔽选路」的约束仍然成立。
+                match table_decision {
+                    Some(decision) => Some(decision),
+                    None => {
+                        if self.links.lock().await.contains_key(&dst) {
+                            Some(RouteDecision {
+                                primary: dst,
+                                backup: None,
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2543,7 +2606,7 @@ impl Inner {
                             stale = true;
                             break;
                         }
-                        self.process_frame(peer, frame).await;
+                        self.process_frame(peer, frame, &link).await;
                     }
                     if stale {
                         break;
@@ -2558,7 +2621,7 @@ impl Inner {
         }
     }
 
-    async fn process_frame(&self, from: NodeId, frame: Bytes) {
+    async fn process_frame(&self, from: NodeId, frame: Bytes, incoming: &Arc<dyn PeerLink>) {
         // N3：被拒绝的对端在**解码之前**丢弃；判据是链路身份（from），
         // 不是载荷里可伪造的 src。
         if self.is_blocked(from) {
@@ -2643,9 +2706,27 @@ impl Inner {
                             timestamp_ms: ping.timestamp_ms,
                             nonce: ping.nonce,
                         };
+                        // 探针原路应答：对端是我们在这个入站链路上的直接邻居时，
+                        // Pong 必须沿同一入口链路返回，而不是按全局选路发给它。
+                        // 否则一旦选路改走更便宜的多跳 peer-relay，直连链路只能
+                        // 收到出站 Ping、收不到 Pong，15s 后因活性超时被摘除，
+                        // 形成「直连→转对等中继→直连永久消失」的假性故障。
+                        if header.src == from {
+                            if let Some(reply) = self.build_pong_frame(header.src, &pong) {
+                                if incoming.send_probe(reply).await.is_ok() {
+                                    return;
+                                }
+                            }
+                        }
                         self.send_pong(header.src, pong).await;
                     }
                 } else if let Ok(pong) = decode_msg::<Pong>(payload) {
+                    // 只有「发送方 == 入站链路邻居」的 Pong 才是该直连链路的
+                    // 双向活性样本。经第三方转发的 Pong 若按 from 记账，会把
+                    // 过境节点的延迟/活性误写成本邻居的质量，掩盖直连失效。
+                    if header.src != from {
+                        return;
+                    }
                     let rtt = monotonic_ms().saturating_sub(pong.timestamp_ms) as u32;
                     self.measurements.lock().await.insert(from, rtt);
                     // H3-2：同一份样本推进边权用的质量状态（min / ewma / 抖动）。
@@ -2960,7 +3041,7 @@ impl Inner {
         // 热路径：读无锁快照，命中同一主用只刷新原子时间戳；
         // 只有主用变化/首次记录时才 COW 替换整张表（见 `record_relay_hop`）。
         let now_ms = monotonic_ms();
-        let decision = match self.route_decision(header.dst).await {
+        let decision = match self.route_decision_for(header.dst, false).await {
             Some(decision) => {
                 self.record_relay_hop(header.dst, decision.primary, now_ms);
                 decision
@@ -3073,6 +3154,20 @@ impl Inner {
         match link {
             Some(link) => {
                 let relayed = link.is_relayed();
+                // 不可中转链路只接受本机直发帧（header.src == self_id）。
+                // 作为兜底，即便调用方误把第三方来源帧选到这里，也在发送前
+                // 拒绝并返回 None，让 send_with_fallback 有机会改走备用首跳。
+                if !link.is_transit_capable() {
+                    let own_source =
+                        Header::decode(&frame).is_ok_and(|header| header.src == self.self_id);
+                    if !own_source {
+                        tracing::debug!(
+                            dst = %peer,
+                            "不可中转链路拒绝转发第三方来源帧"
+                        );
+                        return None;
+                    }
+                }
                 match link.send(frame).await {
                     Ok(()) => Some(relayed),
                     Err(e) => {
@@ -3185,10 +3280,8 @@ impl Inner {
             .unwrap_or(mobihop_proto::VERSION)
     }
 
-    async fn send_pong(&self, dst: NodeId, pong: Pong) {
-        let Ok(payload) = encode_msg(&pong) else {
-            return;
-        };
+    fn build_pong_frame(&self, dst: NodeId, pong: &Pong) -> Option<Bytes> {
+        let payload = encode_msg(pong).ok()?;
         let counter = self.counter.fetch_add(1, Ordering::Relaxed);
         // 应答不带 AckReq，接收方据此判定为 Pong 而非新 Ping。
         let header = Header::new(
@@ -3200,8 +3293,13 @@ impl Inner {
         )
         .with_version(self.wire_version(dst));
         let mut buf = Vec::with_capacity(HEADER_LEN + payload.len());
-        if encode_frame(&header, &payload, &mut buf).is_ok() {
-            self.send_to(dst, Bytes::from(buf)).await;
+        encode_frame(&header, &payload, &mut buf).ok()?;
+        Some(Bytes::from(buf))
+    }
+
+    async fn send_pong(&self, dst: NodeId, pong: Pong) {
+        if let Some(frame) = self.build_pong_frame(dst, &pong) {
+            self.send_to(dst, frame).await;
         }
     }
 
@@ -3484,7 +3582,19 @@ impl Inner {
     /// 结果按 `node_id` 排序：`HashMap` 迭代顺序不稳定，不排序会让「声明是否变化」的
     /// 判定随调度抖动，白白触发重签。
     async fn current_neighbors(&self) -> Vec<NeighborEntry> {
-        let peers: Vec<NodeId> = { self.links.lock().await.keys().copied().collect() };
+        // 不可中转链路（如边缘房间）：Worker 只允许本机直发帧，不能承载第三方
+        // 转发。若把它写进邻居声明，其它节点会算出「经本机→边缘对端」的多跳
+        // 路径，实际转发时被链路拒绝。故只声明可中转链路；本机到边缘对端仍走
+        // route_decision_for 的本地直发选择。
+        let peers: Vec<NodeId> = {
+            self.links
+                .lock()
+                .await
+                .iter()
+                .filter(|(_, link)| link.is_transit_capable())
+                .map(|(id, _)| *id)
+                .collect()
+        };
         let measurements = { self.measurements.lock().await.clone() };
         // H3-2：质量样本只取一次快照（锁不与下面的丢包窗口嵌套持有）。
         let quality = { self.quality.lock().await.clone() };

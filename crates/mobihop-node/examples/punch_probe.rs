@@ -6,11 +6,11 @@
 //! ```bash
 //! # 设备 B（有可达公网地址的一方）：
 //! cargo run -p mobihop-node --example punch_probe -- \
-//!   --role responder --listen 0.0.0.0:51820 --advertise <B 的公网 IP>:51820
+//!   --role responder --listen 0.0.0.0:52018 --advertise <B 的公网 IP>:52018
 //!
 //! # 设备 A（NAT 后）：
 //! cargo run -p mobihop-node --example punch_probe -- \
-//!   --role initiator --listen 0.0.0.0:0 --peer <B 的公网 IP>:51820
+//!   --role initiator --listen 0.0.0.0:0 --peer <B 的公网 IP>:52018
 //! ```
 //!
 //! 输出 `DIRECT OK <addr>` 表示真实 UDP 打洞成功；超时则打印 `RELAY FALLBACK`。

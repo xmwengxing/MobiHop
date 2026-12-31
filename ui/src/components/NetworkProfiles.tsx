@@ -410,7 +410,7 @@ function ProfileEditForm({ profile, busy, allowed, tn, cancelText, onSave, onCan
             <button type="button" className="console-button console-danger" disabled={busy} onClick={() => setRelays((rows) => rows.filter((_, i) => i !== index))}>{tn('net.profiles.removeRelay', { index: index + 1 })}</button>
           </div>
           <div className="grid gap-2 sm:grid-cols-2">
-            <label className="block text-xs text-slate-300">{tn('net.profiles.relayAddr', { index: index + 1 })}<input className="console-input mt-1 block w-full font-mono text-xs" value={relay.addr} onChange={(event) => patchRelay(index, { addr: event.target.value })} disabled={busy} placeholder="203.0.113.10:51820" /></label>
+            <label className="block text-xs text-slate-300">{tn('net.profiles.relayAddr', { index: index + 1 })}<input className="console-input mt-1 block w-full font-mono text-xs" value={relay.addr} onChange={(event) => patchRelay(index, { addr: event.target.value })} disabled={busy} placeholder="203.0.113.10:52018" /></label>
             <label className="block text-xs text-slate-300">{tn('net.profiles.relayNodeId', { index: index + 1 })}<input className="console-input mt-1 block w-full font-mono text-xs" value={relay.nodeId} onChange={(event) => patchRelay(index, { nodeId: event.target.value })} disabled={busy || relay.blind === true} placeholder={relay.blind ? tn('net.profiles.relayNodeIdAuto') : tn('net.profiles.relayNodeIdPlaceholder')} /></label>
           </div>
         </div>)}
@@ -427,7 +427,7 @@ function ProfileEditForm({ profile, busy, allowed, tn, cancelText, onSave, onCan
             <button type="button" className="console-button console-danger" disabled={busy} onClick={() => setSeeds((rows) => rows.filter((_, i) => i !== index))}>{tn('net.profiles.removeSeed', { index: index + 1 })}</button>
           </div>
           <div className="grid gap-2 sm:grid-cols-2">
-            <label className="block text-xs text-slate-300">{tn('net.profiles.seedAddr', { index: index + 1 })}<input className="console-input mt-1 block w-full font-mono text-xs" value={seed.addr} onChange={(event) => patchSeed(index, { addr: event.target.value })} disabled={busy} placeholder="203.0.113.10:51820" /></label>
+            <label className="block text-xs text-slate-300">{tn('net.profiles.seedAddr', { index: index + 1 })}<input className="console-input mt-1 block w-full font-mono text-xs" value={seed.addr} onChange={(event) => patchSeed(index, { addr: event.target.value })} disabled={busy} placeholder="203.0.113.10:52018" /></label>
             <label className="block text-xs text-slate-300">{tn('net.profiles.seedNodeId', { index: index + 1 })}<input className="console-input mt-1 block w-full font-mono text-xs" value={seed.nodeId} onChange={(event) => patchSeed(index, { nodeId: event.target.value })} disabled={busy} /></label>
           </div>
         </div>)}

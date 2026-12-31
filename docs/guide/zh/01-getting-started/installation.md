@@ -26,9 +26,20 @@
 - 或从源码构建：先构建前端 `cd ui && npm ci && npm run build`，再 `cargo build --release -p mobihop`，产物为 `target/release/mobihop`。
 - Linux 容器用户可直接使用 `deploy/docker-compose.node.yml`，无需在宿主手动安装。
 
-### 方式 C：群晖 / NAS 与容器
+### 方式 C：群晖 DSM root 安装包 / NAS 与容器
 
-- 群晖 DSM 7.x 可使用 root 安装包（`mobihop-relay` 之外的节点服务由 rc.d 管理），或 Container Manager 加载离线镜像。详细步骤见 [Docker 与 NAS](../04-self-hosting-and-ops/docker-and-nas.md)。
+群晖 DSM 7.x 有两种方式：
+
+- 支持 Container Manager 的机型使用 Docker 离线镜像 / Compose，步骤见 [Docker 与 NAS](../04-self-hosting-and-ops/docker-and-nas.md)。
+- 不支持 Container Manager 的机型（常见于 armv7 低端机型）使用 DSM root 安装包。登录 NAS 后执行：
+
+  ```sh
+  tar xzf MobiHop-<版本>-dsm-<架构>.tar.gz
+  cd MobiHop-<版本>-dsm-<架构>
+  sudo sh install.sh
+  ```
+
+  安装后访问 `http://<NAS-IP>:19900/`（Token 位于 `/volume1/mobihop/data/mhop-rpc.token`），或编辑 `/volume1/mobihop/node.toml` 配置组网，然后执行 `sudo sh /usr/local/etc/rc.d/mobihop.sh restart`。完整步骤、文件路径、服务控制与 Seed/WSS 组网示例见 [Docker 与 NAS](../04-self-hosting-and-ops/docker-and-nas.md)。
 
 ## 预期结果与验证
 

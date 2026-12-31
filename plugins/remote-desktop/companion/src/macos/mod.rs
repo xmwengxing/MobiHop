@@ -8,3 +8,5 @@ pub mod device_account;
 pub mod encode;
 pub mod input;
 pub mod screen;
+pub mod viewer;
+pub mod vt_dec;

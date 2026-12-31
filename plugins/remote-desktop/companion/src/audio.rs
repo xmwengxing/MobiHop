@@ -483,6 +483,42 @@ impl SilenceKeepalive {
     }
 }
 
+/// 按会话实例持有的播放音量/静音控制（跨平台共用，避免多查看器窗口互覆盖）。
+#[derive(Debug)]
+pub struct PlayerControl {
+    volume: std::sync::atomic::AtomicU32,
+    muted: std::sync::atomic::AtomicBool,
+}
+
+impl Default for PlayerControl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PlayerControl {
+    pub fn new() -> Self {
+        Self {
+            volume: std::sync::atomic::AtomicU32::new(100),
+            muted: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+    pub fn set_volume(&self, percent: u32) {
+        self.volume
+            .store(percent.min(100), std::sync::atomic::Ordering::Relaxed);
+    }
+    pub fn set_muted(&self, muted: bool) {
+        self.muted
+            .store(muted, std::sync::atomic::Ordering::Relaxed);
+    }
+    pub fn volume(&self) -> u32 {
+        self.volume.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub fn is_muted(&self) -> bool {
+        self.muted.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

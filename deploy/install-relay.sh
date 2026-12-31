@@ -6,7 +6,7 @@
 #
 # 用法：
 #   sudo bash deploy/install-relay.sh --binary target/release/mobihop-relay \
-#        --public-addr 203.0.113.10:51820
+#        --public-addr 203.0.113.10:52018
 #   sudo bash deploy/install-relay.sh --relay-only              # 零知识盲中继（无令牌）
 #   sudo bash deploy/install-relay.sh --token <已有令牌>        # 与客户端已有令牌对齐
 #
@@ -15,7 +15,7 @@
 #                        （默认 /usr/local/bin/mobihop-relay，不存在则回退 ./target/release/mobihop-relay）
 #   --relay-only         盲中继（--relay-only，不生成也不接受令牌）
 #   --token TOKEN        令牌中继的准入令牌（≥ 8 字节；不给则由 --init 生成并落盘复用）
-#   --listen ADDR        UDP 监听地址（默认 0.0.0.0:51820）
+#   --listen ADDR        UDP 监听地址（默认 0.0.0.0:52018）
 #   --tcp-listen ADDR    TCP 监听地址（默认与 --listen 同端口，实现 UDP + TCP 双协议中继）
 #   --no-tcp             关闭 TCP 监听，仅监听 UDP
 #   --public-addr ADDR   对外地址 IP:端口（默认：本机首个非回环 IPv4 + --listen 的端口）
@@ -39,7 +39,7 @@ BIN_SRC=""
 BIN_DST="/usr/local/bin/mobihop-relay"
 RELAY_ONLY=0
 TOKEN=""
-LISTEN="0.0.0.0:51820"
+LISTEN="0.0.0.0:52018"
 TCP_LISTEN=""
 DISABLE_TCP=0
 PUBLIC_ADDR=""
