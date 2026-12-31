@@ -7,6 +7,55 @@
     <meta name="color-scheme" content="light dark" />
     <meta name="description" content="MobiHop 完整 WebUI — 节点网格 / 路由 / 安全 / 诊断 / 智能体协同 / 插件 / 服务与兼容项" />
     <title>MobiHop · 控制台</title>
+    <script>
+      // 部分 Android WebView 会将 vh/dvh 解析为 0；用实际可视高度像素值兜底。
+      (function () {
+        function syncAppHeight() {
+          var height = window.innerHeight || document.documentElement.clientHeight || 0;
+          if (height > 0) {
+            document.documentElement.style.setProperty('--mh-app-height', height + 'px');
+          }
+        }
+        window.__mhSyncAppHeight = syncAppHeight;
+        syncAppHeight();
+        window.addEventListener('resize', syncAppHeight, { passive: true });
+        window.addEventListener('orientationchange', function () {
+          setTimeout(syncAppHeight, 120);
+        });
+        window.addEventListener('load', syncAppHeight);
+        document.addEventListener('DOMContentLoaded', function () {
+          syncAppHeight();
+          setTimeout(syncAppHeight, 80);
+          setTimeout(syncAppHeight, 400);
+        });
+
+        // Android WebView 不原生支持 <a download> 的 blob/data 下载；经原生桥保存到下载目录。
+        var originalAnchorClick = HTMLAnchorElement.prototype.click;
+        HTMLAnchorElement.prototype.click = function () {
+          try {
+            var href = this.href || '';
+            var bridge = window.MobiHopAndroid;
+            if (this.hasAttribute('download') && bridge && typeof bridge.saveBase64Download === 'function'
+              && (href.indexOf('blob:') === 0 || href.indexOf('data:') === 0)) {
+              var filename = this.getAttribute('download') || 'mobihop-download.bin';
+              fetch(href).then(function (response) { return response.blob(); }).then(function (blob) {
+                var reader = new FileReader();
+                reader.onload = function () {
+                  var dataUrl = String(reader.result || '');
+                  var comma = dataUrl.indexOf(',');
+                  if (comma > 0) {
+                    bridge.saveBase64Download(filename, blob.type || 'application/octet-stream', dataUrl.slice(comma + 1));
+                  }
+                };
+                reader.readAsDataURL(blob);
+              }).catch(function () {});
+              return;
+            }
+          } catch (e) {}
+          return originalAnchorClick.apply(this, arguments);
+        };
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

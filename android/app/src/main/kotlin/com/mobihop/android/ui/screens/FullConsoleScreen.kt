@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.AlertDialog
@@ -201,6 +202,10 @@ fun FullConsoleScreen(
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             settings.useWideViewPort = true
             settings.loadWithOverviewMode = true
+            // 保持 1:1 文本缩放，避免系统字体倍率把已适配手机宽度的控制台撑出横向滚动。
+            settings.textZoom = 100
+            // 前端 downloadText/downloadBlob 经此桥保存到「下载/MobiHop」，解决 WebView 不支持 blob 下载。
+            addJavascriptInterface(ConsoleDownloadBridge(context.applicationContext), "MobiHopAndroid")
 
             webChromeClient = object : WebChromeClient() {
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -249,11 +254,14 @@ fun FullConsoleScreen(
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     canGoBack = view?.canGoBack() == true
-                    // 确保页面重新加载后 localStorage 仍保持同源令牌一致。
+                    // 确保页面重新加载后 localStorage 仍保持同源令牌一致，并同步可视高度变量。
                     if (url != null && ConsoleLoopbackGuard.isAllowedLoopbackConsoleUrl(url, normalizedRoot)) {
                         val quotedToken = ConsoleLoopbackGuard.jsQuote(token)
                         view?.evaluateJavascript(
-                            "try{if(!localStorage.getItem('mhop.token')){localStorage.setItem('mhop.token',$quotedToken);}}catch(e){}",
+                            "try{if(!localStorage.getItem('mhop.token')){localStorage.setItem('mhop.token',$quotedToken);}" +
+                                "if(window.__mhSyncAppHeight){window.__mhSyncAppHeight();}" +
+                                "else{document.documentElement.style.setProperty('--mh-app-height',(window.innerHeight||document.documentElement.clientHeight||0)+'px');}}" +
+                                "catch(e){}",
                             null,
                         )
                     }
@@ -293,6 +301,19 @@ fun FullConsoleScreen(
         topBar = {
             TopAppBar(
                 title = { Text("完整控制台", fontWeight = FontWeight.SemiBold) },
+                navigationIcon = {
+                    IconButton(
+                        onClick = {
+                            if (webView.canGoBack()) {
+                                webView.goBack()
+                            } else {
+                                onClose()
+                            }
+                        },
+                    ) {
+                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回上一页")
+                    }
+                },
                 actions = {
                     TextButton(onClick = { showSplitTunnel = true }) {
                         Text(

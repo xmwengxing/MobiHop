@@ -156,10 +156,20 @@
   --mhop-canvas-pill-border: rgba(148, 163, 184, 0.28);
 }
 
+:root {
+  /*
+   * 应用可视高度：现代浏览器由 100vh 兜底，运行时由 index.html 内联脚本用
+   * window.innerHeight 的像素值覆盖（兼容部分旧版 Android WebView 将 vh/dvh
+   * 解析为 0 的问题）。
+   */
+  --mh-app-height: 100vh;
+}
+
 html,
 body,
 #root {
   height: 100%;
+  min-height: var(--mh-app-height);
 }
 
 body {
@@ -235,7 +245,7 @@ body {
   --console-active: #163b40;
 }
 
-.console-web { display: grid; grid-template-columns: 212px minmax(0, 1fr); height: 100dvh; min-width: 0; }
+.console-web { display: grid; grid-template-columns: 212px minmax(0, 1fr); height: var(--mh-app-height); min-width: 0; }
 .console-rail { display: flex; min-height: 0; flex-direction: column; gap: 14px; overflow: auto; border-right: 1px solid var(--console-border); padding: 14px 12px; background: var(--color-mhop-surface); }
 .console-rail > * { flex-shrink: 0; }
 .console-rail > .console-brand, .console-rail > .console-link { border-bottom: 1px solid var(--console-border); padding: 6px 7px 12px; }
@@ -268,7 +278,7 @@ body {
 .console-status { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--console-border); border-radius: 24px; padding: 3px 8px; color: var(--console-muted); font-size: 12px; }
 .console-status[data-online='true'] { border-color: var(--mhop-online-border); background: var(--mhop-online-bg); color: var(--mhop-online-fg); }
 .console-status > span { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
-.console-work { flex: 1; overflow: auto; min-height: 0; min-width: 0; }
+.console-work { flex: 1; overflow: auto; min-height: 0; min-width: 0; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
 .console-content { max-width: 1540px; min-width: 0; margin-inline: auto; padding: 14px clamp(14px, 2.5vw, 38px) 36px; }
 .console-content :where(section, article, aside, select, input, textarea) { min-width: 0; }
 .console-page-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; margin-bottom: 12px; }
@@ -453,15 +463,15 @@ details.console-card > :not(summary) {
 .console-search-results > a > span { color: var(--console-muted); }
 .console-skip { position: fixed; top: 5px; left: 5px; z-index: 70; transform: translateY(-130%); padding: 6px 9px; border-radius: 7px; background: var(--color-mhop-panel); color: var(--console-accent); }
 .console-skip:focus { transform: none; }
-.console-dialog { position: fixed; inset: 0; width: calc(100% - 24px); max-height: calc(100dvh - 24px); margin: auto; padding: 0; overflow: hidden; border: 1px solid var(--mhop-dialog-border); border-radius: 13px; background: var(--color-mhop-panel); color: var(--mhop-heading-fg); box-shadow: 0 16px 55px var(--mhop-dialog-shadow); }
+.console-dialog { position: fixed; inset: 0; width: calc(100% - 24px); max-height: calc(var(--mh-app-height) - 24px); margin: auto; padding: 0; overflow: hidden; border: 1px solid var(--mhop-dialog-border); border-radius: 13px; background: var(--color-mhop-panel); color: var(--mhop-heading-fg); box-shadow: 0 16px 55px var(--mhop-dialog-shadow); }
 .console-dialog::backdrop { background: var(--mhop-backdrop); }
-.console-dialog-right { inset: 0 0 0 auto; width: min(440px, 100%); max-height: 100dvh; height: 100dvh; margin: 0; border-radius: 13px 0 0 13px; }
+.console-dialog-right { inset: 0 0 0 auto; width: min(440px, 100%); max-height: var(--mh-app-height); height: var(--mh-app-height); margin: 0; border-radius: 13px 0 0 13px; }
 .console-dialog-right > div { height: 100%; }
-.console-dialog-bottom { inset: auto 0 0; width: min(600px, 100%); max-height: min(76dvh, 650px); margin: auto auto 0; border-radius: 13px 13px 0 0; }
+.console-dialog-bottom { inset: auto 0 0; width: min(600px, 100%); max-height: min(calc(var(--mh-app-height) * 0.76), 650px); margin: auto auto 0; border-radius: 13px 13px 0 0; }
 body:has(.console-dialog[open]) { overflow: hidden; }
-.console-gui-stage { display: grid; place-items: start center; min-height: 100dvh; padding: 12px; }
-.console-gui { display: flex; flex-direction: column; width: min(100%, 600px); height: min(760px, calc(100dvh - 24px)); overflow: hidden; border: 1px solid var(--console-border); border-radius: 13px; background: var(--color-mhop-surface); }
-.console-gui[data-desktop='true'] { width: 100%; height: 100dvh; border: 0; border-radius: 0; }
+.console-gui-stage { display: grid; place-items: start center; min-height: var(--mh-app-height); padding: 12px; }
+.console-gui { display: flex; flex-direction: column; width: min(100%, 600px); height: min(760px, calc(var(--mh-app-height) - 24px)); overflow: hidden; border: 1px solid var(--console-border); border-radius: 13px; background: var(--color-mhop-surface); }
+.console-gui[data-desktop='true'] { width: 100%; height: var(--mh-app-height); border: 0; border-radius: 0; }
 .console-gui-stage:has(.console-gui[data-desktop='true']) { padding: 0; }
 .console-topbar-gui { justify-content: space-between; padding-inline: 11px; }
 .console-topbar-gui .console-status { margin-right: auto; }
@@ -476,14 +486,22 @@ body:has(.console-dialog[open]) { overflow: hidden; }
   .console-rail, .console-breadcrumb { display: none; }
   .console-mobile-menu, .console-mobile-brand { display: inline-flex !important; }
   .console-mobile-brand { margin-right: auto; align-items: center; gap: 6px; font-weight: 700; }
-  .console-topbar { padding-inline: 12px; }
+  .console-topbar { padding: 8px 10px; gap: 6px; }
+  .console-content { padding: 12px 12px 32px; }
+  .console-page-title { margin-bottom: 10px; }
+  .console-card { padding: 12px; }
+  .console-dialog-right { width: min(100%, 420px); }
 }
 @media (max-width: 590px) {
   .console-topbar:not(.console-topbar-gui) :is(kbd, .console-status[data-online='true']) { display: none; }
+  .console-topbar:not(.console-topbar-gui) .console-button { padding-inline: 8px; font-size: 12px; }
   .console-topbar-gui .console-button { padding-inline: 7px; font-size: 12px; }
-  .console-content { padding-top: 17px; }
+  .console-content { padding-top: 14px; }
+  .console-dialog { width: calc(100% - 16px); max-height: calc(var(--mh-app-height) - 16px); border-radius: 12px; }
+  .console-dialog-right { width: 100%; border-radius: 0; }
+  .console-dialog-bottom { max-height: calc(var(--mh-app-height) * 0.85); }
   .console-gui-stage { padding: 0; }
-  .console-gui { height: 100dvh; border-radius: 0; }
+  .console-gui { height: var(--mh-app-height); border-radius: 0; }
 }
 
 /*

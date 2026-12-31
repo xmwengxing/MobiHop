@@ -61,7 +61,7 @@ export default function PluginWindowView() {
 
   if (closed) {
     return (
-      <div className="flex h-dvh items-center justify-center bg-slate-950 p-6 text-center">
+      <div className="flex h-screen items-center justify-center bg-slate-950 p-6 text-center">
         <p className="max-w-md text-sm text-slate-300">
           {t('common.pluginWindow.closed')}
         </p>
@@ -71,7 +71,7 @@ export default function PluginWindowView() {
 
   if (error) {
     return (
-      <div className="flex h-dvh items-center justify-center bg-slate-950 p-6">
+      <div className="flex h-screen items-center justify-center bg-slate-950 p-6">
         <div className="max-w-md space-y-3 text-center">
           <ShieldAlert aria-hidden="true" className="mx-auto h-6 w-6 text-rose-300" />
           <p role="alert" className="text-sm text-rose-200">
@@ -91,7 +91,7 @@ export default function PluginWindowView() {
 
   if (!plugin || !session) {
     return (
-      <div className="flex h-dvh items-center justify-center gap-2 bg-slate-950 text-sm text-slate-300">
+      <div className="flex h-screen items-center justify-center gap-2 bg-slate-950 text-sm text-slate-300">
         <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" />
         {t('common.pluginWindow.opening')}
       </div>
@@ -99,7 +99,7 @@ export default function PluginWindowView() {
   }
 
   return (
-    <main className="h-dvh bg-slate-950 p-3 sm:p-4">
+    <main className="h-screen bg-slate-950 p-3 sm:p-4">
       <Suspense
         fallback={
           <div role="status" className="flex h-full items-center justify-center gap-2 text-sm text-slate-300">

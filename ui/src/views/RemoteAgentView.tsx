@@ -1340,7 +1340,7 @@ export function RemoteAgentView({ tab = 'workspace', socket }: RemoteAgentViewPr
     <div
       className={
         fullscreen
-          ? 'fixed inset-0 z-50 flex h-[100dvh] max-h-[100dvh] flex-col gap-3 overflow-hidden bg-[var(--mhop-body-bg)] p-4'
+          ? 'fixed inset-0 z-50 flex h-screen max-h-screen flex-col gap-3 overflow-hidden bg-[var(--mhop-body-bg)] p-4'
           : 'space-y-4'
       }
     >
