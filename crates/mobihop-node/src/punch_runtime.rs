@@ -2482,11 +2482,11 @@ fn encode_punch_frame_v(
     Some(Bytes::from(buf))
 }
 
-/// 编码打洞载荷；候选过多时先剔除不可直连的 Host/Relayed，直到不超过安全载荷。
+/// 编码打洞载荷；候选过多时按「Relayed → 尾部 ServerReflexive → 尾部 Host」裁剪。
 ///
-/// 候选列表按优先级降序排列（Host > Reflexive > Relayed）；从尾部直接裁剪会
-/// 先丢掉反射候选，导致对端只拿到私有/中继地址，打洞永远无法成立。这里优先
-/// 保留 `ServerReflexive`，只有全部是反射候选时才继续从尾部压缩喷洒项。
+/// 候选列表按优先级降序排列（Host > Reflexive > Relayed）。Host 是同 LAN/同上游 NAT
+/// 直连的关键快路径，不能因为前面塞满 NAT 端口喷洒项就优先被删掉；同时仍按尾部优先
+/// 压缩喷洒项，保留靠前的基准反射候选与首个探测目标。
 fn encode_punch_payload(msg: &PunchMessage) -> Option<Vec<u8>> {
     let payload = encode_msg(msg).ok()?;
     if payload.len() <= MAX_PUNCH_PAYLOAD {
@@ -2499,14 +2499,18 @@ fn encode_punch_payload(msg: &PunchMessage) -> Option<Vec<u8>> {
     };
     let mut kept = candidates.clone();
     while !kept.is_empty() {
-        if let Some(pos) = kept
+        let removable = kept
             .iter()
-            .rposition(|c| c.kind != CandidateKind::ServerReflexive)
-        {
-            kept.remove(pos);
-        } else {
-            kept.pop();
-        }
+            .rposition(|c| c.kind == CandidateKind::Relayed)
+            .or_else(|| {
+                kept.iter()
+                    .rposition(|c| c.kind == CandidateKind::ServerReflexive)
+            })
+            .or_else(|| kept.iter().rposition(|c| c.kind == CandidateKind::Host));
+        let Some(pos) = removable else {
+            break;
+        };
+        kept.remove(pos);
         if kept.is_empty() {
             break;
         }
@@ -2624,6 +2628,53 @@ mod tests {
         };
         assert!(!kept.is_empty());
         assert_eq!(kept[0], candidates[0]);
+    }
+
+    #[test]
+    fn punch_payload_keeps_host_when_reflexive_spray_exceeds_budget() {
+        let host = Candidate::new(
+            CandidateAddr::V4 {
+                ip: [192, 168, 31, 8],
+                port: 52018,
+            },
+            CandidateKind::Host,
+        );
+        let mut candidates = vec![host.clone()];
+        // 模拟多 STUN 映射端点 × 端口喷洒：60 个反射候选会超过 1200B 载荷上限。
+        for port in 40000..40060u16 {
+            candidates.push(Candidate::new(
+                CandidateAddr::V4 {
+                    ip: [203, 0, 113, 9],
+                    port,
+                },
+                CandidateKind::ServerReflexive,
+            ));
+        }
+        let msg = PunchMessage::PunchReply {
+            from: NodeId([1; 8]),
+            candidates: candidates.clone(),
+            nonce: 7,
+        };
+        let encoded = encode_punch_payload(&msg).expect("payload");
+        assert!(encoded.len() <= MAX_PUNCH_PAYLOAD, "{}B", encoded.len());
+        let decoded: PunchMessage = decode_msg(&encoded).expect("decode");
+        let PunchMessage::PunchReply {
+            candidates: kept, ..
+        } = decoded
+        else {
+            panic!("not a reply");
+        };
+        assert!(
+            kept.iter()
+                .any(|c| c.kind == CandidateKind::Host && c.addr == host.addr),
+            "裁剪喷洒反射候选时不得丢掉 Host 快路径候选: {:?}",
+            kept
+        );
+        assert!(
+            kept.iter()
+                .any(|c| c.kind == CandidateKind::ServerReflexive),
+            "裁剪后仍需保留反射候选"
+        );
     }
 
     fn xor_mapped_attribute(mapped: CandidateAddr, txid: &[u8; 12]) -> Vec<u8> {

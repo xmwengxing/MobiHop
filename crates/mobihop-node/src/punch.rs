@@ -49,6 +49,21 @@ pub const DEFAULT_HARD_SYM_BATCH: u16 = 40;
 /// 多 STUN 端口增量的上限（防止随机分配型 NAT 把回退 `skip` 推得过大）。
 const MAX_STUN_PORT_STEP: u16 = 16;
 
+/// 是否属于可从未通告源地址学习的本地/NAT 网关地址（私有、CGNAT 100.64/10、
+/// 链路本地；IPv6 ULA / link-local）。公网未知源不在此列，继续拒绝。
+fn is_learnable_nat_source(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private() || v4.is_link_local() || (o[0] == 100 && (64..=127).contains(&o[1]))
+        }
+        IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 fn median_u16(values: &[u16]) -> Option<u16> {
     if values.is_empty() {
         return None;
@@ -1097,10 +1112,25 @@ impl PunchCoordinator {
         let window = self.cfg.window_ms;
         let local_len = self.local.len();
         let reply_candidates = self.local_candidates_for(from);
+        // PunchRequest/Reply 受 MAX_PUNCH_PAYLOAD 限制，对端可能只带精简候选而丢掉
+        // Host；这里不要把已知的 LAN Host 冲掉，否则同网段/同上游 NAT 的直连路径
+        // 会在下一轮悄悄失效，表现为「偶发直连后又掉回中继」。
+        let merged_candidates = {
+            let mut merged = candidates.clone();
+            if let Some(existing) = self.peers.get(&from) {
+                for c in &existing.remote {
+                    if c.kind == CandidateKind::Host && !merged.iter().any(|x| x.addr == c.addr) {
+                        merged.push(c.clone());
+                    }
+                }
+            }
+            merged
+        };
         let entry = self
             .peers
             .entry(from)
             .or_insert_with(|| PeerPunch::new(now, cooldown, window));
+        let was_direct = entry.acked && entry.sm.state() == ConnState::Direct;
         tracing::debug!(
             %from,
             total = candidates.len(),
@@ -1119,7 +1149,7 @@ impl PunchCoordinator {
             sync_delay_ms = ?sync_delay_ms,
             "收到 PunchRequest 候选"
         );
-        entry.remote = candidates.clone();
+        entry.remote = merged_candidates;
         // 新协议携带相对同步延迟 `sync_delay_ms`：基于本机时钟偏移，彻底免疫双端墙钟不同步；
         // 旧节点不携带该字段时退回绝对 `punch_at_ms`（并钳位在本机 `window` 内防无限空等）。
         entry.punch_at_ms = match sync_delay_ms {
@@ -1130,13 +1160,18 @@ impl PunchCoordinator {
         };
         entry.nonce = *nonce;
         entry.started_ms = now;
-        entry.acked = false;
-        entry.reply_received = false;
-        // 同理：响应方也要重开发现态，否则上一轮失败后的 Ack 永远无法让状态机回到 Direct。
-        entry.sm.on(ConnEvent::StartDiscovery);
-        entry
-            .sm
-            .on(ConnEvent::CandidatesCollected { count: local_len });
+        // 已确认直连的对端仍会周期性发 PunchRequest（例如对端刚重启/刚抖动）。
+        // 此时只刷新 nonce 以便回 Ack/探测回包，不能把本端已验证的 Direct 状态清零：
+        // 否则对端未升级成功时本端也会在 timeout 后掉回中继，并反复重建直连链路。
+        if !was_direct {
+            entry.acked = false;
+            entry.reply_received = false;
+            // 响应方也要重开发现态，否则上一轮失败后的 Ack 永远无法让状态机回到 Direct。
+            entry.sm.on(ConnEvent::StartDiscovery);
+            entry
+                .sm
+                .on(ConnEvent::CandidatesCollected { count: local_len });
+        }
         Some(PunchMessage::PunchReply {
             from: self.self_id,
             candidates: reply_candidates,
@@ -1165,7 +1200,13 @@ impl PunchCoordinator {
         if entry.nonce != *nonce {
             return false;
         }
-        entry.remote = candidates.clone();
+        let mut merged = candidates.clone();
+        for c in &entry.remote {
+            if c.kind == CandidateKind::Host && !merged.iter().any(|x| x.addr == c.addr) {
+                merged.push(c.clone());
+            }
+        }
+        entry.remote = merged;
         entry.reply_received = true;
         true
     }
@@ -1394,7 +1435,21 @@ impl PunchCoordinator {
         let targets = self.direct_probe_targets(from);
         let exact = targets.contains(&observed_src);
         let same_public_ip = targets.iter().any(|t| t.ip() == observed_src.ip());
-        if !exact && !same_public_ip {
+        // 中继转发的 Ack 源地址是中继服务器，绝不能作为直连证据。
+        let from_relay_ip = self.peers.get(&from).is_some_and(|entry| {
+            entry.remote.iter().any(|c| {
+                c.kind == CandidateKind::Relayed
+                    && SocketAddr::from(c.addr).ip() == observed_src.ip()
+            })
+        });
+        // 允许 nonce 匹配的 Ack 从「未预先通告但真实可达」的内网/NAT 网关源地址回来：
+        // 常见于非对称 NAT / 宿主机双网卡（VMnet）/ 二级路由源地址转换——
+        // 探测包能到达对端，对端从同一路径回 Ack，但源地址是 NAT 后的网关私有地址，
+        // 不等于对端通告的 Host/STUN 候选。之前只放行「同 IP 不同端口」会拒绝这类
+        // Ack，导致单边升级、几秒后直连静默回落中继并反复横跳。
+        // 只学习私有/CGNAT/链路本地源，公网陌生地址仍拒绝，避免被任意第三方污染直连地址。
+        let learnable_source = !from_relay_ip && is_learnable_nat_source(observed_src.ip());
+        if !exact && !same_public_ip && !learnable_source {
             return false;
         }
         let Some(entry) = self.peers.get_mut(&from) else {
@@ -1862,6 +1917,190 @@ mod tests {
             direct
         ));
         assert_eq!(c.direct_addr(peer), Some(direct));
+    }
+
+    #[test]
+    fn ack_from_nat_learned_source_validates_direct() {
+        let (mut c, peer, nonce) = punch_with_candidates();
+        // 二级路由/VM NAT 场景：探测能到达对端，但 Ack 的真实源地址是 NAT 后的
+        // 网关地址，不在对端通告的 Host/STUN 候选内。nonce 校验通过后应学习该地址，
+        // 否则只能单边升级并很快回落中继。
+        let learned: SocketAddr = SocketAddr::from(([192, 168, 1, 1], 40123));
+        assert!(c.on_ack(
+            peer,
+            &PunchMessage::PunchAck {
+                from: peer,
+                nonce,
+                observed: None,
+            },
+            learned
+        ));
+        assert_eq!(c.direct_addr(peer), Some(learned));
+        assert!(c.is_direct(peer));
+    }
+
+    #[test]
+    fn asymmetric_double_nat_path_validates_both_sides_via_learned_gateway_source() {
+        // 现场拓扑：Surface 在二级路由 LAN(192.168.31.8)，Win 直连光猫 LAN(192.168.1.5)；
+        // Surface 能访问 Win 的 Host，但 Win 侧看到的源地址是二级路由 NAT 后的网关地址。
+        let surface_id = nid(1);
+        let win_id = nid(2);
+        let mut surface = PunchCoordinator::new(surface_id, vec![v4([192, 168, 31, 8], 52018)], 0);
+        let mut win = PunchCoordinator::new(win_id, vec![v4([192, 168, 1, 5], 52018)], 0);
+        assert!(surface.add_reflexive(v4([27, 154, 155, 21], 17449)));
+        assert!(win.add_reflexive(v4([27, 154, 155, 21], 21275)));
+
+        let request = surface.start_punch(win_id);
+        let nonce = match &request {
+            PunchMessage::PunchRequest { nonce, .. } => *nonce,
+            other => panic!("期望 PunchRequest，实际 {other:?}"),
+        };
+        let reply = win
+            .on_punch_request(surface_id, &request)
+            .expect("Win 应回 PunchReply");
+        assert!(surface.on_punch_reply(win_id, &reply));
+
+        // Surface 探测 Win 的 Host 192.168.1.5:52018；Win 看到的源是二级路由网关地址。
+        let nat_gateway_source: SocketAddr = SocketAddr::from(([192, 168, 1, 1], 45000));
+        let ack_to_surface = win
+            .on_probe(
+                surface_id,
+                &PunchMessage::PunchProbe {
+                    from: surface_id,
+                    nonce,
+                },
+                nat_gateway_source,
+            )
+            .expect("Win 应回 Ack");
+        assert!(surface.on_ack(win_id, &ack_to_surface, sa("192.168.1.5:52018")));
+        assert!(surface.is_direct(win_id));
+
+        // Surface 对 Win 的探测回发 Ack，经二级路由 conntrack 从 nat_gateway_source 回到 Win。
+        let ack_to_win = surface
+            .on_probe(
+                win_id,
+                &PunchMessage::PunchProbe {
+                    from: win_id,
+                    nonce,
+                },
+                sa("192.168.1.5:52018"),
+            )
+            .expect("Surface 应回 Ack");
+        assert!(
+            win.on_ack(surface_id, &ack_to_win, nat_gateway_source),
+            "Win 必须接受来自网关 NAT 源地址的 Ack 并学习该直连地址"
+        );
+        assert!(win.is_direct(surface_id));
+        assert_eq!(win.direct_addr(surface_id), Some(nat_gateway_source));
+
+        // 对端再次发 PunchRequest 时，两端已验证的直连状态不能被打回未验证。
+        let next = PunchMessage::PunchRequest {
+            from: surface_id,
+            candidates: vec![Candidate::new(
+                v4([27, 154, 155, 21], 17449),
+                CandidateKind::ServerReflexive,
+            )],
+            punch_at_ms: 0,
+            nonce: nonce.wrapping_add(1),
+            sync_delay_ms: Some(60),
+        };
+        assert!(win.on_punch_request(surface_id, &next).is_some());
+        assert!(win.is_direct(surface_id), "Win 已验证直连不应被新请求清零");
+    }
+
+    #[test]
+    fn punch_request_does_not_clear_verified_direct_state() {
+        let (mut c, peer, nonce) = punch_with_candidates();
+        let direct: SocketAddr = SocketAddr::from(([203, 0, 113, 9], 51850));
+        assert!(c.on_ack(
+            peer,
+            &PunchMessage::PunchAck {
+                from: peer,
+                nonce,
+                observed: None,
+            },
+            direct
+        ));
+        assert!(c.is_direct(peer));
+
+        let new_nonce = nonce.wrapping_add(1);
+        let request = PunchMessage::PunchRequest {
+            from: peer,
+            candidates: vec![Candidate::new(
+                v4([203, 0, 113, 9], 51850),
+                CandidateKind::ServerReflexive,
+            )],
+            punch_at_ms: 0,
+            nonce: new_nonce,
+            sync_delay_ms: Some(60),
+        };
+        assert!(c.on_punch_request(peer, &request).is_some());
+        assert!(
+            c.is_direct(peer),
+            "已直连对端重新发 PunchRequest 时不得把本端 Direct 状态清零"
+        );
+        assert_eq!(c.state(peer), ConnState::Direct);
+        assert!(
+            c.on_probe(
+                peer,
+                &PunchMessage::PunchProbe {
+                    from: peer,
+                    nonce: new_nonce,
+                },
+                direct
+            )
+            .is_some(),
+            "新 nonce 仍需能回 Ack/探测回包，帮助对端校验"
+        );
+    }
+
+    #[test]
+    fn punch_messages_preserve_seeded_lan_host() {
+        let local_host = v4([192, 168, 1, 10], 51820);
+        let peer = nid(2);
+        let peer_host = Candidate::new(v4([192, 168, 31, 8], 52018), CandidateKind::Host);
+        let suffix_only_reflexive = vec![Candidate::new(
+            v4([203, 0, 113, 9], 50000),
+            CandidateKind::ServerReflexive,
+        )];
+
+        // 响应方收到精简 PunchRequest：之前描述符里学到的 Host 不能丢。
+        let mut responder = PunchCoordinator::new(nid(1), vec![local_host], 0);
+        assert!(responder.seed_remote_candidates(peer, std::slice::from_ref(&peer_host)));
+        let request = PunchMessage::PunchRequest {
+            from: peer,
+            candidates: suffix_only_reflexive.clone(),
+            punch_at_ms: 0,
+            nonce: 7,
+            sync_delay_ms: Some(60),
+        };
+        assert!(responder.on_punch_request(peer, &request).is_some());
+        assert!(
+            responder
+                .probe_targets(peer)
+                .contains(&sa("192.168.31.8:52018")),
+            "PunchRequest 覆盖候选后仍应保留已学到的 LAN Host"
+        );
+
+        // 发起方收到精简 PunchReply：同样不能冲掉已 seed 的 Host。
+        let mut initiator = PunchCoordinator::new(nid(1), vec![local_host], 0);
+        let nonce = match initiator.start_punch(peer) {
+            PunchMessage::PunchRequest { nonce, .. } => nonce,
+            other => panic!("期望 PunchRequest，实际 {other:?}"),
+        };
+        assert!(initiator.seed_remote_candidates(peer, &[peer_host]));
+        let reply = PunchMessage::PunchReply {
+            from: peer,
+            candidates: suffix_only_reflexive,
+            nonce,
+        };
+        assert!(initiator.on_punch_reply(peer, &reply));
+        assert!(
+            initiator
+                .probe_targets(peer)
+                .contains(&sa("192.168.31.8:52018")),
+            "PunchReply 覆盖候选后仍应保留已学到的 LAN Host"
+        );
     }
 
     #[test]
