@@ -332,8 +332,20 @@ test("设置页补齐 Phase 2~4 启动项入口：多端观摩、分辨率跟随
   assert.ok(appJs.includes("args.zakoDisplayMode = zako.value"), "被控启动参数缺少 zakoDisplayMode");
   assert.ok(appJs.includes("liveHost.shared_dir_names"), "设置页未对比运行中共享目录");
   assert.ok(appJs.includes("liveHost.zako_display_mode"), "设置页未对比运行中 ZakoDisplay 模式");
-  assert.ok(manifest.includes('version = "0.11.85"'), "插件版本应统一为 0.11.85");
-  assert.ok(html.includes("v0.11.85") && !html.includes("0.11.84"), "UI 版本号未刷新");
+  assert.ok(manifest.includes('version = "0.11.86"'), "插件版本应统一为 0.11.86");
+  assert.ok(html.includes("v0.11.86") && !html.includes("0.11.85"), "UI 版本号未刷新");
+  const settingsHtml = html.match(/<section[^>]*id="page-settings"[\s\S]*?<\/section>/)?.[0] || "";
+  assert.ok(settingsHtml.length > 0, "缺少设置页 HTML");
+  assert.equal(
+    (settingsHtml.match(/<div\b/g) || []).length,
+    (settingsHtml.match(/<\/div>/g) || []).length,
+    "设置页 div 容器未闭合（会导致勾选项横向嵌套溢出）",
+  );
+  assert.equal(
+    (settingsHtml.match(/<div class="check-row">/g) || []).length,
+    (settingsHtml.match(/<input type="checkbox"/g) || []).length,
+    "设置页每个勾选项都应有独立的 check-row 容器",
+  );
   assert.equal(preferredViewerMode({}, "Win32"), "native");
   assert.equal(preferredViewerMode({}, "MacIntel"), "native");
   assert.equal(preferredViewerMode({}, "Linux x86_64"), "app");

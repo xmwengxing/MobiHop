@@ -1,9 +1,9 @@
 [package]
 name = "mobihop-rd-companion"
-version = "0.11.85"
+version = "0.11.86"
 edition = "2021"
 license = "AGPL-3.0-only"
-description = "MobiHop 远程桌面 native companion (v0.11.85: macOS native viewer switches from AVSampleBufferDisplayLayer to zero-copy Metal CAMetalLayer with CGImage fallback, VideoToolbox Metal-compatible BGRA/NV12/P010 output, serialized static HEVC HW probe without VTIsHardwareDecodeSupported false-negative gating, and subprocess diagnostic logging; retains legacy/hybrid HEVC GPU gating, async overlay command dispatch, 2 GiB/2048-entry clipboard sync, lock-screen Winlogon switching, QUIC BBR/MTU1300/GSO=0 transport tuning)"
+description = "MobiHop remote desktop native companion (v0.11.86: fixes malformed nested containers in the settings page that caused horizontal overflow, and adds bilingual static HTML text switching; retains macOS zero-copy Metal viewer, legacy/hybrid HEVC fallback to H.264, overlay re-entry fix, clipboard sync, lock-screen Winlogon proxy and transport tuning)"
 publish = false
 
 [lib]

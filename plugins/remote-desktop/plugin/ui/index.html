@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title data-en="Remote Desktop · v0.11.85">远程桌面 · v0.11.85</title>
+<title data-en="Remote Desktop · v0.11.86">远程桌面 · v0.11.86</title>
 <style>
   :root {
     color-scheme: dark;
@@ -227,7 +227,7 @@
   <aside class="sidenav">
     <div class="brand">
       <h1 data-en="Remote Desktop">远程桌面</h1>
-      <div class="sub" id="plugin-version">v0.11.85</div>
+      <div class="sub" id="plugin-version">v0.11.86</div>
     </div>
     <nav class="nav" id="side-nav">
       <button type="button" data-page="wall" class="active" data-en="Desktop Wall">桌面墙</button>
@@ -340,9 +340,11 @@
             <input type="checkbox" id="cfg-authpw" />
             <div><div class="lab" data-en="Access password authentication">访问密码认证</div>
           </div>
+          </div>
           <div class="check-row">
             <input type="checkbox" id="cfg-authacct" />
             <div><div class="lab" data-en="OS account authentication">系统账号认证</div>
+          </div>
           </div>
         </div>
 
@@ -350,13 +352,16 @@
           <input type="checkbox" id="cfg-assist" checked />
           <div><div class="lab" data-en="Allow remote assistance">允许他人远程协助</div>
         </div>
+        </div>
         <div class="check-row">
           <input type="checkbox" id="cfg-power" />
           <div><div class="lab" data-en="Allow others to restart / shut down this host">允许他人重启 / 关机本机</div>
         </div>
+        </div>
         <div class="check-row">
           <input type="checkbox" id="cfg-prevent-sleep" checked />
           <div><div class="lab" data-en="Prevent sleep">防止休眠</div>
+        </div>
         </div>
 
         <div class="check-row">
