@@ -1,8 +1,8 @@
 manifest_version = 1
 id = "com.mobihop.remote-desktop"
 name = "远程桌面"
-version = "0.11.92"
-description = "MobiHop 官方远程桌面插件（v0.11.92：修复 host_key_changed 错误码丢失与未定义变量导致「信任新指纹并重连」按钮不显示的问题；修复 Windows/Linux/macOS 主控端→被控端文件/文件夹复制粘贴失效——支持对称自动同步与右键粘贴、建连前预复制文件、可靠送达清单、Linux GNOME/X11 多目标剪贴板与目录读取、Windows Preferred DropEffect 与跨系统粘贴修饰键）。"
+version = "0.11.93"
+description = "MobiHop 官方远程桌面插件（v0.11.93：新增低优先级 QUIC 专用 Bulk 流（BLK1）与 AIMD 限速器，彻底隔离大文件剪贴板与交互控制流/视频流，避免复制大文件导致画面卡死与超时断链；分块调至 24 KiB 并增加进度提示；修复 WM_ACTIVATE 获焦重扫反向回传远端暂存文件死循环与旧拉取未取消误杀新拉取问题）。"
 author = "MobiHop"
 license = "AGPL-3.0-only"
 supported_os = ["windows"]

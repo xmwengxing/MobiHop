@@ -189,16 +189,19 @@ fn quic_transport_config() -> Arc<TransportConfig> {
     Arc::new(tc)
 }
 
-/// 长度前缀 JSON 写入（可靠控制流）。
-pub async fn write_control<W: AsyncWrite + Unpin>(
+/// 长度前缀 JSON 写入（可靠控制流），返回实际写入的线上字节数（含 4 字节头）。
+pub async fn write_control_len<W: AsyncWrite + Unpin>(
     w: &mut W,
     msg: &ControlMsg,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let bytes = zeroize::Zeroizing::new(
         serde_json::to_vec(msg).map_err(|e| format!("encode control: {e}"))?,
     );
     if bytes.len() > MAX_CONTROL_MSG_BYTES {
-        return Err("control message exceeds 64 KiB".into());
+        return Err(format!(
+            "control message exceeds {} B",
+            MAX_CONTROL_MSG_BYTES
+        ));
     }
     w.write_all(&(bytes.len() as u32).to_be_bytes())
         .await
@@ -207,7 +210,15 @@ pub async fn write_control<W: AsyncWrite + Unpin>(
         .await
         .map_err(|e| format!("write control body: {e}"))?;
     w.flush().await.map_err(|e| format!("flush control: {e}"))?;
-    Ok(())
+    Ok(4 + bytes.len())
+}
+
+/// 长度前缀 JSON 写入（可靠控制流）。
+pub async fn write_control<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    msg: &ControlMsg,
+) -> Result<(), String> {
+    write_control_len(w, msg).await.map(|_| ())
 }
 
 /// 长度前缀 JSON 读取（可靠控制流）。
@@ -235,6 +246,8 @@ pub async fn read_control<R: AsyncRead + Unpin>(r: &mut R) -> Result<ControlMsg,
 pub struct PeerChannel {
     pub ctrl_tx: mpsc::Sender<ControlMsg>,
     pub ctrl_rx: mpsc::Receiver<ControlMsg>,
+    /// 专用低优先级大块数据通道（剪贴板文件/文件夹/图片分块），与交互控制流物理隔离。
+    pub bulk_tx: mpsc::Sender<ControlMsg>,
     pub video_tx: mpsc::Sender<WireVideoFrame>,
     pub video_rx: mpsc::Receiver<WireVideoFrame>,
     /// 当接收端因 datagram 丢片丢弃帧时触发（供 Viewer 自动请求关键帧）。
@@ -346,7 +359,7 @@ impl Listener {
                                     .accept_bi()
                                     .await
                                     .map_err(|e| format!("quic accept control bi: {e}"))?;
-                                Ok(spawn_quic_pumps(conn, send, recv, peer_addr))
+                                Ok(spawn_quic_pumps(conn, send, recv, peer_addr, false))
                             })
                             .await
                             {
@@ -488,7 +501,7 @@ pub async fn connect_direct(
                     .open_bi()
                     .await
                     .map_err(|e| format!("quic open control bi: {e}"))?;
-                Ok::<PeerChannel, String>(spawn_quic_pumps(conn, send, recv, addr))
+                Ok::<PeerChannel, String>(spawn_quic_pumps(conn, send, recv, addr, true))
             }
             TransportMode::Tcp => {
                 let stream = TcpStream::connect(addr)
@@ -594,14 +607,105 @@ fn prioritize_and_coalesce_controls(batch: Vec<ControlMsg>) -> Vec<ControlMsg> {
     coalesced
 }
 
+const BULK_STREAM_MAGIC: &[u8; 4] = b"BLK1";
+const BULK_MIN_BPS: u64 = 1_000_000;
+const BULK_INITIAL_BPS: u64 = 6_000_000;
+const BULK_DEFAULT_MAX_BPS: u64 = 32_000_000;
+const BULK_RAMP_STEP_BPS: u64 = 2_000_000;
+
+fn bulk_max_bps_from_env() -> u64 {
+    std::env::var("MRD_BULK_MAX_MBPS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|mbps| mbps.clamp(1, 200) * 1_000_000)
+        .unwrap_or(BULK_DEFAULT_MAX_BPS)
+}
+
+/// 专用 Bulk 流 AIMD 限速器：在视频队列高水位或丢包/拥塞时乘性退避并让路，
+/// 链路空闲且无丢包时平滑爬坡，避免剪贴板大文件冲垮 MobiHop 虚拟隧道队列。
+#[derive(Debug, Clone)]
+pub(crate) struct BulkPacer {
+    min_bps: u64,
+    max_bps: u64,
+    rate_bps: u64,
+    last_lost: u64,
+    last_cong: u64,
+    last_ramp_at: tokio::time::Instant,
+}
+
+impl BulkPacer {
+    pub(crate) fn new(max_bps: u64, now: tokio::time::Instant) -> Self {
+        let max_bps = max_bps.max(BULK_MIN_BPS);
+        Self {
+            min_bps: BULK_MIN_BPS,
+            max_bps,
+            rate_bps: BULK_INITIAL_BPS.clamp(BULK_MIN_BPS, max_bps),
+            last_lost: 0,
+            last_cong: 0,
+            last_ramp_at: now,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rate_bps(&self) -> u64 {
+        self.rate_bps
+    }
+
+    /// 结合当前传输遥测更新发送速率，返回需要额外让路给视频流的休眠时长。
+    pub(crate) fn observe(
+        &mut self,
+        now: tokio::time::Instant,
+        qd_ms: u32,
+        lost: u64,
+        cong: u64,
+    ) -> Duration {
+        let d_lost = lost.saturating_sub(self.last_lost);
+        let d_cong = cong.saturating_sub(self.last_cong);
+        self.last_lost = lost;
+        self.last_cong = cong;
+
+        let qd_known = qd_ms != QUEUE_DELAY_UNSET;
+        if d_lost >= 4 || d_cong > 0 || (qd_known && qd_ms >= 35) {
+            self.rate_bps = ((self.rate_bps as f64) * 0.6).round() as u64;
+            if self.rate_bps < self.min_bps {
+                self.rate_bps = self.min_bps;
+            }
+            self.last_ramp_at = now;
+        } else if now.duration_since(self.last_ramp_at) >= Duration::from_millis(200)
+            && (!qd_known || qd_ms < 25)
+        {
+            self.rate_bps = self
+                .rate_bps
+                .saturating_add(BULK_RAMP_STEP_BPS)
+                .min(self.max_bps);
+            self.last_ramp_at = now;
+        }
+
+        if qd_known && qd_ms >= 60 {
+            Duration::from_millis(40)
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    pub(crate) fn pacing_delay(&self, wire_bytes: usize) -> Duration {
+        let rate = self.rate_bps.max(self.min_bps) as f64;
+        let secs = ((wire_bytes as f64 * 8.0) / rate).min(0.5);
+        Duration::from_secs_f64(secs)
+    }
+}
+
 fn spawn_quic_pumps(
     conn: quinn::Connection,
     mut ctrl_send: quinn::SendStream,
     mut ctrl_recv: quinn::RecvStream,
     peer_addr: SocketAddr,
+    is_client: bool,
 ) -> PeerChannel {
     let (ctrl_tx, mut ctrl_out_rx) = mpsc::channel::<ControlMsg>(256);
     let (ctrl_in_tx, ctrl_rx) = mpsc::channel::<ControlMsg>(256);
+    let (bulk_tx, mut bulk_out_rx) = mpsc::channel::<ControlMsg>(16);
+    let (bulk_fallback_tx, mut bulk_fallback_rx) = mpsc::channel::<ControlMsg>(4);
     let (video_tx, mut video_out_rx) = mpsc::channel::<WireVideoFrame>(16);
     let (video_in_tx, video_rx) = mpsc::channel::<WireVideoFrame>(8);
     let (lost_tx, lost_rx) = mpsc::channel::<u64>(8);
@@ -609,12 +713,28 @@ fn spawn_quic_pumps(
     let fec_parity = Arc::new(AtomicU32::new(0));
     let fec_parity_send = fec_parity.clone();
 
-    // 控制流设为最高 QUIC 调度优先级（10 > 视频流默认 0），保证键鼠输入与光标形状绝不被大关键帧堵住。
+    // 控制流设为最高 QUIC 调度优先级（10 > 视频流默认 0 > bulk 流 -10），
+    // 保证键鼠输入与光标形状绝不被大关键帧或剪贴板大文件堵住。
     let _ = ctrl_send.set_priority(10);
 
-    // 控制发送（带输入优先调度 + 纯 MouseMove 最新坐标合并）
+    // 控制发送（带输入优先调度 + 纯 MouseMove 最新坐标合并；兼容旧对端时仅在空闲穿插 bulk 回退）。
     tokio::spawn(async move {
-        'ctrl_send: while let Some(first) = ctrl_out_rx.recv().await {
+        let mut fallback_open = true;
+        'ctrl_send: loop {
+            let first = tokio::select! {
+                biased;
+                msg = ctrl_out_rx.recv() => match msg {
+                    Some(m) => m,
+                    None => break 'ctrl_send,
+                },
+                msg = bulk_fallback_rx.recv(), if fallback_open => match msg {
+                    Some(m) => m,
+                    None => {
+                        fallback_open = false;
+                        continue 'ctrl_send;
+                    }
+                },
+            };
             let mut batch = vec![first];
             while batch.len() < 32 {
                 match ctrl_out_rx.try_recv() {
@@ -641,16 +761,23 @@ fn spawn_quic_pumps(
         }
     });
 
-    // 控制接收
+    // 控制接收（主控制流是会话生命线：一旦 EOF/出错/下游关闭，立即广播 ctrl_closed，
+    // 驱动低优先级 bulk 任务与 bulk_recv 立刻退出并释放 ctrl_in_tx，避免会话滞留在 StreamingControl）。
+    let (ctrl_closed_tx, ctrl_closed_rx) = tokio::sync::watch::channel(false);
+    let ctrl_in_tx_main = ctrl_in_tx.clone();
     tokio::spawn(async move {
         while let Ok(msg) = tokio::select! {
-            _ = ctrl_in_tx.closed() => return,
+            _ = ctrl_in_tx_main.closed() => {
+                let _ = ctrl_closed_tx.send(true);
+                return;
+            }
             msg = read_control(&mut ctrl_recv) => msg,
         } {
-            if ctrl_in_tx.send(msg).await.is_err() {
+            if ctrl_in_tx_main.send(msg).await.is_err() {
                 break;
             }
         }
+        let _ = ctrl_closed_tx.send(true);
     });
 
     // 视频发送（RD21.16 止损线方案）：全可靠单向流顺序写。
@@ -677,6 +804,141 @@ fn spawn_quic_pumps(
     let transport_acked_bps = Arc::new(AtomicU64::new(0));
     let video_bytes_written = Arc::new(AtomicU64::new(0));
     let video_bytes_written_task = video_bytes_written.clone();
+
+    // 专用低优先级 QUIC 双向 Bulk 流（BLK1，priority=-10 < 视频 0 < 控制 10）。
+    // 服务端发起第二条双向流、客户端接受，避免 Stream ID 竞态；旧对端不支持时自动回退到
+    // ctrl_send 空闲穿插 + 同款 BulkPacer 限速。
+    {
+        let conn_bulk = conn.clone();
+        let bulk_in_tx = ctrl_in_tx;
+        let mut closed_rx = ctrl_closed_rx.clone();
+        let mut closed_recv_rx = ctrl_closed_rx;
+        let qd_bulk = queue_delay_ms.clone();
+        let lost_bulk = transport_lost_packets.clone();
+        let cong_bulk = transport_congestion_events.clone();
+        tokio::spawn(async move {
+            let handshake = tokio::select! {
+                _ = closed_rx.wait_for(|&c| c) => return,
+                _ = bulk_in_tx.closed() => return,
+                res = tokio::time::timeout(Duration::from_secs(3), async {
+                    let (send, recv) = if !is_client {
+                        let (mut s, mut r) = conn_bulk.open_bi().await.ok()?;
+                        let _ = s.set_priority(-10);
+                        s.write_all(BULK_STREAM_MAGIC).await.ok()?;
+                        let mut ack = [0u8; 4];
+                        r.read_exact(&mut ack).await.ok()?;
+                        if &ack != BULK_STREAM_MAGIC {
+                            return None;
+                        }
+                        (s, r)
+                    } else {
+                        let (mut s, mut r) = conn_bulk.accept_bi().await.ok()?;
+                        let _ = s.set_priority(-10);
+                        let mut magic = [0u8; 4];
+                        r.read_exact(&mut magic).await.ok()?;
+                        if &magic != BULK_STREAM_MAGIC {
+                            return None;
+                        }
+                        s.write_all(BULK_STREAM_MAGIC).await.ok()?;
+                        (s, r)
+                    };
+                    Some((send, recv))
+                }) => res,
+            };
+
+            let mut pacer = BulkPacer::new(bulk_max_bps_from_env(), tokio::time::Instant::now());
+            if let Ok(Some((mut bulk_send, mut bulk_recv))) = handshake {
+                drop(bulk_fallback_tx);
+                crate::log_diag("[rd-transport] bulk stream BLK1 ready (priority=-10)");
+                let in_tx = bulk_in_tx.clone();
+                tokio::spawn(async move {
+                    while let Ok(msg) = tokio::select! {
+                        _ = closed_recv_rx.wait_for(|&c| c) => return,
+                        _ = in_tx.closed() => return,
+                        msg = read_control(&mut bulk_recv) => msg,
+                    } {
+                        if in_tx.send(msg).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                while let Some(msg) = tokio::select! {
+                    _ = closed_rx.wait_for(|&c| c) => None,
+                    _ = bulk_in_tx.closed() => None,
+                    m = bulk_out_rx.recv() => m,
+                } {
+                    let extra_wait = pacer.observe(
+                        tokio::time::Instant::now(),
+                        qd_bulk.load(Ordering::Relaxed),
+                        lost_bulk.load(Ordering::Relaxed),
+                        cong_bulk.load(Ordering::Relaxed),
+                    );
+                    if !extra_wait.is_zero() {
+                        tokio::select! {
+                            _ = closed_rx.wait_for(|&c| c) => break,
+                            _ = tokio::time::sleep(extra_wait) => {}
+                        }
+                    }
+                    let write_res = tokio::select! {
+                        _ = closed_rx.wait_for(|&c| c) => break,
+                        res = tokio::time::timeout(
+                            Duration::from_secs(30),
+                            write_control_len(&mut bulk_send, &msg),
+                        ) => res,
+                    };
+                    match write_res {
+                        Ok(Ok(wire_bytes)) => {
+                            let delay = pacer.pacing_delay(wire_bytes);
+                            if !delay.is_zero() {
+                                tokio::select! {
+                                    _ = closed_rx.wait_for(|&c| c) => break,
+                                    _ = tokio::time::sleep(delay) => {}
+                                }
+                            }
+                        }
+                        _ => {
+                            crate::log_diag("[rd-transport] bulk stream BLK1 write closed");
+                            break;
+                        }
+                    }
+                }
+                let _ = bulk_send.finish();
+            } else {
+                crate::log_diag(
+                    "[rd-transport] bulk stream BLK1 unavailable, using paced fallback",
+                );
+                while let Some(msg) = tokio::select! {
+                    _ = closed_rx.wait_for(|&c| c) => None,
+                    _ = bulk_in_tx.closed() => None,
+                    m = bulk_out_rx.recv() => m,
+                } {
+                    let extra_wait = pacer.observe(
+                        tokio::time::Instant::now(),
+                        qd_bulk.load(Ordering::Relaxed),
+                        lost_bulk.load(Ordering::Relaxed),
+                        cong_bulk.load(Ordering::Relaxed),
+                    );
+                    if !extra_wait.is_zero() {
+                        tokio::select! {
+                            _ = closed_rx.wait_for(|&c| c) => break,
+                            _ = tokio::time::sleep(extra_wait) => {}
+                        }
+                    }
+                    let wire_bytes = serde_json::to_vec(&msg).map(|v| v.len() + 4).unwrap_or(256);
+                    if bulk_fallback_tx.send(msg).await.is_err() {
+                        break;
+                    }
+                    let delay = pacer.pacing_delay(wire_bytes);
+                    if !delay.is_zero() {
+                        tokio::select! {
+                            _ = closed_rx.wait_for(|&c| c) => break,
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     // 200ms 周期采样 QUIC 传输层真实 RTT / cwnd / 丢包 / 拥塞事件 / 净交付速率，供 ABR 即时消费。
     {
@@ -1187,6 +1449,7 @@ fn spawn_quic_pumps(
     PeerChannel {
         ctrl_tx,
         ctrl_rx,
+        bulk_tx,
         video_tx,
         video_rx,
         lost_rx,
@@ -1308,6 +1571,7 @@ where
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (ctrl_tx, mut ctrl_out_rx) = mpsc::channel::<ControlMsg>(256);
     let (ctrl_in_tx, ctrl_rx) = mpsc::channel::<ControlMsg>(256);
+    let (bulk_tx, mut bulk_out_rx) = mpsc::channel::<ControlMsg>(16);
     let (video_tx, mut video_out_rx) = mpsc::channel::<WireVideoFrame>(16);
     let (video_in_tx, video_rx) = mpsc::channel::<WireVideoFrame>(8);
     let (lost_tx, lost_rx) = mpsc::channel::<u64>(4);
@@ -1325,10 +1589,13 @@ where
     let queue_delay_seq_task = queue_delay_sample_seq.clone();
     let send_errors_task = video_send_errors.clone();
 
-    // 复用发送：优先控制消息，其次视频帧
+    // 复用发送：严格优先控制消息，其次视频帧，最后经 BulkPacer 限速穿插大块消息。
+    let qd_tcp_bulk = queue_delay_ms.clone();
     tokio::spawn(async move {
         let mut pending = None;
         let mut deadline = tokio::time::Instant::now();
+        let mut bulk_next_at = tokio::time::Instant::now();
+        let mut pacer = BulkPacer::new(bulk_max_bps_from_env(), tokio::time::Instant::now());
         let budget_ms = video_latency_budget_ms();
         let mut awaiting_keyframe = false;
         loop {
@@ -1390,6 +1657,31 @@ where
                         deadline += Duration::from_secs_f64(wait_secs);
                     }
                     pending = Some(frame);
+                }
+                Some(msg) = bulk_out_rx.recv(), if pending.is_none() => {
+                    let now = tokio::time::Instant::now();
+                    if bulk_next_at > now {
+                        tokio::time::sleep_until(bulk_next_at).await;
+                    }
+                    let extra = pacer.observe(
+                        tokio::time::Instant::now(),
+                        qd_tcp_bulk.load(Ordering::Relaxed),
+                        0,
+                        0,
+                    );
+                    if !extra.is_zero() {
+                        tokio::time::sleep(extra).await;
+                    }
+                    let Ok(bytes) = serde_json::to_vec(&msg) else { continue; };
+                    let bytes = zeroize::Zeroizing::new(bytes);
+                    if bytes.len() > MAX_CONTROL_MSG_BYTES { continue; }
+                    let mut hdr = [0u8; 5];
+                    hdr[0] = CHAN_CONTROL;
+                    hdr[1..5].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
+                    if !write_tcp_packet(&mut writer, &hdr, &bytes).await {
+                        break;
+                    }
+                    bulk_next_at = tokio::time::Instant::now() + pacer.pacing_delay(5 + bytes.len());
                 }
                 else => break,
             }
@@ -1469,6 +1761,7 @@ where
     PeerChannel {
         ctrl_tx,
         ctrl_rx,
+        bulk_tx,
         video_tx,
         video_rx,
         lost_rx,
@@ -1871,5 +2164,113 @@ mod tests {
         // 3/4 * 400 = 300 (faster decay than old 7/8 = 350)
         assert_eq!(slot.load(Ordering::Relaxed), 300);
         assert_eq!(seq.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn bulk_pacer_backs_off_on_loss_and_ramps_up_when_clean() {
+        let base = tokio::time::Instant::now();
+        let mut pacer = BulkPacer::new(32_000_000, base);
+        assert_eq!(pacer.rate_bps(), 6_000_000);
+
+        // Clean after 250ms -> additive increase +2 Mbps
+        let y = pacer.observe(base + Duration::from_millis(250), 5, 0, 0);
+        assert!(y.is_zero());
+        assert_eq!(pacer.rate_bps(), 8_000_000);
+
+        // Loss burst (>=4) -> multiplicative backoff x0.6
+        let y = pacer.observe(base + Duration::from_millis(300), 10, 10, 0);
+        assert!(y.is_zero());
+        assert_eq!(pacer.rate_bps(), 4_800_000);
+
+        // High queue delay >=60ms -> backoff + 40ms yield
+        let y = pacer.observe(base + Duration::from_millis(350), 80, 10, 0);
+        assert_eq!(y, Duration::from_millis(40));
+        assert_eq!(pacer.rate_bps(), 2_880_000);
+
+        // Clamped at min 1 Mbps
+        let _ = pacer.observe(base + Duration::from_millis(400), 10, 20, 1);
+        let _ = pacer.observe(base + Duration::from_millis(450), 10, 30, 2);
+        let _ = pacer.observe(base + Duration::from_millis(500), 10, 40, 3);
+        assert_eq!(pacer.rate_bps(), BULK_MIN_BPS);
+    }
+
+    #[tokio::test]
+    async fn quic_bulk_channel_delivers_large_payload_without_blocking_control_ping() {
+        let cert = crate::session::EphemeralCert::generate().unwrap();
+        let spki = cert.spki_sha256;
+        let listener = Listener::bind(TransportMode::Quic, "127.0.0.1:0".parse().unwrap(), &cert)
+            .await
+            .unwrap();
+        let addr = listener.local_addr();
+
+        let server_task = tokio::spawn(async move {
+            let mut ch = listener.accept().await.unwrap();
+            let mut got_ping = false;
+            let mut got_chunks = 0usize;
+            for _ in 0..8 {
+                let msg = tokio::time::timeout(Duration::from_secs(5), ch.ctrl_rx.recv())
+                    .await
+                    .expect("server recv timeout")
+                    .expect("server ctrl_rx closed");
+                match msg {
+                    ControlMsg::Ping { seq, sent_ms } => {
+                        got_ping = true;
+                        ch.ctrl_tx
+                            .send(ControlMsg::Pong { seq, sent_ms })
+                            .await
+                            .unwrap();
+                    }
+                    ControlMsg::ClipboardFileChunk { .. } => {
+                        got_chunks += 1;
+                    }
+                    _ => {}
+                }
+                if got_ping && got_chunks == 4 {
+                    break;
+                }
+            }
+            assert!(got_ping, "ping must arrive over priority control stream");
+            assert_eq!(got_chunks, 4, "all bulk chunks must arrive over BLK1");
+        });
+
+        let mut client = connect(TransportMode::Quic, addr, spki).await.unwrap();
+        // Prime stream 0 so server's accept_bi returns the control stream cleanly.
+        client
+            .ctrl_tx
+            .send(ControlMsg::Ping {
+                seq: 1,
+                sent_ms: 42,
+            })
+            .await
+            .unwrap();
+        let chunk_data = "A".repeat(32 * 1024);
+        for i in 0..4u64 {
+            client
+                .bulk_tx
+                .send(ControlMsg::ClipboardFileChunk {
+                    offer_id: "bulk-test".into(),
+                    entry_id: "e0".into(),
+                    rel_path: "big.bin".into(),
+                    offset: i * 24 * 1024,
+                    total_bytes: 4 * 24 * 1024,
+                    data_b64: chunk_data.clone(),
+                    eof: i == 3,
+                    sha256: None,
+                })
+                .await
+                .unwrap();
+        }
+        let pong = tokio::time::timeout(Duration::from_secs(5), client.ctrl_rx.recv())
+            .await
+            .expect("client pong timeout")
+            .expect("client ctrl_rx closed");
+        assert!(matches!(
+            pong,
+            ControlMsg::Pong {
+                seq: 1,
+                sent_ms: 42
+            }
+        ));
+        server_task.await.unwrap();
     }
 }

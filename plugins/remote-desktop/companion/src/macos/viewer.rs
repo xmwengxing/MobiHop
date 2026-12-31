@@ -560,7 +560,7 @@ fn handle_control_action(
                     let _ = ctrl_tx.try_send(ControlMsg::ClipboardSync { text, sha256 });
                 }
             }
-            metrics.clipboard_rescan_seq.fetch_add(1, Ordering::Release);
+            metrics.clipboard_push_seq.fetch_add(1, Ordering::Release);
             *metrics.action_hint.lock().unwrap() = "正在推送本机剪贴板到远端…".into();
         }
         "file_list" => {

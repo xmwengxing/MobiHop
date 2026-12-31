@@ -75,8 +75,10 @@ pub struct NativeViewerMetrics {
     pub clipboard_paste_meta: AtomicBool,
     /// 原生面板点击“拉取远端剪贴板”时递增，由会话泵发起延迟拉取。
     pub clipboard_pull_seq: AtomicU64,
-    /// 窗口重新获焦时递增，通知会话泵立即重扫本机剪贴板。
+    /// 窗口重新获焦时递增，通知会话泵立即重扫本机剪贴板（不强制重传远端暂存文件）。
     pub clipboard_rescan_seq: AtomicU64,
+    /// 用户显式点击「推送剪贴板」按钮时递增，允许强制上传非远端来源的本地剪贴板。
+    pub clipboard_push_seq: AtomicU64,
     /// 会话泵最近一次观察到的系统剪贴板变更序号。
     pub last_seen_clip_seq: AtomicU32,
     /// 主控端预探测的 4:4:4 与 P010 解码能力（供状态快照与控制中心菜单提示）。

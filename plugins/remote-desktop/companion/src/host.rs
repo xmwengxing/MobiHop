@@ -2218,9 +2218,9 @@ fn is_hub_broadcast_msg(msg: &ControlMsg) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 async fn stream_clipboard_file(
+    bulk_tx: tokio::sync::mpsc::Sender<ControlMsg>,
     ctrl_tx: tokio::sync::mpsc::Sender<ControlMsg>,
-    queue_delay_ms: Arc<AtomicU32>,
-    congested: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     global_stop: Arc<AtomicBool>,
     control: Arc<AtomicBool>,
@@ -2233,6 +2233,10 @@ async fn stream_clipboard_file(
     use base64::Engine;
     use sha2::Digest;
     use std::io::Read;
+    let started = std::time::Instant::now();
+    crate::log_diag(&format!(
+        "[rd-clip-pull] host stream start id={offer_id} entry={entry_id} total={total_bytes}"
+    ));
     let path = path.clone();
     let opened = tokio::task::spawn_blocking(move || std::fs::File::open(&path)).await;
     let Ok(Ok(mut file)) = opened else {
@@ -2249,23 +2253,18 @@ async fn stream_clipboard_file(
     };
     let mut hasher = sha2::Sha256::new();
     let mut offset = 0u64;
-    let mut buf = vec![0u8; crate::file_transfer::FILE_CHUNK_BYTES];
+    let mut buf = vec![0u8; crate::clipboard_offer::CLIPBOARD_CHUNK_BYTES];
     loop {
-        if stop.load(Ordering::Relaxed)
+        if cancel.load(Ordering::Acquire)
+            || stop.load(Ordering::Relaxed)
             || global_stop.load(Ordering::Relaxed)
             || !control.load(Ordering::Relaxed)
         {
-            break;
-        }
-        while (congested.load(Ordering::Relaxed)
-            || (queue_delay_ms.load(Ordering::Relaxed) != u32::MAX
-                && queue_delay_ms.load(Ordering::Relaxed) >= 80)
-            || ctrl_tx.capacity() < 16)
-            && !stop.load(Ordering::Relaxed)
-            && !global_stop.load(Ordering::Relaxed)
-            && control.load(Ordering::Relaxed)
-        {
-            tokio::time::sleep(Duration::from_millis(40)).await;
+            crate::log_diag(&format!(
+                "[rd-clip-pull] host stream aborted id={offer_id} entry={entry_id} sent={offset}/{total_bytes} elapsed_ms={}",
+                started.elapsed().as_millis()
+            ));
+            return;
         }
         let read_res = tokio::task::spawn_blocking(move || {
             let n = file.read(&mut buf);
@@ -2273,7 +2272,7 @@ async fn stream_clipboard_file(
         })
         .await;
         let Ok((next_file, next_buf, Ok(n))) = read_res else {
-            break;
+            return;
         };
         file = next_file;
         buf = next_buf;
@@ -2295,7 +2294,7 @@ async fn stream_clipboard_file(
             None
         };
         let chunk = if n == 0 { &buf[..0] } else { &buf[..n] };
-        if ctrl_tx
+        if bulk_tx
             .send(ControlMsg::ClipboardFileChunk {
                 offer_id: offer_id.clone(),
                 entry_id: entry_id.clone(),
@@ -2309,20 +2308,26 @@ async fn stream_clipboard_file(
             .await
             .is_err()
         {
-            break;
+            crate::log_diag(&format!(
+                "[rd-clip-pull] host stream closed id={offer_id} entry={entry_id} sent={offset}/{total_bytes}"
+            ));
+            return;
         }
         offset += n as u64;
         if eof {
-            break;
+            crate::log_diag(&format!(
+                "[rd-clip-pull] host stream done id={offer_id} entry={entry_id} bytes={offset} elapsed_ms={}",
+                started.elapsed().as_millis()
+            ));
+            return;
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn stream_clipboard_image(
-    ctrl_tx: tokio::sync::mpsc::Sender<ControlMsg>,
-    queue_delay_ms: Arc<AtomicU32>,
-    congested: Arc<AtomicBool>,
+    bulk_tx: tokio::sync::mpsc::Sender<ControlMsg>,
+    cancel: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     global_stop: Arc<AtomicBool>,
     control: Arc<AtomicBool>,
@@ -2334,26 +2339,17 @@ async fn stream_clipboard_image(
     let sha = crate::clipboard_offer::sha256_hex(&image.data);
     let mut offset = 0usize;
     loop {
-        if stop.load(Ordering::Relaxed)
+        if cancel.load(Ordering::Acquire)
+            || stop.load(Ordering::Relaxed)
             || global_stop.load(Ordering::Relaxed)
             || !control.load(Ordering::Relaxed)
         {
             break;
         }
-        while (congested.load(Ordering::Relaxed)
-            || (queue_delay_ms.load(Ordering::Relaxed) != u32::MAX
-                && queue_delay_ms.load(Ordering::Relaxed) >= 80)
-            || ctrl_tx.capacity() < 16)
-            && !stop.load(Ordering::Relaxed)
-            && !global_stop.load(Ordering::Relaxed)
-            && control.load(Ordering::Relaxed)
-        {
-            tokio::time::sleep(Duration::from_millis(40)).await;
-        }
-        let end = (offset + crate::file_transfer::FILE_CHUNK_BYTES).min(image.data.len());
+        let end = (offset + crate::clipboard_offer::CLIPBOARD_CHUNK_BYTES).min(image.data.len());
         let eof = end >= image.data.len();
         let data = &image.data[offset..end];
-        if ctrl_tx
+        if bulk_tx
             .send(ControlMsg::ClipboardImageChunk {
                 offer_id: offer_id.clone(),
                 offset: offset as u64,
@@ -3073,6 +3069,7 @@ async fn run_streaming_session(
     let mut last_capture_status_at: Option<std::time::Instant> = None;
     // Phase 3：延迟拉取式剪贴板——复制只发清单，拉取时再按块传输。
     let mut outgoing_clip_offer: Option<Arc<crate::clipboard_offer::LocalClipboardOffer>> = None;
+    let mut clip_pull_cancel: Option<Arc<AtomicBool>> = None;
     let mut viewer_clip_offer: Option<crate::clipboard_offer::ClipboardOffer> = None;
     let mut clipboard_uploads: std::collections::HashMap<String, HostClipUpload> =
         std::collections::HashMap::new();
@@ -3258,6 +3255,9 @@ async fn run_streaming_session(
                         .unwrap_or_else(|e| Err(format!("clipboard offer task failed: {e}")));
                         match built {
                             Ok(local) => {
+                                if let Some(prev) = clip_pull_cancel.take() {
+                                    prev.store(true, Ordering::Release);
+                                }
                                 let offer = local.offer.clone();
                                 outgoing_clip_offer = Some(Arc::new(local));
                                 crate::log_diag(&format!(
@@ -3304,6 +3304,9 @@ async fn run_streaming_session(
                     clipboard_batch_paths.clear();
                     clipboard_upload_image = None;
                     clipboard_batch_offer_id = None;
+                    if let Some(prev) = clip_pull_cancel.take() {
+                        prev.store(true, Ordering::Release);
+                    }
                     outgoing_clip_offer = None;
                     if let Some(dir) = clipboard_batch_dir.take() {
                         let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir))
@@ -4228,6 +4231,11 @@ async fn run_streaming_session(
                         if local.offer.offer_id != offer_id {
                             continue;
                         }
+                        if let Some(prev) = clip_pull_cancel.take() {
+                            prev.store(true, Ordering::Release);
+                        }
+                        let pull_cancel = Arc::new(AtomicBool::new(false));
+                        clip_pull_cancel = Some(pull_cancel.clone());
                         if want_files {
                             let file_jobs: Vec<(String, String, PathBuf, u64)> = local
                                 .offer
@@ -4246,25 +4254,26 @@ async fn run_streaming_session(
                                 })
                                 .collect();
                             if !file_jobs.is_empty() {
+                                let bulk_tx = channel.bulk_tx.clone();
                                 let ctrl_tx = channel.ctrl_tx.clone();
-                                let qdelay = channel.queue_delay_ms.clone();
-                                let congested = net_congested.clone();
+                                let cancel = pull_cancel.clone();
                                 let stop = session_stop.clone();
                                 let gstop = global_stop.clone();
                                 let control = session_control.clone();
                                 let offer_id = offer_id.clone();
                                 tokio::spawn(async move {
                                     for (entry_id, rel_path, path, total) in file_jobs {
-                                        if stop.load(Ordering::Relaxed)
+                                        if cancel.load(Ordering::Acquire)
+                                            || stop.load(Ordering::Relaxed)
                                             || gstop.load(Ordering::Relaxed)
                                             || !control.load(Ordering::Relaxed)
                                         {
                                             break;
                                         }
                                         stream_clipboard_file(
+                                            bulk_tx.clone(),
                                             ctrl_tx.clone(),
-                                            qdelay.clone(),
-                                            congested.clone(),
+                                            cancel.clone(),
                                             stop.clone(),
                                             gstop.clone(),
                                             control.clone(),
@@ -4281,18 +4290,16 @@ async fn run_streaming_session(
                         }
                         if want_image {
                             if let Some(image) = local.image().cloned() {
-                                let ctrl_tx = channel.ctrl_tx.clone();
-                                let qdelay = channel.queue_delay_ms.clone();
-                                let congested = net_congested.clone();
+                                let bulk_tx = channel.bulk_tx.clone();
+                                let cancel = pull_cancel.clone();
                                 let stop = session_stop.clone();
                                 let gstop = global_stop.clone();
                                 let control = session_control.clone();
                                 let offer_id = offer_id.clone();
                                 tokio::spawn(async move {
                                     stream_clipboard_image(
-                                        ctrl_tx,
-                                        qdelay,
-                                        congested,
+                                        bulk_tx,
+                                        cancel,
                                         stop,
                                         gstop,
                                         control,
@@ -9217,5 +9224,110 @@ mod tests {
         drop(ch);
         host.stop();
         let _ = std::fs::remove_dir_all(&transfer_dir);
+    }
+
+    #[tokio::test]
+    async fn host_clipboard_pull_streams_multi_chunk_over_bulk_channel() {
+        use base64::Engine as _;
+        let dir = std::env::temp_dir().join(format!(
+            "mrd-clip-pull-test-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("multi.bin");
+        let payload: Vec<u8> = (0..(120 * 1024)).map(|i| (i % 251) as u8).collect();
+        let expected_sha = crate::clipboard_offer::sha256_hex(&payload);
+        std::fs::write(&src, &payload).unwrap();
+
+        let local_offer = crate::clipboard_offer::build_local_offer(
+            "host-clip-pull-test".into(),
+            std::slice::from_ref(&src),
+            None,
+        )
+        .unwrap();
+        let cert = crate::session::EphemeralCert::generate().unwrap();
+        let spki = cert.spki_sha256;
+        let listener = crate::transport::Listener::bind(
+            TransportMode::Quic,
+            "127.0.0.1:0".parse().unwrap(),
+            &cert,
+        )
+        .await
+        .unwrap();
+        let addr = listener.local_addr();
+
+        let server_task = tokio::spawn(async move {
+            let ch = listener.accept().await.unwrap();
+            let entry = local_offer.offer.files.first().unwrap().clone();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let stop = Arc::new(AtomicBool::new(false));
+            let gstop = Arc::new(AtomicBool::new(false));
+            let control = Arc::new(AtomicBool::new(true));
+            stream_clipboard_file(
+                ch.bulk_tx.clone(),
+                ch.ctrl_tx.clone(),
+                cancel,
+                stop,
+                gstop,
+                control,
+                local_offer.offer.offer_id.clone(),
+                entry.entry_id,
+                entry.rel_path,
+                src,
+                entry.size,
+            )
+            .await;
+            // Keep bulk stream alive briefly until client finishes reading.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+
+        let mut client = connect(TransportMode::Quic, addr, spki).await.unwrap();
+        // Prime stream 0 so accept_bi returns the control stream.
+        client
+            .ctrl_tx
+            .send(ControlMsg::Ping { seq: 1, sent_ms: 0 })
+            .await
+            .unwrap();
+
+        let mut received = Vec::with_capacity(payload.len());
+        let mut chunks = 0usize;
+        let got_sha;
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(10), client.ctrl_rx.recv())
+                .await
+                .expect("pull chunk timeout")
+                .expect("ctrl_rx closed");
+            if let ControlMsg::ClipboardFileChunk {
+                offset,
+                total_bytes,
+                data_b64,
+                eof,
+                sha256,
+                ..
+            } = msg
+            {
+                assert_eq!(offset, received.len() as u64);
+                assert_eq!(total_bytes, payload.len() as u64);
+                let data = base64::engine::general_purpose::STANDARD
+                    .decode(data_b64.as_bytes())
+                    .unwrap();
+                received.extend_from_slice(&data);
+                chunks += 1;
+                if eof {
+                    got_sha = sha256;
+                    break;
+                }
+            }
+        }
+        assert!(
+            chunks >= 5,
+            "120 KiB / 24 KiB should yield >=5 chunks, got {chunks}"
+        );
+        assert_eq!(received, payload);
+        assert_eq!(got_sha.as_deref(), Some(expected_sha.as_str()));
+        server_task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

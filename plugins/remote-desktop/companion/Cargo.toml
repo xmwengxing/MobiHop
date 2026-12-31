@@ -1,9 +1,9 @@
 [package]
 name = "mobihop-rd-companion"
-version = "0.11.92"
+version = "0.11.93"
 edition = "2021"
 license = "AGPL-3.0-only"
-description = "MobiHop remote desktop native companion (v0.11.92: fix host_key_changed error-code preservation and ReferenceError hiding trust-new-key button; fix Viewer-to-Host file/folder copy-paste across Windows/Linux/macOS via symmetric auto-sync, pre-connect offer support, reliable offer delivery, Linux X11 multi-target clipboard owner + directory reading, Windows Preferred DropEffect + cross-OS paste modifier, and Host stale-batch cleanup)"
+description = "MobiHop remote desktop native companion (v0.11.93: isolate clipboard bulk transfers onto dedicated low-priority QUIC BLK1 stream with AIMD BulkPacer to stop video starvation and control timeouts; tune chunks to 24 KiB with progress hints; eliminate WM_ACTIVATE remote-staging echo loop and stale-chunk pull cancellation)"
 publish = false
 
 [lib]

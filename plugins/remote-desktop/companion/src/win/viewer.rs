@@ -6813,7 +6813,7 @@ unsafe fn dispatch_viewer_command(
             }
             state
                 .metrics
-                .clipboard_rescan_seq
+                .clipboard_push_seq
                 .fetch_add(1, Ordering::Release);
             *state.metrics.action_hint.lock().unwrap() = "正在推送本机剪贴板到远端…".into();
         }

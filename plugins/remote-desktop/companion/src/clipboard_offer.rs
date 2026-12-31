@@ -14,6 +14,8 @@ use sha2::{Digest, Sha256};
 
 /// 单次剪贴板清单最多条目数（文件 + 目录）。
 pub const MAX_CLIPBOARD_ENTRIES: usize = 2048;
+/// 剪贴板流式分块原始字节数（24 KiB → base64 约 32 KiB，降低突发包数并加快取消响应）。
+pub const CLIPBOARD_CHUNK_BYTES: usize = 24 * 1024;
 /// 清单最大目录深度。
 pub const MAX_CLIPBOARD_DEPTH: usize = 16;
 /// 单次清单总字节上限（与收件箱单文件上限一致：2 GiB）。
