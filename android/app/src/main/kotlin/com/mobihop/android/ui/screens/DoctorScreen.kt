@@ -1,5 +1,6 @@
 package com.mobihop.android.ui.screens
 
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -7,33 +8,51 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.HealthAndSafety
 import androidx.compose.material.icons.outlined.Share
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.mobihop.android.ui.NodeUiState
+import com.mobihop.android.ui.components.EmptyStateCard
+import com.mobihop.android.ui.components.InfoRow
+import com.mobihop.android.ui.components.StatusPill
+import com.mobihop.android.ui.doctorChecksForDisplay
+import com.mobihop.android.ui.doctorGradeLabel
+import com.mobihop.android.ui.doctorSeverityLabel
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun DoctorScreen(
     state: NodeUiState,
+    exporting: Boolean = false,
     onRunDoctor: () -> Unit,
     onExportDiagnostics: () -> Unit,
     onRequestBatteryOptimization: () -> Unit,
 ) {
     val report = state.doctor
+    var onlyIssues by remember { mutableStateOf(false) }
+    val formatter = remember { SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()) }
 
     Column(
         modifier = Modifier
@@ -43,17 +62,13 @@ fun DoctorScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         // 本机身份与核心版本
-        Card(modifier = Modifier.fillMaxWidth()) {
+        Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
             Column(
                 modifier = Modifier.padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text("本机节点身份与核心", style = MaterialTheme.typography.titleSmall)
-                Text(
-                    text = "NodeId：${state.endpoint?.nodeId ?: state.status?.nodeId ?: "-"}",
-                    style = MaterialTheme.typography.bodySmall,
-                    fontFamily = FontFamily.Monospace,
-                )
+                InfoRow("NodeId", state.endpoint?.nodeId ?: state.status?.nodeId ?: "-")
                 val ver = state.nativeVersion
                 if (ver != null) {
                     Text(
@@ -83,7 +98,7 @@ fun DoctorScreen(
                         modifier = Modifier.weight(1f),
                     )
                     if (state.isIgnoringBatteryOptimizations == false) {
-                        androidx.compose.material3.TextButton(onClick = onRequestBatteryOptimization) {
+                        TextButton(onClick = onRequestBatteryOptimization) {
                             Text("去豁免")
                         }
                     }
@@ -94,37 +109,39 @@ fun DoctorScreen(
                 ) {
                     Button(
                         onClick = onRunDoctor,
-                        enabled = !state.busyAction && state.endpoint != null,
+                        enabled = !state.busyAction && !exporting && state.endpoint != null,
                         modifier = Modifier.weight(1f),
                     ) {
                         Icon(Icons.Outlined.HealthAndSafety, contentDescription = null)
-                        Text(" 一键体检")
+                        Text(if (state.busyAction) " 体检中…" else if (report == null) " 一键体检" else " 重新体检")
                     }
                     OutlinedButton(
                         onClick = onExportDiagnostics,
-                        enabled = !state.busyAction && state.endpoint != null,
+                        enabled = !state.busyAction && !exporting && state.endpoint != null,
                         modifier = Modifier.weight(1f),
                     ) {
                         Icon(Icons.Outlined.Share, contentDescription = null)
-                        Text(" 分享诊断包")
+                        Text(if (exporting) " 导出中…" else " 分享诊断包")
                     }
                 }
             }
         }
 
         if (report == null) {
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text("尚未运行网络体检", style = MaterialTheme.typography.titleSmall)
-                    Text(
-                        text = "点击「一键体检」将由嵌入式节点真实检测身份密钥、TUN、地址冲突、路由、STUN 与安全基线。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
+            EmptyStateCard(
+                title = "尚未运行网络体检",
+                description = "点击「一键体检」将由嵌入式节点真实检测身份密钥、TUN、地址冲突、路由、STUN 与安全基线。",
+            )
         } else {
-            Card(modifier = Modifier.fillMaxWidth()) {
+            val (gradeContainer, gradeContent) = when (report.grade.lowercase()) {
+                "excellent", "good" ->
+                    MaterialTheme.colorScheme.primaryContainer to MaterialTheme.colorScheme.onPrimaryContainer
+                "fair" ->
+                    MaterialTheme.colorScheme.tertiaryContainer to MaterialTheme.colorScheme.onTertiaryContainer
+                else ->
+                    MaterialTheme.colorScheme.errorContainer to MaterialTheme.colorScheme.onErrorContainer
+            }
+            Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
                 Column(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -139,11 +156,16 @@ fun DoctorScreen(
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                         )
-                        AssistChip(onClick = {}, label = { Text(gradeLabel(report.grade)) })
+                        StatusPill(doctorGradeLabel(report.grade), gradeContainer, gradeContent)
                     }
                     Text(
                         text = "通过 ${report.summary.ok} · 提示 ${report.summary.info} · 警告 ${report.summary.warning} · 严重 ${report.summary.error}",
                         style = MaterialTheme.typography.bodySmall,
+                    )
+                    Text(
+                        text = "生成于 ${formatter.format(Date(report.generatedAtMs))} · 耗时 ${report.durationMs}ms · 应用 ${report.appVersion}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     if (report.note.isNotBlank()) {
                         Text(
@@ -152,71 +174,102 @@ fun DoctorScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FilterChip(
+                            selected = !onlyIssues,
+                            onClick = { onlyIssues = false },
+                            label = { Text("全部 ${report.checks.size}") },
+                        )
+                        FilterChip(
+                            selected = onlyIssues,
+                            onClick = { onlyIssues = true },
+                            label = { Text("仅看需关注 ${report.summary.error + report.summary.warning}") },
+                        )
+                    }
                 }
             }
 
-            report.checks.forEach { chk ->
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
+            val visibleChecks = doctorChecksForDisplay(report.checks, onlyIssues)
+            if (visibleChecks.isEmpty()) {
+                EmptyStateCard(
+                    title = "所有检查项均通过",
+                    description = "当前没有警告或严重项，可点击「重新体检」再次复测。",
+                )
+            } else {
+                visibleChecks.forEach { chk ->
+                    val sevText = doctorSeverityLabel(chk.severity)
+                    val (sevContainer, sevContent) = when (chk.severity.lowercase()) {
+                        "error" ->
+                            MaterialTheme.colorScheme.errorContainer to MaterialTheme.colorScheme.onErrorContainer
+                        "warning" ->
+                            MaterialTheme.colorScheme.tertiaryContainer to MaterialTheme.colorScheme.onTertiaryContainer
+                        "ok" ->
+                            MaterialTheme.colorScheme.primaryContainer to MaterialTheme.colorScheme.onPrimaryContainer
+                        else ->
+                            MaterialTheme.colorScheme.secondaryContainer to MaterialTheme.colorScheme.onSecondaryContainer
+                    }
+                    Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = chk.title,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                StatusPill(sevText, sevContainer, sevContent)
+                            }
                             Text(
-                                text = chk.title,
-                                style = MaterialTheme.typography.titleSmall,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Text(
-                                text = severityLabel(chk.severity),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = when (chk.severity) {
-                                    "error" -> MaterialTheme.colorScheme.error
-                                    "warning" -> MaterialTheme.colorScheme.tertiary
-                                    else -> MaterialTheme.colorScheme.primary
-                                },
-                            )
-                        }
-                        Text(text = chk.summary, style = MaterialTheme.typography.bodySmall)
-                        chk.evidence.forEach { ev ->
-                            Text(
-                                text = "• $ev",
-                                style = MaterialTheme.typography.bodySmall,
-                                fontFamily = FontFamily.Monospace,
+                                text = "类别：${chk.category.ifBlank { "general" }} · ID：${chk.id}",
+                                style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                        }
-                        if (!chk.suggestion.isNullOrBlank()) {
-                            Text(
-                                text = "建议：${chk.suggestion}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
+                            Text(text = chk.summary, style = MaterialTheme.typography.bodySmall)
+                            chk.evidence.forEach { ev ->
+                                Text(
+                                    text = "• $ev",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (!chk.suggestion.isNullOrBlank()) {
+                                Text(
+                                    text = "建议：${chk.suggestion}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                            if (chk.actions.isNotEmpty()) {
+                                Text(
+                                    text = "可执行操作（高级项请在完整控制台确认执行）：",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                chk.actions.forEach { act ->
+                                    Text(
+                                        text = "• ${act.label}${if (act.requiresRestart) "（需重启节点）" else ""}" +
+                                            if (act.description.isNotBlank()) " — ${act.description}" else "",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
                         }
                     }
                 }
             }
         }
     }
-}
-
-private fun gradeLabel(grade: String): String = when (grade) {
-    "excellent" -> "优秀"
-    "good" -> "良好"
-    "fair" -> "一般"
-    "poor" -> "较差"
-    "critical" -> "危险"
-    else -> grade
-}
-
-private fun severityLabel(sev: String): String = when (sev) {
-    "ok" -> "通过"
-    "info" -> "提示"
-    "warning" -> "警告"
-    "error" -> "严重"
-    else -> sev
 }

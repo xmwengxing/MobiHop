@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AddCircleOutline
@@ -17,7 +18,6 @@ import androidx.compose.material.icons.outlined.OpenInBrowser
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Stop
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -26,6 +26,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -43,6 +44,8 @@ import androidx.compose.ui.unit.dp
 import com.mobihop.android.api.NetworkSpec
 import com.mobihop.android.api.NodeLifecyclePhase
 import com.mobihop.android.ui.NodeUiState
+import com.mobihop.android.ui.components.InfoRow
+import com.mobihop.android.ui.components.StatusPill
 import com.mobihop.android.ui.components.TopologyMiniCanvas
 
 /**
@@ -68,6 +71,11 @@ fun OverviewScreen(
     val isRunningOrWaiting = state.phase == NodeLifecyclePhase.Running ||
         state.phase == NodeLifecyclePhase.Starting ||
         state.phase == NodeLifecyclePhase.WaitingApproval
+    val nodeId = state.endpoint?.nodeId ?: state.status?.nodeId ?: "-"
+    val virtualIp = state.config?.virtualIpv4 ?: "-"
+    // 本地节点可能出现在后端 peer 快照中（带本机别名）；拓扑与计数仅统计远端对端，避免重复渲染。
+    val remotePeers = state.peers.filterNot { it.nodeId == nodeId }
+    val onlinePeers = remotePeers.count { it.up }
 
     Column(
         modifier = Modifier
@@ -77,7 +85,10 @@ fun OverviewScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         // 状态 + 三类动作主卡
-        Card(modifier = Modifier.fillMaxWidth()) {
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(18.dp),
+        ) {
             Column(
                 modifier = Modifier.padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -87,17 +98,21 @@ fun OverviewScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = phaseTitle(state.phase),
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    AssistChip(
-                        onClick = {},
-                        label = {
-                            Text(if (state.serviceSnapshot.tunAttached) "TUN 已挂载" else "TUN 待机")
-                        },
-                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = phaseTitle(state.phase),
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        state.activeNetworkName?.let { name ->
+                            Text(
+                                text = "网络 $name",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    PhasePill(state)
                 }
 
                 Text(
@@ -105,6 +120,28 @@ fun OverviewScreen(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+
+                // 状态摘要三联：在线对端 / 路径层级 / TUN 状态
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    StatTile(
+                        label = "在线对端",
+                        value = onlinePeers.toString(),
+                        modifier = Modifier.weight(1f),
+                    )
+                    StatTile(
+                        label = "路径层级",
+                        value = pathTierLabel(state.status?.pathTier),
+                        modifier = Modifier.weight(1f),
+                    )
+                    StatTile(
+                        label = "虚拟网卡",
+                        value = if (state.serviceSnapshot.tunAttached) "已挂载" else "待机",
+                        modifier = Modifier.weight(1f),
+                    )
+                }
 
                 // 动作 1：启动 / 停止节点
                 Button(
@@ -117,7 +154,9 @@ fun OverviewScreen(
                     } else {
                         ButtonDefaults.buttonColors()
                     },
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp),
                 ) {
                     Icon(
                         if (isRunningOrWaiting) Icons.Outlined.Stop else Icons.Outlined.PlayArrow,
@@ -157,6 +196,7 @@ fun OverviewScreen(
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
                 modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
             ) {
                 Column(modifier = Modifier.padding(14.dp)) {
                     Text(
@@ -174,6 +214,7 @@ fun OverviewScreen(
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
                 modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
             ) {
                 Row(
                     modifier = Modifier
@@ -199,6 +240,7 @@ fun OverviewScreen(
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
                 modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
             ) {
                 Column(
                     modifier = Modifier.padding(14.dp),
@@ -228,7 +270,7 @@ fun OverviewScreen(
 
         // 手机端 M0 例外：新建网络后展示对端接入四项摘要，便于抄到桌面加入
         if (lastCreatedSpec != null && lastCreatedSpec.networkName == state.activeNetworkName) {
-            Card(modifier = Modifier.fillMaxWidth()) {
+            Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
                 Column(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -263,43 +305,73 @@ fun OverviewScreen(
         }
 
         // 只读 mini Canvas 拓扑
-        Card(modifier = Modifier.fillMaxWidth()) {
+        Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
             Column(
                 modifier = Modifier.padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text("实时拓扑（只读）", style = MaterialTheme.typography.titleSmall)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("实时拓扑（只读）", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        text = "拖动/缩放查看链路",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 TopologyMiniCanvas(
                     localNodeId = state.endpoint?.nodeId ?: state.status?.nodeId ?: "",
                     networkName = state.activeNetworkName,
-                    peers = state.peers,
+                    peers = remotePeers,
                     status = state.status,
                 )
             }
         }
 
         // 关键状态摘要 + 完整控制台直达
-        Card(modifier = Modifier.fillMaxWidth()) {
+        Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
             Column(
                 modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Text("当前网络摘要", style = MaterialTheme.typography.titleSmall)
-                SummaryRow("节点 ID", state.endpoint?.nodeId ?: state.status?.nodeId ?: "-")
-                SummaryRow("当前网络", state.activeNetworkName ?: "未入网")
-                SummaryRow("虚拟 IP", state.config?.virtualIpv4 ?: "-")
-                SummaryRow("监听地址", state.config?.listen ?: state.endpoint?.udpAddr ?: "-")
-                SummaryRow("在线对端 / 链路", "${state.peers.count { it.up }} / ${state.status?.linkCount ?: 0}")
-                SummaryRow("路径层级", state.status?.pathTier ?: "-")
-                SummaryRow("边缘房间", formatEdgeState(state))
+                InfoRow(
+                    label = "节点 ID",
+                    value = nodeId,
+                    onCopy = {
+                        clipboard.setText(AnnotatedString(nodeId))
+                        onCopiedNotice("已复制节点 ID")
+                    },
+                )
+                InfoRow(label = "当前网络", value = state.activeNetworkName ?: "未入网")
+                InfoRow(
+                    label = "虚拟 IP",
+                    value = virtualIp,
+                    onCopy = if (virtualIp != "-") {
+                        {
+                            clipboard.setText(AnnotatedString(virtualIp))
+                            onCopiedNotice("已复制虚拟 IP")
+                        }
+                    } else {
+                        null
+                    },
+                )
+                InfoRow(label = "监听地址", value = state.config?.listen ?: state.endpoint?.udpAddr ?: "-")
+                InfoRow(label = "MTU", value = (state.config?.mtu ?: 1384).toString())
+                InfoRow(label = "在线对端 / 链路", value = "$onlinePeers / ${state.status?.linkCount ?: 0}")
+                InfoRow(label = "路径层级", value = pathTierLabel(state.status?.pathTier))
+                InfoRow(label = "边缘房间", value = formatEdgeState(state))
                 if (state.serviceSnapshot.exitNodeActive || !state.config?.exitNode.isNullOrBlank()) {
-                    SummaryRow(
+                    InfoRow(
                         "出口节点",
                         state.config?.exitNode?.let { "${it.take(8)}…（全局）" } ?: "已启用",
                     )
                 }
                 if (state.disallowedPackages.isNotEmpty()) {
-                    SummaryRow("按应用绕过", "${state.disallowedPackages.size} 个应用直连")
+                    InfoRow("按应用绕过", "${state.disallowedPackages.size} 个应用直连")
                 }
                 Spacer(Modifier.height(4.dp))
                 OutlinedButton(
@@ -316,22 +388,70 @@ fun OverviewScreen(
 }
 
 @Composable
-private fun SummaryRow(label: String, value: String) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+private fun PhasePill(state: NodeUiState) {
+    val (text, container, content) = when (state.phase) {
+        NodeLifecyclePhase.Running -> Triple(
+            "运行中",
+            MaterialTheme.colorScheme.primaryContainer,
+            MaterialTheme.colorScheme.onPrimaryContainer,
         )
-        Text(
-            text = value,
-            style = MaterialTheme.typography.bodySmall,
-            fontFamily = FontFamily.Monospace,
+        NodeLifecyclePhase.Starting, NodeLifecyclePhase.WaitingApproval -> Triple(
+            if (state.phase == NodeLifecyclePhase.Starting) "启动中" else "等待批准",
+            MaterialTheme.colorScheme.tertiaryContainer,
+            MaterialTheme.colorScheme.onTertiaryContainer,
+        )
+        NodeLifecyclePhase.Error -> Triple(
+            "异常",
+            MaterialTheme.colorScheme.errorContainer,
+            MaterialTheme.colorScheme.onErrorContainer,
+        )
+        NodeLifecyclePhase.NotJoined -> Triple(
+            "未入网",
+            MaterialTheme.colorScheme.surfaceVariant,
+            MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        NodeLifecyclePhase.JoinedIdle -> Triple(
+            if (state.serviceSnapshot.tunAttached) "TUN 已挂载" else "待机",
+            MaterialTheme.colorScheme.secondaryContainer,
+            MaterialTheme.colorScheme.onSecondaryContainer,
         )
     }
+    StatusPill(text, container, content)
+}
+
+@Composable
+private fun StatTile(label: String, value: String, modifier: Modifier = Modifier) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+            )
+            Text(
+                text = value,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+private fun pathTierLabel(raw: String?): String = when (raw?.lowercase()) {
+    "direct" -> "直连"
+    "relay" -> "中继"
+    "peer-relay" -> "对等跳转"
+    null, "", "unknown" -> "未知"
+    else -> raw
 }
 
 private fun formatEdgeState(state: NodeUiState): String {

@@ -25,16 +25,23 @@ import androidx.compose.material.icons.outlined.Devices
 import androidx.compose.material.icons.outlined.FolderCopy
 import androidx.compose.material.icons.outlined.HealthAndSafety
 import androidx.compose.material.icons.outlined.Computer
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.OpenInBrowser
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Timeline
-import androidx.compose.material3.CenterAlignedTopAppBar
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -110,6 +117,9 @@ private fun MobiHopApp(controller: NodeController) {
     var joinInitialLink by remember { mutableStateOf("") }
     var showQrScanner by remember { mutableStateOf(false) }
     var showFullConsole by remember { mutableStateOf(false) }
+    var showAbout by remember { mutableStateOf(false) }
+    var exportingDiagnostics by remember { mutableStateOf(false) }
+    val snackbarHostState = remember { SnackbarHostState() }
 
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult(),
@@ -171,6 +181,13 @@ private fun MobiHopApp(controller: NodeController) {
         }
     }
 
+    LaunchedEffect(state.actionError, state.actionBanner) {
+        val message = state.actionError ?: state.actionBanner
+        if (!message.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(message)
+        }
+    }
+
     val triggerStart = {
         val prepareIntent = VpnService.prepare(context)
         if (prepareIntent != null) {
@@ -197,9 +214,29 @@ private fun MobiHopApp(controller: NodeController) {
 
     Scaffold(
         topBar = {
-            CenterAlignedTopAppBar(
-                title = { Text("MobiHop", fontWeight = FontWeight.SemiBold) },
+            TopAppBar(
+                title = {
+                    Column {
+                        Text("MobiHop", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = (state.activeNetworkName ?: "未入网") + " · " + when (state.phase.name) {
+                                "Running" -> "运行中"
+                                "Starting" -> "启动中"
+                                "WaitingApproval" -> "等待批准"
+                                "JoinedIdle" -> "待机"
+                                "Error" -> "异常"
+                                else -> "未入网"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                        )
+                    }
+                },
                 actions = {
+                    IconButton(onClick = { controller.refreshNow() }) {
+                        Icon(Icons.Outlined.Refresh, contentDescription = "刷新状态")
+                    }
                     IconButton(onClick = { context.startActivity(Intent(context, RemoteDesktopActivity::class.java)) }) {
                         Icon(Icons.Outlined.Computer, contentDescription = "远程桌面")
                     }
@@ -208,9 +245,13 @@ private fun MobiHopApp(controller: NodeController) {
                             Icon(Icons.Outlined.OpenInBrowser, contentDescription = "打开完整控制台")
                         }
                     }
+                    IconButton(onClick = { showAbout = true }) {
+                        Icon(Icons.Outlined.Info, contentDescription = "关于与平台能力")
+                    }
                 },
             )
         },
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         bottomBar = {
             NavigationBar {
                 MainTab.entries.forEach { tab ->
@@ -246,7 +287,10 @@ private fun MobiHopApp(controller: NodeController) {
                     onRequestBatteryOptimization = requestBatteryOptimization,
                 )
 
-                MainTab.Peers -> PeersScreen(state = state)
+                MainTab.Peers -> PeersScreen(
+                    state = state,
+                    onCopiedNotice = { msg -> controller.showBanner(msg) },
+                )
 
                 MainTab.Profiles -> ProfilesScreen(
                     state = state,
@@ -262,34 +306,43 @@ private fun MobiHopApp(controller: NodeController) {
                 MainTab.Activity -> ActivityScreen(
                     state = state,
                     onOpenFullConsole = { showFullConsole = true },
+                    onRefresh = { controller.refreshNow() },
                 )
 
                 MainTab.Doctor -> DoctorScreen(
                     state = state,
+                    exporting = exportingDiagnostics,
                     onRunDoctor = { controller.runDoctor() },
                     onExportDiagnostics = {
-                        scope.launch {
-                            controller.exportDiagnosticsFile()
-                                .onSuccess { file ->
-                                    runCatching {
-                                        val uri = FileProvider.getUriForFile(
-                                            context,
-                                            "${context.packageName}.fileprovider",
-                                            file,
-                                        )
-                                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                            type = "application/x-tar"
-                                            putExtra(Intent.EXTRA_STREAM, uri)
-                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        if (!exportingDiagnostics) {
+                            exportingDiagnostics = true
+                            scope.launch {
+                                try {
+                                    controller.exportDiagnosticsFile()
+                                        .onSuccess { file ->
+                                            runCatching {
+                                                val uri = FileProvider.getUriForFile(
+                                                    context,
+                                                    "${context.packageName}.fileprovider",
+                                                    file,
+                                                )
+                                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                                    type = "application/x-tar"
+                                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                }
+                                                context.startActivity(Intent.createChooser(shareIntent, "分享 MobiHop 诊断包"))
+                                            }.onFailure { err ->
+                                                controller.showError("分享诊断包失败：${err.message ?: "无法启动分享"}")
+                                            }
                                         }
-                                        context.startActivity(Intent.createChooser(shareIntent, "分享 MobiHop 诊断包"))
-                                    }.onFailure { err ->
-                                        controller.showError("分享诊断包失败：${err.message ?: "无法启动分享"}")
-                                    }
+                                        .onFailure { err ->
+                                            controller.showError(err.message ?: "导出诊断包失败")
+                                        }
+                                } finally {
+                                    exportingDiagnostics = false
                                 }
-                                .onFailure { err ->
-                                    controller.showError(err.message ?: "导出诊断包失败")
-                                }
+                            }
                         }
                     },
                     onRequestBatteryOptimization = requestBatteryOptimization,
@@ -342,6 +395,47 @@ private fun MobiHopApp(controller: NodeController) {
                 joinInitialLink = uri
                 showQrScanner = false
                 showJoinDialog = true
+            },
+        )
+    }
+
+    if (showAbout) {
+        AlertDialog(
+            onDismissRequest = { showAbout = false },
+            title = { Text("关于 MobiHop") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("应用版本：${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+                    Text(
+                        text = "原生核心：${state.nativeVersion?.let { "${it.version} (${it.abi}/${it.os})" } ?: "未加载"}",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Text(
+                        text = "Android 端提供三类动作（创建网络 / 加入网络 / 启动停止节点）与 5 个查看页签（概览、对端、档案、动态、体检）。",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Text(
+                        text = "平台能力说明：\n" +
+                            "• 不托管本机 CLI 智能体宿主与插件运行时，相关能力通过已连接桌面节点在完整控制台使用。\n" +
+                            "• 不支持多实例与桌面系统服务项；专业配置（ACL、子网、出口、传输策略等）统一在完整控制台修改。\n" +
+                            "• 远程桌面与文件传输能力通过顶栏入口及插件/完整控制台使用，受系统 WebView 能力影响。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (state.endpoint != null) {
+                        TextButton(onClick = {
+                            showAbout = false
+                            showFullConsole = true
+                        }) {
+                            Text("打开完整控制台")
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showAbout = false }) {
+                    Text("关闭")
+                }
             },
         )
     }
