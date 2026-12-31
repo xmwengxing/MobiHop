@@ -659,7 +659,7 @@ async fn run_stun_detection(
         let injected = {
             let mut pc = coordinator.lock().unwrap_or_else(|e| e.into_inner());
             pc.set_port_scan(0);
-            pc.add_reflexive(mapped)
+            pc.replace_reflexive(vec![mapped])
         };
         if injected {
             candidate_added = true;
@@ -680,13 +680,14 @@ async fn run_stun_detection(
             if pc.port_scan() == 0 {
                 pc.set_port_scan(8);
             }
-            let mut count = 0usize;
-            for mapped in v4_candidates {
-                if pc.add_reflexive(mapped) {
-                    count += 1;
-                }
-            }
-            (count, pc.observed_port_step())
+            let before = pc.reflexive_candidates();
+            let changed = pc.replace_reflexive(v4_candidates);
+            let after = pc.reflexive_candidates();
+            let count = after.iter().filter(|addr| !before.contains(addr)).count();
+            (
+                if changed { count.max(1) } else { 0 },
+                pc.observed_port_step(),
+            )
         };
         if injected_count > 0 {
             candidate_added = true;
@@ -705,7 +706,7 @@ async fn run_stun_detection(
         {
             let injected = {
                 let mut pc = coordinator.lock().unwrap_or_else(|e| e.into_inner());
-                pc.add_reflexive(mapped)
+                pc.replace_reflexive(vec![mapped])
             };
             if injected {
                 candidate_added = true;
@@ -1035,6 +1036,21 @@ fn install_punch(
         use mhop_rpc::server::StunControl;
         let _ = boot.probe().await;
     });
+    if wait_for_boot_stun {
+        // 周期刷新公网映射：家用路由器/CGNAT 的 UDP 映射可能在数分钟内漂移或过期；
+        // 仅启动时探测一次会长期向对端通告过期端口（真机：NAS 侧端口从 2910 变为 2535，
+        // 导致后续所有打洞与扫描都瞄向旧端口）。刷新成功时替换旧候选并唤醒打洞。
+        let refresh = runner.clone();
+        tokio::spawn(async move {
+            use mhop_rpc::server::StunControl;
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                if let Err(error) = refresh.probe().await {
+                    tracing::debug!(%error, "周期 STUN 刷新跳过");
+                }
+            }
+        });
+    }
     spawn_clock(coordinator.clone());
     spawn_profile_publisher(router.clone(), runner.status_handle(), coordinator.clone());
     spawn_initiator(
@@ -1853,6 +1869,14 @@ fn spawn_observer(
                     .is_some_and(|p| p.is_symmetric_mapping());
                 let inferred_sym = candidates_indicate_symmetric_v4(candidates);
                 let peer_is_sym = should_spray_hard_sym(peer_profile.as_ref()) || inferred_sym;
+                tracing::info!(
+                    %from,
+                    local_is_sym,
+                    peer_is_sym,
+                    inferred_sym,
+                    has_profile = peer_profile.is_some(),
+                    "PunchRequest 响应方对称判定"
+                );
 
                 // 响应方向对端候选发的是**探测**（不是重复的 PunchReply）：
                 // 探测能打开本端出向映射（对称 NAT 下这是对端回包的前提），并且同时
@@ -1923,6 +1947,14 @@ fn spawn_observer(
                         .await;
                     });
                 }
+                if targets.is_empty() {
+                    tracing::warn!(
+                        %from,
+                        local_is_sym,
+                        peer_is_sym,
+                        "PunchRequest 无可用直连探测目标，跳过响应方探测"
+                    );
+                }
                 if !targets.is_empty() {
                     let hub = hub.clone();
                     let probe = probe.clone();
@@ -1933,6 +1965,11 @@ fn spawn_observer(
                             tokio::time::sleep(Duration::from_millis(punch_at_ms - now)).await;
                         }
                         if !local_is_sym && peer_is_sym && hard_sym_batch > 0 {
+                            tracing::info!(
+                                %from,
+                                targets = targets.len(),
+                                "响应方对称扫描开始"
+                            );
                             // Phase B：锥形侧响应对称对端 —— 先打一轮定向 ±32，再平滑限速（2ms/端口）
                             // 扫描「50% 本地 ±2048 CGNAT 块 + 50% 全端口 1024..=65535」，配合对端
                             // 64-socket 池实现生日悖论高概率碰撞，同时避免瞬时洪泛触发路由丢包。
@@ -1970,6 +2007,11 @@ fn spawn_observer(
                                             pc.is_direct(from)
                                         };
                                         if done {
+                                            tracing::info!(
+                                                %from,
+                                                sent = sent_in_scan,
+                                                "响应方对称扫描验证直连"
+                                            );
                                             return;
                                         }
                                     }
@@ -1985,6 +2027,11 @@ fn spawn_observer(
                                     }
                                 }
                             }
+                            tracing::info!(
+                                %from,
+                                sent = sent_in_scan,
+                                "响应方对称扫描结束"
+                            );
                         } else {
                             let start = unix_now_ms();
                             while unix_now_ms().saturating_sub(start) <= window_ms {

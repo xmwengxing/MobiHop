@@ -4236,7 +4236,10 @@ async fn collect_peers(state: &ApiState, sample: Option<&TrafficSample>) -> Vec<
                         (true, Some("direct".to_string()))
                     }
                 }
-                Some(_) if relayed_link => (false, Some("relay".to_string())),
+                // relayed_link 只在「下一跳就是对端本人」时把单跳中继腿降级为 relay；
+                // 若下一跳是第三方（多跳 peer-relay 回落），即便本机仍保留到 dst 的
+                // RoomLink 备用腿，路径事实仍是经第三方的 peer-relay。
+                Some(n) if n == desc.node_id => (false, Some("relay".to_string())),
                 Some(n) if state.view.is_relay_node(n) => (false, Some("relay".to_string())),
                 Some(_) => (false, Some("peer-relay".to_string())),
                 None => (false, Some("unknown".to_string())),

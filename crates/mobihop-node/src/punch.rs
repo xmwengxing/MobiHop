@@ -823,6 +823,30 @@ impl PunchCoordinator {
         self.reflexive.clone()
     }
 
+    /// 用一轮新的公共 STUN 探测结果整体替换旧反射候选。
+    ///
+    /// NAT 映射可能因重启/重拨/租约刷新而改变；若只追加不清理，旧端口会占满
+    /// `PunchRequest` 候选预算并让新映射被裁剪，打洞会一直瞄准过期端口。
+    /// 返回候选集合是否发生变化。
+    pub fn replace_reflexive(&mut self, fresh: Vec<CandidateAddr>) -> bool {
+        let mut next: Vec<CandidateAddr> = Vec::new();
+        for addr in fresh {
+            let known_local = self
+                .local
+                .candidates()
+                .iter()
+                .any(|c| c.kind == CandidateKind::ServerReflexive && c.addr == addr);
+            if !known_local && !next.contains(&addr) {
+                next.push(addr);
+            }
+        }
+        if next == self.reflexive {
+            return false;
+        }
+        self.reflexive = next;
+        true
+    }
+
     /// ② 注入**固定公网端口**候选（`public_addr` 配置 / 端口映射结果）。
     ///
     /// 与 [`PunchCoordinator::add_reflexive`] 的区别：这些地址的外部端口是固定的
@@ -1747,6 +1771,20 @@ mod tests {
             }
             other => panic!("期望 PunchRequest，实际 {other:?}"),
         }
+    }
+
+    #[test]
+    fn replace_reflexive_removes_stale_mapping_ports() {
+        let mut c = PunchCoordinator::new(nid(1), vec![v4([10, 0, 0, 1], 41000)], 0);
+        let stale = v4([203, 0, 113, 5], 2910);
+        let fresh = v4([203, 0, 113, 5], 2535);
+        assert!(c.add_reflexive(stale));
+        assert!(c.replace_reflexive(vec![fresh]), "新映射必须替换旧映射");
+        assert_eq!(c.reflexive_candidates(), vec![fresh]);
+        assert!(!c.replace_reflexive(vec![fresh]), "相同集合不应触发变更");
+        let candidates = c.local_candidates();
+        assert!(candidates.iter().any(|x| x.addr == fresh));
+        assert!(candidates.iter().all(|x| x.addr != stale));
     }
 
     #[test]

@@ -2522,24 +2522,22 @@ impl Inner {
                 let table_decision = self.tables.route(dst);
                 if local_origin && table_decision.is_none_or(|d| d.primary != dst) {
                     // 先看本机是否直接持有到 dst 的链路：
-                    // - 不可中转链路（边缘房间）：单跳中继优先于经第三方多跳；
                     // - 健康直连链路：直连优先，避免另一条低延迟多跳路径把直连
                     //   挤成 peer-relay（链路仍在，但路径档位与数据实际绕行）。
                     // 直连明显劣化（丢包 > 20% 或 RTT > 300ms，样本充足时）则
                     // 不抢回，仍由 Dijkstra 走更优的多跳/中继路径（H0-2b）。
+                    //
+                    // 不可中转链路（边缘房间 RoomLink）不再强制覆盖 Dijkstra：
+                    // 它已作为 source-aware 边进入本机转发表，代价过高或单跳腿不可用
+                    // （例如 Worker 纯信令模式丢弃 Data）时必须允许回落到多跳对等中继。
+                    // 若转发表没有到 dst 的路径，下方仍会以本机直持链路兜底。
                     let local_link = {
                         let links = self.links.lock().await;
                         links
                             .get(&dst)
                             .map(|l| (!l.is_transit_capable(), !l.is_relayed()))
                     };
-                    if let Some((non_transit, direct)) = local_link {
-                        if non_transit {
-                            return Some(RouteDecision {
-                                primary: dst,
-                                backup: table_decision.map(|d| d.primary).filter(|p| *p != dst),
-                            });
-                        }
+                    if let Some((_, direct)) = local_link {
                         if direct && self.direct_link_preferred(dst).await {
                             return Some(RouteDecision {
                                 primary: dst,
@@ -4764,5 +4762,70 @@ mod tests {
             None,
             "第三方转发表必须剔除不可中转边（即便它对端点本机可达）"
         );
+    }
+
+    /// 回归：本机经不可中转 RoomLink 到对端时，若转发表给出更优的多跳
+    /// peer-relay 路径（主用下一跳为第三方），不得再被「RoomLink 强制优先」
+    /// 覆盖；否则单跳中继腿不可用时永远不会回落到多跳网络。
+    #[tokio::test]
+    async fn local_origin_respects_peer_relay_over_non_transit_roomlink() {
+        use mobihop_transport::memory::{LinkConfig, MemoryNetwork};
+        use mobihop_transport::{BoxFuture, PeerLink, TransportError};
+
+        struct NonTransitLink(Arc<dyn PeerLink>);
+        impl PeerLink for NonTransitLink {
+            fn is_transit_capable(&self) -> bool {
+                false
+            }
+            fn is_relayed(&self) -> bool {
+                true
+            }
+            fn has_fallback(&self) -> bool {
+                true
+            }
+            fn send(&self, frame: Bytes) -> BoxFuture<'_, Result<(), TransportError>> {
+                self.0.send(frame)
+            }
+            fn send_probe(&self, frame: Bytes) -> BoxFuture<'_, Result<(), TransportError>> {
+                self.0.send_probe(frame)
+            }
+            fn recv(&self) -> BoxFuture<'_, Result<Bytes, TransportError>> {
+                self.0.recv()
+            }
+            fn recv_batch(&self, max: usize) -> BoxFuture<'_, Result<Vec<Bytes>, TransportError>> {
+                self.0.recv_batch(max)
+            }
+        }
+
+        let net = MemoryNetwork::new(9);
+        let a = Router::new(IdentityKey::generate(), TunnelKey::generate())
+            .unwrap()
+            .0;
+        let (a_id, dst_id) = (a.self_id(), NodeId([2; 8]));
+        let hop_id = NodeId([3; 8]);
+        let (la, _lb) = net.add_link(a_id, dst_id, LinkConfig::default());
+        a.add_link(dst_id, Arc::new(NonTransitLink(Arc::new(la))))
+            .await
+            .unwrap();
+        let (lc, _lc_peer) = net.add_link(a_id, hop_id, LinkConfig::default());
+        a.add_link(hop_id, Arc::new(lc)).await.unwrap();
+
+        let mut forward = std::collections::HashMap::new();
+        forward.insert(
+            dst_id,
+            crate::route::RouteDecision {
+                primary: hop_id,
+                backup: Some(dst_id),
+            },
+        );
+        a.tables()
+            .update_routes(forward, crate::table::VirtualIpTable::new());
+
+        let decision = a.inner.route_decision_for(dst_id, true).await.unwrap();
+        assert_eq!(
+            decision.primary, hop_id,
+            "有第三方多跳路径时不得强行走不可中转 RoomLink"
+        );
+        assert_eq!(decision.backup, Some(dst_id));
     }
 }

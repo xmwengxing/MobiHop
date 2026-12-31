@@ -1437,16 +1437,55 @@ async fn self_descriptor(state: &ApiState) -> Option<mobihop_routing::descriptor
         .find(|desc| desc.node_id == self_id)
 }
 
+/// 插件 Host API 的单对端路径层级推导（与 `/api/v1/peers` 的 relayed_link 语义一致）。
+fn derive_peer_path_tier(
+    is_self: bool,
+    online: bool,
+    relayed_link: bool,
+    next: Option<mobihop_proto::NodeId>,
+    peer: mobihop_proto::NodeId,
+    next_is_relay_node: bool,
+) -> &'static str {
+    if is_self {
+        "direct"
+    } else if !online {
+        "unknown"
+    } else {
+        match next {
+            Some(node) if node == peer && !relayed_link => "direct",
+            Some(node) if node == peer => "relay",
+            Some(_) if next_is_relay_node => "relay",
+            Some(_) => "peer-relay",
+            None => "unknown",
+        }
+    }
+}
+
 /// 单对端只读视图（插件 Host API 用，不含任何 Token / 包路径）。
 async fn peer_view(state: &ApiState, desc: &mobihop_routing::descriptor::NodeDescriptor) -> Value {
     // 覆盖感知的下一跳：与数据面 `route_decision` 同源（Path Manager 覆盖优先）。
     let next = state.view.next_hop_effective(desc.node_id).await;
-    let path_tier = match next {
-        Some(node) if node == desc.node_id => "direct",
-        Some(node) if state.view.is_relay_node(node) => "relay",
-        Some(_) => "peer-relay",
-        None => "unknown",
+    let is_self = desc.node_id == state.view.node_id();
+    let online = if is_self {
+        true
+    } else {
+        state.view.is_peer_online(desc.node_id).await
     };
+    // 边缘房间 / 盲中继 / 双入口回退腿在路由层同样表现为「下一跳即对端」，
+    // 但真实链路是 `is_relayed()` 的中继腿，不能据此报 direct。
+    let relayed_link = if is_self {
+        false
+    } else {
+        state.view.is_relayed_link(desc.node_id).await
+    };
+    let path_tier = derive_peer_path_tier(
+        is_self,
+        online,
+        relayed_link,
+        next,
+        desc.node_id,
+        next.is_some_and(|node| state.view.is_relay_node(node)),
+    );
     // 对端 NAT 画像来自对端描述符（随签名一起验证）；本机优先用 NodeView 的汇总。
     let nat_type = desc
         .nat_profile
@@ -1465,9 +1504,9 @@ async fn peer_view(state: &ApiState, desc: &mobihop_routing::descriptor::NodeDes
         "virtualIpv6": desc.virtual_ipv6.map(|addr| addr.to_string()),
         "pathTier": path_tier,
         "nextHop": next.map(|node| node.to_string()),
-        "isSelf": desc.node_id == state.view.node_id(),
+        "isSelf": is_self,
         "isRelay": state.view.is_relay_node(desc.node_id),
-        "online": state.view.is_peer_online(desc.node_id).await,
+        "online": online,
         "rttMs": state.view.measured_rtt(desc.node_id).await,
         "lossRate": state.view.measured_loss(desc.node_id).await,
         "natType": nat_type,
@@ -2492,5 +2531,34 @@ mod tests {
         assert!(safe_file(&root, "../secret").is_none());
         assert!(safe_file(&root, "/etc/passwd").is_none());
         assert!(safe_file(&root, "..\\secret").is_none());
+    }
+
+    #[test]
+    fn peer_path_tier_marks_relayed_single_hop_as_relay() {
+        let peer = mobihop_proto::NodeId([7; 8]);
+        let relay = mobihop_proto::NodeId([8; 8]);
+        // 边缘房间 RoomLink：下一跳即对端，但真实链路是 relayed，不能报 direct。
+        assert_eq!(
+            derive_peer_path_tier(false, true, true, Some(peer), peer, false),
+            "relay"
+        );
+        // 真实直连仍然报 direct。
+        assert_eq!(
+            derive_peer_path_tier(false, true, false, Some(peer), peer, false),
+            "direct"
+        );
+        // 多跳经中继节点 / 对等中继。
+        assert_eq!(
+            derive_peer_path_tier(false, true, false, Some(relay), peer, true),
+            "relay"
+        );
+        assert_eq!(
+            derive_peer_path_tier(false, true, false, Some(relay), peer, false),
+            "peer-relay"
+        );
+        assert_eq!(
+            derive_peer_path_tier(false, false, false, Some(peer), peer, false),
+            "unknown"
+        );
     }
 }
