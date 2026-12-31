@@ -3077,6 +3077,7 @@ async fn run_streaming_session(
     let mut clipboard_uploads: std::collections::HashMap<String, HostClipUpload> =
         std::collections::HashMap::new();
     let mut clipboard_batch_dir: Option<PathBuf> = None;
+    let mut clipboard_batch_offer_id: Option<String> = None;
     let mut clipboard_batch_paths: Vec<PathBuf> = Vec::new();
     let mut clipboard_upload_image: Option<(String, u64, Vec<u8>)> = None; // (offer_id, total, bytes)
     let mut suppress_clipboard_offer_once = false;
@@ -3302,6 +3303,7 @@ async fn run_streaming_session(
                     clipboard_uploads.clear();
                     clipboard_batch_paths.clear();
                     clipboard_upload_image = None;
+                    clipboard_batch_offer_id = None;
                     outgoing_clip_offer = None;
                     if let Some(dir) = clipboard_batch_dir.take() {
                         let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir))
@@ -4172,6 +4174,10 @@ async fn run_streaming_session(
                     ControlMsg::ClipboardOffer { offer } => {
                         if session_control.load(Ordering::Acquire) {
                             if let Err(e) = crate::clipboard_offer::validate_offer(&offer) {
+                                crate::log_diag(&format!(
+                                    "[rd-clip-offer] host rejected viewer offer id={}: {e}",
+                                    offer.offer_id
+                                ));
                                 let _ = channel
                                     .ctrl_tx
                                     .send(ControlMsg::ActionResult {
@@ -4181,6 +4187,29 @@ async fn run_streaming_session(
                                     })
                                     .await;
                             } else {
+                                // 若新的清单与残留上传批次不同，先丢弃旧的未完成上传与临时目录。
+                                if clipboard_batch_offer_id
+                                    .as_deref()
+                                    .is_some_and(|prev| prev != offer.offer_id.as_str())
+                                {
+                                    clipboard_uploads.clear();
+                                    clipboard_batch_paths.clear();
+                                    clipboard_upload_image = None;
+                                    clipboard_batch_offer_id = None;
+                                    if let Some(dir) = clipboard_batch_dir.take() {
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            std::fs::remove_dir_all(dir)
+                                        })
+                                        .await;
+                                    }
+                                }
+                                crate::log_diag(&format!(
+                                    "[rd-clip-offer] host accepted viewer offer id={} files={} image={} total={}",
+                                    offer.offer_id,
+                                    offer.file_count(),
+                                    offer.image.is_some(),
+                                    offer.total_bytes
+                                ));
                                 viewer_clip_offer = Some(offer);
                             }
                         }
@@ -4321,12 +4350,35 @@ async fn run_streaming_session(
                                 .unwrap_or_else(|e| Err(format!("stage dirs task failed: {e}")));
                                 match staged {
                                     Ok(()) => {
-                                        suppress_clipboard_offer_once = true;
+                                        let fp = clipboard_fingerprint(&roots, None);
+                                        let cur_text = tokio::task::spawn_blocking(
+                                            crate::clipboard::read_system_text,
+                                        )
+                                        .await
+                                        .ok()
+                                        .and_then(Result::ok);
+                                        if let Some(t) = cur_text {
+                                            if !t.is_empty() {
+                                                clip_deduper.mark_remote(
+                                                    crate::clipboard::text_sha256(&t),
+                                                );
+                                            }
+                                        }
+                                        last_clip_seq = crate::clipboard::clipboard_sequence_number();
+                                        last_clip_fp = Some(fp);
+                                        suppress_clipboard_offer_once = false;
                                         ok = true;
                                         saved_path = Some(batch.to_string_lossy().into_owned());
                                         message = "clipboard directories staged".into();
+                                        crate::log_diag(&format!(
+                                            "[rd-clip-upload] host wrote {} dir root(s) to system clipboard",
+                                            roots.len()
+                                        ));
                                     }
                                     Err(e) => {
+                                        crate::log_diag(&format!(
+                                            "[rd-clip-upload] host stage dirs failed: {e}"
+                                        ));
                                         message = e;
                                     }
                                 }
@@ -4357,6 +4409,7 @@ async fn run_streaming_session(
                             clipboard_uploads.clear();
                             clipboard_batch_paths.clear();
                             clipboard_upload_image = None;
+                            clipboard_batch_offer_id = None;
                             if let Some(dir) = clipboard_batch_dir.take() {
                                 let _ = tokio::task::spawn_blocking(move || {
                                     std::fs::remove_dir_all(dir)
@@ -4383,6 +4436,22 @@ async fn run_streaming_session(
                             });
                             if !known {
                                 fail = Some("clipboard upload does not match a known offer".into());
+                            }
+                        }
+                        if fail.is_none()
+                            && clipboard_batch_offer_id
+                                .as_deref()
+                                .is_some_and(|prev| prev != offer_id.as_str())
+                        {
+                            clipboard_uploads.clear();
+                            clipboard_batch_paths.clear();
+                            clipboard_upload_image = None;
+                            clipboard_batch_offer_id = None;
+                            if let Some(dir) = clipboard_batch_dir.take() {
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    std::fs::remove_dir_all(dir)
+                                })
+                                .await;
                             }
                         }
                         let mut new_batch: Option<PathBuf> = None;
@@ -4421,6 +4490,7 @@ async fn run_streaming_session(
                                 Ok(Ok(file)) => {
                                     if create_batch {
                                         clipboard_batch_dir = Some(batch);
+                                        clipboard_batch_offer_id = Some(offer_id.clone());
                                     }
                                     clipboard_uploads.insert(
                                         transfer_id.clone(),
@@ -4437,6 +4507,9 @@ async fn run_streaming_session(
                             }
                         }
                         if let Some(message) = fail {
+                            crate::log_diag(&format!(
+                                "[rd-clip-upload] begin rejected id={offer_id} tid={transfer_id}: {message}"
+                            ));
                             let _ = channel
                                 .ctrl_tx
                                 .send(ControlMsg::ClipboardTransferDone {
@@ -4505,10 +4578,16 @@ async fn run_streaming_session(
                         sha256,
                         clipboard_last,
                     } => {
+                        let fallback_offer_id = viewer_clip_offer
+                            .as_ref()
+                            .map(|o| o.offer_id.clone())
+                            .or_else(|| clipboard_batch_offer_id.clone())
+                            .unwrap_or_default();
                         if !session_control.load(Ordering::Acquire) {
                             clipboard_uploads.clear();
                             clipboard_batch_paths.clear();
                             clipboard_upload_image = None;
+                            clipboard_batch_offer_id = None;
                             if let Some(dir) = clipboard_batch_dir.take() {
                                 let _ = tokio::task::spawn_blocking(move || {
                                     std::fs::remove_dir_all(dir)
@@ -4519,7 +4598,7 @@ async fn run_streaming_session(
                                 .ctrl_tx
                                 .send(ControlMsg::ClipboardTransferDone {
                                     transfer_id,
-                                    offer_id: String::new(),
+                                    offer_id: fallback_offer_id,
                                     ok: false,
                                     saved_path: None,
                                     message: "control permission required to write host clipboard".into(),
@@ -4528,11 +4607,14 @@ async fn run_streaming_session(
                             continue;
                         }
                         let Some(up) = clipboard_uploads.remove(&transfer_id) else {
+                            crate::log_diag(&format!(
+                                "[rd-clip-upload] finish unknown tid={transfer_id} id={fallback_offer_id}"
+                            ));
                             let _ = channel
                                 .ctrl_tx
                                 .send(ControlMsg::ClipboardTransferDone {
                                     transfer_id,
-                                    offer_id: String::new(),
+                                    offer_id: fallback_offer_id,
                                     ok: false,
                                     saved_path: None,
                                     message: "unknown clipboard upload transfer".into(),
@@ -4664,13 +4746,37 @@ async fn run_streaming_session(
                                 .await
                                 .unwrap_or_else(|e| Err(format!("write clipboard task failed: {e}")));
                                 if let Err(e) = write_res {
+                                    crate::log_diag(&format!(
+                                        "[rd-clip-upload] host write_system_files failed: {e}"
+                                    ));
                                     ok = false;
                                     message = e;
                                 } else {
-                                    suppress_clipboard_offer_once = true;
+                                    let fp = clipboard_fingerprint(&roots, None);
+                                    let cur_text = tokio::task::spawn_blocking(
+                                        crate::clipboard::read_system_text,
+                                    )
+                                    .await
+                                    .ok()
+                                    .and_then(Result::ok);
+                                    if let Some(t) = cur_text {
+                                        if !t.is_empty() {
+                                            clip_deduper.mark_remote(
+                                                crate::clipboard::text_sha256(&t),
+                                            );
+                                        }
+                                    }
+                                    last_clip_seq = crate::clipboard::clipboard_sequence_number();
+                                    last_clip_fp = Some(fp);
+                                    suppress_clipboard_offer_once = false;
+                                    crate::log_diag(&format!(
+                                        "[rd-clip-upload] host wrote {} root(s) to system clipboard",
+                                        roots.len()
+                                    ));
                                 }
                             }
                             clipboard_batch_paths.clear();
+                            clipboard_batch_offer_id = None;
                             let _ = clipboard_batch_dir.take();
                         }
                         let _ = channel
@@ -4783,10 +4889,30 @@ async fn run_streaming_session(
                                 .unwrap_or_else(|e| Err(format!("write image task failed: {e}")));
                                 let (ok, message) = match write_res {
                                     Ok(()) => {
-                                        suppress_clipboard_offer_once = true;
+                                        let cur_img = tokio::task::spawn_blocking(|| {
+                                            let paths = crate::clipboard::read_system_clipboard_paths()
+                                                .unwrap_or_default();
+                                            let image = crate::clipboard::read_system_image()
+                                                .ok()
+                                                .flatten();
+                                            clipboard_fingerprint(&paths, image.as_ref())
+                                        })
+                                        .await
+                                        .unwrap_or_default();
+                                        last_clip_seq = crate::clipboard::clipboard_sequence_number();
+                                        last_clip_fp = Some(cur_img);
+                                        suppress_clipboard_offer_once = false;
+                                        crate::log_diag(
+                                            "[rd-clip-upload] host wrote image to system clipboard",
+                                        );
                                         (true, "host clipboard image updated".to_string())
                                     }
-                                    Err(e) => (false, e),
+                                    Err(e) => {
+                                        crate::log_diag(&format!(
+                                            "[rd-clip-upload] host write_system_image failed: {e}"
+                                        ));
+                                        (false, e)
+                                    }
                                 };
                                 let _ = channel
                                     .ctrl_tx
@@ -8861,5 +8987,235 @@ mod tests {
 
         drop(main);
         host.stop();
+    }
+
+    #[tokio::test]
+    async fn viewer_to_host_clipboard_upload_stages_files_cleans_stale_batch_and_preserves_offer_id(
+    ) {
+        use base64::Engine as _;
+
+        let transfer_dir = std::env::temp_dir().join(format!(
+            "mrd-clip-up-test-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&transfer_dir);
+        std::fs::create_dir_all(&transfer_dir).unwrap();
+
+        let log = Arc::new(Mutex::new(Vec::<InputEvent>::new()));
+        let opts = HostOptions {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            advertise_ip: Some("127.0.0.1".into()),
+            allow_control: true,
+            transport: TransportMode::Quic,
+            audit_path: None,
+            enable_consent_panel: false,
+            transfer_dir: Some(transfer_dir.clone()),
+            ..Default::default()
+        };
+        let mut host = start_host(opts, dummy_backends(log)).await.unwrap();
+        let inv = Invite::decode(&host.invite_string).unwrap();
+        let pin = parse_spki_pin(&inv.fp).unwrap();
+        let addr: SocketAddr = format!("{}:{}", inv.vip, inv.port).parse().unwrap();
+        let mut ch = connect(TransportMode::Quic, addr, pin).await.unwrap();
+        ch.ctrl_tx
+            .send(ControlMsg::Hello {
+                protocol: 1,
+                token: inv.token.clone(),
+                password: None,
+                username: None,
+                auth_mode: None,
+                watch_only: false,
+                viewer_name: "clip-test-viewer".into(),
+                capabilities: Some(crate::session::NegotiationCaps::h264_baseline(
+                    1920, 1080, 60, 2,
+                )),
+            })
+            .await
+            .unwrap();
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(5), ch.ctrl_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(msg, ControlMsg::Welcome { .. }) {
+                break;
+            }
+        }
+
+        // 1) 发送清单并上传带子目录的文件（clipboard_last=false 避免污染测试机真实剪贴板）
+        let payload = b"hello viewer-to-host clipboard!";
+        let payload_sha = crate::clipboard_offer::sha256_hex(payload);
+        let offer1 = crate::clipboard_offer::ClipboardOffer {
+            offer_id: "viewer-clip-1".into(),
+            files: vec![
+                crate::clipboard_offer::ClipboardFileEntry {
+                    entry_id: "e0".into(),
+                    rel_path: "sub".into(),
+                    size: 0,
+                    is_dir: true,
+                },
+                crate::clipboard_offer::ClipboardFileEntry {
+                    entry_id: "e1".into(),
+                    rel_path: "sub/doc.txt".into(),
+                    size: payload.len() as u64,
+                    is_dir: false,
+                },
+            ],
+            image: None,
+            total_bytes: payload.len() as u64,
+        };
+        ch.ctrl_tx
+            .send(ControlMsg::ClipboardOffer {
+                offer: offer1.clone(),
+            })
+            .await
+            .unwrap();
+        ch.ctrl_tx
+            .send(ControlMsg::ClipboardUploadBegin {
+                transfer_id: "tid-1".into(),
+                offer_id: "viewer-clip-1".into(),
+                rel_path: "sub/doc.txt".into(),
+                total_bytes: payload.len() as u64,
+            })
+            .await
+            .unwrap();
+        ch.ctrl_tx
+            .send(ControlMsg::ClipboardUploadChunk {
+                transfer_id: "tid-1".into(),
+                offset: 0,
+                data_b64: base64::engine::general_purpose::STANDARD.encode(payload),
+            })
+            .await
+            .unwrap();
+        ch.ctrl_tx
+            .send(ControlMsg::ClipboardUploadFinish {
+                transfer_id: "tid-1".into(),
+                sha256: Some(payload_sha),
+                clipboard_last: false,
+            })
+            .await
+            .unwrap();
+
+        let (done_offer_id, saved_path) = loop {
+            let msg = tokio::time::timeout(Duration::from_secs(5), ch.ctrl_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let ControlMsg::ClipboardTransferDone {
+                transfer_id,
+                offer_id,
+                ok,
+                saved_path,
+                message,
+            } = msg
+            {
+                assert_eq!(transfer_id, "tid-1");
+                assert!(ok, "expected ok, got: {message}");
+                break (offer_id, saved_path.expect("saved_path"));
+            }
+        };
+        assert_eq!(done_offer_id, "viewer-clip-1");
+        let saved = PathBuf::from(&saved_path);
+        assert_eq!(std::fs::read(&saved).unwrap(), payload);
+        let batch1_dir = saved.parent().unwrap().parent().unwrap().to_path_buf();
+        assert!(batch1_dir.exists());
+
+        // 2) 未知 transfer_id 的 Finish 必须带回当前 offer_id，防止查看器苦等 30s 超时
+        ch.ctrl_tx
+            .send(ControlMsg::ClipboardUploadFinish {
+                transfer_id: "tid-missing".into(),
+                sha256: None,
+                clipboard_last: true,
+            })
+            .await
+            .unwrap();
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(5), ch.ctrl_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let ControlMsg::ClipboardTransferDone {
+                transfer_id,
+                offer_id,
+                ok,
+                ..
+            } = msg
+            {
+                assert_eq!(transfer_id, "tid-missing");
+                assert!(!ok);
+                assert_eq!(offer_id, "viewer-clip-1");
+                break;
+            }
+        }
+
+        // 3) 到达新 offer_id 时应立即清理上一批残留临时目录
+        let payload2 = b"next-batch";
+        let offer2 = crate::clipboard_offer::ClipboardOffer {
+            offer_id: "viewer-clip-2".into(),
+            files: vec![crate::clipboard_offer::ClipboardFileEntry {
+                entry_id: "e0".into(),
+                rel_path: "second.txt".into(),
+                size: payload2.len() as u64,
+                is_dir: false,
+            }],
+            image: None,
+            total_bytes: payload2.len() as u64,
+        };
+        ch.ctrl_tx
+            .send(ControlMsg::ClipboardOffer { offer: offer2 })
+            .await
+            .unwrap();
+        ch.ctrl_tx
+            .send(ControlMsg::ClipboardUploadBegin {
+                transfer_id: "tid-2".into(),
+                offer_id: "viewer-clip-2".into(),
+                rel_path: "second.txt".into(),
+                total_bytes: payload2.len() as u64,
+            })
+            .await
+            .unwrap();
+        ch.ctrl_tx
+            .send(ControlMsg::ClipboardUploadChunk {
+                transfer_id: "tid-2".into(),
+                offset: 0,
+                data_b64: base64::engine::general_purpose::STANDARD.encode(payload2),
+            })
+            .await
+            .unwrap();
+        ch.ctrl_tx
+            .send(ControlMsg::ClipboardUploadFinish {
+                transfer_id: "tid-2".into(),
+                sha256: Some(crate::clipboard_offer::sha256_hex(payload2)),
+                clipboard_last: false,
+            })
+            .await
+            .unwrap();
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(5), ch.ctrl_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let ControlMsg::ClipboardTransferDone {
+                transfer_id,
+                offer_id,
+                ok,
+                ..
+            } = msg
+            {
+                assert_eq!(transfer_id, "tid-2");
+                assert_eq!(offer_id, "viewer-clip-2");
+                assert!(ok);
+                break;
+            }
+        }
+        assert!(
+            !batch1_dir.exists(),
+            "stale clipboard batch dir should be removed when a new offer arrives"
+        );
+
+        drop(ch);
+        host.stop();
+        let _ = std::fs::remove_dir_all(&transfer_dir);
     }
 }

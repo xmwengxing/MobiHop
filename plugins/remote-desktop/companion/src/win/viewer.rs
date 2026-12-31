@@ -6794,15 +6794,28 @@ unsafe fn dispatch_viewer_command(
             let n = GetWindowTextW(edit, &mut buf).max(0) as usize;
             text = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
         }
-        if text.is_empty() {
-            *state.metrics.action_hint.lock().unwrap() =
-                "请先在文本框输入或粘贴要推送的文本".into();
-        }
         if !text.is_empty() && text.len() <= 128 * 1024 {
             let _ = state.ctrl_tx.try_send(ControlMsg::ClipboardSync {
                 text,
                 sha256: String::new(),
             });
+            *state.metrics.action_hint.lock().unwrap() = "已推送文本框内容到远端剪贴板".into();
+        } else {
+            // 文本框为空时主动重扫并推送本机系统剪贴板（文本 + 文件/文件夹/图片）。
+            if let Ok(sys_text) = crate::clipboard::read_system_text() {
+                if !sys_text.is_empty() && sys_text.len() <= 128 * 1024 {
+                    let sha256 = crate::clipboard::text_sha256(&sys_text);
+                    let _ = state.ctrl_tx.try_send(ControlMsg::ClipboardSync {
+                        text: sys_text,
+                        sha256,
+                    });
+                }
+            }
+            state
+                .metrics
+                .clipboard_rescan_seq
+                .fetch_add(1, Ordering::Release);
+            *state.metrics.action_hint.lock().unwrap() = "正在推送本机剪贴板到远端…".into();
         }
         focus_main(hwnd);
         return;
@@ -7226,23 +7239,29 @@ unsafe extern "system" fn viewer_wnd_proc(
             if !state.settings.capture_hotkeys && msg == WM_SYSKEYDOWN && vk == 0x73 {
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
-            // Phase 3：本机剪贴板有延迟上传清单，或系统剪贴板序号已变化（快速 Ctrl+C -> Ctrl+V 错过 600ms 轮询）时，
-            // 先交会话泵即时重扫并按需上传/同步，再向远端补发粘贴。
+            // Phase 3：仅当系统剪贴板序号已变化，或本机剪贴板清单尚未完成上传时，
+            // 才拦截 Ctrl+V 交给会话泵先重扫/等待上传再补发粘贴；若已自动同步完成则原生透传。
             let clip_changed = crate::clipboard::clipboard_sequence_number()
                 .is_some_and(|s| s != state.metrics.last_seen_clip_seq.load(Ordering::Acquire));
+            let pending_local_offer = state
+                .metrics
+                .local_clipboard_offer
+                .lock()
+                .unwrap()
+                .is_some()
+                && !state.metrics.local_clipboard_ready.load(Ordering::Acquire);
             if msg == WM_KEYDOWN
                 && vk == 0x56
                 && (lparam.0 & (1 << 30)) == 0
                 && unsafe { GetAsyncKeyState(0x11) } < 0
                 && unsafe { GetAsyncKeyState(0x12) } >= 0
-                && (clip_changed
-                    || state
-                        .metrics
-                        .local_clipboard_offer
-                        .lock()
-                        .unwrap()
-                        .is_some())
+                && (clip_changed || pending_local_offer)
             {
+                // 跨 OS 键位映射开启时，对端（如 macOS）需要 MetaLeft+V 粘贴。
+                state
+                    .metrics
+                    .clipboard_paste_meta
+                    .store(state.settings.keymap != 0, Ordering::Release);
                 state
                     .metrics
                     .clipboard_paste_seq

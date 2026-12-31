@@ -112,7 +112,10 @@ function loadPureContext() {
       "\nglobalThis.__validateShareDirLine = validateShareDirLine;" +
       "\nglobalThis.__shareDirNamesFromLines = shareDirNamesFromLines;" +
       "\nglobalThis.__parseZakoDisplayMode = parseZakoDisplayMode;" +
-      "\nglobalThis.__preferredViewerMode = preferredViewerMode;",
+      "\nglobalThis.__preferredViewerMode = preferredViewerMode;" +
+      "\nglobalThis.__formatToolErrorRaw = formatToolErrorRaw;" +
+      "\nglobalThis.__isHostKeyChangedError = isHostKeyChangedError;" +
+      "\nglobalThis.__isMeshTrustRejectedError = isMeshTrustRejectedError;",
     context,
     { filename: appJsPath },
   );
@@ -126,6 +129,9 @@ const validateShareDirLine = pureContext.__validateShareDirLine;
 const shareDirNamesFromLines = pureContext.__shareDirNamesFromLines;
 const parseZakoDisplayMode = pureContext.__parseZakoDisplayMode;
 const preferredViewerMode = pureContext.__preferredViewerMode;
+const formatToolErrorRaw = pureContext.__formatToolErrorRaw;
+const isHostKeyChangedError = pureContext.__isHostKeyChangedError;
+const isMeshTrustRejectedError = pureContext.__isMeshTrustRejectedError;
 
 test("宿主返回 ok=false 时判为失败，并带上错误码", () => {
   const outcome = describeHostStartOutcome(
@@ -332,8 +338,8 @@ test("设置页补齐 Phase 2~4 启动项入口：多端观摩、分辨率跟随
   assert.ok(appJs.includes("args.zakoDisplayMode = zako.value"), "被控启动参数缺少 zakoDisplayMode");
   assert.ok(appJs.includes("liveHost.shared_dir_names"), "设置页未对比运行中共享目录");
   assert.ok(appJs.includes("liveHost.zako_display_mode"), "设置页未对比运行中 ZakoDisplay 模式");
-  assert.ok(manifest.includes('version = "0.11.91"'), "插件版本应统一为 0.11.91");
-  assert.ok(html.includes("v0.11.91") && !html.includes("0.11.90"), "UI 版本号未刷新");
+  assert.ok(manifest.includes('version = "0.11.92"'), "插件版本应统一为 0.11.92");
+  assert.ok(html.includes("v0.11.92") && !html.includes("0.11.91"), "UI 版本号未刷新");
   assert.ok(
     appJs.includes("host_key_changed") && appJs.includes("trustNewHostKey") && appJs.includes("信任新指纹并重连"),
     "UI 应包含 host_key_changed 解释与显式信任新指纹并重连确认入口",
@@ -438,5 +444,42 @@ test("浏览器查看器监听 IME compositionend 并跳过组合态原始按键
   assert.ok(
     viewerHtml.includes('ev.isComposing || imeComposing || ev.keyCode === 229 || ev.key === "Process"'),
     "viewer.html keydown/keyup 未跳过 IME 组合态键码",
+  );
+});
+
+test("host_key_changed / mesh_trust_rejected 保留 res.code 且 openPeerViewer 不引用未定义 opts", () => {
+  const hostKeyRes = {
+    ok: false,
+    code: "host_key_changed",
+    message: "peer identity fingerprint changed (pinned sha256:aaa, got sha256:bbb)",
+  };
+  const raw = formatToolErrorRaw(hostKeyRes, "连接失败");
+  assert.ok(raw.startsWith("host_key_changed: "), `raw 应保留错误码前缀，实得: ${raw}`);
+  assert.equal(isHostKeyChangedError(raw, hostKeyRes.code), true);
+  assert.equal(isHostKeyChangedError(hostKeyRes.message, ""), true);
+  assert.equal(isHostKeyChangedError("other error", "viewer_connect_failed"), false);
+
+  const meshRes = { ok: false, code: "mesh_trust_rejected", message: "peer not trusted" };
+  const meshRaw = formatToolErrorRaw(meshRes, "连接失败");
+  assert.equal(meshRaw, "mesh_trust_rejected: peer not trusted");
+  assert.equal(isMeshTrustRejectedError(meshRaw, meshRes.code), true);
+  assert.equal(isMeshTrustRejectedError("peer not trusted", "mesh_trust_rejected"), true);
+
+  // 防止重复拼接错误码
+  assert.equal(
+    formatToolErrorRaw({ ok: false, code: "host_key_changed", message: "host_key_changed: dup" }, "fallback"),
+    "host_key_changed: dup",
+  );
+  assert.equal(formatToolErrorRaw({ ok: false, code: "", message: "" }, "fallback"), "fallback");
+
+  const appJs = readFileSync(appJsPath, "utf8");
+  assert.equal(
+    appJs.includes("options: opts"),
+    false,
+    "openPeerViewer 不得引用未定义变量 opts，否则触发 ReferenceError 导致确认条消失",
+  );
+  assert.ok(
+    appJs.includes("state.hostKeyConfirm = { ip, name, options: options || {}, raw };"),
+    "openPeerViewer 必须用 options || {} 写入 hostKeyConfirm",
   );
 });

@@ -67,6 +67,8 @@ pub struct NativeViewerMetrics {
     pub shared_dirs: Mutex<Vec<crate::shared_dirs::SharedDirSummary>>,
     /// 本机剪贴板清单（复制时只发清单，粘贴时才上传真实内容）。
     pub local_clipboard_offer: Mutex<Option<Arc<crate::clipboard_offer::LocalClipboardOffer>>>,
+    /// 当前 `local_clipboard_offer` 是否已完成上传并写入被控端系统剪贴板。
+    pub local_clipboard_ready: AtomicBool,
     /// 原生窗口收到 Ctrl+V / Cmd+V 时递增，由会话泵读走并在上传完成后补发粘贴按键。
     pub clipboard_paste_seq: AtomicU64,
     /// 触发粘贴时使用的是 Meta(Cmd) 还是 Control 修饰键（供 macOS/Windows 差异补发）。

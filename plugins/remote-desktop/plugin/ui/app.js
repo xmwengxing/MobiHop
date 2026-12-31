@@ -1,4 +1,4 @@
-/* 远程桌面插件 UI — RD21 (v0.11.91)，独立窗左导航四页重写。
+/* 远程桌面插件 UI — RD21 (v0.11.92)，独立窗左导航四页重写。
  *
  * 1. 回应宿主 plugin.hello / plugin.ping 握手；host.ready 后读配置并自动按设置启被控（D6）；
  * 2. 左导航四页：桌面墙（收藏巡检，单击观看 / 双击控制）、设备（组网列表直控 + 入站会话卡片）、
@@ -94,6 +94,26 @@
   function preferredViewerMode(opts, platformText) {
     if (opts && opts.viaBrowser) return "browser";
     return /Win|Mac|Linux/i.test(String(platformText || "")) ? "native" : "app";
+  }
+
+  function formatToolErrorRaw(res, fallback) {
+    const code = res && res.code ? String(res.code).trim() : "";
+    const msg = res && res.message ? String(res.message).trim() : "";
+    if (code) {
+      if (!msg) return code;
+      return msg.includes(code) ? msg : `${code}: ${msg}`;
+    }
+    return msg || String(fallback || "");
+  }
+
+  function isHostKeyChangedError(raw, code) {
+    if (String(code || "").trim() === "host_key_changed") return true;
+    return /host_key_changed|peer identity fingerprint changed/i.test(String(raw || ""));
+  }
+
+  function isMeshTrustRejectedError(raw, code) {
+    if (String(code || "").trim() === "mesh_trust_rejected") return true;
+    return String(raw || "").includes("mesh_trust_rejected");
   }
   // ==== MHOP_RD_HOST_START_PURE_END ====
 
@@ -256,8 +276,8 @@
     if (text.includes("连接超时")) {
       return text;
     }
-    if (text.includes("host_key_changed")) {
-      return "对端主机指纹已变更（常见于重装、升级或切换系统登录态）；如确认仍是同一台设备，请在设备卡片上点击「信任新指纹并重连」。";
+    if (isHostKeyChangedError(text, "")) {
+      return "对端主机指纹已变更（常见于重装、升级或切换系统登录态）；如确认仍是同一台设备，请在「设备」页卡片上点击「信任新指纹并重连」。";
     }
     if (text.includes("mesh_trust_rejected")) {
       return "对方没有信任直连（未开启组网互信或本机不在其信任集），请改用访问密码/系统账号连接。";
@@ -633,8 +653,9 @@
     }
     const res = await nativeViewerConnect(args);
     if (!res || !res.ok) {
-      const raw = (res && res.message) || "连接失败，请确认对方已开启本机被控";
+      const raw = formatToolErrorRaw(res, "连接失败，请确认对方已开启本机被控");
       const err = new Error(raw);
+      err.code = String((res && res.code) || "");
       err.rawMessage = raw;
       throw err;
     }
@@ -711,18 +732,20 @@
       }
     } catch (e) {
       if (gen !== state.connectGen) return;
+      const errCode = e && e.code ? String(e.code) : "";
       const raw = e.rawMessage || errorText(e);
       const explained = explainAuthFailure(raw);
-      if (!cred && raw.includes("mesh_trust_rejected")) {
+      if (!cred && isMeshTrustRejectedError(raw, errCode)) {
         state.credFor = ip;
         showActionMsg("", state.page === "wall"
           ? "对方未信任直连，请到「设备」页填写访问密码或系统账号后连接。"
           : "对方未信任直连，请在下方填写凭据后连接。");
-      } else if (raw.includes("host_key_changed")) {
-        state.hostKeyConfirm = { ip, name, options: opts, raw };
-        showActionMsg("", state.page === "wall"
-          ? "对端主机指纹已变更，请到「设备」页确认后点击「信任新指纹并重连」。"
-          : (explained || raw));
+      } else if (isHostKeyChangedError(raw, errCode)) {
+        state.hostKeyConfirm = { ip, name, options: options || {}, raw };
+        if (state.page === "wall") {
+          showPage("devices");
+        }
+        showActionMsg("", explained || raw);
       } else {
         showActionMsg("", explained || raw);
       }
@@ -741,7 +764,7 @@
       ? "宿主已连接 · 协议 v" + (state.protocol || "?") + (state.nodeRunning ? " · 节点运行中" : " · 节点未运行")
       : "等待宿主握手…";
     $("plugin-version").textContent =
-      "v" + ((state.plugin && state.plugin.version) || "0.11.91") +
+      "v" + ((state.plugin && state.plugin.version) || "0.11.92") +
       (state.plugin ? " · " + (state.plugin.state === "enabled" ? "已启用" : String(state.plugin.state || "")) : "");
     $("local-vip").textContent = state.virtualIp || "—";
     $("inbound-count").textContent = String(inboundSessions().length);
@@ -853,7 +876,7 @@
     for (const btn of actions || []) tile.phActions.appendChild(btn);
   }
 
-  function showWallTileError(tile, message) {
+  function showWallTileError(tile, message, rawError, errorCode) {
     const raw = String(message || "连接失败");
     const text = raw.length > 150 ? raw.slice(0, 150) + "…" : raw;
     const retry = smallBtn("重试", "ghost", false, (ev) => {
@@ -861,7 +884,18 @@
       void stopWallTile(tile.host).then(() => renderWall());
     });
     const actions = [retry];
-    if (/密码|凭据|直控|认证/.test(raw)) {
+    if (isHostKeyChangedError(rawError || raw, errorCode)) {
+      actions.push(smallBtn("去设备页信任新指纹", "primary", false, (ev) => {
+        ev.stopPropagation();
+        state.hostKeyConfirm = {
+          ip: tile.host,
+          name: fav_name(tile),
+          options: { watchOnly: true },
+          raw: String(rawError || raw),
+        };
+        showPage("devices");
+      }));
+    } else if (/密码|凭据|直控|认证/.test(raw)) {
       actions.push(smallBtn("去设备页", "ghost", false, (ev) => {
         ev.stopPropagation();
         showPage("devices");
@@ -979,7 +1013,9 @@
           return;
         }
         if (!res || !res.ok) {
-          showWallTileError(tile, explainAuthFailure((res && res.message) || "") || String((res && res.message) || "连接失败"));
+          const rawErr = formatToolErrorRaw(res, "连接失败");
+          const errCode = res && res.code ? String(res.code) : "";
+          showWallTileError(tile, explainAuthFailure(rawErr) || rawErr, rawErr, errCode);
           tile.sessionId = null;
           return;
         }
@@ -1298,7 +1334,7 @@
             if (res && res.ok) {
               showActionMsg("已请求对方" + (action === "restart" ? "重启" : "关机") + "：" + name + "。", "");
             } else {
-              const raw = (res && res.message) || "对方拒绝了电源动作";
+              const raw = formatToolErrorRaw(res, "对方拒绝了电源动作");
               if (!auth && explainAuthFailure(raw)) state.credFor = ip;
               showActionMsg("", explainAuthFailure(raw) || raw);
             }

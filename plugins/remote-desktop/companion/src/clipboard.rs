@@ -469,7 +469,11 @@ pub fn read_system_clipboard_paths() -> Result<Vec<std::path::PathBuf>, String> 
     {
         macos_clip::read_paths(true)
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_clip::read_paths(true)
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         read_system_files()
     }
@@ -551,6 +555,25 @@ pub fn encode_uri_list(paths: &[std::path::PathBuf]) -> String {
         let Some(s) = p.to_str() else { continue };
         out.push_str(&uri_for_path(s));
         out.push('\n');
+    }
+    out
+}
+
+/// 将文件路径编码为 GNOME/Nautilus/Thunar/MATE/Cinnamon 使用的 `x-special/gnome-copied-files` 格式：
+/// 首行固定为 `copy`，随后每行一个百分号编码的 `file://` URI，末尾不加多余换行。
+pub fn encode_gnome_copied_files(paths: &[std::path::PathBuf]) -> String {
+    let mut uris = Vec::new();
+    for p in paths {
+        let Some(s) = p.to_str() else { continue };
+        uris.push(uri_for_path(s));
+    }
+    if uris.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("copy");
+    for uri in uris {
+        out.push('\n');
+        out.push_str(&uri);
     }
     out
 }
@@ -863,6 +886,7 @@ mod win_clip {
     type OpenInputDesktopFn = unsafe extern "system" fn(u32, i32, u32) -> usize;
     type SetThreadDesktopFn = unsafe extern "system" fn(usize) -> i32;
     type GetClipboardSequenceNumberFn = unsafe extern "system" fn() -> u32;
+    type RegisterClipboardFormatWFn = unsafe extern "system" fn(*const u16) -> u32;
 
     struct ClipApi {
         open: OpenClipboardFn,
@@ -871,6 +895,7 @@ mod win_clip {
         get_data: GetClipboardDataFn,
         set_data: SetClipboardDataFn,
         get_seq: Option<GetClipboardSequenceNumberFn>,
+        register_format: Option<RegisterClipboardFormatWFn>,
         global_alloc: GlobalAllocFn,
         global_free: GlobalFreeFn,
         global_lock: GlobalLockFn,
@@ -945,6 +970,7 @@ mod win_clip {
                 get_data: sym(user, s!("GetClipboardData"))?,
                 set_data: sym(user, s!("SetClipboardData"))?,
                 get_seq: sym(user, s!("GetClipboardSequenceNumber")),
+                register_format: sym(user, s!("RegisterClipboardFormatW")),
                 global_alloc: sym(k32, s!("GlobalAlloc"))?,
                 global_free: sym(k32, s!("GlobalFree"))?,
                 global_lock: sym(k32, s!("GlobalLock"))?,
@@ -1211,6 +1237,27 @@ mod win_clip {
                     let _ = (a.global_free)(hmem);
                     return Err("SetClipboardData(CF_HDROP) failed".into());
                 }
+                // 明确声明 Preferred DropEffect = DROPEFFECT_COPY(1)，避免资源管理器歧义。
+                if let Some(reg_fmt) = a.register_format {
+                    let fmt_name: Vec<u16> = "Preferred DropEffect\0".encode_utf16().collect();
+                    let cf_drop_effect = reg_fmt(fmt_name.as_ptr());
+                    if cf_drop_effect != 0 {
+                        let effect_mem =
+                            (a.global_alloc)(GMEM_MOVEABLE, std::mem::size_of::<u32>());
+                        if !effect_mem.is_null() {
+                            let ep = (a.global_lock)(effect_mem) as *mut u32;
+                            if !ep.is_null() {
+                                *ep = 1u32; // DROPEFFECT_COPY
+                                let _ = (a.global_unlock)(effect_mem);
+                                if (a.set_data)(cf_drop_effect, effect_mem).is_null() {
+                                    let _ = (a.global_free)(effect_mem);
+                                }
+                            } else {
+                                let _ = (a.global_free)(effect_mem);
+                            }
+                        }
+                    }
+                }
                 Ok(())
             })();
             let _ = (a.close)();
@@ -1221,12 +1268,23 @@ mod win_clip {
 
 #[cfg(target_os = "linux")]
 mod linux_clip {
+    use std::ffi::{c_char, c_int, c_long, c_uchar, c_uint, c_ulong, c_void};
     use std::path::PathBuf;
+    use std::sync::{mpsc, Mutex, OnceLock};
 
     const CLIP_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(800);
 
     fn is_wayland() -> bool {
         std::env::var_os("WAYLAND_DISPLAY").is_some()
+    }
+
+    fn prefers_gnome_copied_files() -> bool {
+        let desk = std::env::var("XDG_CURRENT_DESKTOP")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        ["gnome", "ubuntu", "xfce", "cinnamon", "mate", "unity"]
+            .iter()
+            .any(|name| desk.contains(name))
     }
 
     fn run_output(cmd: &str, args: &[&str]) -> Result<Vec<u8>, String> {
@@ -1290,51 +1348,49 @@ mod linux_clip {
         Err("neither wl-copy (Wayland) nor xclip/xsel (X11) is available on this Linux host".into())
     }
 
-    pub fn read_files() -> Result<Vec<PathBuf>, String> {
-        let candidates: Vec<(String, Vec<String>)> = if is_wayland() {
-            vec![
-                (
+    pub fn read_paths(include_dirs: bool) -> Result<Vec<PathBuf>, String> {
+        let mut candidates: Vec<(String, Vec<String>)> = Vec::new();
+        if is_wayland() {
+            for mime in ["text/uri-list", "x-special/gnome-copied-files"] {
+                candidates.push((
                     "wl-paste".into(),
-                    vec![
-                        "--type".into(),
-                        "text/uri-list".into(),
-                        "--no-newline".into(),
-                    ],
-                ),
-                (
-                    "xclip".into(),
-                    vec![
-                        "-o".into(),
-                        "-selection".into(),
-                        "clipboard".into(),
-                        "-t".into(),
-                        "text/uri-list".into(),
-                    ],
-                ),
-            ]
-        } else {
-            vec![(
+                    vec!["--type".into(), mime.into(), "--no-newline".into()],
+                ));
+            }
+        }
+        for mime in ["text/uri-list", "x-special/gnome-copied-files"] {
+            candidates.push((
                 "xclip".into(),
                 vec![
                     "-o".into(),
                     "-selection".into(),
                     "clipboard".into(),
                     "-t".into(),
-                    "text/uri-list".into(),
+                    mime.into(),
                 ],
-            )]
-        };
+            ));
+        }
         let mut last_err = None;
+        let mut any_ok = false;
         for (cmd, args) in &candidates {
             let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
             match run_output(cmd, &arg_refs) {
                 Ok(bytes) => {
+                    any_ok = true;
                     let content = String::from_utf8_lossy(&bytes).into_owned();
                     let paths: Vec<PathBuf> = super::decode_uri_list(&content)
                         .into_iter()
-                        .filter(|p| p.is_file())
+                        .filter(|p| {
+                            if include_dirs {
+                                p.is_file() || p.is_dir()
+                            } else {
+                                p.is_file()
+                            }
+                        })
                         .collect();
-                    return Ok(paths);
+                    if !paths.is_empty() {
+                        return Ok(paths);
+                    }
                 }
                 Err(e) => last_err = Some(e),
             }
@@ -1345,14 +1401,460 @@ mod linux_clip {
                 let content = String::from_utf8_lossy(&bytes).into_owned();
                 let paths: Vec<PathBuf> = super::decode_uri_list(&content)
                     .into_iter()
-                    .filter(|p| p.is_file())
+                    .filter(|p| {
+                        if include_dirs {
+                            p.is_file() || p.is_dir()
+                        } else {
+                            p.is_file()
+                        }
+                    })
                     .collect();
                 if !paths.is_empty() {
                     return Ok(paths);
                 }
             }
         }
+        if any_ok {
+            return Ok(Vec::new());
+        }
         Err(last_err.unwrap_or_else(|| "no clipboard file reader available".into()))
+    }
+
+    pub fn read_files() -> Result<Vec<PathBuf>, String> {
+        read_paths(false)
+    }
+
+    // 轻量 X11 多格式 CLIPBOARD 属主线程（同时响应 TARGETS / x-special/gnome-copied-files /
+    // text/uri-list / UTF8_STRING / STRING），让 GNOME Nautilus 与 Dolphin/Thunar/Chrome 都能
+    // 正常右键粘贴与 Ctrl+V 粘贴文件与文件夹。
+    #[derive(Clone)]
+    struct X11ClipPayload {
+        uri_list_crlf: Vec<u8>,
+        gnome_copied: Vec<u8>,
+        plain_text: Vec<u8>,
+    }
+
+    struct X11OwnerCmd {
+        payload: X11ClipPayload,
+        ack: mpsc::SyncSender<Result<(), String>>,
+    }
+
+    struct X11OwnerHandle {
+        tx: mpsc::Sender<X11OwnerCmd>,
+        wake_fd: c_int,
+    }
+
+    static X11_OWNER: OnceLock<Mutex<Option<X11OwnerHandle>>> = OnceLock::new();
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct XSelectionRequestEvent {
+        typ: c_int,
+        serial: c_ulong,
+        send_event: c_int,
+        display: *mut c_void,
+        owner: c_ulong,
+        requestor: c_ulong,
+        selection: c_ulong,
+        target: c_ulong,
+        property: c_ulong,
+        time: c_ulong,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct XSelectionEvent {
+        typ: c_int,
+        serial: c_ulong,
+        send_event: c_int,
+        display: *mut c_void,
+        requestor: c_ulong,
+        selection: c_ulong,
+        target: c_ulong,
+        property: c_ulong,
+        time: c_ulong,
+    }
+
+    #[repr(C)]
+    union XEvent {
+        typ: c_int,
+        xselectionrequest: XSelectionRequestEvent,
+        xselection: XSelectionEvent,
+        pad: [c_long; 24],
+    }
+
+    const SELECTION_CLEAR: c_int = 29;
+    const SELECTION_REQUEST: c_int = 30;
+    const SELECTION_NOTIFY: c_int = 31;
+    const PROP_MODE_REPLACE: c_int = 0;
+    const XA_ATOM: c_ulong = 4;
+    const XA_STRING: c_ulong = 31;
+
+    type XOpenDisplayFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+    type XCloseDisplayFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type XDefaultRootWindowFn = unsafe extern "C" fn(*mut c_void) -> c_ulong;
+    type XCreateSimpleWindowFn = unsafe extern "C" fn(
+        *mut c_void,
+        c_ulong,
+        c_int,
+        c_int,
+        c_uint,
+        c_uint,
+        c_uint,
+        c_ulong,
+        c_ulong,
+    ) -> c_ulong;
+    type XInternAtomFn = unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> c_ulong;
+    type XSetSelectionOwnerFn =
+        unsafe extern "C" fn(*mut c_void, c_ulong, c_ulong, c_ulong) -> c_int;
+    type XGetSelectionOwnerFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_ulong;
+    type XConnectionNumberFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type XPendingFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type XNextEventFn = unsafe extern "C" fn(*mut c_void, *mut XEvent) -> c_int;
+    type XChangePropertyFn = unsafe extern "C" fn(
+        *mut c_void,
+        c_ulong,
+        c_ulong,
+        c_ulong,
+        c_int,
+        c_int,
+        *const c_uchar,
+        c_int,
+    ) -> c_int;
+    type XSendEventFn =
+        unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_long, *mut XEvent) -> c_int;
+    type XFlushFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+
+    struct X11ClipApi {
+        open_display: XOpenDisplayFn,
+        close_display: XCloseDisplayFn,
+        default_root_window: XDefaultRootWindowFn,
+        create_simple_window: XCreateSimpleWindowFn,
+        intern_atom: XInternAtomFn,
+        set_selection_owner: XSetSelectionOwnerFn,
+        get_selection_owner: XGetSelectionOwnerFn,
+        connection_number: XConnectionNumberFn,
+        pending: XPendingFn,
+        next_event: XNextEventFn,
+        change_property: XChangePropertyFn,
+        send_event: XSendEventFn,
+        flush: XFlushFn,
+    }
+
+    unsafe fn dl_sym<T: Copy>(lib: *mut c_void, name: &[u8]) -> Option<T> {
+        let p = libc::dlsym(lib, name.as_ptr() as *const c_char);
+        if p.is_null() {
+            return None;
+        }
+        Some(std::mem::transmute_copy::<_, T>(&p))
+    }
+
+    fn load_x11_clip_api() -> Option<&'static X11ClipApi> {
+        static API: OnceLock<Option<X11ClipApi>> = OnceLock::new();
+        API.get_or_init(|| unsafe {
+            let lib = libc::dlopen(c"libX11.so.6".as_ptr(), libc::RTLD_NOW);
+            if lib.is_null() {
+                return None;
+            }
+            Some(X11ClipApi {
+                open_display: dl_sym(lib, b"XOpenDisplay\0")?,
+                close_display: dl_sym(lib, b"XCloseDisplay\0")?,
+                default_root_window: dl_sym(lib, b"XDefaultRootWindow\0")?,
+                create_simple_window: dl_sym(lib, b"XCreateSimpleWindow\0")?,
+                intern_atom: dl_sym(lib, b"XInternAtom\0")?,
+                set_selection_owner: dl_sym(lib, b"XSetSelectionOwner\0")?,
+                get_selection_owner: dl_sym(lib, b"XGetSelectionOwner\0")?,
+                connection_number: dl_sym(lib, b"XConnectionNumber\0")?,
+                pending: dl_sym(lib, b"XPending\0")?,
+                next_event: dl_sym(lib, b"XNextEvent\0")?,
+                change_property: dl_sym(lib, b"XChangeProperty\0")?,
+                send_event: dl_sym(lib, b"XSendEvent\0")?,
+                flush: dl_sym(lib, b"XFlush\0")?,
+            })
+        })
+        .as_ref()
+    }
+
+    fn spawn_x11_owner() -> Result<X11OwnerHandle, String> {
+        let api = load_x11_clip_api().ok_or_else(|| "libX11.so.6 unavailable".to_string())?;
+        let mut fds = [0 as c_int; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err("pipe() failed for X11 clipboard owner".into());
+        }
+        let read_fd = fds[0];
+        let write_fd = fds[1];
+        let (tx, rx) = mpsc::channel::<X11OwnerCmd>();
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+
+        std::thread::Builder::new()
+            .name("mrd-x11-clip".into())
+            .spawn(move || unsafe {
+                let dpy = (api.open_display)(std::ptr::null());
+                if dpy.is_null() {
+                    libc::close(read_fd);
+                    let _ = init_tx.send(Err("XOpenDisplay failed".into()));
+                    return;
+                }
+                let root = (api.default_root_window)(dpy);
+                let win = (api.create_simple_window)(dpy, root, 0, 0, 1, 1, 0, 0, 0);
+                let clip_atom = (api.intern_atom)(dpy, c"CLIPBOARD".as_ptr(), 0);
+                let targets_atom = (api.intern_atom)(dpy, c"TARGETS".as_ptr(), 0);
+                let uri_list_atom = (api.intern_atom)(dpy, c"text/uri-list".as_ptr(), 0);
+                let gnome_atom =
+                    (api.intern_atom)(dpy, c"x-special/gnome-copied-files".as_ptr(), 0);
+                let utf8_atom = (api.intern_atom)(dpy, c"UTF8_STRING".as_ptr(), 0);
+                let x11_fd = (api.connection_number)(dpy);
+                let _ = init_tx.send(Ok(()));
+
+                let mut active: Option<X11ClipPayload> = None;
+                let mut pfds = [
+                    libc::pollfd {
+                        fd: x11_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: read_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+
+                loop {
+                    while (api.pending)(dpy) > 0 {
+                        let mut ev: XEvent = std::mem::zeroed();
+                        (api.next_event)(dpy, &mut ev);
+                        match ev.typ {
+                            SELECTION_CLEAR => {
+                                active = None;
+                            }
+                            SELECTION_REQUEST => {
+                                let req = ev.xselectionrequest;
+                                let mut prop = if req.property == 0 {
+                                    req.target
+                                } else {
+                                    req.property
+                                };
+                                let mut handled = false;
+                                if let Some(ref payload) = active {
+                                    if req.selection == clip_atom {
+                                        if req.target == targets_atom {
+                                            let atoms: [c_ulong; 5] = [
+                                                targets_atom,
+                                                gnome_atom,
+                                                uri_list_atom,
+                                                utf8_atom,
+                                                XA_STRING,
+                                            ];
+                                            (api.change_property)(
+                                                dpy,
+                                                req.requestor,
+                                                prop,
+                                                XA_ATOM,
+                                                32,
+                                                PROP_MODE_REPLACE,
+                                                atoms.as_ptr() as *const c_uchar,
+                                                atoms.len() as c_int,
+                                            );
+                                            handled = true;
+                                        } else if req.target == gnome_atom {
+                                            (api.change_property)(
+                                                dpy,
+                                                req.requestor,
+                                                prop,
+                                                gnome_atom,
+                                                8,
+                                                PROP_MODE_REPLACE,
+                                                payload.gnome_copied.as_ptr(),
+                                                payload.gnome_copied.len() as c_int,
+                                            );
+                                            handled = true;
+                                        } else if req.target == uri_list_atom {
+                                            (api.change_property)(
+                                                dpy,
+                                                req.requestor,
+                                                prop,
+                                                uri_list_atom,
+                                                8,
+                                                PROP_MODE_REPLACE,
+                                                payload.uri_list_crlf.as_ptr(),
+                                                payload.uri_list_crlf.len() as c_int,
+                                            );
+                                            handled = true;
+                                        } else if req.target == utf8_atom {
+                                            (api.change_property)(
+                                                dpy,
+                                                req.requestor,
+                                                prop,
+                                                utf8_atom,
+                                                8,
+                                                PROP_MODE_REPLACE,
+                                                payload.plain_text.as_ptr(),
+                                                payload.plain_text.len() as c_int,
+                                            );
+                                            handled = true;
+                                        } else if req.target == XA_STRING {
+                                            (api.change_property)(
+                                                dpy,
+                                                req.requestor,
+                                                prop,
+                                                XA_STRING,
+                                                8,
+                                                PROP_MODE_REPLACE,
+                                                payload.plain_text.as_ptr(),
+                                                payload.plain_text.len() as c_int,
+                                            );
+                                            handled = true;
+                                        }
+                                    }
+                                }
+                                if !handled {
+                                    prop = 0;
+                                }
+                                let mut reply = XEvent {
+                                    xselection: XSelectionEvent {
+                                        typ: SELECTION_NOTIFY,
+                                        serial: 0,
+                                        send_event: 1,
+                                        display: dpy,
+                                        requestor: req.requestor,
+                                        selection: req.selection,
+                                        target: req.target,
+                                        property: prop,
+                                        time: req.time,
+                                    },
+                                };
+                                (api.send_event)(dpy, req.requestor, 0, 0, &mut reply);
+                                (api.flush)(dpy);
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    let rc = libc::poll(pfds.as_mut_ptr(), 2, -1);
+                    if rc < 0 {
+                        continue;
+                    }
+                    if (pfds[1].revents & libc::POLLIN) != 0 {
+                        let mut drain = [0u8; 64];
+                        let _ = libc::read(read_fd, drain.as_mut_ptr() as *mut c_void, drain.len());
+                        while let Ok(cmd) = rx.try_recv() {
+                            active = Some(cmd.payload);
+                            (api.set_selection_owner)(dpy, clip_atom, win, 0);
+                            (api.flush)(dpy);
+                            let owned = (api.get_selection_owner)(dpy, clip_atom) == win;
+                            let res = if owned {
+                                Ok(())
+                            } else {
+                                Err("XSetSelectionOwner failed to acquire CLIPBOARD".into())
+                            };
+                            let _ = cmd.ack.send(res);
+                        }
+                    }
+                    if (pfds[1].revents & libc::POLLHUP) != 0 {
+                        break;
+                    }
+                }
+                libc::close(read_fd);
+                (api.close_display)(dpy);
+            })
+            .map_err(|e| {
+                unsafe {
+                    libc::close(read_fd);
+                    libc::close(write_fd);
+                }
+                format!("spawn X11 clipboard thread failed: {e}")
+            })?;
+
+        match init_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(Ok(())) => Ok(X11OwnerHandle {
+                tx,
+                wake_fd: write_fd,
+            }),
+            Ok(Err(e)) => {
+                unsafe {
+                    libc::close(write_fd);
+                }
+                Err(e)
+            }
+            Err(_) => {
+                unsafe {
+                    libc::close(write_fd);
+                }
+                Err("X11 clipboard owner init timed out".into())
+            }
+        }
+    }
+
+    fn write_files_x11_owner(paths: &[PathBuf]) -> Result<(), String> {
+        let uri_list = super::encode_uri_list(paths);
+        if uri_list.is_empty() {
+            return Err("no encodable file paths for clipboard".into());
+        }
+        let uri_list_crlf = uri_list.replace('\n', "\r\n").into_bytes();
+        let gnome_copied = super::encode_gnome_copied_files(paths).into_bytes();
+        let plain_text = paths
+            .iter()
+            .filter_map(|p| p.to_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into_bytes();
+        let payload = X11ClipPayload {
+            uri_list_crlf,
+            gnome_copied,
+            plain_text,
+        };
+        let slot = X11_OWNER.get_or_init(|| Mutex::new(None));
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(spawn_x11_owner()?);
+        }
+        let handle = guard.as_ref().unwrap();
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if handle
+            .tx
+            .send(X11OwnerCmd {
+                payload,
+                ack: ack_tx,
+            })
+            .is_err()
+        {
+            *guard = Some(spawn_x11_owner()?);
+            let handle = guard.as_ref().unwrap();
+            let (ack_tx2, ack_rx2) = mpsc::sync_channel(1);
+            handle
+                .tx
+                .send(X11OwnerCmd {
+                    payload: X11ClipPayload {
+                        uri_list_crlf: super::encode_uri_list(paths)
+                            .replace('\n', "\r\n")
+                            .into_bytes(),
+                        gnome_copied: super::encode_gnome_copied_files(paths).into_bytes(),
+                        plain_text: paths
+                            .iter()
+                            .filter_map(|p| p.to_str())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                            .into_bytes(),
+                    },
+                    ack: ack_tx2,
+                })
+                .map_err(|_| "X11 clipboard owner channel closed".to_string())?;
+            let b = [1u8; 1];
+            unsafe {
+                let _ = libc::write(handle.wake_fd, b.as_ptr() as *const c_void, 1);
+            }
+            return ack_rx2
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .map_err(|_| "X11 clipboard owner ack timeout".to_string())?;
+        }
+        let b = [1u8; 1];
+        unsafe {
+            let _ = libc::write(handle.wake_fd, b.as_ptr() as *const c_void, 1);
+        }
+        ack_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .map_err(|_| "X11 clipboard owner ack timeout".to_string())?
     }
 
     pub fn write_files(paths: &[PathBuf]) -> Result<(), String> {
@@ -1360,21 +1862,46 @@ mod linux_clip {
         if uri_list.is_empty() {
             return Err("no encodable file paths for clipboard".into());
         }
-        if is_wayland()
-            && run_stdin("wl-copy", &["--type", "text/uri-list"], uri_list.as_bytes()).is_ok()
+        let gnome_copied = super::encode_gnome_copied_files(paths);
+        let targets: &[(&str, &[u8])] = if prefers_gnome_copied_files() && !gnome_copied.is_empty()
         {
-            return Ok(());
-        }
-        for (cmd, args) in [
-            (
-                "xclip",
-                &["-i", "-selection", "clipboard", "-t", "text/uri-list"][..],
-            ),
-            ("xsel", &["-ib"][..]),
-        ] {
-            if run_stdin(cmd, args, uri_list.as_bytes()).is_ok() {
+            &[
+                ("x-special/gnome-copied-files", gnome_copied.as_bytes()),
+                ("text/uri-list", uri_list.as_bytes()),
+            ]
+        } else {
+            &[
+                ("text/uri-list", uri_list.as_bytes()),
+                ("x-special/gnome-copied-files", gnome_copied.as_bytes()),
+            ]
+        };
+        if !is_wayland() {
+            if let Ok(()) = write_files_x11_owner(paths) {
                 return Ok(());
             }
+        } else {
+            for (mime, data) in targets {
+                if !data.is_empty() && run_stdin("wl-copy", &["--type", mime], data).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        for (mime, data) in targets {
+            if data.is_empty() {
+                continue;
+            }
+            if run_stdin(
+                "xclip",
+                &["-i", "-selection", "clipboard", "-t", mime],
+                data,
+            )
+            .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        if run_stdin("xsel", &["-ib"], uri_list.as_bytes()).is_ok() {
+            return Ok(());
         }
         Err("neither wl-copy (Wayland) nor xclip/xsel (X11) is available on this Linux host".into())
     }
@@ -1666,6 +2193,19 @@ mod tests {
         assert!(encoded.contains("file:///tmp/%E4%B8%AD%E6%96%87"));
         let decoded = decode_uri_list(&encoded);
         assert_eq!(decoded, paths);
+    }
+
+    #[test]
+    fn gnome_copied_files_roundtrip_with_spaces_and_non_ascii() {
+        let paths = vec![
+            std::path::PathBuf::from("/tmp/hello world.txt"),
+            std::path::PathBuf::from("/tmp/中文 文件夹"),
+        ];
+        let encoded = encode_gnome_copied_files(&paths);
+        assert!(encoded.starts_with("copy\nfile:///tmp/hello%20world.txt\n"));
+        assert!(!encoded.ends_with('\n'));
+        assert_eq!(decode_uri_list(&encoded), paths);
+        assert_eq!(encode_gnome_copied_files(&[]), "");
     }
 
     #[test]
