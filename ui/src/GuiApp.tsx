@@ -46,13 +46,12 @@ export default function GuiApp() {
       setRoute(readGuiRoute());
       setDrawer(null);
       main.current?.scrollTo(0, 0);
-      requestAnimationFrame(() => main.current?.querySelector<HTMLElement>('h1')?.focus({ preventScroll: true }));
+      requestAnimationFrame(() => main.current?.focus({ preventScroll: true }));
     }
     window.addEventListener('hashchange', updateRoute);
     return () => window.removeEventListener('hashchange', updateRoute);
   }, []);
 
-  const label = t(guiViewLabelKey(route.view));
   const langLabel = locale === 'zh-CN' ? t('common.language.zhCN') : t('common.language.enUS');
   const themeLabel = theme.resolved === 'light' ? t('common.theme.light') : t('common.theme.dark');
   let content;
@@ -73,7 +72,6 @@ export default function GuiApp() {
       <AppHeader surface="gui" status={socket.status} approvalCount={approvalInbox.pending.length} approvalInbox={approvalInbox} />
       <main className="console-gui-main" id="quick-content" tabIndex={-1} ref={main}>
         <BackendOfflineBanner status={backend} className="mb-3" onOpenToken={() => setTokenOpen(true)} onOpenLogs={() => { location.hash = 'logs-runtime'; }} />
-        <h1 tabIndex={-1} className="mb-2 w-fit text-[19px] font-semibold">{label}</h1>
         {content}
       </main>
       <nav className="console-gui-nav" aria-label={t('common.header.quickNav')}>

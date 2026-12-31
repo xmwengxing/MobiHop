@@ -1415,3 +1415,33 @@ test('远程智能体会话工作台：设备折叠、全屏侧栏、操作菜�
   assert.match(remoteHost, /web_launch_paths/);
   assert.match(remoteHost, /remembered_launch_path/);
 });
+
+test('控制台细节：快速面板去页标题/顶栏刷新/插件说明，拓扑去总数并修正图层开关', () => {
+  const guiApp = read('src/GuiApp.tsx');
+  assert.doesNotMatch(guiApp, /<h1\b/, '快速面板不渲染页内大标题');
+  const header = read('src/components/AppHeader.tsx');
+  assert.match(header, /\{gui \? <ConsoleBrand \/>/, '快速面板 LOGO 旁不再带“快速面板”标签');
+  assert.doesNotMatch(header, /<RefreshButton/, '快速面板顶栏不再渲染刷新按钮');
+  const pluginsGui = read('src/views/gui/GuiPluginsPage.tsx');
+  assert.doesNotMatch(pluginsGui, /sectionDesc/, '快速面板插件列表不再显示说明文案');
+
+  const topo = read('src/views/MeshTopologyView.tsx');
+  assert.doesNotMatch(topo, /net\.topo\.knownNodes|net\.topo\.linkCount/, '拓扑上方不再显示已知节点/链路总数');
+  assert.match(topo, /disabled=\{!hasRateData\}/);
+  assert.match(topo, /disabled=\{!hasRelayData\}/);
+  assert.match(topo, /disabled=\{!hasAgentData\}/);
+  assert.match(topo, /showRates=\{layers\.rates\}/);
+  assert.match(topo, /showRelayHub=\{layers\.relayHub\}/);
+  assert.match(topo, /showAgentLayer=\{layers\.agent\}/);
+  for (const locale of ['zh-CN', 'en-US']) {
+    const dict = read(`src/i18n/locales/${locale}/network.ts`);
+    assert.doesNotMatch(dict, /'net\.topo\.(knownNodes|linkCount)'/);
+    assert.match(dict, /'net\.topo\.layerRatesHint'/);
+    assert.match(dict, /'net\.topo\.layerRelayHubEmpty'/);
+    assert.match(dict, /'net\.topo\.layerAgentHint'/);
+  }
+  const canvas = read('src/components/TopologyCanvas.tsx');
+  assert.match(canvas, /const hasHub = showRelayHub && relayPeers\.length > 0/);
+  assert.match(canvas, /ratesVisible &&/);
+  assert.match(canvas, /showAgentLayer && !isLocal && up && node\.peer\.agentPathTier/);
+});

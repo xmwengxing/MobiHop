@@ -299,7 +299,7 @@ export function GuiPluginsPage({ socket }: { socket: UseWebSocketResult }) {
         <SurfaceLink surface="webui" to="plugins" className="console-button">{tPg('pg.guiPlugins.viewInWebui', undefined, locale)}</SurfaceLink>
       </div>
     </div> : null}
-    <Section title={tPg('pg.guiPlugins.sectionTitle', undefined, locale)} description={tPg('pg.guiPlugins.sectionDesc', undefined, locale)} actions={<span className="text-xs text-slate-500">{tPg('pg.guiPlugins.installedCount', { count: plugins.length }, locale)}</span>}>
+    <Section title={tPg('pg.guiPlugins.sectionTitle', undefined, locale)} actions={<span className="text-xs text-slate-500">{tPg('pg.guiPlugins.installedCount', { count: plugins.length }, locale)}</span>}>
       {listContent()}
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-800 pt-3">
         <p className="min-w-0 text-xs text-slate-500">{tPg('pg.guiPlugins.footerHint', undefined, locale)}</p>

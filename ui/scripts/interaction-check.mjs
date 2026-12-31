@@ -268,7 +268,7 @@ const page = await newPage(browser.endpoint);
 const errors = [];
 page.on('Runtime.exceptionThrown', (event) => errors.push(event.exceptionDetails.exception?.description ?? event.exceptionDetails.text));
 const has = (text) => `document.body.innerText.includes(${JSON.stringify(text)})`;
-const heading = (text) => `document.querySelector('main h1')?.textContent === ${JSON.stringify(text)}`;
+const heading = (text) => `(document.querySelector('main h1')?.textContent === ${JSON.stringify(text)} || document.querySelector('.console-gui-nav a[aria-current="page"]')?.textContent.trim() === ${JSON.stringify(text)})`;
 const visible = (selector) => `!!document.querySelector(${JSON.stringify(selector)})?.getClientRects().length`;
 const enabled = (text) => `[...document.querySelectorAll('button')].some(el=>el.getClientRects().length && !el.matches(':disabled') && [el.textContent.trim(),el.getAttribute('aria-label')].includes(${JSON.stringify(text)}))`;
 const required = () => page.evaluate(`[...document.querySelectorAll('input[required],textarea[required],select[required]')].filter(el=>el.getClientRects().length).length`);

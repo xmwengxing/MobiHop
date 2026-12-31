@@ -1187,6 +1187,19 @@ export function TopologyCanvas({
         ctx.stroke();
         ctx.restore();
 
+        // 智能体通道（0x07）实测路径标记：只要图层开启且该对端有遥测，就画出紫色虚环，
+        // 不依赖瞬时可用的 RPC 脉冲，确保图层开关始终有可见效果。
+        if (!small && showAgentLayer && !isLocal && up && node.peer.agentPathTier) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(node.x, node.y, node.r + 7, 0, Math.PI * 2);
+          ctx.setLineDash([3, 2]);
+          ctx.strokeStyle = node.peer.agentPathTier === 'degraded' ? palette.danger : palette.pulseAgent;
+          ctx.lineWidth = 1.4;
+          ctx.stroke();
+          ctx.restore();
+        }
+
         // full 模式右上角微型角色标签
         if (!small) {
           const badges: Array<{ text: string; color: string }> = [];

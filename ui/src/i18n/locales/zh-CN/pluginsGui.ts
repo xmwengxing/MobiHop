@@ -462,7 +462,6 @@ export const pluginsGuiZh = {
   'pg.guiPlugins.openFailedTitle': '无法打开插件界面',
   'pg.guiPlugins.viewInWebui': '去完整控制台查看',
   'pg.guiPlugins.sectionTitle': '已安装插件',
-  'pg.guiPlugins.sectionDesc': '启用 / 停用与完整控制台使用同一个插件 API；快速面板不会自动授予权限。',
   'pg.guiPlugins.installedCount': '{count} 个已安装',
   'pg.guiPlugins.footerHint': '简单选项可在这里切换；安装、升级、卸载、完整配置与权限审阅在完整控制台进行。',
   'pg.guiPlugins.modalTitleFallback': '插件界面',

@@ -377,7 +377,7 @@ test("初始画质预设接入主控连接/协助码连接/被控热更新，跟
     new URL("../../companion/assets/viewer.html", import.meta.url),
     "utf8",
   );
-  assert.ok(html.includes('<option value="1080p60" selected>'), "初始画质预设默认项应与 DEFAULT_CONFIG(1080p60) 对齐");
+  assert.match(html, /<option value="1080p60"[^>]*\bselected\b/, "初始画质预设默认项应与 DEFAULT_CONFIG(1080p60) 对齐");
   assert.ok(!html.includes('<option value="720p30" selected>'), "不应再把 720p30 标成默认选中");
   assert.ok(appJs.includes('args.preset = state.config.defaultPreset || "1080p60"'), "主控连接未传初始画质预设");
   assert.ok(appJs.includes('preset: state.config.defaultPreset || "1080p60"'), "协助码连接未传初始画质预设");

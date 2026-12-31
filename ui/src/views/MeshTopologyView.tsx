@@ -122,6 +122,16 @@ export function MeshTopologyView({ socket, list, status, aside }: {
         degraded: status?.agentPath?.degraded ?? false,
       }
     : null;
+  // 三个图层开关均作用于已有状态 / 对端 / WS 遥测数据，不额外请求后端接口；
+  // 没有可展示内容时禁用并说明原因，避免看起来像装饰按钮。
+  const activePulses = mock ? mockTelemetry.pulses : realPulses;
+  const hasRateData = merged.some(
+    (peer) => peer.nodeId !== localId && peer.up && ((peer.txBps ?? 0) > 0 || (peer.rxBps ?? 0) > 0),
+  );
+  const hasRelayData = relay > 0;
+  const hasAgentData = merged.some(
+    (peer) => peer.nodeId !== localId && peer.up && Boolean(peer.agentPathTier),
+  ) || activePulses.some((pulse) => pulse.kind === 'agent');
 
   return <>
     {mismatchedPeers.length > 0 ? (
@@ -177,19 +187,37 @@ export function MeshTopologyView({ socket, list, status, aside }: {
               </div>
               {!list ? (
                 <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label={tn('net.topo.layersAria')}>
-                  <button className="console-button" type="button" aria-pressed={layers.rates} onClick={() => setLayers({ ...layers, rates: !layers.rates })}>{tn('net.topo.layerRates')}</button>
-                  <button className="console-button" type="button" aria-pressed={layers.relayHub} onClick={() => setLayers({ ...layers, relayHub: !layers.relayHub })}>{tn('net.topo.layerRelayHub')}</button>
-                  <button className="console-button" type="button" aria-pressed={layers.agent} onClick={() => setLayers({ ...layers, agent: !layers.agent })}>{tn('net.topo.layerAgent')}</button>
+                  <button
+                    className="console-button"
+                    type="button"
+                    aria-pressed={layers.rates}
+                    disabled={!hasRateData}
+                    title={hasRateData ? tn('net.topo.layerRatesHint') : tn('net.topo.layerRatesEmpty')}
+                    onClick={() => setLayers({ ...layers, rates: !layers.rates })}
+                  >{tn('net.topo.layerRates')}</button>
+                  <button
+                    className="console-button"
+                    type="button"
+                    aria-pressed={layers.relayHub}
+                    disabled={!hasRelayData}
+                    title={hasRelayData ? tn('net.topo.layerRelayHubHint') : tn('net.topo.layerRelayHubEmpty')}
+                    onClick={() => setLayers({ ...layers, relayHub: !layers.relayHub })}
+                  >{tn('net.topo.layerRelayHub')}</button>
+                  <button
+                    className="console-button"
+                    type="button"
+                    aria-pressed={layers.agent}
+                    disabled={!hasAgentData}
+                    title={hasAgentData ? tn('net.topo.layerAgentHint') : tn('net.topo.layerAgentEmpty')}
+                    onClick={() => setLayers({ ...layers, agent: !layers.agent })}
+                  >{tn('net.topo.layerAgent')}</button>
                 </div>
               ) : null}
             </div>
-            {/* 后端新字段：解释「为什么只看到 1 台」——已知 N 台 / 链路 M 条 / 被拒 K 台。
-                字段不存在（旧后端）时整行不渲染，绝不编造数字。 */}
-            {status?.knownNodes != null || (status?.blockedPeers?.length ?? 0) > 0 ? (
+            {/* 被拒绝入网的对端与拓扑图无关，仅在存在时提示；不再反复展示已知节点/链路总数。 */}
+            {(status?.blockedPeers?.length ?? 0) > 0 ? (
               <p className="text-xs text-slate-400">
-                {status?.knownNodes != null ? tn('net.topo.knownNodes', { count: status.knownNodes }) : null}
-                {status?.linkCount != null ? ` · ${tn('net.topo.linkCount', { count: status.linkCount })}` : null}
-                {(status?.blockedPeers?.length ?? 0) > 0 ? ` · ${tn('net.topo.blockedPeers', { count: status?.blockedPeers?.length ?? 0 })}` : null}
+                {tn('net.topo.blockedPeers', { count: status?.blockedPeers?.length ?? 0 })}
               </p>
             ) : null}
             {wolNotice ? <p role="status" aria-live="polite" className="rounded-md border border-slate-700 bg-slate-900/50 px-3 py-2 text-xs text-slate-200">{wolNotice}</p> : null}

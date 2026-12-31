@@ -464,7 +464,6 @@ export const pluginsGuiEn: Record<keyof typeof pluginsGuiZh, string> = {
   'pg.guiPlugins.openFailedTitle': 'Unable to open plugin UI',
   'pg.guiPlugins.viewInWebui': 'View in Full Console',
   'pg.guiPlugins.sectionTitle': 'Installed plugins',
-  'pg.guiPlugins.sectionDesc': 'Uses the same plugin API as the Full Console; the Quick Panel never grants permissions automatically.',
   'pg.guiPlugins.installedCount': '{count} installed',
   'pg.guiPlugins.footerHint': 'Toggle quick options here. Install, upgrade, uninstall, full config, and permission review live in the Full Console.',
   'pg.guiPlugins.modalTitleFallback': 'Plugin UI',

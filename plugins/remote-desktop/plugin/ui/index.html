@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>远程桌面 · v0.11.85</title>
+<title data-en="Remote Desktop · v0.11.85">远程桌面 · v0.11.85</title>
 <style>
   :root {
     color-scheme: dark;
@@ -226,25 +226,25 @@
 <div class="shell">
   <aside class="sidenav">
     <div class="brand">
-      <h1>远程桌面</h1>
+      <h1 data-en="Remote Desktop">远程桌面</h1>
       <div class="sub" id="plugin-version">v0.11.85</div>
     </div>
     <nav class="nav" id="side-nav">
-      <button type="button" data-page="wall" class="active">桌面墙</button>
-      <button type="button" data-page="devices">设备</button>
-      <button type="button" data-page="assist">远程协助</button>
-      <button type="button" data-page="settings">设置</button>
+      <button type="button" data-page="wall" class="active" data-en="Desktop Wall">桌面墙</button>
+      <button type="button" data-page="devices" data-en="Devices">设备</button>
+      <button type="button" data-page="assist" data-en="Remote Assist">远程协助</button>
+      <button type="button" data-page="settings" data-en="Settings">设置</button>
     </nav>
     <div class="side-status">
-      <div class="row"><span class="dot wait" id="host-dot"></span><span>本机被控：<b id="host-state">读取中</b></span></div>
-      <div class="row">本机虚拟 IP：<span class="mono" id="local-vip">—</span></div>
-      <div class="row">正在控制本机：<b id="inbound-count">0</b></div>
-      <div class="row">我正在控制：<b id="outbound-count">0</b></div>
+      <div class="row"><span class="dot wait" id="host-dot"></span><span><span data-en="This host: ">本机被控：</span><b id="host-state">读取中</b></span></div>
+      <div class="row"><span data-en="Local virtual IP: ">本机虚拟 IP：</span><span class="mono" id="local-vip">—</span></div>
+      <div class="row"><span data-en="Inbound control: ">正在控制本机：</span><b id="inbound-count">0</b></div>
+      <div class="row"><span data-en="Outbound control: ">我正在控制：</span><b id="outbound-count">0</b></div>
       <div class="row muted" id="companion-hint"></div>
     </div>
     <div class="side-foot">
-      <div id="host-badge">等待宿主握手…</div>
-      <div style="margin-top:8px"><button type="button" class="ghost" id="refresh">刷新状态</button></div>
+      <div id="host-badge" data-en="Waiting for host handshake…">等待宿主握手…</div>
+      <div style="margin-top:8px"><button type="button" class="ghost" id="refresh" data-en="Refresh status">刷新状态</button></div>
     </div>
   </aside>
 
@@ -253,64 +253,63 @@
     <div id="action-err" class="hidden" role="alert"></div>
 
     <section class="page" id="page-wall">
-      <h1>桌面墙</h1>
-      <p class="lede">收藏设备的缩略图巡检（最多 9 台）：<b>单击</b>缩略图打开仅观看窗口，<b>双击</b>或点格子里的「控制」打开可控制窗口；也可用格子内按钮直接操作。收藏在「设备」页点 ☆ 维护。</p>
+      <h1 data-en="Desktop Wall">桌面墙</h1>
+      <p class="lede" data-en-html='Thumbnail overview of favorite devices (up to 9): <b>click</b> a thumbnail to open a view-only window, <b>double-click</b> or click Control in the tile to open a controllable window; tile buttons also work directly. Manage favorites with ☆ on the Devices page.'>收藏设备的缩略图巡检（最多 9 台）：<b>单击</b>缩略图打开仅观看窗口，<b>双击</b>或点格子里的「控制」打开可控制窗口；也可用格子内按钮直接操作。收藏在「设备」页点 ☆ 维护。</p>
       <div class="wall-grid" id="wall-grid"></div>
-      <div class="wall-empty hidden" id="wall-empty">还没有收藏。去「设备」页点 ☆ 把设备加入桌面墙。</div>
+      <div class="wall-empty hidden" id="wall-empty" data-en="No favorites yet. Go to the Devices page and click ☆ to add devices to the desktop wall.">还没有收藏。去「设备」页点 ☆ 把设备加入桌面墙。</div>
     </section>
 
     <section class="page hidden" id="page-devices">
-      <h1>设备</h1>
-      <p class="lede">网络内所有设备。组网互信模式下点「控制」免密直连；对方若限制直控，请用访问密码或系统账号连接（点控制后会弹出凭据框）。</p>
+      <h1 data-en="Devices">设备</h1>
+      <p class="lede" data-en="All devices in the network. In mesh-trust mode, Control connects directly without a password; if the peer restricts direct control, sign in with an access password or OS account (a credential prompt appears after clicking Control).">网络内所有设备。组网互信模式下点「控制」免密直连；对方若限制直控，请用访问密码或系统账号连接（点控制后会弹出凭据框）。</p>
       <div class="dev-grid" id="device-list"></div>
-      <div class="muted hidden" id="device-empty">暂无设备。先在 MobiHop 控制台创建/加入网络并启动节点。</div>
+      <div class="muted hidden" id="device-empty" data-en="No devices yet. Create or join a network and start the node in the MobiHop console first.">暂无设备。先在 MobiHop 控制台创建/加入网络并启动节点。</div>
       <div class="card">
-        <h2>谁在看 / 控制这台电脑</h2>
-        <p class="hint">可按会话授予或收回控制权，也可直接断开。仅观看会话不可被授予控制权。</p>
+        <h2 data-en="Who is viewing / controlling this computer">谁在看 / 控制这台电脑</h2>
+        <p class="hint" data-en="You can grant or revoke control per session, or disconnect directly. View-only sessions cannot be granted control.">可按会话授予或收回控制权，也可直接断开。仅观看会话不可被授予控制权。</p>
         <div class="dev-grid" id="inbound-list"></div>
-        <div class="muted hidden" id="inbound-empty">暂无设备正在查看或控制本机。</div>
+        <div class="muted hidden" id="inbound-empty" data-en="No device is currently viewing or controlling this computer.">暂无设备正在查看或控制本机。</div>
       </div>
     </section>
 
     <section class="page hidden" id="page-assist">
-      <h1>远程协助</h1>
-      <p class="lede">协助码只适用于一次远程协助会话：对方粘贴后直接进入可控制的远程桌面窗口；旧码在生成新码时立即失效。</p>
+      <h1 data-en="Remote Assist">远程协助</h1>
+      <p class="lede" data-en="An assist code is valid for one remote-assist session: after the peer pastes it, they enter a controllable remote desktop window directly; the old code becomes invalid immediately when a new code is generated.">协助码只适用于一次远程协助会话：对方粘贴后直接进入可控制的远程桌面窗口；旧码在生成新码时立即失效。</p>
       <div class="card">
-        <h2>生成邀请码（本机）</h2>
-        <p class="hint" id="assist-gen-hint">需要本机被控已启动（打开本插件时会自动启动）。</p>
+        <h2 data-en="Generate invite code (this host)">生成邀请码（本机）</h2>
+        <p class="hint" id="assist-gen-hint" data-en="The host must be running (it starts automatically when you open this plugin).">需要本机被控已启动（打开本插件时会自动启动）。</p>
         <div class="form-row">
-          <button type="button" class="primary" id="btn-gen-invite">生成邀请码</button>
-          <button type="button" class="ghost hidden" id="btn-copy-invite">复制邀请码</button>
+          <button type="button" class="primary" id="btn-gen-invite" data-en="Generate invite code">生成邀请码</button>
+          <button type="button" class="ghost hidden" id="btn-copy-invite" data-en="Copy invite code">复制邀请码</button>
         </div>
         <textarea id="invite-out" class="hidden" rows="3" readonly></textarea>
       </div>
       <div class="card">
-        <h2>输入邀请码连接</h2>
-        <p class="hint">粘贴对方生成的一次性协助码，连接后直接打开远程桌面控制窗口。</p>
+        <h2 data-en="Connect with an invite code">输入邀请码连接</h2>
+        <p class="hint" data-en="Paste the one-time assist code generated by the peer; connecting opens the remote desktop control window directly.">粘贴对方生成的一次性协助码，连接后直接打开远程桌面控制窗口。</p>
         <div class="form-row">
-          <input type="text" id="invite-in" class="mono" style="flex:1;min-width:240px" placeholder="mrd1.…（对方的一次性协助码）" autocomplete="off" />
-          <button type="button" class="primary" id="btn-assist-connect">连接并打开远程桌面</button>
+          <input type="text" id="invite-in" class="mono" style="flex:1;min-width:240px" placeholder="mrd1.…（对方的一次性协助码）" data-en-placeholder="mrd1.… (peer's one-time assist code)" autocomplete="off" />
+          <button type="button" class="primary" id="btn-assist-connect" data-en="Connect and open remote desktop">连接并打开远程桌面</button>
         </div>
       </div>
     </section>
 
     <section class="page hidden" id="page-settings">
-      <h1>设置</h1>
-      <p class="lede">保存后立即生效：画质预设与防止休眠随时可改；鉴权、协助、电源开关对运行中的被控热更新（需对方下次连接时验证，有入站会话时暂缓到会话结束）；监听端口、DSU/Cemuhook、多端观摩、分辨率跟随、Away Mode、隐私背景、共享目录与 ZakoDisplay 变更需重启被控。</p>
-      <div class="guard-banner hidden" id="guard-banner">远程会话进行中：鉴权类设置、协助/电源开关、监听端口、DSU/Cemuhook 与多端观摩/分辨率跟随/Away Mode/隐私背景/共享目录/ZakoDisplay 已锁定，会话结束后再改；画质预设与防止休眠可改，保存后立即生效。</div>
+      <h1 data-en="Settings">设置</h1>
+      <div class="guard-banner hidden" id="guard-banner" data-en="Remote session in progress: authentication settings, assist/power switches, listening port, DSU/Cemuhook, multi-viewer observation, resolution follow, Away Mode, privacy image, shared folders and ZakoDisplay are locked until the session ends. Quality preset and Prevent sleep can still be changed and take effect immediately after saving.">远程会话进行中：鉴权类设置、协助/电源开关、监听端口、DSU/Cemuhook 与多端观摩/分辨率跟随/Away Mode/隐私背景/共享目录/ZakoDisplay 已锁定，会话结束后再改；画质预设与防止休眠可改，保存后立即生效。</div>
       <div class="card">
-        <h2>被控设置</h2>
+        <h2 data-en="Host settings">被控设置</h2>
         <div class="form-row">
           <div class="field">
-            <label for="cfg-preset">初始画质预设（被控默认与连接对方时）</label>
+            <label for="cfg-preset" data-en="Initial quality preset (host default and when connecting to peers)">初始画质预设（被控默认与连接对方时）</label>
             <select id="cfg-preset">
-              <option value="720p30">720p30 · 流畅省流</option>
+              <option value="720p30" data-en="720p30 · Smooth (data saver)">720p30 · 流畅省流</option>
               <option value="720p60">720p60</option>
               <option value="720p90">720p90</option>
               <option value="720p120">720p120</option>
               <option value="720p144">720p144</option>
               <option value="1080p30">1080p30</option>
-              <option value="1080p60" selected>1080p60 · 高帧率（默认）</option>
+              <option value="1080p60" data-en="1080p60 · High frame rate (default)" selected>1080p60 · 高帧率（默认）</option>
               <option value="1080p90">1080p90</option>
               <option value="1080p120">1080p120</option>
               <option value="1080p144">1080p144</option>
@@ -325,7 +324,7 @@
             </select>
           </div>
           <div class="field">
-            <label for="cfg-port">本机监听端口</label>
+            <label for="cfg-port" data-en="Local listening port">本机监听端口</label>
             <input type="number" id="cfg-port" class="mono" min="1024" max="65535" step="1" />
           </div>
         </div>
@@ -333,128 +332,123 @@
         <div class="check-row">
           <input type="checkbox" id="cfg-restrict" />
           <div>
-            <div class="lab">限制他人直接控制本机</div>
-            <div class="hint">关闭（默认）：组网内任意设备免密直连控制。开启后必须按下方勾选方式认证；两个都不勾选则完全禁止直连。</div>
+            <div class="lab" data-en="Restrict direct control of this host (off by default)">限制他人直接控制本机（默认关闭）</div>
           </div>
         </div>
         <div class="sub-box" id="cfg-auth-box">
           <div class="check-row">
             <input type="checkbox" id="cfg-authpw" />
-            <div><div class="lab">访问密码认证</div>
-            <div class="hint">对方须填本机访问密码。每次启动被控时自动生成并在下方回显（重启轮换，密码不落盘保存）。</div></div>
+            <div><div class="lab" data-en="Access password authentication">访问密码认证</div>
           </div>
           <div class="check-row">
             <input type="checkbox" id="cfg-authacct" />
-            <div><div class="lab">系统账号认证</div>
-            <div class="hint">对方须填本机操作系统账号与口令，由系统校验。权限很高，默认关闭。</div></div>
+            <div><div class="lab" data-en="OS account authentication">系统账号认证</div>
           </div>
         </div>
 
         <div class="check-row">
           <input type="checkbox" id="cfg-assist" checked />
-          <div><div class="lab">允许他人远程协助</div>
-          <div class="hint">关闭后一次性协助码不能连入，也不能在本机生成新码。</div></div>
+          <div><div class="lab" data-en="Allow remote assistance">允许他人远程协助</div>
         </div>
         <div class="check-row">
           <input type="checkbox" id="cfg-power" />
-          <div><div class="lab">允许他人重启 / 关机本机</div>
-          <div class="hint">仅当对方已持有控制权时生效。默认关闭，防误关机。</div></div>
+          <div><div class="lab" data-en="Allow others to restart / shut down this host">允许他人重启 / 关机本机</div>
         </div>
         <div class="check-row">
           <input type="checkbox" id="cfg-prevent-sleep" checked />
-          <div><div class="lab">防止休眠</div>
-          <div class="hint">被控运行期间阻止本机进入睡眠 / 息屏 / 空闲锁屏（默认开启）。关闭后本机按系统电源计划休眠，查看器闲置或最小化一段时间后可能画面冻结、无法控制。</div></div>
+          <div><div class="lab" data-en="Prevent sleep">防止休眠</div>
         </div>
 
         <div class="check-row">
           <input type="checkbox" id="cfg-dsu-enabled" />
-          <div><div class="lab">DSU/Cemuhook 体感与手柄直连（UDP，默认关闭）</div>
-          <div class="hint">仅监听本机回环地址；开启后本机模拟器（Cemu / Ryujinx / yuzu 等）可经 UDP 直连读取主控端上报的手柄与 DeviceMotion 体感数据。修改后需重启被控生效。</div></div>
+          <div><div class="lab" data-en="DSU/Cemuhook motion and gamepad bridge (UDP, off by default)">DSU/Cemuhook 体感与手柄直连（UDP，默认关闭）</div>
+          <div class="hint" data-en="When enabled, local emulators (Cemu / Ryujinx / yuzu, etc.) can read controller and DeviceMotion telemetry reported by the controller over UDP. Restart the host after changing.">开启后本机模拟器（Cemu / Ryujinx / yuzu 等）可经 UDP 直连读取主控端上报的手柄与 DeviceMotion 体感数据。修改后需重启被控生效。</div></div>
         </div>
         <div class="form-row">
-          <label for="cfg-dsu-port">DSU/Cemuhook 端口</label>
+          <label for="cfg-dsu-port" data-en="DSU/Cemuhook port">DSU/Cemuhook 端口</label>
           <input type="number" id="cfg-dsu-port" class="mono" min="1024" max="65535" step="1" value="26760" />
         </div>
 
         <div class="check-row">
           <input type="checkbox" id="cfg-multi-view" />
-          <div><div class="lab">允许多端只读观摩（默认关闭）</div>
-          <div class="hint">开启后允许 1 个主控 + 多个只读观摩端共享同一路编码流；观摩端只看画面、不能输入，也不接收剪贴板/共享目录等私有数据。修改后需重启被控生效。</div></div>
+          <div><div class="lab" data-en="Allow multi-viewer read-only observation (off by default)">允许多端只读观摩（默认关闭）</div>
+          <div class="hint" data-en="When enabled, one controller and multiple read-only viewers share the same encoded stream; viewers can only watch, cannot send input, and receive no clipboard or shared-folder data. Restart the host after changing.">开启后允许 1 个主控 + 多个只读观摩端共享同一路编码流；观摩端只看画面、不能输入，也不接收剪贴板/共享目录等私有数据。修改后需重启被控生效。</div></div>
         </div>
         <div class="check-row">
           <input type="checkbox" id="cfg-follow-res" />
-          <div><div class="lab">允许主控端临时切换本机分辨率（默认关闭）</div>
-          <div class="hint">开启后持有控制权的主控可在会话中请求调整被控端显示器分辨率（会话结束或异常退出时自动恢复原布局）。修改后需重启被控生效。</div></div>
+          <div><div class="lab" data-en="Allow the controller to temporarily change this host's resolution (off by default)">允许主控端临时切换本机分辨率（默认关闭）</div>
+          <div class="hint" data-en="When enabled, the controller can request a display resolution change during the session (the original layout is restored when the session ends or exits abnormally). Restart the host after changing.">开启后持有控制权的主控可在会话中请求调整被控端显示器分辨率（会话结束或异常退出时自动恢复原布局）。修改后需重启被控生效。</div></div>
         </div>
         <div class="check-row">
           <input type="checkbox" id="cfg-away-mode" />
-          <div><div class="lab">Away Mode 熄屏待命（默认关闭）</div>
-          <div class="hint">被控运行且「防止休眠」开启时允许显示器按系统电源计划关闭，但保持系统与网络运行，适合本机无人值守。修改后需重启被控生效。</div></div>
+          <div><div class="lab" data-en="Away Mode — display off, system active (off by default)">Away Mode 熄屏待命（默认关闭）</div>
+          <div class="hint" data-en="While the host is running and Prevent sleep is enabled, the display may turn off per the system power plan while the system and network stay active; useful for unattended hosts. Restart the host after changing.">被控运行且「防止休眠」开启时允许显示器按系统电源计划关闭，但保持系统与网络运行，适合本机无人值守。修改后需重启被控生效。</div></div>
         </div>
         <div class="form-row">
           <div class="field" style="flex:1;min-width:260px">
-            <label for="cfg-privacy-image">隐私屏保背景图片路径（可选）</label>
-            <input type="text" id="cfg-privacy-image" class="mono" maxlength="512" placeholder="留空使用默认深色卡片；支持 BMP/PNG 本地绝对路径" autocomplete="off" />
-            <div class="hint">仅在本机被控启用「隐私屏保」模式时显示；路径只保存在本机插件配置。修改后需重启被控生效。</div>
+            <label for="cfg-privacy-image" data-en="Privacy screensaver background image path (optional)">隐私屏保背景图片路径（可选）</label>
+            <input type="text" id="cfg-privacy-image" class="mono" maxlength="512" placeholder="留空使用默认深色卡片；支持 BMP/PNG 本地绝对路径" data-en-placeholder="Leave blank for the default dark card; local absolute path to BMP/PNG supported" autocomplete="off" />
+            <div class="hint" data-en="Shown only when Privacy screensaver mode is enabled on this host; the path is stored only in the local plugin config. Restart the host after changing.">仅在本机被控启用「隐私屏保」模式时显示；路径只保存在本机插件配置。修改后需重启被控生效。</div>
           </div>
         </div>
         <div class="form-row">
           <div class="field" style="flex:1;min-width:260px">
-            <label for="cfg-share-dirs">受控只读共享目录（每行一条）</label>
-            <textarea id="cfg-share-dirs" rows="3" maxlength="1024" placeholder="例如：游戏资料=D:\Share\Game@192.168.10.2,192.168.10.3"></textarea>
-            <div class="hint">格式：<span class="mono">名称=本机绝对路径@设备IP[,设备IP]</span>，设备填 <span class="mono">*</span> 表示任意已认证主控（仍需主控显式申请授权）。共享目录只读，主控可按授权下载文件；留空表示不共享任何目录。修改后需重启被控生效。</div>
+            <label for="cfg-share-dirs" data-en="Controlled read-only shared folders (one per line)">受控只读共享目录（每行一条）</label>
+            <textarea id="cfg-share-dirs" rows="3" maxlength="1024" placeholder="例如：游戏资料=D:\Share\Game@192.168.10.2,192.168.10.3" data-en-placeholder="Example: GameData=D:\Share\Game@192.168.10.2,192.168.10.3"></textarea>
+            <div class="hint" data-en-html='Format: <span class="mono">name=local-absolute-path@deviceIP[,deviceIP]</span>; use <span class="mono">*</span> for any authenticated controller (explicit authorization is still required). Shared folders are read-only; the controller can download files when authorized; leave blank to share nothing. Restart the host after changing.'>格式：<span class="mono">名称=本机绝对路径@设备IP[,设备IP]</span>，设备填 <span class="mono">*</span> 表示任意已认证主控（仍需主控显式申请授权）。共享目录只读，主控可按授权下载文件；留空表示不共享任何目录。修改后需重启被控生效。</div>
           </div>
         </div>
         <div class="form-row">
           <div class="field" style="flex:1;min-width:260px">
-            <label for="cfg-zako-mode">ZakoDisplay 显示模式（可选）</label>
-            <input type="text" id="cfg-zako-mode" class="mono" maxlength="32" placeholder="例如 1080x1920@60；留空保持系统当前模式" autocomplete="off" />
-            <div class="hint">仅在检测到 ZakoDisplay 虚拟显示器时生效，格式 <span class="mono">WIDTHxHEIGHT@HZ</span>（宽高 320–7680、刷新率 24–240Hz）；设置后启动被控会切换其显示模式并在退出/异常恢复时回滚。非 ZakoDisplay 环境请留空。修改后需重启被控生效。</div>
+            <label for="cfg-zako-mode" data-en="ZakoDisplay mode (optional)">ZakoDisplay 显示模式（可选）</label>
+            <input type="text" id="cfg-zako-mode" class="mono" maxlength="32" placeholder="例如 1080x1920@60；留空保持系统当前模式" data-en-placeholder="e.g. 1080x1920@60; leave blank to keep the current system mode" autocomplete="off" />
+            <div class="hint" data-en-html='Only takes effect when a ZakoDisplay virtual display is detected; format <span class="mono">WIDTHxHEIGHT@HZ</span> (width/height 320–7680, refresh rate 24–240Hz). Starting the host switches to this mode and restores the previous one on exit or abnormal recovery. Leave blank on non-ZakoDisplay systems. Restart the host after changing.'>仅在检测到 ZakoDisplay 虚拟显示器时生效，格式 <span class="mono">WIDTHxHEIGHT@HZ</span>（宽高 320–7680、刷新率 24–240Hz）；设置后启动被控会切换其显示模式并在退出/异常恢复时回滚。非 ZakoDisplay 环境请留空。修改后需重启被控生效。</div>
           </div>
         </div>
 
         <div class="form-row" style="margin-top:14px">
-          <button type="button" class="primary" id="btn-save-settings">保存设置</button>
+          <button type="button" class="primary" id="btn-save-settings" data-en="Save settings">保存设置</button>
           <span class="muted" id="cfg-saved-note"></span>
         </div>
         <div class="form-row hidden" id="port-restart-row">
-          <span class="muted" id="port-restart-text">监听端口已变更，当前被控仍在监听旧端口。</span>
-          <button type="button" class="ghost" id="btn-restart-host">重启被控使端口生效</button>
+          <span class="muted" id="port-restart-text" data-en="The listening port changed; the host is still listening on the old port.">监听端口已变更，当前被控仍在监听旧端口。</span>
+          <button type="button" class="ghost" id="btn-restart-host" data-en="Restart host to apply port">重启被控使端口生效</button>
         </div>
       </div>
 
       <div class="card">
-        <h2>本机被控</h2>
-        <div class="kv"><span class="k">状态</span><span id="host-state-text">读取中…</span></div>
-        <div class="kv"><span class="k">监听地址</span><span class="mono" id="host-addr-out">—</span></div>
+        <h2 data-en="This host (controlled side)">本机被控</h2>
+        <div class="kv"><span class="k" data-en="Status">状态</span><span id="host-state-text">读取中…</span></div>
+        <div class="kv"><span class="k" data-en="Listen address">监听地址</span><span class="mono" id="host-addr-out">—</span></div>
         <div class="kv" id="host-cred-row">
-          <span class="k">本次访问密码</span>
+          <span class="k" data-en="Current access password">本次访问密码</span>
           <span class="mono" id="host-pw-out">—</span>
-          <button type="button" class="ghost hidden" id="btn-toggle-pw">隐藏密码</button>
-          <button type="button" class="ghost hidden" id="btn-copy-pw">复制</button>
+          <button type="button" class="ghost hidden" id="btn-toggle-pw" data-en="Hide password">隐藏密码</button>
+          <button type="button" class="ghost hidden" id="btn-copy-pw" data-en="Copy">复制</button>
           <span class="muted" id="host-pw-note"></span>
         </div>
-        <div class="kv"><span class="k">提示</span><span class="muted" id="host-blocker"></span></div>
+        <div class="kv"><span class="k" data-en="Notice">提示</span><span class="muted" id="host-blocker"></span></div>
         <div class="form-row" style="margin-top:12px">
-          <button type="button" class="primary" id="btn-host-start">保存并启动本机被控</button>
-          <button type="button" class="danger hidden" id="btn-host-stop">停止本机被控</button>
+          <button type="button" class="primary" id="btn-host-start" data-en="Save and start host">保存并启动本机被控</button>
+          <button type="button" class="danger hidden" id="btn-host-stop" data-en="Stop host">停止本机被控</button>
           <span id="host-stop-confirm" class="hidden">
             <span id="host-stop-confirm-text"></span>
-            <button type="button" class="danger" id="btn-host-stop-yes">确认停止</button>
-            <button type="button" class="ghost" id="btn-host-stop-no">取消</button>
+            <button type="button" class="danger" id="btn-host-stop-yes" data-en="Confirm stop">确认停止</button>
+            <button type="button" class="ghost" id="btn-host-stop-no" data-en="Cancel">取消</button>
           </span>
         </div>
       </div>
 
       <details class="diag">
-        <summary>诊断信息（脱敏）</summary>
+        <summary data-en="Diagnostics (redacted)">诊断信息（脱敏）</summary>
         <pre id="diag">读取中…</pre>
-        <button type="button" class="ghost" id="select-diag">全选诊断文本</button>
-        <button type="button" class="danger" id="btn-reset-conn">重置远程连接状态</button>
+        <button type="button" class="ghost" id="select-diag" data-en="Select all diagnostics">全选诊断文本</button>
+        <button type="button" class="danger" id="btn-reset-conn" data-en="Reset remote connection state">重置远程连接状态</button>
       </details>
     </section>
   </main>
 </div>
+<script src="./i18n.js"></script>
 <script src="./app.js"></script>
 </body>
 </html>

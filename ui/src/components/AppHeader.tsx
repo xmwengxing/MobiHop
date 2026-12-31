@@ -10,7 +10,6 @@ import { tAgents, type AgentsMessageKey } from '../i18n/agents';
 import { ApprovalQuickList, type ApprovalInbox } from './ApprovalNotifier';
 import { BrandLockup, BrandMarkSmall } from './Brand';
 import { Modal } from './Modal';
-import { RefreshButton } from './RefreshButton';
 import { SurfaceLink } from './SurfaceLink';
 import { useWindowDrag, WindowControls } from './WindowChrome';
 
@@ -62,7 +61,7 @@ export function AppHeader({ surface, status, breadcrumb, onMenu, onSearch, appro
   );
   return <>
   <header {...drag} className={`console-topbar ${gui ? 'console-topbar-gui' : ''}`}>
-    {gui ? <ConsoleBrand label={t('common.surface.gui')} /> : <>
+    {gui ? <ConsoleBrand /> : <>
       <button type="button" className="console-button console-mobile-menu" onClick={onMenu} aria-haspopup="dialog">
         <Menu size={16} aria-hidden="true" /> {t('common.header.menu')}
       </button>
@@ -75,7 +74,6 @@ export function AppHeader({ surface, status, breadcrumb, onMenu, onSearch, appro
     <span className="console-status" data-online={backend.online && !mock} title={backend.online && !mock ? streamLabel : undefined}>
       <span aria-hidden="true" />{stateLabel}{backend.online && !mock && status !== 'open' ? ` · ${streamLabel}` : null}
     </span>
-    {gui ? <RefreshButton /> : null}
     {approvalCount > 0 ? (
       <button
         type="button"
