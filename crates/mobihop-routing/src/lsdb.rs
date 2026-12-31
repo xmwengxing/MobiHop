@@ -29,6 +29,8 @@ pub struct Edge {
     pub rtt_min_ms: Option<u32>,
     /// H3-2：RFC 3550 平滑抖动（毫秒）；旧节点宣告里没有该字段时为 `None`。
     pub jitter_ms: Option<u32>,
+    /// 该边是否不可作为第三方转发跳板（任一端声明即生效，如边缘房间 RoomLink）。
+    pub non_transit: bool,
 }
 
 impl Default for Edge {
@@ -40,6 +42,7 @@ impl Default for Edge {
             loss_rate: 0.0,
             rtt_min_ms: None,
             jitter_ms: None,
+            non_transit: false,
         }
     }
 }
@@ -188,6 +191,8 @@ impl Lsdb {
             for n in &a.neighbors {
                 if let Some(b_stored) = self.nodes.get(&n.node_id) {
                     if b_stored.descriptor.has_neighbor(a.node_id) {
+                        let non_transit = a.is_non_transit_neighbor(n.node_id)
+                            || b_stored.descriptor.is_non_transit_neighbor(a.node_id);
                         edges.push(Edge {
                             from: a.node_id,
                             to: n.node_id,
@@ -195,6 +200,7 @@ impl Lsdb {
                             loss_rate: n.loss_rate,
                             rtt_min_ms: n.rtt_min_ms,
                             jitter_ms: n.jitter_ms,
+                            non_transit,
                         });
                     }
                 }

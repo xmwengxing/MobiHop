@@ -196,6 +196,13 @@ impl Gossip {
         self.refresh(identity)
     }
 
+    /// 声明「不可作为第三方转发跳板」的本地邻居（边缘房间 RoomLink 等）。
+    pub fn set_non_transit_neighbors(&mut self, mut ids: Vec<NodeId>) {
+        ids.sort_by_key(|id| id.0);
+        ids.dedup();
+        self.local_desc.non_transit_neighbors = ids;
+    }
+
     /// 设置本地虚拟 IP 并续租重签（M3 节点配置下发）。
     pub fn set_virtual_ips(
         &mut self,
@@ -328,6 +335,11 @@ impl Gossip {
     pub fn recompute(&self, tables: &ForwardingTables) {
         let edges = self.lsdb.bidirectional_edges();
         let forward = compute_routes(&edges, self.self_id);
+        // 第三方转发专用表：任何「不可中转」边（边缘房间 RoomLink）都不可作为
+        // 过境跳板，因此把所有 non_transit 边从图中彻底摘除；本机直发仍用上面的
+        // source-aware 表（源节点位于该边一端时允许使用该单跳边）。
+        let transit_edges: Vec<_> = edges.iter().filter(|e| !e.non_transit).cloned().collect();
+        let transit_forward = compute_routes(&transit_edges, self.self_id);
         let snapshot = self.lsdb.snapshot();
         let virtual_ip = VirtualIpTable::from_descriptors(&snapshot);
         if virtual_ip.conflicts() > 0 {
@@ -339,7 +351,7 @@ impl Gossip {
                 "虚拟地址/子网前缀冲突（已按 node_id 字典序决胜）"
             );
         }
-        tables.update_routes(forward, virtual_ip);
+        tables.update_routes_with_transit(forward, transit_forward, virtual_ip);
     }
 }
 

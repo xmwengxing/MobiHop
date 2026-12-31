@@ -830,6 +830,8 @@ impl AgentPathTracker {
 struct SyncState {
     /// 上次真正发布出去的声明（已按 `node_id` 排序，可与新值逐项比对）。
     published: Vec<NeighborEntry>,
+    /// 上次发布的不可中转邻居集合（成员变化必须立刻重签）。
+    published_non_transit: Vec<NodeId>,
     /// 上次发布时刻；`None` = 尚未发布过。
     at: Option<Instant>,
 }
@@ -2486,7 +2488,12 @@ impl Inner {
         let override_next = self.path_overrides.load().get(&dst).copied();
         match override_next {
             Some(next) => {
-                let backup = match self.tables.route(dst) {
+                let table_decision = if local_origin {
+                    self.tables.route(dst)
+                } else {
+                    self.tables.transit_route(dst)
+                };
+                let backup = match table_decision {
                     Some(d) if d.primary != next => Some(d.primary),
                     Some(d) => d.backup,
                     None => None,
@@ -2497,6 +2504,12 @@ impl Inner {
                     backup,
                 })
             }
+            // 第三方转发（relay_frame）只能走「剔除不可中转边」的转发表：
+            // 边缘房间 RoomLink 等链路由中继强制 src == 连接身份，转发第三方来源帧
+            // 必被丢弃；即便路径更短也绝不能被选中（本机直发仍可用 source-aware 表）。
+            // 显式 path_overrides（测试/运维钉路径）优先于该表；若覆盖指向不可中转
+            // 链路，send_to 会在发送前拒绝并回退备用首跳。
+            None if !local_origin => self.tables.transit_route(dst),
             // 本机直发的不可中转链路（边缘房间）：它不进入邻居声明，因此
             // Dijkstra 看不到它；但对本机而言它是一条真实可用的单跳中继，
             // 应优先于「经其它对端多跳 peer-relay」承载本机到该对端的流量。
@@ -3581,20 +3594,25 @@ impl Inner {
     ///
     /// 结果按 `node_id` 排序：`HashMap` 迭代顺序不稳定，不排序会让「声明是否变化」的
     /// 判定随调度抖动，白白触发重签。
-    async fn current_neighbors(&self) -> Vec<NeighborEntry> {
-        // 不可中转链路（如边缘房间）：Worker 只允许本机直发帧，不能承载第三方
-        // 转发。若把它写进邻居声明，其它节点会算出「经本机→边缘对端」的多跳
-        // 路径，实际转发时被链路拒绝。故只声明可中转链路；本机到边缘对端仍走
-        // route_decision_for 的本地直发选择。
-        let peers: Vec<NodeId> = {
+    async fn current_neighbors(&self) -> (Vec<NeighborEntry>, Vec<NodeId>) {
+        // 所有活跃链路都写入邻居声明：边缘房间 RoomLink 也是本机到对端的真实
+        // 单跳链路，必须保留双向边才能让在线判定/直发与旧客户端保活成立。
+        // 不可中转语义单独写入描述符 `nt` 列表，由路由层禁止它做第三方跳板。
+        let links: Vec<(NodeId, bool)> = {
             self.links
                 .lock()
                 .await
                 .iter()
-                .filter(|(_, link)| link.is_transit_capable())
-                .map(|(id, _)| *id)
+                .map(|(id, link)| (*id, link.is_transit_capable()))
                 .collect()
         };
+        let mut non_transit: Vec<NodeId> = links
+            .iter()
+            .filter(|(_, transit)| !*transit)
+            .map(|(id, _)| *id)
+            .collect();
+        non_transit.sort_by_key(|id| id.0);
+        let peers: Vec<NodeId> = links.into_iter().map(|(id, _)| id).collect();
         let measurements = { self.measurements.lock().await.clone() };
         // H3-2：质量样本只取一次快照（锁不与下面的丢包窗口嵌套持有）。
         let quality = { self.quality.lock().await.clone() };
@@ -3622,7 +3640,7 @@ impl Inner {
                 .collect()
         };
         neighbors.sort_by_key(|n| n.node_id.0);
-        neighbors
+        (neighbors, non_transit)
     }
 
     /// 与本机有**新鲜链路**的邻居（裁剪本机描述符时必须保留）。
@@ -3659,15 +3677,17 @@ impl Inner {
     /// 变化时由 [`should_publish`] 判定：跨过阈值且距上次发布 ≥ [`NEIGHBOR_SYNC_INTERVAL`]
     /// 才重签。无实质变化时返回空快照，调用方的泛洪自然成为空操作。
     async fn sync_neighbors(&self) -> Result<Vec<NodeDescriptor>, RoutingError> {
-        let neighbors = self.current_neighbors().await;
+        let (neighbors, non_transit) = self.current_neighbors().await;
         {
             // 锁纪律：`sync_state` 与 `gossip` 不嵌套持有。
             let mut state = self.sync_state.lock().await;
             let since = state.at.map(|at| at.elapsed());
-            if !should_publish(&state.published, &neighbors, since) {
+            let transit_changed = state.published_non_transit != non_transit;
+            if !transit_changed && !should_publish(&state.published, &neighbors, since) {
                 return Ok(Vec::new());
             }
             state.published = neighbors.clone();
+            state.published_non_transit = non_transit.clone();
             state.at = Some(Instant::now());
         }
         // 与本机有新鲜链路的邻居受保护：裁剪本机描述符时不能整条删掉它们
@@ -3675,6 +3695,7 @@ impl Inner {
         let protected = self.fresh_link_neighbors().await;
         let mut gossip = self.gossip.lock().await;
         gossip.set_protected_neighbors(protected);
+        gossip.set_non_transit_neighbors(non_transit);
         gossip.set_neighbors(neighbors, &self.identity)?;
         gossip.recompute(&self.tables);
         self.recompute_count.fetch_add(1, Ordering::Relaxed);
@@ -4426,7 +4447,7 @@ mod tests {
             entry.record(480);
             entry.record(240);
         }
-        let stale_neighbors = router.inner.current_neighbors().await;
+        let stale_neighbors = router.inner.current_neighbors().await.0;
         assert!(stale_neighbors[0].rtt_ms > 200);
         assert!(stale_neighbors[0].jitter_ms.unwrap_or(0) > 0);
         {
@@ -4450,13 +4471,13 @@ mod tests {
             router.inner.quality.lock().await.get(&peer).is_none(),
             "换链后旧质量样本必须清空"
         );
-        let refreshed = router.inner.current_neighbors().await;
+        let refreshed = router.inner.current_neighbors().await.0;
         assert_eq!(refreshed.len(), 1);
         assert_eq!(refreshed[0].rtt_ms, super::MIN_EDGE_RTT_MS);
         assert_eq!(refreshed[0].jitter_ms, None);
         // 新链路首次实测（4ms）应直接成为基线，不再被 480ms EWMA 拖累。
         router.inner.note_rtt_quality(peer, 4).await;
-        let after_pong = router.inner.current_neighbors().await;
+        let after_pong = router.inner.current_neighbors().await.0;
         assert_eq!(after_pong[0].rtt_ms, 4);
         assert_eq!(after_pong[0].jitter_ms, Some(0));
     }
@@ -4667,5 +4688,81 @@ mod tests {
         assert_eq!(super::adaptive_ping_interval_ticks(60_000, true), 125);
         // 业务流量到来将 idle_ms 归零，立刻回到 200ms 探测。
         assert_eq!(super::adaptive_ping_interval_ticks(0, true), 1);
+    }
+
+    /// 回归：不可中转链路（边缘房间 RoomLink）仍须写入邻居声明，保证本机直发
+    /// 与在线判定成立；同时其边不得进入第三方转发专用路由表。
+    #[tokio::test]
+    async fn non_transit_link_stays_in_topology_but_not_in_transit_table() {
+        use mobihop_transport::memory::{LinkConfig, MemoryNetwork};
+        use mobihop_transport::{BoxFuture, PeerLink, TransportError};
+
+        struct NonTransitLink(Arc<dyn PeerLink>);
+        impl PeerLink for NonTransitLink {
+            fn is_transit_capable(&self) -> bool {
+                false
+            }
+            fn is_relayed(&self) -> bool {
+                true
+            }
+            fn has_fallback(&self) -> bool {
+                true
+            }
+            fn send(&self, frame: Bytes) -> BoxFuture<'_, Result<(), TransportError>> {
+                self.0.send(frame)
+            }
+            fn send_probe(&self, frame: Bytes) -> BoxFuture<'_, Result<(), TransportError>> {
+                self.0.send_probe(frame)
+            }
+            fn recv(&self) -> BoxFuture<'_, Result<Bytes, TransportError>> {
+                self.0.recv()
+            }
+            fn recv_batch(&self, max: usize) -> BoxFuture<'_, Result<Vec<Bytes>, TransportError>> {
+                self.0.recv_batch(max)
+            }
+        }
+
+        let net = MemoryNetwork::new(7);
+        let a = Router::new(IdentityKey::generate(), TunnelKey::generate())
+            .unwrap()
+            .0;
+        let b = Router::new(IdentityKey::generate(), TunnelKey::generate())
+            .unwrap()
+            .0;
+        let (a_id, b_id) = (a.self_id(), b.self_id());
+        let (la, lb) = net.add_link(a_id, b_id, LinkConfig::default());
+        a.add_link(b_id, Arc::new(NonTransitLink(Arc::new(la))))
+            .await
+            .unwrap();
+        b.add_link(a_id, Arc::new(NonTransitLink(Arc::new(lb))))
+            .await
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if a.tables().next_hop(b_id) == Some(b_id)
+                && b.tables().next_hop(a_id) == Some(a_id)
+                && a.inner.measurements.lock().await.contains_key(&b_id)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "RoomLink 应保留在拓扑中并被在线判定/直发使用，且 Ping/Pong 应测得 RTT"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(a
+            .descriptors()
+            .await
+            .iter()
+            .find(|d| d.node_id == a_id)
+            .is_some_and(|d| d.is_non_transit_neighbor(b_id)));
+        assert_eq!(a.next_hop(b_id).await, Some(b_id));
+        assert_eq!(
+            a.tables().transit_route(b_id),
+            None,
+            "第三方转发表必须剔除不可中转边（即便它对端点本机可达）"
+        );
     }
 }

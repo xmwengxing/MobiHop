@@ -1,7 +1,10 @@
 //! Dijkstra 路由测试：边权公式、直连/多跳下一跳、最短路径选择、丢包惩罚、中继罚偏好少跳。
 
 use mobihop_proto::NodeId;
-use mobihop_routing::{compute_forward_table, edge_cost, Edge, LOSS_WEIGHT, RELAY_PENALTY_MS};
+use mobihop_routing::{
+    compute_forward_table, compute_routes, compute_routes_reference, edge_cost, Edge, LOSS_WEIGHT,
+    RELAY_PENALTY_MS,
+};
 
 fn id(n: u8) -> NodeId {
     NodeId([0, 0, 0, 0, 0, 0, 0, n])
@@ -41,6 +44,35 @@ fn multi_hop_next_hop() {
     let forward = compute_forward_table(&edges, id(1));
     assert_eq!(forward.get(&id(2)), Some(&id(2)));
     assert_eq!(forward.get(&id(3)), Some(&id(2)));
+}
+
+#[test]
+fn non_transit_edge_is_only_usable_by_its_endpoints() {
+    // 1-2 是不可中转边（如边缘房间 RoomLink）。对端点 1 可作为首跳直发；
+    // 对第三方源 4 必须从图中剔除，不能走 4→1→2→3 的非法过境路径。
+    let mut ab = edge(1, 2, 1, 0.0);
+    ab.non_transit = true;
+    let edges = [
+        ab,
+        edge(4, 1, 1, 0.0),
+        edge(4, 2, 50, 0.0),
+        edge(2, 3, 1, 0.0),
+        edge(1, 3, 100, 0.0),
+    ];
+    let from_source_1 = compute_forward_table(&edges, id(1));
+    assert_eq!(from_source_1.get(&id(2)), Some(&id(2)));
+    assert_eq!(from_source_1.get(&id(3)), Some(&id(2)));
+
+    let from_source_4 = compute_forward_table(&edges, id(4));
+    assert_eq!(
+        from_source_4.get(&id(3)),
+        Some(&id(2)),
+        "第三方源不得借不可中转边过境，应走 4→2→3"
+    );
+
+    let fast = compute_routes(&edges, id(4));
+    let reference = compute_routes_reference(&edges, id(4));
+    assert_eq!(fast, reference);
 }
 
 #[test]

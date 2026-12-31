@@ -27,6 +27,7 @@ fn add_bi(edges: &mut Vec<Edge>, a: u32, b: u32, rtt_ms: u32) {
         loss_rate: 0.0,
         rtt_min_ms: Some(rtt_ms),
         jitter_ms: Some(0),
+        non_transit: false,
     });
     edges.push(Edge {
         from: id(b),
@@ -35,6 +36,7 @@ fn add_bi(edges: &mut Vec<Edge>, a: u32, b: u32, rtt_ms: u32) {
         loss_rate: 0.0,
         rtt_min_ms: Some(rtt_ms),
         jitter_ms: Some(0),
+        non_transit: false,
     });
 }
 

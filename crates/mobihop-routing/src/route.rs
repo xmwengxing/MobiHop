@@ -100,9 +100,14 @@ impl PartialOrd for State {
     }
 }
 
-fn adjacency(edges: &[Edge]) -> HashMap<NodeId, Vec<(NodeId, f64)>> {
+fn adjacency(edges: &[Edge], source: NodeId) -> HashMap<NodeId, Vec<(NodeId, f64)>> {
     let mut adj: HashMap<NodeId, Vec<(NodeId, f64)>> = HashMap::new();
     for e in edges {
+        // 不可中转边（如边缘房间 RoomLink）只允许以它的一端为源时使用：
+        // 源节点经该单跳边直发合法，但不能让其它源借它做多跳过境。
+        if e.non_transit && e.from != source && e.to != source {
+            continue;
+        }
         adj.entry(e.from).or_default().push((
             e.to,
             edge_cost_quality(e.rtt_ms, e.rtt_min_ms, e.jitter_ms, e.loss_rate),
@@ -345,6 +350,9 @@ pub fn compute_routes(edges: &[Edge], source: NodeId) -> HashMap<NodeId, RouteDe
     let src_idx = intern(source);
     let mut adj_raw: Vec<(u32, u32, f64)> = Vec::with_capacity(edges.len());
     for e in edges {
+        if e.non_transit && e.from != source && e.to != source {
+            continue;
+        }
         let u = intern(e.from);
         let v = intern(e.to);
         adj_raw.push((
@@ -572,7 +580,7 @@ pub fn compute_routes(edges: &[Edge], source: NodeId) -> HashMap<NodeId, RouteDe
 
 /// 朴素逐目的参考实现（仅用于测试等价性与基准 A/B 对比）。
 pub fn compute_routes_reference(edges: &[Edge], source: NodeId) -> HashMap<NodeId, RouteDecision> {
-    let adj = adjacency(edges);
+    let adj = adjacency(edges, source);
     let empty_banned = HashSet::new();
     let mut main = DijkstraScratch::with_capacity(adj.len());
     let mut backup = DijkstraScratch::with_capacity(adj.len());
@@ -647,6 +655,7 @@ mod tests {
             loss_rate: loss,
             rtt_min_ms: None,
             jitter_ms: None,
+            non_transit: false,
         }
     }
 

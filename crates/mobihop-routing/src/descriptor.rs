@@ -454,6 +454,15 @@ pub struct NodeDescriptor {
     /// - `Some(2)`：wire-canonical 基线（签名覆盖线上原始载荷字节）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sig_version: Option<u8>,
+    /// 不可作为第三方转发跳板的邻居（如边缘房间 RoomLink）。
+    ///
+    /// 这些边仍是本机与邻居之间的真实单跳链路（必须保留在邻居声明中以
+    /// 维持双向可达性/在线判定），但不能让其它节点把它当多跳中继跳板：
+    /// 边缘房间 Worker 只允许 `header.src == 连接身份`，第三方帧会被丢弃。
+    /// 末尾追加 + `Vec::is_empty` 跳过：没有此类边时编码与旧版逐字节一致；
+    /// 旧节点忽略未知字段，仍可验签 v2 描述符。
+    #[serde(default, skip_serializing_if = "Vec::is_empty", rename = "nt")]
+    pub non_transit_neighbors: Vec<NodeId>,
     /// H1-4 (raw-byte)：v2 签名覆盖的原始载荷字节（不含 signature），
     /// 由签名/解码时捕获；`None` 时回退到重编码近似。
     #[serde(skip)]
@@ -499,6 +508,7 @@ impl NodeDescriptor {
             nat_profile: None,
             announced_relays: Vec::new(),
             sig_version: None,
+            non_transit_neighbors: Vec::new(),
             raw_signed_bytes: None,
             signature: vec![0u8; 64],
         }
@@ -608,6 +618,11 @@ impl NodeDescriptor {
     /// 到某邻居的边权测量（若声明）。
     pub fn neighbor_measurement(&self, id: NodeId) -> Option<&NeighborEntry> {
         self.neighbors.iter().find(|n| n.node_id == id)
+    }
+
+    /// 该邻居边是否被声明为「不可作为第三方转发跳板」。
+    pub fn is_non_transit_neighbor(&self, id: NodeId) -> bool {
+        self.non_transit_neighbors.contains(&id)
     }
 
     /// 序列化后的字节数（MessagePack named，含 signature 字段本身）。

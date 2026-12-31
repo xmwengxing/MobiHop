@@ -391,6 +391,8 @@ async fn run_connection(
     ));
     let mut gossip = tokio::spawn(gossip_loop(router.clone(), self_id, ws.clone()));
 
+    let mut recv_done = false;
+    let mut gossip_done = false;
     let reason = tokio::select! {
         changed = spec_rx.changed() => {
             if changed.is_err() {
@@ -399,21 +401,34 @@ async fn run_connection(
                 None
             }
         }
-        result = &mut recv => Some(match result {
-            Ok(Ok(())) => "边缘连接已断开".to_string(),
-            Ok(Err(e)) => format!("边缘接收失败: {e}"),
-            Err(e) => format!("边缘接收任务异常: {e}"),
-        }),
-        result = &mut gossip => Some(match result {
-            Ok(Ok(())) => "边缘发送任务结束".to_string(),
-            Ok(Err(e)) => format!("边缘发送失败: {e}"),
-            Err(e) => format!("边缘发送任务异常: {e}"),
-        }),
+        result = &mut recv => {
+            recv_done = true;
+            Some(match result {
+                Ok(Ok(())) => "边缘连接已断开".to_string(),
+                Ok(Err(e)) => format!("边缘接收失败: {e}"),
+                Err(e) => format!("边缘接收任务异常: {e}"),
+            })
+        }
+        result = &mut gossip => {
+            gossip_done = true;
+            Some(match result {
+                Ok(Ok(())) => "边缘发送任务结束".to_string(),
+                Ok(Err(e)) => format!("边缘发送失败: {e}"),
+                Err(e) => format!("边缘发送任务异常: {e}"),
+            })
+        }
     };
-    recv.abort();
-    gossip.abort();
-    let _ = recv.await;
-    let _ = gossip.await;
+    // 已完成的 JoinHandle 不能再 await（Tokio 会 panic: JoinHandle polled after completion）。
+    // 之前无条件 `recv.await; gossip.await`，任一任务先结束就会让整个连接监督任务
+    // 静默崩溃，此后不再重连、状态永久停在 connected=true / peers=0。
+    if !recv_done {
+        recv.abort();
+        let _ = recv.await;
+    }
+    if !gossip_done {
+        gossip.abort();
+        let _ = gossip.await;
+    }
     let _ = ws.close().await;
     reason
 }

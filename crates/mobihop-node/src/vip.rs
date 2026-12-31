@@ -63,6 +63,7 @@ mod tests {
             nat_profile: None,
             announced_relays: Vec::new(),
             sig_version: None,
+            non_transit_neighbors: Vec::new(),
             raw_signed_bytes: None,
             signature: Vec::new(),
         }

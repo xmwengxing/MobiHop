@@ -265,6 +265,8 @@ fn mask_v6(addr: u128, len: u8) -> u128 {
 pub struct ForwardingTables {
     /// H3-1：每个目的地一条 `RouteDecision`（主用 + 备用首跳）。
     peer_forward: ArcSwap<HashMap<NodeId, RouteDecision>>,
+    /// 第三方转发专用表：剔除所有不可中转边后的路由决策。
+    transit_peer_forward: ArcSwap<HashMap<NodeId, RouteDecision>>,
     virtual_ip: ArcSwap<VirtualIpTable>,
     // 串行化两种写者；包处理仍只读上面的无锁快照。
     ip_sources: Mutex<IpSources>,
@@ -308,6 +310,7 @@ impl ForwardingTables {
     pub fn new() -> Self {
         Self {
             peer_forward: ArcSwap::from_pointee(HashMap::new()),
+            transit_peer_forward: ArcSwap::from_pointee(HashMap::new()),
             virtual_ip: ArcSwap::from_pointee(VirtualIpTable::new()),
             ip_sources: Mutex::new(IpSources::default()),
         }
@@ -319,7 +322,19 @@ impl ForwardingTables {
         forward: HashMap<NodeId, RouteDecision>,
         virtual_ip: VirtualIpTable,
     ) {
+        self.update_routes_with_transit(forward.clone(), forward, virtual_ip);
+    }
+
+    /// 原子替换路由表：`forward` 用于本机直发（允许本机为端点的不可中转边），
+    /// `transit_forward` 用于第三方转发（剔除全部不可中转边）。
+    pub fn update_routes_with_transit(
+        &self,
+        forward: HashMap<NodeId, RouteDecision>,
+        transit_forward: HashMap<NodeId, RouteDecision>,
+        virtual_ip: VirtualIpTable,
+    ) {
         self.peer_forward.store(Arc::new(forward));
+        self.transit_peer_forward.store(Arc::new(transit_forward));
         let mut sources = self.ip_sources.lock().unwrap_or_else(|e| e.into_inner());
         sources.learned = Arc::new(virtual_ip);
         sources.publish(&self.virtual_ip);
@@ -359,6 +374,11 @@ impl ForwardingTables {
     /// H3-1：到目的节点的完整路由决策（主用 + 备用首跳）。
     pub fn route(&self, dst: NodeId) -> Option<RouteDecision> {
         self.peer_forward.load().get(&dst).copied()
+    }
+
+    /// 第三方转发用路由决策（不含任何不可中转边）。
+    pub fn transit_route(&self, dst: NodeId) -> Option<RouteDecision> {
+        self.transit_peer_forward.load().get(&dst).copied()
     }
 
     /// 解析虚拟 IP 到目的节点（LPM）。
