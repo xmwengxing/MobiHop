@@ -1,0 +1,41 @@
+manifest_version = 1
+id = "com.mobihop.android.lan-panel"
+name = "本地服务映射（示例）"
+version = "0.1.0"
+description = "声明式轻插件示例：无需可执行代码，声明本机 TCP/UDP 服务映射，并提供沙箱 UI 面板。"
+author = "MobiHop"
+license = "AGPL-3.0-only"
+plugin_type = "network-connector"
+runtime = "declarative"
+supported_os = ["android"]
+
+[permissions]
+network_service_register = true
+network_connect = true
+
+[declarative]
+services = [
+  { name = "web-preview", description = "本机 18080/TCP → 127.0.0.1:8080", protocol = "tcp", listen_port = 18080, target_host = "127.0.0.1", target_port = 8080 },
+  { name = "local-udp", description = "本机 18081/UDP → 127.0.0.1:5353", protocol = "udp", listen_port = 18081, target_host = "127.0.0.1", target_port = 5353 }
+]
+
+[config]
+schema_version = 1
+
+[[config.items]]
+key = "bind_mode"
+type = "enum"
+title = "监听策略"
+options = ["loopback", "virtual"]
+default = "loopback"
+
+[[config.items]]
+key = "show_hint"
+type = "boolean"
+title = "面板显示端口说明"
+default = true
+
+[ui]
+index = "ui/index.html"
+title = "本地服务映射"
+window = "both"

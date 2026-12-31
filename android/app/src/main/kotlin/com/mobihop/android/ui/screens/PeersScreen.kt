@@ -47,6 +47,7 @@ import kotlin.math.roundToInt
 fun PeersScreen(
     state: NodeUiState,
     onCopiedNotice: (String) -> Unit,
+    onOpenRemoteDesktop: (PeerInfo) -> Unit,
 ) {
     var filter by remember { mutableStateOf(PeerFilter.All) }
     var query by remember { mutableStateOf("") }
@@ -159,6 +160,7 @@ fun PeersScreen(
                     peer = peer,
                     localNodeId = localNodeId,
                     onCopiedNotice = onCopiedNotice,
+                    onOpenRemoteDesktop = onOpenRemoteDesktop,
                 )
             }
         }
@@ -170,6 +172,7 @@ private fun PeerCard(
     peer: PeerInfo,
     localNodeId: String?,
     onCopiedNotice: (String) -> Unit,
+    onOpenRemoteDesktop: (PeerInfo) -> Unit,
 ) {
     val clipboard = LocalClipboardManager.current
     var expanded by remember(peer.nodeId) { mutableStateOf(false) }
@@ -263,6 +266,12 @@ private fun PeerCard(
                 InfoRow("直连出口占比", "${(peer.directEgressRatio * 100).roundToInt()}%")
                 InfoRow("网关能力", if (peer.isGateway) "支持出口/子网" else "无")
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(
+                        onClick = { onOpenRemoteDesktop(peer) },
+                        enabled = peer.up && !peer.virtualIpv4.isNullOrBlank(),
+                    ) {
+                        Text("远程桌面")
+                    }
                     TextButton(
                         onClick = {
                             val ip = peer.virtualIpv4 ?: return@TextButton

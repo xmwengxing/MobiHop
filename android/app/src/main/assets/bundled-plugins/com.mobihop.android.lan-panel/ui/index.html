@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>本地服务映射</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 18px 16px 28px;
+      background: #0b1220;
+      color: #e2e8f0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      line-height: 1.6;
+    }
+    .wrap { max-width: 680px; margin: 0 auto; }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: #0f2a22;
+      color: #a7f3d0;
+      border: 1px solid #166534;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    h1 { font-size: 20px; margin: 12px 0 4px; }
+    p { margin: 0 0 10px; color: #94a3b8; font-size: 13px; }
+    .card {
+      background: #111c30;
+      border: 1px solid #1f3350;
+      border-radius: 14px;
+      padding: 14px;
+      margin-top: 14px;
+    }
+    .card h2 { font-size: 14px; margin: 0 0 10px; color: #e2e8f0; }
+    .svc {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: #0b1424;
+      border: 1px solid #1e2f48;
+      margin-bottom: 8px;
+    }
+    .svc:last-child { margin-bottom: 0; }
+    .svc code { color: #7dd3fc; font-size: 13px; }
+    .svc span { color: #94a3b8; font-size: 12px; }
+    .note { color: #94a3b8; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <span class="badge">声明式轻插件 · Android</span>
+    <h1>本地服务映射（示例）</h1>
+    <p>本面板是可运行的沙箱 UI 面板，由 MobiHop 插件中心通过独立会话令牌加载。</p>
+
+    <div class="card">
+      <h2>声明的映射</h2>
+      <div class="svc">
+        <code>18080/TCP → 127.0.0.1:8080</code>
+        <span>web-preview · 本机 HTTP 服务预览</span>
+      </div>
+      <div class="svc">
+        <code>18081/UDP → 127.0.0.1:5353</code>
+        <span>local-udp · 本机 mDNS 发现服务</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>配置说明</h2>
+      <p class="note">在插件详情中可修改“监听策略”与“面板显示端口说明”两个非敏感配置项；配置保存后会写入本插件数据目录。</p>
+      <p class="note">该插件不含可执行代码，仅声明本机映射；Android 端不支持 WASM 与 Native Companion 插件运行时。</p>
+    </div>
+
+    <div class="card">
+      <h2>会话状态</h2>
+      <p class="note" id="status">正在读取本地面板状态…</p>
+    </div>
+  </div>
+  <script>
+    (function () {
+      var status = document.getElementById('status');
+      if (status) {
+        status.textContent = '面板已加载 · ' + new Date().toLocaleString();
+      }
+    })();
+  </script>
+</body>
+</html>

@@ -120,6 +120,15 @@ pub fn ensure_node_config(data_dir: &Path) -> Result<(Config, PathBuf), String> 
     if needs_loopback {
         config.local_api_listen = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
     }
+    // APK 内置的声明式插件目录由 Kotlin 在启动节点前从 assets 释放到
+    // `<data_dir>/bundled-plugins`。仅在配置尚未显式指定时自动发现，
+    // 目录中必须存在 catalog.json；不覆盖用户/测试显式配置的目录。
+    if config.bundled_plugins_dir.is_none() {
+        let bundled = data_dir.join("bundled-plugins");
+        if bundled.join("catalog.json").is_file() {
+            config.bundled_plugins_dir = Some(bundled);
+        }
+    }
     Ok((config, config_path))
 }
 

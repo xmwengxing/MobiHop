@@ -33,11 +33,11 @@ This document is the source of truth for MobiHop's per-platform and per-architec
 | Component | Windows x64 | Windows ARM64 | Linux x64 | Linux arm64 / armv7 | macOS Universal | Android |
 |---|---|---|---|---|---|---|
 | Core workspace (`mobihop-node`, `mobihop-cli`, ...) | CI + release | Release | CI + release | Minimal CLI in release | Release | node via `android` feature |
-| Agent executors / remote agent | CI + release | Release | CI + release | Not built (minimal CLI) | Release | Not built (cropped) |
+| Agent executors / remote agent | CI + release | Release | CI + release | Not built (minimal CLI) | Release | Remote sessions only via WebView console; no local agent executor |
 | Desktop shell (`crates/mhop-desktop`, separate workspace) | CI + release | Release | CI + release | Not built | Release | — |
-| File Transfer plugin | CI + release | Release (x64 plugin package) | CI + release | Not built | CI (advisory) + release | — |
-| Relay Deploy plugin | CI + release | Release (x64 plugin package) | CI + release | Not built | CI (advisory) + release | — |
-| Remote Desktop plugin | CI + release (full) | Release (x64 plugin package) | CI + release (X11 only) | Not built | CI (advisory) + release (permissions required) | — |
+| File Transfer plugin | CI + release | Release (x64 plugin package) | CI + release | Not built | CI (advisory) + release | Not available (official plugin is a Native Companion) |
+| Relay Deploy plugin | CI + release | Release (x64 plugin package) | CI + release | Not built | CI (advisory) + release | — (declarative plugins only) |
+| Remote Desktop plugin | CI + release (full) | Release (x64 plugin package) | CI + release (X11 only) | Not built | CI (advisory) + release (permissions required) | Host: —; built-in Android viewer connects to desktop Hosts |
 | Web UI (`ui/dist`, embedded by `mhop-rpc`) | Release | Release | CI + release | Minimal CLI + release | Release | WebView console |
 
 ## Remote Desktop plugin platform scope
@@ -54,6 +54,22 @@ The source manifest (`plugins/remote-desktop/plugin/mhop-plugin.toml`) stays a v
 | Clipboard / file transfer / audio / microphone | Supported | Platform permissions apply | Text/file/folder/PNG image via `NSPasteboard`; platform permissions apply |
 | Gamepad injection | Supported (64-bit) | Supported (64-bit) | Not advertised |
 | Audit / consent / one-time assistance codes | Supported | Supported | Supported |
+
+## Android capability scope
+
+Android ships the native core through the `android` feature of `mobihop-node` and hosts a Compose quick panel plus the embedded WebView console. Capabilities that need a desktop process or native plugin companion are shown as explicit degradations in the UI and compatibility page instead of silent no-ops.
+
+| Capability | Android status | Notes / source |
+|---|---|---|
+| Mesh data plane | Supported | Foreground `VpnService` with TUN, Always-on entry, per-app split routing, subnet/exit routing; IPv4 subnet gateway uses user-nat only |
+| Declarative plugins | Supported | Built-in Declarative catalog and sandboxed plugin window/iframe; bundled sample `com.mobihop.android.lan-panel`; enable/config persists in node data |
+| WASM / Native Companion plugin hosts | Not available | Plugin center lists only Declarative plugins and states why WASM/Native Companion plugins are unavailable |
+| Official Relay Deploy / File Transfer / Remote Desktop plugins on-device | Not available | Official plugins are Native Companion packages; Android does not host them. Remote Desktop is provided by the built-in Android viewer below |
+| Remote Desktop viewer | Supported | Built-in `RemoteDesktopActivity` (Compose connect page): assistance codes, same-network peer chips, recent connections, direct host/port, QUIC (default) with TCP fallback, TOFU SPKI confirmation, virtual mouse/keyboard/overlay presets; blank password sends `mesh_trusted`, entered password sends `access_password` |
+| Remote Desktop host | Not available | Android does not capture or serve its desktop; it is viewer-only |
+| Remote agent | Remote client only | Full console `#remote` opens the session workspace and desktop-shared TUI/WebUI sessions; local CLI agent discovery/execution is disabled with an explicit notice and `本机智能体` tab shows the degradation message |
+| File transfer | Not available on Android | No Android native transfer UI; official File Transfer plugin cannot be enabled because Native Companion hosting is unsupported |
+| Local exit proxy / kernel-nat / system services / multi-instance / WoL host | Not available | Surfaced as disabled controls/notes in native UI, capabilities API and console |
 
 Treat these columns as the authoritative capability boundary when editing the plugin: Windows-only code must stay behind `cfg(windows)` and every platform must keep a working viewer/host path (or fail explicitly with a clear message, never a silent no-op).
 

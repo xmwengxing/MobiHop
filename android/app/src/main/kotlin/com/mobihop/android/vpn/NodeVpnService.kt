@@ -282,6 +282,9 @@ class NodeVpnService : VpnService() {
         }
 
         val dataDir = File(filesDir, "node").apply { mkdirs() }
+        runCatching {
+            BundledPlugins.materialize(applicationContext, File(dataDir, "bundled-plugins"))
+        }.onFailure { Log.w(TAG, "释放内置声明式插件失败（不阻断节点启动）: ${it.message}") }
         val legacyDir = File(filesDir, "core")
         val facts = PlatformFactsCollector.collect(connectivityManager)
         lastFactsPayload = facts

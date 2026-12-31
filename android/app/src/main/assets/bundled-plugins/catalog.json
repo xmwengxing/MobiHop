@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "name": "MobiHop Android 内置声明式插件",
+  "entries": [
+    {
+      "id": "com.mobihop.android.lan-panel",
+      "version": "0.1.0",
+      "description": "Android 声明式轻插件示例：本机 TCP/UDP 服务映射与沙箱面板。",
+      "publisher": "MobiHop",
+      "platforms": {
+        "android": {
+          "path": "com.mobihop.android.lan-panel"
+        }
+      }
+    }
+  ]
+}

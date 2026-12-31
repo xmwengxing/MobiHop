@@ -361,6 +361,32 @@ mod tests {
     }
 
     #[test]
+    fn ensure_node_config_discovers_extracted_bundled_plugins_dir() {
+        let dir = temp_dir("bundled-plugins");
+        let bundled = dir.join("bundled-plugins");
+        std::fs::create_dir_all(&bundled).unwrap();
+        // 没有 catalog.json 时不自动挂载，避免把半成品目录当成内置目录。
+        let (cfg_before, _) = runtime::ensure_node_config(&dir).unwrap();
+        assert!(cfg_before.bundled_plugins_dir.is_none());
+        std::fs::write(bundled.join("catalog.json"), "{}").unwrap();
+        let (cfg, _) = runtime::ensure_node_config(&dir).unwrap();
+        assert_eq!(cfg.bundled_plugins_dir.as_deref(), Some(bundled.as_path()));
+
+        // 配置里已显式指定目录时不被自动发现覆盖。
+        std::fs::write(
+            dir.join("node.toml"),
+            "network_name = \"\"\npsk = \"\"\nlisten = \"[::]:0\"\nvirtual_ipv4 = \"10.77.0.1/24\"\nbundled_plugins_dir = \"/explicit/plugins\"\n",
+        )
+        .unwrap();
+        let (cfg_explicit, _) = runtime::ensure_node_config(&dir).unwrap();
+        assert_eq!(
+            cfg_explicit.bundled_plugins_dir.as_deref(),
+            Some(std::path::Path::new("/explicit/plugins"))
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn default_config_escapes_quotes_in_data_dir() {
         let root = temp_dir("cfg-quote");
         // 单引号在 TOML 字面量字符串里无法用 `''` 转义：旧实现会写出损坏的 node.toml。

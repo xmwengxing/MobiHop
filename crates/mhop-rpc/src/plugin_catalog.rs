@@ -41,7 +41,7 @@ pub const CATALOG_SCHEMA_VERSION: u32 = 1;
 /// 索引本身的大小上限。
 const MAX_CATALOG_BYTES: u64 = 1024 * 1024;
 /// 允许的平台键（与 `std::env::consts::OS` 一致）。
-const KNOWN_PLATFORMS: [&str; 3] = ["windows", "linux", "macos"];
+const KNOWN_PLATFORMS: [&str; 4] = ["windows", "linux", "macos", "android"];
 /// 可执行文件同级的内置目录名。
 const BUNDLED_DIR_NAME: &str = "plugins-bundled";
 /// 开发/测试用的环境变量覆盖。
@@ -791,9 +791,62 @@ mod tests {
         assert!(BundledCatalog::load(&root).is_err());
         write_catalog(
             &root,
-            r#"{"schemaVersion":1,"entries":[{"id":"com.test.x","version":"1.0.0","platforms":{"android":{"path":"pkg"}}}]}"#,
+            r#"{"schemaVersion":1,"entries":[{"id":"com.test.x","version":"1.0.0","platforms":{"plan9":{"path":"pkg"}}}]}"#,
         );
         assert!(BundledCatalog::load(&root).is_err());
+    }
+
+    #[test]
+    fn loads_catalog_with_android_platform_package() {
+        let root = unique_dir("android");
+        let package = root.join("pkg");
+        std::fs::create_dir_all(package.join("ui")).unwrap();
+        std::fs::write(
+            package.join("mhop-plugin.toml"),
+            "manifest_version = 1\n\
+             id = \"com.mobihop.android.lan-panel\"\n\
+             name = \"Android Declarative\"\n\
+             version = \"0.1.0\"\n\
+             plugin_type = \"network-connector\"\n\
+             runtime = \"declarative\"\n\
+             supported_os = [\"android\"]\n\
+             \n\
+             [permissions]\n\
+             network_service_register = true\n\
+             network_connect = true\n\
+             \n\
+             [declarative]\n\
+             services = [\n\
+               { name = \"web\", protocol = \"tcp\", listen_port = 18080, target_host = \"127.0.0.1\", target_port = 8080 }\n\
+             ]\n\
+             \n\
+             [ui]\n\
+             index = \"ui/index.html\"\n\
+             title = \"Android Panel\"\n\
+             window = \"both\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            package.join("ui/index.html"),
+            "<!doctype html><title>ok</title>",
+        )
+        .unwrap();
+        write_catalog(
+            &root,
+            r#"{"schemaVersion":1,"entries":[{"id":"com.mobihop.android.lan-panel","version":"0.1.0","platforms":{"android":{"path":"pkg"}}}]}"#,
+        );
+        let catalog = BundledCatalog::load(&root)
+            .expect("Android 平台键必须被内置目录接受")
+            .expect("catalog.json 存在时必须返回目录");
+        let entry = catalog
+            .entries()
+            .iter()
+            .find(|entry| entry.id == "com.mobihop.android.lan-panel")
+            .expect("应能定位 Android 声明式插件");
+        let package = entry
+            .package_for("android")
+            .expect("应解析到 android 平台包");
+        assert_eq!(package.manifest.runtime, mhop_plugin::Runtime::Declarative);
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! - Host 开启单条可靠单向视频流（17 字节帧头：keyframe/frame_id/pts_us/len + Annex-B），
 //!   流结束/重置后继续 `accept_uni` 接收新流；
 //! - ALPN `mrd/1`，TLS 1.3；邀请码模式严格校验 SPKI SHA-256，直连模式 TOFU 并返回首次指纹；
-//! - Android 上 UDP socket 在发送前调用 `VpnService.protect(fd)` 绕过 MobiHop VPN TUN。
+//! - Android 上 UDP socket 不调用 `VpnService.protect(fd)`：目标为组网虚拟 IPv4 时必须经 MobiHop VPN TUN 路由。
 //!
 //! JNI 返回约定：`nativeConnect` 返回 JSON `{"ok":true,"handle":...,"fingerprint":"sha256:..."}`
 //! 或 `{"ok":false,"error":"..."}`；读取失败抛 `java.io.IOException`；所有调用 `catch_unwind`。
@@ -555,13 +555,9 @@ async fn establish(host: String, port: u16, pin: Option<[u8; 32]>) -> Result<Est
         "[::]:0"
     };
     let udp = UdpSocket::bind(bind_addr).map_err(|e| format!("绑定 UDP 失败: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        if !mobihop_transport::protect_raw_fd(udp.as_raw_fd()) {
-            return Err("VpnService.protect 失败，UDP socket 无法绕过 VPN".to_string());
-        }
-    }
+    // 不调用 VpnService.protect：远程桌面的同网直连/协助码目标通常是 MobiHop 虚拟 IPv4，
+    // 必须交给系统路由进入 MobiHop VPN TUN；protect 会绕过 VPN，导致发往组网虚拟 IP 的
+    // QUIC 握手包直接落到物理网卡而超时。局域网直连目标不在虚拟网段时仍走系统默认路由。
     udp.set_nonblocking(true)
         .map_err(|e| format!("设置 UDP 非阻塞失败: {e}"))?;
     let mut endpoint = Endpoint::new(

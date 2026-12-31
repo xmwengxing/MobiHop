@@ -249,7 +249,13 @@ private fun MobiHopApp(controller: NodeController) {
                     IconButton(onClick = { controller.refreshNow() }) {
                         Icon(Icons.Outlined.Refresh, contentDescription = "刷新状态")
                     }
-                    IconButton(onClick = { context.startActivity(Intent(context, RemoteDesktopActivity::class.java)) }) {
+                    IconButton(
+                        onClick = {
+                            context.startActivity(
+                                RemoteDesktopActivity.createIntent(context, state.peers),
+                            )
+                        },
+                    ) {
                         Icon(Icons.Outlined.Computer, contentDescription = "远程桌面")
                     }
                     if (state.endpoint != null) {
@@ -302,6 +308,15 @@ private fun MobiHopApp(controller: NodeController) {
                 MainTab.Peers -> PeersScreen(
                     state = state,
                     onCopiedNotice = { msg -> controller.showBanner(msg) },
+                    onOpenRemoteDesktop = { peer ->
+                        context.startActivity(
+                            RemoteDesktopActivity.createIntent(
+                                context = context,
+                                peers = state.peers,
+                                targetHost = peer.virtualIpv4,
+                            ),
+                        )
+                    },
                 )
 
                 MainTab.Profiles -> ProfilesScreen(
@@ -430,10 +445,10 @@ private fun MobiHopApp(controller: NodeController) {
                     Text(
                         text = "平台能力说明：\n" +
                             "• 组网数据面由前台 VpnService 托管，支持 Always-on VPN、后台保活通知与按应用分流；可在体检页打开系统 VPN 设置。\n" +
-                            "• 支持 Declarative 轻插件；不托管本机 CLI 智能体宿主、WASM 与 Native Companion 插件运行时，相关能力通过已连接桌面节点在完整控制台使用。\n" +
+                            "• 支持 Declarative 轻插件（完整控制台插件中心内置 Android 声明式示例插件，可体验列表/详情/启停/配置/沙箱面板）；不托管本机 CLI 智能体宿主、WASM 与 Native Companion 插件运行时，相关能力通过已连接桌面节点在完整控制台使用。\n" +
                             "• 不支持多实例、桌面系统服务项、kernel-nat（Linux nftables）与本机出口能力（direct/proxy）；不支持远程开机被控端（WoL 仅 Windows）。\n" +
                             "• 子网网关使用 user-nat（IPv4）；远端出口节点、ACL、传输策略等专业配置统一在完整控制台修改。\n" +
-                            "• 远程桌面与文件传输能力通过顶栏入口及插件/完整控制台使用，受系统 WebView 能力影响。",
+                            "• 远程桌面由顶栏入口与对端卡片提供，Android 仅作为主控端（查看器）连接桌面 Host；文件传输暂无 Android 原生适配（官方文件传输插件为 Native Companion，无法在 Android 启用），列为后续项，不伪造本机能力。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

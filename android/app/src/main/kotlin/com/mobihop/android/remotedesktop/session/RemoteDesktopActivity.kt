@@ -1,15 +1,13 @@
 package com.mobihop.android.remotedesktop.session
 
-import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.Color
-import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.Surface
@@ -19,16 +17,17 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
-import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.PopupMenu
-import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.mutableStateOf
+import com.mobihop.android.api.PeerInfo
 import com.mobihop.android.remotedesktop.input.InputCapabilities
 import com.mobihop.android.remotedesktop.input.InputEngineListener
 import com.mobihop.android.remotedesktop.input.KeyCodeMap
@@ -42,6 +41,9 @@ import com.mobihop.android.remotedesktop.layout.LayoutFile
 import com.mobihop.android.remotedesktop.layout.LayoutStore
 import com.mobihop.android.remotedesktop.layout.Presets
 import com.mobihop.android.remotedesktop.overlay.VirtualInputOverlayView
+import com.mobihop.android.ui.theme.MobiHopTheme
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.atomic.AtomicLong
 
@@ -53,7 +55,7 @@ import java.util.concurrent.atomic.AtomicLong
  * - 权限与手柄能力由 Welcome / PermissionsUpdated / HostCapabilities 驱动。
  *
  * 传输支持 QUIC（默认，与 Host `TransportMode::Quic` 对应）与 TCP/TLS 回退；
- * QUIC 的 UDP socket 发送前经 `VpnService.protect(fd)` 绕过 MobiHop VPN。
+ * QUIC 的 UDP socket 走 Android 系统路由：组网虚拟 IPv4 经 MobiHop VPN TUN，局域网地址走默认网络。
  */
 class RemoteDesktopActivity : ComponentActivity() {
     private lateinit var store: LayoutStore
@@ -76,17 +78,15 @@ class RemoteDesktopActivity : ComponentActivity() {
     private var connectedInfo: RemoteSessionInfo? = null
     private var currentSurface: Surface? = null
 
-    // 连接页控件（保留在 Activity 内，断开后回到连接页时可恢复非敏感字段）。
-    private var inviteInput: EditText? = null
-    private var hostInput: EditText? = null
-    private var portInput: EditText? = null
-    private var passwordInput: EditText? = null
-    private var connectStatus: TextView? = null
-    private var directTransportButton: Button? = null
+    // 连接页状态（非敏感字段保留在 Activity 内，断开后回到连接页可恢复）。
     private var directTransport = "quic"
     private var savedInvite = ""
     private var savedHost = ""
     private var savedPort = "47900"
+    private var desktopPeers: List<DesktopPeerOption> = emptyList()
+    private val connectNoticeState = mutableStateOf<ConnectNotice?>(null)
+    private val connectBusyState = mutableStateOf(false)
+    private val recentConnectionsState = mutableStateOf<List<RecentDesktopConnection>>(emptyList())
 
     // 会话页控件。
     private var statusView: TextView? = null
@@ -130,12 +130,12 @@ class RemoteDesktopActivity : ComponentActivity() {
         })
 
         savedInvite = intent.getStringExtra(EXTRA_INVITE).orEmpty()
+        desktopPeers = parsePeers(intent.getStringExtra(EXTRA_PEERS_JSON))
+        recentConnectionsState.value = loadRecents()
+        intent.getStringExtra(EXTRA_TARGET_HOST)?.trim()?.takeIf { it.isNotBlank() }?.let { savedHost = it }
         showConnectScreen(null)
-        if (savedInvite.isNotBlank()) {
-            inviteInput?.setText(savedInvite)
-            if (intent.getBooleanExtra(EXTRA_AUTO_CONNECT, false)) {
-                mainHandler.post { connectWithInvite() }
-            }
+        if (savedInvite.isNotBlank() && intent.getBooleanExtra(EXTRA_AUTO_CONNECT, false)) {
+            mainHandler.post { connectWithInvite(savedInvite) }
         }
     }
 
@@ -151,138 +151,47 @@ class RemoteDesktopActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    // ───────────────────────────── 连接页 ─────────────────────────────
+    private val prefs by lazy { getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
 
     private fun showConnectScreen(error: String?) {
         cleanupStats()
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(0xFF0B1220.toInt())
-            setPadding(dp(20), dp(14), dp(20), dp(14))
-        }
-        val scroll = ScrollView(this)
-        val content = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        scroll.addView(content, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-
-        content.addView(TextView(this).apply {
-            text = "远程桌面"
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
-            setPadding(0, 0, 0, dp(4))
-        })
-        content.addView(TextView(this).apply {
-            text = "用协助码连接远端 PC（QUIC / TCP + 证书指纹校验）。"
-            setTextColor(0xFF94A3B8.toInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(0, 0, 0, dp(10))
-        })
-
-        connectStatus = TextView(this).apply {
-            setTextColor(0xFFFF8A80.toInt())
-            textSize = 13f
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(6).toFloat()
-                setColor(0xFF2A1A1A.toInt())
-                setStroke(dp(1), 0xFF7F1D1D.toInt())
+        connectBusyState.value = false
+        connectNoticeState.value = error?.takeIf { it.isNotBlank() }?.let { ConnectNotice(it, true) }
+        setContent {
+            MobiHopTheme {
+                RemoteDesktopConnectScreen(
+                    initialInvite = savedInvite,
+                    initialHost = savedHost,
+                    initialPort = savedPort,
+                    initialTransport = directTransport,
+                    peers = desktopPeers,
+                    recents = recentConnectionsState.value,
+                    notice = connectNoticeState.value,
+                    busy = connectBusyState.value,
+                    onInviteChange = { savedInvite = it },
+                    onHostChange = { savedHost = it },
+                    onPortChange = { savedPort = it },
+                    onConnectInvite = { connectWithInvite(it) },
+                    onConnectDirect = { host, port, password, transport ->
+                        connectDirect(host, port, password, transport)
+                    },
+                    onRemoveRecent = { removeRecent(it) },
+                    onBack = { finish() },
+                )
             }
-            text = error ?: ""
-            visibility = if (error.isNullOrBlank()) View.GONE else View.VISIBLE
         }
-        content.addView(connectStatus, matchWidth().apply { bottomMargin = dp(8) })
-
-        inviteInput = EditText(this).apply {
-            hint = "协助码 mrd1...."
-            setHintTextColor(0xFF94A3B8.toInt())
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            minLines = 2
-            maxLines = 4
-            background = inputBackground()
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-            setText(savedInvite)
-        }
-        content.addView(inviteInput, matchWidth().apply { bottomMargin = dp(6) })
-
-        val inviteRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        inviteRow.addView(makeActionButton("粘贴协助码") {
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            val text = cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
-            if (text.isNotBlank()) inviteInput?.setText(text.trim()) else setConnectStatus("剪贴板为空", true)
-        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(8) })
-        inviteRow.addView(makePrimaryButton("用协助码连接") { connectWithInvite() }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        content.addView(inviteRow, matchWidth())
-
-        content.addView(dividerLabel("或同网直连（QUIC 推荐，TCP 可回退；密码模式/TOFU）"))
-
-        val hostRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        hostInput = EditText(this).apply {
-            hint = "主机地址（如 192.168.1.10）"
-            setHintTextColor(0xFF94A3B8.toInt())
-            setTextColor(Color.WHITE)
-            textSize = 13f
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            background = inputBackground()
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-            setText(savedHost)
-        }
-        portInput = EditText(this).apply {
-            hint = "端口"
-            setHintTextColor(0xFF94A3B8.toInt())
-            setTextColor(Color.WHITE)
-            textSize = 13f
-            inputType = InputType.TYPE_CLASS_NUMBER
-            background = inputBackground()
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-            setText(savedPort)
-        }
-        hostRow.addView(hostInput, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
-        hostRow.addView(portInput, LinearLayout.LayoutParams(dp(84), ViewGroup.LayoutParams.WRAP_CONTENT))
-        content.addView(hostRow, matchWidth().apply { bottomMargin = dp(6) })
-
-        passwordInput = EditText(this).apply {
-            hint = "访问密码（Host 未设置可留空）"
-            setHintTextColor(0xFF94A3B8.toInt())
-            setTextColor(Color.WHITE)
-            textSize = 13f
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            background = inputBackground()
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-        }
-        content.addView(passwordInput, matchWidth().apply { bottomMargin = dp(8) })
-
-        directTransportButton = makeActionButton(directTransportLabel()) {
-            directTransport = if (directTransport == "quic") "tcp" else "quic"
-            directTransportButton?.text = directTransportLabel()
-        }
-        content.addView(directTransportButton, matchWidth().apply { bottomMargin = dp(6) })
-
-        val directBtn = makePrimaryButton("直连") { connectDirect() }
-        content.addView(directBtn, matchWidth())
-
-        content.addView(TextView(this).apply {
-            text = "说明：Android 查看器直接连接 Host，不使用浏览器中转；QUIC 默认使用 UDP（需手机与 PC 同网可达），TCP 作为回退。连接后可在会话页切换鼠标模式、选择/编辑虚拟按键布局。"
-            setTextColor(0xFF64748B.toInt())
-            textSize = 11f
-            setPadding(0, dp(12), 0, 0)
-        }, matchWidth())
-
-        setContentView(root)
     }
 
-    private fun connectWithInvite() {
-        val raw = inviteInput?.text?.toString()?.trim().orEmpty()
-        savedInvite = raw
-        if (raw.isBlank()) {
+    private fun connectWithInvite(raw: String) {
+        if (connectBusyState.value) return
+        val trimmed = raw.trim()
+        savedInvite = trimmed
+        if (trimmed.isBlank()) {
             setConnectStatus("请先粘贴或输入协助码", true)
             return
         }
         val invite = try {
-            InviteCodec.decode(raw)
+            InviteCodec.decode(trimmed)
         } catch (e: Exception) {
             setConnectStatus("协助码无效: ${e.message}", true)
             return
@@ -292,16 +201,24 @@ class RemoteDesktopActivity : ComponentActivity() {
             setConnectStatus("该协助码使用不支持的传输 ${invite.transport.uppercase()}（仅支持 QUIC / TCP）", true)
             return
         }
-        startSession(InviteCodec.toTarget(invite))
+        val target = InviteCodec.toTarget(invite)
+        connectBusyState.value = true
+        connectNoticeState.value = ConnectNotice(
+            "正在连接 ${target.host}:${target.port}（${transport.uppercase()}）…",
+            false,
+        )
+        startSession(target)
     }
 
-    private fun connectDirect() {
-        val host = hostInput?.text?.toString()?.trim().orEmpty()
-        val portText = portInput?.text?.toString()?.trim().orEmpty()
-        val port = portText.toIntOrNull()
-        savedHost = host
-        savedPort = if (portText.isBlank()) "47900" else portText
-        if (host.isBlank()) {
+    private fun connectDirect(host: String, portText: String, password: String, transport: String) {
+        if (connectBusyState.value) return
+        val trimmedHost = host.trim()
+        val trimmedPort = portText.trim()
+        val port = trimmedPort.toIntOrNull()
+        savedHost = trimmedHost
+        savedPort = trimmedPort.ifBlank { "47900" }
+        directTransport = transport.lowercase().takeIf { it == "quic" || it == "tcp" } ?: "quic"
+        if (trimmedHost.isBlank()) {
             setConnectStatus("请填写主机地址", true)
             return
         }
@@ -309,32 +226,94 @@ class RemoteDesktopActivity : ComponentActivity() {
             setConnectStatus("端口不合法（1–65535）", true)
             return
         }
-        val pw = passwordInput?.text?.toString()?.takeIf { it.isNotEmpty() }
+        val pw = password.takeIf { it.isNotEmpty() }
         val target = RemoteDesktopTarget(
-            host = host,
+            host = trimmedHost,
             port = port,
             transport = directTransport,
             password = pw,
-            authMode = if (pw != null) "access_password" else null,
+            // 留空密码时声明 mesh_trusted：Host 开启组网互信且信任本机虚拟 IP 时免密直连；
+            // 旧逻辑省略 auth_mode 会落到 Legacy（只认协助码 token/访问密码），导致同网直连被拒。
+            authMode = if (pw != null) "access_password" else "mesh_trusted",
             pinHex = null, // 直连模式使用 TOFU；会话日志会显示首次看到的 SPKI 指纹。
-            label = host,
+            label = trimmedHost,
+        )
+        rememberRecent(trimmedHost, port, directTransport)
+        connectBusyState.value = true
+        connectNoticeState.value = ConnectNotice(
+            "正在连接 $trimmedHost:$port（${directTransport.uppercase()}）…",
+            false,
         )
         startSession(target)
     }
 
-    private fun directTransportLabel(): String =
-        "直连传输：${directTransport.uppercase()}（点击切换${if (directTransport == "quic") " TCP" else " QUIC"}）"
-
     private fun setConnectStatus(message: String, error: Boolean) {
-        val tv = connectStatus ?: return
-        tv.visibility = View.VISIBLE
-        tv.text = message
-        tv.setTextColor(if (error) 0xFFFF8A80.toInt() else 0xFFA7F3D0.toInt())
-        tv.background = GradientDrawable().apply {
-            cornerRadius = dp(6).toFloat()
-            setColor(if (error) 0xFF2A1A1A.toInt() else 0xFF0F2A22.toInt())
-            setStroke(dp(1), if (error) 0xFF7F1D1D.toInt() else 0xFF166534.toInt())
+        connectBusyState.value = false
+        connectNoticeState.value = ConnectNotice(message, error)
+    }
+
+    private fun rememberRecent(host: String, port: Int, transport: String) {
+        val normalized = transport.lowercase().takeIf { it == "quic" || it == "tcp" } ?: "quic"
+        val current = recentConnectionsState.value.filterNot { it.host == host && it.port == port }
+        val next = (listOf(RecentDesktopConnection(host, port, normalized)) + current).take(MAX_RECENT)
+        recentConnectionsState.value = next
+        persistRecents(next)
+    }
+
+    private fun removeRecent(recent: RecentDesktopConnection) {
+        val next = recentConnectionsState.value.filterNot {
+            it.host == recent.host && it.port == recent.port && it.transport == recent.transport
         }
+        recentConnectionsState.value = next
+        persistRecents(next)
+    }
+
+    private fun persistRecents(list: List<RecentDesktopConnection>) {
+        val array = JSONArray()
+        list.forEach { item ->
+            array.put(
+                JSONObject().apply {
+                    put("host", item.host)
+                    put("port", item.port)
+                    put("transport", item.transport)
+                },
+            )
+        }
+        prefs.edit().putString(PREFS_RECENTS, array.toString()).apply()
+    }
+
+    private fun loadRecents(): List<RecentDesktopConnection> {
+        val raw = prefs.getString(PREFS_RECENTS, null) ?: return emptyList()
+        return runCatching {
+            val array = JSONArray(raw)
+            buildList {
+                for (i in 0 until array.length()) {
+                    val item = array.optJSONObject(i) ?: continue
+                    val host = item.optString("host").trim()
+                    val port = item.optInt("port", 0)
+                    val transport = item.optString("transport").lowercase()
+                    if (host.isBlank() || port !in 1..65535 || (transport != "quic" && transport != "tcp")) continue
+                    add(RecentDesktopConnection(host, port, transport))
+                }
+            }
+        }.getOrDefault(emptyList()).take(MAX_RECENT)
+    }
+
+    private fun parsePeers(raw: String?): List<DesktopPeerOption> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val array = JSONArray(raw)
+            buildList {
+                for (i in 0 until array.length()) {
+                    val item = array.optJSONObject(i) ?: continue
+                    val host = item.optString("host").trim()
+                    if (host.isBlank()) continue
+                    val name = item.optString("name").trim().ifBlank { host }
+                    val path = item.optString("path").trim().takeIf { it.isNotBlank() }
+                    add(DesktopPeerOption(name, host, item.optBoolean("online", false), path))
+                }
+            }
+        }.getOrDefault(emptyList())
     }
 
     // ───────────────────────────── 会话生命周期 ─────────────────────────────
@@ -513,6 +492,7 @@ class RemoteDesktopActivity : ComponentActivity() {
     // ───────────────────────────── 会话页 UI ─────────────────────────────
 
     private fun showSessionUi(newEngine: VirtualInputEngine) {
+        connectBusyState.value = false
         toolbarButtons = mutableListOf()
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -845,39 +825,7 @@ class RemoteDesktopActivity : ComponentActivity() {
 
     // ───────────────────────────── 视图辅助 ─────────────────────────────
 
-    private fun matchWidth(): LinearLayout.LayoutParams =
-        LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
-
-    private fun inputBackground(): GradientDrawable = GradientDrawable().apply {
-        cornerRadius = dp(6).toFloat()
-        setColor(0xFF1E293B.toInt())
-        setStroke(dp(1), 0xFF334155.toInt())
-    }
-
-    private fun makePrimaryButton(text: String, onClick: () -> Unit): Button = Button(this).apply {
-        this.text = text
-        isAllCaps = false
-        textSize = 14f
-        minHeight = dp(44)
-        setOnClickListener { onClick() }
-    }
-
-    private fun makeActionButton(text: String, onClick: () -> Unit): Button = Button(this).apply {
-        this.text = text
-        isAllCaps = false
-        textSize = 13f
-        minHeight = dp(44)
-        setOnClickListener { onClick() }
-    }
-
-    private fun dividerLabel(text: String): TextView = TextView(this).apply {
-        this.text = text
-        setTextColor(0xFF94A3B8.toInt())
-        textSize = 12f
-        setPadding(0, dp(14), 0, dp(6))
-    }
 
     /**
      * 视频舞台：SurfaceView 按 Host 宽高比居中铺放，覆盖层铺满整个 stage；
@@ -963,5 +911,38 @@ class RemoteDesktopActivity : ComponentActivity() {
     companion object {
         const val EXTRA_INVITE = "invite"
         const val EXTRA_AUTO_CONNECT = "auto_connect"
+        const val EXTRA_PEERS_JSON = "peers_json"
+        const val EXTRA_TARGET_HOST = "target_host"
+        private const val PREFS_NAME = "remote_desktop"
+        private const val PREFS_RECENTS = "recent_connections_v1"
+        private const val MAX_RECENT = 6
+
+        /** 构造远程桌面入口 Intent，附带当前组网对端与可选目标主机（从对端卡片进入时预填）。 */
+        fun createIntent(
+            context: Context,
+            peers: List<PeerInfo> = emptyList(),
+            targetHost: String? = null,
+        ): Intent {
+            val array = JSONArray()
+            peers.forEach { peer ->
+                val host = peer.virtualIpv4?.trim().orEmpty()
+                if (host.isBlank()) return@forEach
+                val name = peer.alias?.takeIf { it.isNotBlank() }
+                    ?: peer.hostname.takeIf { it.isNotBlank() }
+                    ?: peer.nodeId.take(8)
+                array.put(
+                    JSONObject().apply {
+                        put("name", name)
+                        put("host", host)
+                        put("online", peer.up)
+                        put("path", peer.pathTier.orEmpty())
+                    },
+                )
+            }
+            return Intent(context, RemoteDesktopActivity::class.java).apply {
+                putExtra(EXTRA_PEERS_JSON, array.toString())
+                if (!targetHost.isNullOrBlank()) putExtra(EXTRA_TARGET_HOST, targetHost)
+            }
+        }
     }
 }
