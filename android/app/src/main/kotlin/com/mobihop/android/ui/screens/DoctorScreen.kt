@@ -49,6 +49,7 @@ fun DoctorScreen(
     onRunDoctor: () -> Unit,
     onExportDiagnostics: () -> Unit,
     onRequestBatteryOptimization: () -> Unit,
+    onOpenVpnSettings: () -> Unit,
 ) {
     val report = state.doctor
     var onlyIssues by remember { mutableStateOf(false) }
@@ -101,6 +102,21 @@ fun DoctorScreen(
                         TextButton(onClick = onRequestBatteryOptimization) {
                             Text("去豁免")
                         }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Always-on VPN / 按应用分流：可在系统 VPN 设置中将 MobiHop 设为始终开启；分流入口位于完整控制台顶栏「分流」。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = onOpenVpnSettings) {
+                        Text("VPN 设置")
                     }
                 }
                 Row(

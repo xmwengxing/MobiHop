@@ -412,6 +412,10 @@ mod tests {
             let body: Value = status_resp.json().await.unwrap();
             assert_eq!(body["nodeId"], json!(expected_node_id));
             assert_eq!(body["networkEnabled"], json!(false));
+            // 跨端路径层级 / STUN 刷新 / 多跳回落修复必须出现在 Android 原生库的状态契约中。
+            assert!(body.get("pathTier").is_some(), "status 缺少 pathTier");
+            assert!(body.get("stunProbe").is_some(), "status 缺少 stunProbe");
+            assert!(body.get("edgeRoom").is_some(), "status 缺少 edgeRoom");
 
             // 档案接口能看到注入的物理网段（192.168.77.0/24），不会误用系统命令行。
             let profiles_resp = client
@@ -426,6 +430,92 @@ mod tests {
             assert!(occupied
                 .iter()
                 .any(|o| o["cidr"] == "192.168.77.0/24" && o["source"] == "host"));
+
+            // Android 原生库必须暴露路由、节点运行时、能力与日志级别控制面（供 WebView 与原生面板共用）。
+            for path in [
+                "/api/v1/node/config",
+                "/api/v1/routes",
+                "/api/v1/node/runtime",
+                "/api/v1/capabilities",
+                "/api/v1/logs/level",
+            ] {
+                let resp = client
+                    .get(format!("http://{api_addr}{path}"))
+                    .bearer_auth(&token)
+                    .send()
+                    .await
+                    .unwrap();
+                assert!(resp.status().is_success(), "{path} 应返回 200");
+            }
+            let routes: Value = client
+                .get(format!("http://{api_addr}/api/v1/routes"))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert!(routes["routes"].is_array());
+            assert!(routes["warnings"].is_array());
+            let caps: Value = client
+                .get(format!("http://{api_addr}/api/v1/capabilities"))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(caps["schemaVersion"], json!(1));
+            assert!(caps["features"]["routing.diagnostics"].is_object());
+            assert!(caps["features"]["tunnel.read"].is_object());
+
+            // Android 端创建档案后生成邀请链接：必须能通过注入的物理网卡快照确定本机可达 IPv4。
+            let created: Value = client
+                .post(format!("http://{api_addr}/api/v1/node/profiles"))
+                .bearer_auth(&token)
+                .json(&json!({
+                    "confirm": true,
+                    "name": "android-invite-test",
+                    "networkName": "android-invite-net",
+                    "psk": "0123456789abcdef0123456789abcdef",
+                    "virtualIpv4": "10.88.77.1/24"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let profile_id = created["id"]
+                .as_str()
+                .expect("创建档案应返回 id")
+                .to_string();
+            let activate = client
+                .post(format!(
+                    "http://{api_addr}/api/v1/node/profiles/{profile_id}/activate"
+                ))
+                .bearer_auth(&token)
+                .json(&json!({ "confirm": true }))
+                .send()
+                .await
+                .unwrap();
+            assert!(activate.status().is_success(), "激活档案应成功");
+            let invite = client
+                .post(format!("http://{api_addr}/api/v1/node/invite"))
+                .bearer_auth(&token)
+                .json(&json!({ "confirm": true }))
+                .send()
+                .await
+                .unwrap();
+            assert!(invite.status().is_success(), "Android 端邀请生成应成功");
+            let invite: Value = invite.json().await.unwrap();
+            let uri = invite["uri"].as_str().expect("邀请应返回 uri");
+            assert!(
+                uri.starts_with("mobihop://join/v1/"),
+                "邀请链接格式异常: {uri}"
+            );
         });
 
         runtime::stop_node(node.handle).unwrap();

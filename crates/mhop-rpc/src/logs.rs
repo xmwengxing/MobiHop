@@ -126,8 +126,12 @@ pub fn level_view() -> LogLevelView {
         None => LogLevelView {
             level: None,
             writable: false,
-            note: "当前进程未装配 tracing 重载句柄；级别切换不可用，重启后仍按启动参数生效。"
-                .into(),
+            note: if cfg!(target_os = "android") {
+                "Android 嵌入式节点未装配 tracing 重载句柄，日志级别不可热切换；请使用 logcat 查看诊断日志。"
+            } else {
+                "当前进程未装配 tracing 重载句柄；级别切换不可用，重启后仍按启动参数生效。"
+            }
+            .into(),
         },
     }
 }

@@ -26,6 +26,7 @@ import type {
   TunnelStatusView,
 } from '../api/types';
 import { InfoTip } from './InfoTip';
+import { useCapabilities } from '../hooks/useCapabilities';
 import { useConfirm } from './Modal';
 import { formatDateTime, useI18n } from '../i18n';
 import { tNet, type NetworkKey } from '../i18n/network.ts';
@@ -84,6 +85,8 @@ export function ExitNodeControlCard({
 }) {
   const { locale, t } = useI18n();
   const tn = (key: NetworkKey, params?: Record<string, string | number>) => tNet(key, params, locale);
+  const caps = useCapabilities();
+  const localExitUnsupported = caps.data?.platform === 'android';
   const [confirm, confirmDialog] = useConfirm();
   const [exitNode, setExitNode] = useState('');
   const [capability, setCapability] = useState('');
@@ -352,6 +355,11 @@ export function ExitNodeControlCard({
             {tn('net.exit.localCapMeta', { cap: config?.exitCapability ?? 'off' })}
           </span>
         </p>
+        {localExitUnsupported ? (
+          <p role="note" className="rounded-md border border-amber-500/30 bg-amber-500/5 px-2.5 py-2 text-[11px] leading-relaxed text-amber-200">
+            {tn('net.exit.androidLocalUnsupported')}
+          </p>
+        ) : null}
         <div className="flex flex-wrap items-end gap-2">
           <div className="min-w-[18rem] flex-1">
             <label htmlFor="exit-capability" className="mb-1 block text-[11px] uppercase tracking-wider text-slate-500">
@@ -360,8 +368,9 @@ export function ExitNodeControlCard({
             <select
               id="exit-capability"
               value={capability}
+              disabled={localExitUnsupported}
               onChange={(e) => setCapability(e.target.value)}
-              className="w-full rounded-md border border-slate-700 bg-slate-950/80 px-2.5 py-1.5 text-xs text-slate-200 focus:border-cyan-500/60 focus:outline-none"
+              className="w-full rounded-md border border-slate-700 bg-slate-950/80 px-2.5 py-1.5 text-xs text-slate-200 focus:border-cyan-500/60 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
             >
               <option value="">{tn('net.exit.selectCap')}</option>
               {CAPABILITIES.map((c) => (
@@ -374,7 +383,7 @@ export function ExitNodeControlCard({
           <button
             type="button"
             onClick={submitCapability}
-            disabled={!canWrite || busy || !config || !capability}
+            disabled={localExitUnsupported || !canWrite || busy || !config || !capability}
             className="console-button"
           >
             {tn('net.exit.saveCapBtn')}
@@ -412,8 +421,9 @@ export function ExitNodeControlCard({
               type="text"
               value={proxyEndpoint}
               onChange={(e) => setProxyEndpoint(e.target.value)}
+              disabled={localExitUnsupported}
               placeholder="127.0.0.1:7893"
-              className="w-full rounded-md border border-slate-700 bg-slate-950/80 px-2.5 py-1.5 font-mono text-xs text-slate-200 placeholder:text-slate-600 focus:border-cyan-500/60 focus:outline-none"
+              className="w-full rounded-md border border-slate-700 bg-slate-950/80 px-2.5 py-1.5 font-mono text-xs text-slate-200 placeholder:text-slate-600 focus:border-cyan-500/60 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
             />
           </div>
           <div>
@@ -449,7 +459,7 @@ export function ExitNodeControlCard({
           <button
             type="button"
             onClick={submitAdvanced}
-            disabled={!canWrite || busy || !config}
+            disabled={localExitUnsupported || !canWrite || busy || !config}
             className="console-button"
           >
             <Save aria-hidden="true" className="h-3.5 w-3.5" />

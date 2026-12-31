@@ -154,6 +154,18 @@ private fun MobiHopApp(controller: NodeController) {
         contract = ActivityResultContracts.RequestPermission(),
     ) { _ -> }
 
+    val openVpnSettings = {
+        val launched = runCatching {
+            context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS))
+            true
+        }.getOrDefault(false)
+        if (!launched) {
+            runCatching { context.startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS)) }
+                .onFailure { controller.showError("无法打开系统 VPN 设置：${it.message ?: "未知错误"}") }
+        }
+        Unit
+    }
+
     LaunchedEffect(Unit) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
@@ -346,6 +358,7 @@ private fun MobiHopApp(controller: NodeController) {
                         }
                     },
                     onRequestBatteryOptimization = requestBatteryOptimization,
+                    onOpenVpnSettings = openVpnSettings,
                 )
             }
         }
@@ -416,8 +429,10 @@ private fun MobiHopApp(controller: NodeController) {
                     )
                     Text(
                         text = "平台能力说明：\n" +
-                            "• 不托管本机 CLI 智能体宿主与插件运行时，相关能力通过已连接桌面节点在完整控制台使用。\n" +
-                            "• 不支持多实例与桌面系统服务项；专业配置（ACL、子网、出口、传输策略等）统一在完整控制台修改。\n" +
+                            "• 组网数据面由前台 VpnService 托管，支持 Always-on VPN、后台保活通知与按应用分流；可在体检页打开系统 VPN 设置。\n" +
+                            "• 支持 Declarative 轻插件；不托管本机 CLI 智能体宿主、WASM 与 Native Companion 插件运行时，相关能力通过已连接桌面节点在完整控制台使用。\n" +
+                            "• 不支持多实例、桌面系统服务项、kernel-nat（Linux nftables）与本机出口能力（direct/proxy）；不支持远程开机被控端（WoL 仅 Windows）。\n" +
+                            "• 子网网关使用 user-nat（IPv4）；远端出口节点、ACL、传输策略等专业配置统一在完整控制台修改。\n" +
                             "• 远程桌面与文件传输能力通过顶栏入口及插件/完整控制台使用，受系统 WebView 能力影响。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,

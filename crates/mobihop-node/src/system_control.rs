@@ -293,6 +293,11 @@ impl NodeSystemControl for LocalSystemControl {
     }
 
     fn log_tail(&self, limit: usize) -> Result<mhop_rpc::logs::LogTail, SystemError> {
+        if cfg!(target_os = "android") {
+            return Ok(mhop_rpc::logs::LogTail::unavailable(
+                "Android 嵌入式节点日志写入系统日志（logcat），不提供 service.log 文件读取。",
+            ));
+        }
         let path = self
             .config_path
             .as_ref()

@@ -205,6 +205,11 @@ pub fn start_node(
     if let Some(raw) = initial_facts_json.filter(|s| !s.trim().is_empty()) {
         facts.update_from_json(raw)?;
     }
+    // 邀请链接定位本机可达 IPv4 等全局网络查询走注入快照；Android 无 `ip` 命令可执行。
+    let provider_facts = facts.clone();
+    let _ = mobihop_node::network::install_host_snapshot_provider(Arc::new(move || {
+        provider_facts.snapshot()
+    }));
 
     let swappable_tun = Arc::new(SwappableTun::new(None, "tun0"));
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();

@@ -110,4 +110,42 @@ class TunRoutingPlanTest {
         assertEquals(64, plan.primaryIpv6Prefix)
         assertTrue(plan.primaryIpv6!!.contains(':'))
     }
+
+    @Test
+    fun signatureChangesWhenDnsStaticRoutesExitOrSplitTunnelChanges() {
+        val base = NodeConfigSnapshot(
+            networkName = "net-d",
+            virtualIpv4 = "10.99.0.9/24",
+            virtualIpv6 = "fd00:99::9/64",
+            mtu = 1384,
+            staticRoutes = emptyList(),
+            dnsUpstreams = emptyList(),
+            exitNode = null,
+        )
+        val basePlan = TunRoutingPlan.build(base, emptyList(), emptySet())
+        val dnsChanged = TunRoutingPlan.build(base.copy(dnsUpstreams = listOf("1.1.1.1")), emptyList(), emptySet())
+        val routeChanged = TunRoutingPlan.build(base.copy(staticRoutes = listOf("172.20.0.0/16")), emptyList(), emptySet())
+        val exitChanged = TunRoutingPlan.build(base.copy(exitNode = "aabbccddeeff0011"), emptyList(), emptySet())
+        val splitChanged = TunRoutingPlan.build(base, emptyList(), setOf("com.example.browser"))
+        for (variant in listOf(dnsChanged, routeChanged, exitChanged, splitChanged)) {
+            assertNotEquals(basePlan.signature, variant.signature)
+        }
+    }
+
+    @Test
+    fun exitNodeWithoutVirtualIpv6DoesNotInventIpv6DefaultRoute() {
+        val config = NodeConfigSnapshot(
+            networkName = "net-e",
+            virtualIpv4 = "10.99.1.9/24",
+            virtualIpv6 = null,
+            mtu = 1384,
+            staticRoutes = emptyList(),
+            dnsUpstreams = emptyList(),
+            exitNode = "aabbccddeeff0011",
+        )
+        val plan = TunRoutingPlan.build(config, emptyList(), emptySet())
+        assertTrue(plan.exitNodeActive)
+        assertTrue(plan.ipv4Routes.any { it.address == "0.0.0.0" && it.prefix == 0 })
+        assertTrue(plan.ipv6Routes.none { it.prefix == 0 })
+    }
 }

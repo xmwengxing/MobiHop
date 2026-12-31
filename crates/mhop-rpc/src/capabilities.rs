@@ -712,6 +712,39 @@ pub(crate) fn snapshot_for_platform(platform: &str) -> CapabilitySnapshot {
                     .to_string(),
             );
         }
+        // Android 端平台边界：路由/出口/日志能力保留 WebUI 入口，但把不可用子能力在能力目录与页面上讲清楚。
+        if let Some(feature) = features.get_mut("routing.diagnostics") {
+            feature.status = CapabilityStatus::Partial;
+            feature.writable = true;
+            feature.reason = Some(
+                "Android 端支持 Mesh 路由表、静态路由、子网宣告、STUN 诊断与 user-nat 网关；kernel-nat 依赖 Linux nftables，Android 不可用。"
+                    .to_string(),
+            );
+        }
+        if let Some(feature) = features.get_mut("tunnel.read") {
+            feature.status = CapabilityStatus::Partial;
+            feature.writable = true;
+            feature.reason = Some(
+                "Android 端支持远端出口切换、隧道分流状态与出口授权查看；本机出口能力 direct（内核 NAT/重定向）与 proxy（仅 Linux）不可用。"
+                    .to_string(),
+            );
+        }
+        if let Some(feature) = features.get_mut("logs.read") {
+            feature.status = CapabilityStatus::Partial;
+            feature.writable = false;
+            feature.reason = Some(
+                "Android 嵌入式节点日志写入系统日志（logcat），不提供 service.log 文件读取。"
+                    .to_string(),
+            );
+        }
+        if let Some(feature) = features.get_mut("logs.level.write") {
+            feature.status = CapabilityStatus::Partial;
+            feature.writable = false;
+            feature.reason = Some(
+                "Android 嵌入式节点未装配 tracing 重载句柄，日志级别不可热切换；请使用 logcat 查看诊断日志。"
+                    .to_string(),
+            );
+        }
     }
 
     CapabilitySnapshot {
@@ -746,7 +779,12 @@ mod tests {
                 "{id} must explain android limitation"
             );
         }
-        for id in ["plugins.center", "remote.agent"] {
+        for id in [
+            "plugins.center",
+            "remote.agent",
+            "routing.diagnostics",
+            "tunnel.read",
+        ] {
             let feature = snap.features.get(id).expect("capability exists");
             assert_eq!(feature.status, CapabilityStatus::Partial);
             assert!(feature.writable, "{id} should be writable on android");
@@ -760,6 +798,18 @@ mod tests {
                     .as_deref()
                     .is_some_and(|r| r.contains("Android")),
                 "{id} must explain android partial scope"
+            );
+        }
+        for id in ["logs.read", "logs.level.write"] {
+            let feature = snap.features.get(id).expect("capability exists");
+            assert_eq!(feature.status, CapabilityStatus::Partial);
+            assert!(!feature.writable, "{id} should be read-only on android");
+            assert!(
+                feature
+                    .reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("Android") && r.contains("logcat")),
+                "{id} must explain android logcat limitation"
             );
         }
         assert!(snap.features["node.config.write"].writable);

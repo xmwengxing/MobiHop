@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use tokio::io::AsyncBufReadExt;
 
@@ -51,7 +51,32 @@ impl NetworkSnapshot {
     }
 }
 
+type HostSnapshotProvider = Arc<dyn Fn() -> NetworkSnapshot + Send + Sync>;
+
+static HOST_SNAPSHOT_PROVIDER: OnceLock<HostSnapshotProvider> = OnceLock::new();
+
+/// 宿主注入物理网卡快照来源（Android 由 `ConnectivityManager` 提供）。
+///
+/// 只能安装一次；提供器通常持有可更新的共享快照，因此进程内节点重启后仍然有效。
+pub fn install_host_snapshot_provider(provider: HostSnapshotProvider) -> bool {
+    HOST_SNAPSHOT_PROVIDER.set(provider).is_ok()
+}
+
 pub(crate) fn host_network_snapshot() -> NetworkSnapshot {
+    host_network_snapshot_with_provider(None)
+}
+
+fn host_network_snapshot_with_provider(provider: Option<&HostSnapshotProvider>) -> NetworkSnapshot {
+    if let Some(provider) = provider.or_else(|| HOST_SNAPSHOT_PROVIDER.get()) {
+        let snapshot = provider();
+        if !snapshot.addresses.is_empty() || !snapshot.up.is_empty() {
+            return snapshot;
+        }
+    }
+    host_network_snapshot_native()
+}
+
+fn host_network_snapshot_native() -> NetworkSnapshot {
     #[cfg(windows)]
     {
         crate::doctor::windows_network_snapshot()
@@ -145,6 +170,23 @@ fn host_interface_name(name: &str) -> &str {
 #[cfg(test)]
 mod reachable_interface_tests {
     use super::*;
+
+    #[test]
+    fn host_snapshot_uses_injected_provider_when_non_empty() {
+        let expected = NetworkSnapshot {
+            addresses: BTreeMap::from([(
+                "wlan0".to_string(),
+                vec!["192.168.55.20/24".to_string()],
+            )]),
+            up: BTreeSet::from(["wlan0".to_string()]),
+        };
+        let clone = expected.clone();
+        let provider: HostSnapshotProvider = Arc::new(move || clone.clone());
+        assert_eq!(
+            host_network_snapshot_with_provider(Some(&provider)),
+            expected
+        );
+    }
 
     #[test]
     fn automatic_addresses_ignore_overlays_and_prefer_the_valid_route_source() {

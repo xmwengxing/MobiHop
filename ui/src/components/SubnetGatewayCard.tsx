@@ -11,6 +11,7 @@ import { Network, Save } from 'lucide-react';
 import { saveNodeConfig } from '../api/client';
 import { configUpdateFromSnapshot, describeConfigApply } from '../api/nodeConfig';
 import type { NodeConfigSnapshot } from '../api/types';
+import { useCapabilities } from '../hooks/useCapabilities';
 import { InfoTip } from './InfoTip';
 import { Section } from './Section';
 import { StateBanner } from './StateBanner';
@@ -46,6 +47,8 @@ export function SubnetGatewayCard({
 }) {
   const { locale } = useI18n();
   const tn = (key: NetworkKey, params?: Record<string, string | number>) => tNet(key, params, locale);
+  const caps = useCapabilities();
+  const kernelNatUnsupported = caps.data?.platform === 'android';
   const [confirm, confirmDialog] = useConfirm();
   const [advertiseSubnets, setAdvertiseSubnets] = useState('');
   const [gatewayMode, setGatewayMode] = useState('user-nat');
@@ -97,6 +100,10 @@ export function SubnetGatewayCard({
       }
     }
     const mode = gatewayMode.trim() || 'user-nat';
+    if (kernelNatUnsupported && mode === 'kernel-nat') {
+      setLocalError(tn('net.subnet.androidKernelNatUnsupported'));
+      return;
+    }
     if (adv.length > 0 && mode === 'user-nat' && !gatewayLanIp.trim()) {
       setLocalError(tn('net.subnet.needLanIp'));
       return;
@@ -169,6 +176,12 @@ export function SubnetGatewayCard({
             <InfoTip text={tn('net.subnet.infoTip')} />
           </div>
 
+          {kernelNatUnsupported ? (
+            <p role="note" className="rounded-md border border-amber-500/30 bg-amber-500/5 px-2.5 py-2 text-[11px] leading-relaxed text-amber-200">
+              {tn('net.subnet.androidKernelNatUnsupported')}
+            </p>
+          ) : null}
+
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
             <div>
               <label htmlFor="subnet-advertise" className="mb-1 block text-[11px] uppercase tracking-wider text-slate-500">
@@ -212,7 +225,7 @@ export function SubnetGatewayCard({
                 className="w-full rounded-md border border-slate-700 bg-slate-950/80 px-2.5 py-1.5 text-xs text-slate-200 focus:border-cyan-500/60 focus:outline-none"
               >
                 <option value="user-nat">{tn('net.subnet.modeUserNat')}</option>
-                <option value="kernel-nat">{tn('net.subnet.modeKernelNat')}</option>
+                <option value="kernel-nat" disabled={kernelNatUnsupported}>{tn('net.subnet.modeKernelNat')}</option>
               </select>
             </div>
             <div>

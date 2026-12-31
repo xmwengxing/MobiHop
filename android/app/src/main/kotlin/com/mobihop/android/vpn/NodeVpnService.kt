@@ -27,8 +27,10 @@ import com.mobihop.android.core.NativeEndpoint
 import com.mobihop.android.core.PlatformFactsPayload
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -83,21 +85,23 @@ class NodeVpnService : VpnService() {
     @Volatile
     private var lastStunTriggerMs: Long = 0L
 
+    private var networkChangeJob: Job? = null
+
     private val splitTunnelStore by lazy { SplitTunnelStore(applicationContext) }
 
     private var networkCallbackRegistered = false
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            pushPlatformFactsAsync()
+            handlePhysicalNetworkEvent("onAvailable")
         }
 
         override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-            pushPlatformFactsAsync()
+            handlePhysicalNetworkEvent("onLinkPropertiesChanged")
         }
 
         override fun onLost(network: Network) {
-            pushPlatformFactsAsync()
+            handlePhysicalNetworkEvent("onLost")
         }
     }
 
@@ -174,6 +178,7 @@ class NodeVpnService : VpnService() {
 
     override fun onDestroy() {
         unregisterNetworkCallback()
+        networkChangeJob?.cancel()
         // 先取消挂起协程，避免后台任务在销毁过程中同时操作 NativeCore 句柄。
         serviceScope.cancel()
         val handle = _snapshot.value.endpoint?.handle
@@ -238,36 +243,48 @@ class NodeVpnService : VpnService() {
     fun requestRestartNode(reattachTun: Boolean) {
         serviceScope.launch {
             opMutex.withLock {
-                val shouldAttach = reattachTun || _snapshot.value.tunAttached || _snapshot.value.foregroundActive
-                val endpoint = _snapshot.value.endpoint
-                if (endpoint != null && endpoint.handle > 0) {
-                    runCatching {
-                        ControlClient(endpoint.baseUrl, endpoint.token).postRuntime("stop")
-                    }
-                    NativeCore.detachTun(endpoint.handle)
-                    NativeCore.stopNode(endpoint.handle)
-                }
-                _snapshot.value = _snapshot.value.copy(
-                    endpoint = null,
-                    tunAttached = false,
-                    starting = shouldAttach,
-                    activeCidr = null,
-                )
-                if (shouldAttach) {
-                    startTunLocked()
-                } else {
-                    ensureControlNodeLocked(pauseDataPlaneIfNoTun = true)
-                }
+                restartNodeLocked(reattachTun)
             }
         }
     }
 
+    private suspend fun restartNodeLocked(reattachTun: Boolean) {
+        val shouldAttach = reattachTun || _snapshot.value.tunAttached || _snapshot.value.foregroundActive
+        val endpoint = _snapshot.value.endpoint
+        if (endpoint != null && endpoint.handle > 0) {
+            runCatching {
+                ControlClient(endpoint.baseUrl, endpoint.token).postRuntime("stop")
+            }
+            NativeCore.detachTun(endpoint.handle)
+            NativeCore.stopNode(endpoint.handle)
+        }
+        // 新节点启动时会重新采集平台事实；清空旧指纹，避免把启动后的首次回调误判为切网。
+        lastFactsPayload = null
+        _snapshot.value = _snapshot.value.copy(
+            endpoint = null,
+            tunAttached = false,
+            starting = shouldAttach,
+            activeCidr = null,
+        )
+        if (shouldAttach) {
+            startTunLocked()
+        } else {
+            ensureControlNodeLocked(pauseDataPlaneIfNoTun = true)
+        }
+    }
+
     private suspend fun ensureControlNodeLocked(pauseDataPlaneIfNoTun: Boolean): NativeEndpoint? {
-        _snapshot.value.endpoint?.let { return it }
+        _snapshot.value.endpoint?.let { existing ->
+            if (lastFactsPayload == null) {
+                lastFactsPayload = PlatformFactsCollector.collect(connectivityManager)
+            }
+            return existing
+        }
 
         val dataDir = File(filesDir, "node").apply { mkdirs() }
         val legacyDir = File(filesDir, "core")
         val facts = PlatformFactsCollector.collect(connectivityManager)
+        lastFactsPayload = facts
 
         val started = NativeCore.startNode(
             dataDir = dataDir.absolutePath,
@@ -469,26 +486,56 @@ class NodeVpnService : VpnService() {
         }
     }
 
-    private fun pushPlatformFactsAsync() {
+    /**
+     * 物理网络回调（Wi-Fi/蜂窝切换、地址变化）先做防抖，再在操作锁内统一处理：
+     * - 更新平台事实（供原生节点判断本机网段/地址冲突）；
+     * - TUN 已挂载且接口地址发生变化时，重启托管节点并重挂 TUN，确保底层 UDP/WSS
+     *   连接与保护套接字绑定到新的默认网络，随后由新节点重新做 STUN 探测；
+     * - 仅回调但地址未变时，节流触发 STUN 重探测刷新反射候选。
+     */
+    private fun handlePhysicalNetworkEvent(reason: String) {
+        Log.d(TAG, "物理网络事件: $reason")
+        networkChangeJob?.cancel()
+        networkChangeJob = serviceScope.launch {
+            delay(NetworkChangePolicy.EVENT_DEBOUNCE_MS)
+            opMutex.withLock {
+                processPhysicalNetworkChangeLocked()
+            }
+        }
+    }
+
+    private suspend fun processPhysicalNetworkChangeLocked() {
         val snap = _snapshot.value
         val ep = snap.endpoint ?: return
         if (ep.handle <= 0) return
-        serviceScope.launch {
-            val facts = PlatformFactsCollector.collect(connectivityManager)
-            val changed = facts != lastFactsPayload
-            lastFactsPayload = facts
-            NativeCore.updatePlatformFacts(ep.handle, facts)
-            if (changed && snap.tunAttached) {
-                val now = System.currentTimeMillis()
-                if (now - lastStunTriggerMs >= 3_000L) {
-                    lastStunTriggerMs = now
-                    Log.i(TAG, "物理网络变化，触发 STUN 重探测以更新反射候选")
-                    runCatching {
-                        ControlClient(ep.baseUrl, ep.token).postStunProbe()
-                    }.onFailure { err ->
-                        Log.d(TAG, "切换网络后触发 STUN 重探测跳过或失败: ${err.message}")
-                    }
-                }
+
+        val facts = PlatformFactsCollector.collect(connectivityManager)
+        val changed = facts != lastFactsPayload
+        lastFactsPayload = facts
+        NativeCore.updatePlatformFacts(ep.handle, facts)
+
+        if (NetworkChangePolicy.shouldReconnect(
+                tunAttached = snap.tunAttached,
+                starting = snap.starting,
+                factsChanged = changed,
+            )
+        ) {
+            Log.i(TAG, "物理网络接口/地址变化，重启节点数据面并重建 TUN")
+            restartNodeLocked(reattachTun = true)
+            return
+        }
+
+        if (!changed && NetworkChangePolicy.shouldTriggerStunProbe(
+                tunAttached = snap.tunAttached,
+                elapsedMs = System.currentTimeMillis() - lastStunTriggerMs,
+            )
+        ) {
+            lastStunTriggerMs = System.currentTimeMillis()
+            Log.i(TAG, "物理网络回调但接口地址未变，触发 STUN 重探测以刷新反射候选")
+            runCatching {
+                ControlClient(ep.baseUrl, ep.token).postStunProbe()
+            }.onFailure { err ->
+                Log.d(TAG, "切换网络后触发 STUN 重探测跳过或失败: ${err.message}")
             }
         }
     }
