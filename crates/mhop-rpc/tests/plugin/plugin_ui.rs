@@ -579,6 +579,14 @@ async fn ui_session_serves_only_its_own_assets_and_rejects_traversal() {
     // 并且不再叠加 `X-Frame-Options`（它会和 CSP 一起把开发态直接拒掉）。
     let lower = headers.to_ascii_lowercase();
     assert!(
+        lower.contains(&format!(
+            "script-src 'self' http://{addr}/api/v1/plugins/{plugin}/ui/{session}/",
+            plugin = PLUGIN,
+            session = session["session"].as_str().unwrap(),
+        )),
+        "script-src 必须显式放行当前插件 session 前缀（兼容 WebKitGTK/WKWebView sandbox opaque origin）：{lower}"
+    );
+    assert!(
         lower.contains("frame-ancestors 'self' http://localhost:* http://127.0.0.1:*"),
         "frame-ancestors 必须放行本机开发控制台：{lower}"
     );

@@ -332,8 +332,12 @@ test("设置页补齐 Phase 2~4 启动项入口：多端观摩、分辨率跟随
   assert.ok(appJs.includes("args.zakoDisplayMode = zako.value"), "被控启动参数缺少 zakoDisplayMode");
   assert.ok(appJs.includes("liveHost.shared_dir_names"), "设置页未对比运行中共享目录");
   assert.ok(appJs.includes("liveHost.zako_display_mode"), "设置页未对比运行中 ZakoDisplay 模式");
-  assert.ok(manifest.includes('version = "0.11.88"'), "插件版本应统一为 0.11.88");
-  assert.ok(html.includes("v0.11.88") && !html.includes("0.11.87"), "UI 版本号未刷新");
+  assert.ok(manifest.includes('version = "0.11.91"'), "插件版本应统一为 0.11.91");
+  assert.ok(html.includes("v0.11.91") && !html.includes("0.11.90"), "UI 版本号未刷新");
+  assert.ok(
+    appJs.includes("host_key_changed") && appJs.includes("trustNewHostKey") && appJs.includes("信任新指纹并重连"),
+    "UI 应包含 host_key_changed 解释与显式信任新指纹并重连确认入口",
+  );
   const settingsHtml = html.match(/<section[^>]*id="page-settings"[\s\S]*?<\/section>/)?.[0] || "";
   assert.ok(settingsHtml.length > 0, "缺少设置页 HTML");
   assert.equal(

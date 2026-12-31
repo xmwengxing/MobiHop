@@ -678,13 +678,27 @@ fn known_hosts_path() -> std::path::PathBuf {
 
 /// P1-2：直连 known-hosts TOFU 固定。首次连接记录对端 SPKI 指纹；之后指纹突变直接拒绝
 /// （在发送任何访问密码 / 系统账号口令之前中止），阻止非组网路径上的主动 MITM。
-fn verify_or_pin_host_key(addr: &std::net::SocketAddr, peer_fp: &str) -> Result<(), String> {
+/// 仅在用户显式确认（`trust_new_host_key == true`）时覆盖旧指纹并原子落盘。
+fn verify_or_pin_host_key(
+    addr: &std::net::SocketAddr,
+    peer_fp: &str,
+    trust_new_host_key: bool,
+) -> Result<(), String> {
+    let path = known_hosts_path();
+    verify_or_pin_host_key_at(&path, addr, peer_fp, trust_new_host_key)
+}
+
+fn verify_or_pin_host_key_at(
+    path: &std::path::Path,
+    addr: &std::net::SocketAddr,
+    peer_fp: &str,
+    trust_new_host_key: bool,
+) -> Result<(), String> {
     if peer_fp.is_empty() {
         return Err("host_key_missing: peer certificate fingerprint unavailable".into());
     }
     static TOFU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _inproc = TOFU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let path = known_hosts_path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("host_key_store: cannot create dir: {e}"))?;
@@ -729,7 +743,7 @@ fn verify_or_pin_host_key(addr: &std::net::SocketAddr, peer_fp: &str) -> Result<
     }
     let result = (|| {
         let key = addr.to_string();
-        let mut map: serde_json::Map<String, Value> = std::fs::read_to_string(&path)
+        let mut map: serde_json::Map<String, Value> = std::fs::read_to_string(path)
             .map_err(|e| format!("host_key_store: cannot read known-hosts: {e}"))
             .and_then(|t| {
                 serde_json::from_str::<Value>(&t).map_err(|e| {
@@ -753,8 +767,15 @@ fn verify_or_pin_host_key(addr: &std::net::SocketAddr, peer_fp: &str) -> Result<
                 return Ok(());
             }
             let short = |s: &str| s.chars().take(24).collect::<String>();
-            return Err(format!(
-                "host_key_changed: peer identity fingerprint changed (pinned {}, got {})",
+            if !trust_new_host_key {
+                return Err(format!(
+                    "host_key_changed: peer identity fingerprint changed (pinned {}, got {})",
+                    short(existing),
+                    short(peer_fp)
+                ));
+            }
+            crate::log_diag(&format!(
+                "[rd-viewer] host key updated by explicit user confirmation for {key} ({} -> {})",
                 short(existing),
                 short(peer_fp)
             ));
@@ -771,7 +792,7 @@ fn verify_or_pin_host_key(addr: &std::net::SocketAddr, peer_fp: &str) -> Result<
             let _ = std::fs::remove_file(&tmp);
             format!("host_key_store: write temp failed: {e}")
         })?;
-        std::fs::rename(&tmp, &path).map_err(|e| {
+        std::fs::rename(&tmp, path).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             format!("host_key_store: persist failed (refusing fail-open): {e}")
         })
@@ -795,6 +816,8 @@ pub struct DirectAuth {
     pub mode: AuthMode,
     /// RD21：仅观看会话（桌面墙单击进入）。`MeshTrusted` 模式下 `password` 可为空。
     pub watch_only: bool,
+    /// 用户显式确认后，允许覆盖 `known-hosts.json` 中已变更的对端 TLS SPKI 指纹。
+    pub trust_new_host_key: bool,
 }
 
 impl std::fmt::Debug for DirectAuth {
@@ -804,6 +827,7 @@ impl std::fmt::Debug for DirectAuth {
             .field("username", &self.username.as_ref().map(|_| "<redacted>"))
             .field("mode", &self.mode)
             .field("watch_only", &self.watch_only)
+            .field("trust_new_host_key", &self.trust_new_host_key)
             .finish()
     }
 }
@@ -870,8 +894,9 @@ pub async fn open_viewer_direct(
         // 先校验已知主机指纹，再发送任何凭据（密码/账号口令）。
         let remote_addr_copy = remote_addr;
         let peer_fp_copy = peer_fp.clone();
+        let trust_new = auth.trust_new_host_key;
         tokio::task::spawn_blocking(move || {
-            verify_or_pin_host_key(&remote_addr_copy, &peer_fp_copy)
+            verify_or_pin_host_key(&remote_addr_copy, &peer_fp_copy, trust_new)
         })
         .await
         .map_err(|e| format!("host_key_store: task failed: {e}"))??;
@@ -960,6 +985,11 @@ pub fn describe_viewer_connect_error(host: &str, raw: &str) -> (String, String) 
         (
             "对方无响应",
             "已连上对方端口，但没有收到远程桌面握手响应：对方插件进程可能异常或版本不兼容。请重启对方远程桌面插件后重试。",
+        )
+    } else if text.contains("host_key_changed") {
+        (
+            "主机指纹已变更",
+            "对端 TLS 身份证书指纹与上次记录不一致（常见于对方重装、升级或切换系统登录态）。若确认仍是同一台设备，请回到远程桌面「设备」页点击「信任新指纹并重连」。",
         )
     } else if text.contains("mesh_trust_rejected") {
         (
@@ -5353,6 +5383,7 @@ mod tests {
                 username: None,
                 mode: AuthMode::Legacy,
                 watch_only: false,
+                trust_new_host_key: false,
             },
             TransportMode::Quic,
             WindowLaunchMode::None,
@@ -5375,6 +5406,7 @@ mod tests {
                 username: None,
                 mode: AuthMode::Legacy,
                 watch_only: false,
+                trust_new_host_key: false,
             },
             TransportMode::Quic,
             WindowLaunchMode::None,
@@ -5437,6 +5469,7 @@ mod tests {
                 username: None,
                 mode: AuthMode::Legacy,
                 watch_only: false,
+                trust_new_host_key: false,
             },
             TransportMode::Quic,
             WindowLaunchMode::None,
@@ -5530,6 +5563,37 @@ mod tests {
         let (h, d) = describe_viewer_connect_error("10.0.0.2", "mesh_trust_rejected: not trusted");
         assert!(h.contains("限制"), "{h}");
         assert!(d.contains("访问密码"), "{d}");
+
+        let (h, d) = describe_viewer_connect_error(
+            "10.0.0.2",
+            "host_key_changed: peer identity fingerprint changed (pinned sha256:aaa, got sha256:bbb)",
+        );
+        assert!(h.contains("主机指纹已变更"), "{h}");
+        assert!(d.contains("信任新指纹并重连"), "{d}");
+    }
+
+    #[test]
+    fn verify_or_pin_host_key_requires_explicit_confirm_to_replace() {
+        let dir = std::env::temp_dir().join(format!(
+            "mrd-known-hosts-test-{}-{}",
+            std::process::id(),
+            crate::session::now_epoch_ms()
+        ));
+        let path = dir.join("known-hosts.json");
+        let addr: SocketAddr = "10.0.0.3:47900".parse().unwrap();
+
+        verify_or_pin_host_key_at(&path, &addr, "sha256:aaa", false).unwrap();
+        verify_or_pin_host_key_at(&path, &addr, "sha256:aaa", false).unwrap();
+
+        let err = verify_or_pin_host_key_at(&path, &addr, "sha256:bbb", false).unwrap_err();
+        assert!(err.starts_with("host_key_changed:"), "{err}");
+
+        verify_or_pin_host_key_at(&path, &addr, "sha256:bbb", true).unwrap();
+        verify_or_pin_host_key_at(&path, &addr, "sha256:bbb", false).unwrap();
+        let err2 = verify_or_pin_host_key_at(&path, &addr, "sha256:aaa", false).unwrap_err();
+        assert!(err2.starts_with("host_key_changed:"), "{err2}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -5603,6 +5667,7 @@ mod tests {
                 username: None,
                 mode: AuthMode::Legacy,
                 watch_only: true,
+                trust_new_host_key: false,
             },
             TransportMode::Quic,
             WindowLaunchMode::Native,
@@ -5718,6 +5783,7 @@ mod tests {
                 username: None,
                 mode: AuthMode::Legacy,
                 watch_only: true,
+                trust_new_host_key: false,
             },
             TransportMode::Quic,
             WindowLaunchMode::Native,

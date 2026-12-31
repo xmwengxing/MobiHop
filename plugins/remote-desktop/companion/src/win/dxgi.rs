@@ -22,9 +22,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IDXGIOutput1, IDXGIOutput5,
     IDXGIOutput6, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
-    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_NOT_FOUND,
-    DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
-    DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
+    DXGI_ERROR_NOT_FOUND, DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED,
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
 };
 use windows::Win32::Graphics::Gdi::{HMONITOR, MONITORINFO};
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
@@ -540,6 +540,8 @@ pub struct Capturer {
     pending_cursor: Option<crate::video::CursorShapeUpdate>,
     last_cursor_hash: u64,
     last_cursor_visible: Option<bool>,
+    /// 上次检查输入桌面是否已切换的时刻（静止 `WAIT_TIMEOUT` 时用于检测 `Winlogon` ↔ `Default` 切换）。
+    last_desktop_check: std::time::Instant,
 }
 
 /// FNV-1a 64-bit 哈希，用于去重光标 RGBA 像素避免重复发送大载荷。
@@ -737,7 +739,10 @@ impl Capturer {
         }
         // SYSTEM 登录代理模式下，先让采集线程附着到当前输入桌面（Default 或 Winlogon），
         // 再创建 D3D 设备与 DuplicateOutput，否则在锁屏/登录界面会被拒。
-        crate::win::input::ensure_capture_thread_desktop();
+        let is_system = crate::win::session::current_process_is_system();
+        if is_system && !crate::win::input::ensure_capture_thread_desktop() {
+            return Err(CaptureError::AccessLost);
+        }
         let raw = enumerate_raw()?
             .into_iter()
             .find(|r| r.info.index == display_index)
@@ -758,7 +763,21 @@ impl Capturer {
                 Some(&mut context),
             )
         }
-        .map_err(|e| os_err("D3D11CreateDevice", e))?;
+        .map_err(|e| {
+            let code = e.code();
+            if is_system
+                && (code == E_ACCESSDENIED
+                    || code == DXGI_ERROR_ACCESS_LOST
+                    || code == DXGI_ERROR_DEVICE_REMOVED
+                    || code == DXGI_ERROR_DEVICE_RESET
+                    || code == DXGI_ERROR_SESSION_DISCONNECTED
+                    || code == DXGI_ERROR_UNSUPPORTED)
+            {
+                CaptureError::AccessLost
+            } else {
+                os_err("D3D11CreateDevice", e)
+            }
+        })?;
         let device = device.ok_or_else(|| CaptureError::Os("D3D11 device missing".into()))?;
         let context = context.ok_or_else(|| CaptureError::Os("D3D11 context missing".into()))?;
 
@@ -768,19 +787,26 @@ impl Capturer {
             .map_err(|e| os_err("IDXGIOutput1 cast", e))?;
         // HDR 显示器优先 DuplicateOutput1 请求 FP16 scRGB 桌面纹理（DWM 高级颜色合成输出）；
         // 系统/显卡不支持时回退经典 DuplicateOutput（SDR BGRA8，HDR→SDR 由 DWM 完成）。
-        let is_system = crate::win::session::current_process_is_system();
         let dup_err = |e: windows::core::Error| {
-            if is_system
-                && (e.code() == E_ACCESSDENIED || e.code() == DXGI_ERROR_SESSION_DISCONNECTED)
-            {
+            let code = e.code();
+            // 桌面切换 / DWM 重建瞬间 DuplicateOutput 会短暂返回 DXGI_ERROR_UNSUPPORTED / DEVICE_REMOVED / DEVICE_RESET。
+            let transient_access_lost = code == DXGI_ERROR_DEVICE_REMOVED
+                || code == DXGI_ERROR_DEVICE_RESET
+                || (is_system
+                    && (code == E_ACCESSDENIED
+                        || code == DXGI_ERROR_SESSION_DISCONNECTED
+                        || code == DXGI_ERROR_UNSUPPORTED))
+                || (code == DXGI_ERROR_UNSUPPORTED
+                    && input_desktop_name().is_none_or(|n| !n.eq_ignore_ascii_case("default")));
+            if transient_access_lost {
                 CaptureError::AccessLost
-            } else if e.code() == E_ACCESSDENIED {
+            } else if code == E_ACCESSDENIED {
                 CaptureError::SecureDesktop(
                     input_desktop_name().unwrap_or_else(|| "input desktop unavailable".into()),
                 )
-            } else if e.code() == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE {
+            } else if code == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE {
                 CaptureError::Busy("too many desktop duplications for this output".into())
-            } else if e.code() == DXGI_ERROR_SESSION_DISCONNECTED {
+            } else if code == DXGI_ERROR_SESSION_DISCONNECTED {
                 CaptureError::NotInteractiveSession
             } else {
                 os_err("DuplicateOutput", e)
@@ -825,6 +851,7 @@ impl Capturer {
             pending_cursor: None,
             last_cursor_hash: 0,
             last_cursor_visible: None,
+            last_desktop_check: std::time::Instant::now(),
         })
     }
 
@@ -856,6 +883,21 @@ impl Capturer {
         } {
             Ok(()) => {}
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                // SYSTEM 代理在隐藏的 Winlogon 桌面上可能持续收到 WAIT_TIMEOUT 而不会触发 ACCESS_LOST；
+                // 低频自检线程桌面与当前输入桌面，发生切换立即触发重建（并在新线程上重附着）。
+                if crate::win::session::current_process_is_system()
+                    && self.last_desktop_check.elapsed() >= std::time::Duration::from_millis(250)
+                {
+                    self.last_desktop_check = std::time::Instant::now();
+                    if let (Some(inp), Some(thr)) = (input_desktop_name(), thread_desktop_name()) {
+                        if !inp.eq_ignore_ascii_case(&thr) {
+                            crate::log_diag(&format!(
+                                "[rd-capture] desktop switched while idle ({thr} -> {inp}), recreating duplication"
+                            ));
+                            return Err(CaptureError::AccessLost);
+                        }
+                    }
+                }
                 // 静止桌面首次连接时 DXGI 不会主动吐帧：用动态 GDI 抓一次初始画面，
                 // 避免 Viewer 无限等待首帧（RD2 真机实测发现）。
                 if !self.has_frame && self.grab_initial_gdi_frame() {
@@ -883,7 +925,9 @@ impl Capturer {
                     _ => CaptureError::AccessLost,
                 });
             }
-            Err(e) if e.code() == DXGI_ERROR_DEVICE_REMOVED => {
+            Err(e)
+                if e.code() == DXGI_ERROR_DEVICE_REMOVED || e.code() == DXGI_ERROR_DEVICE_RESET =>
+            {
                 return Err(CaptureError::AccessLost)
             }
             Err(e) if e.code() == DXGI_ERROR_SESSION_DISCONNECTED => {

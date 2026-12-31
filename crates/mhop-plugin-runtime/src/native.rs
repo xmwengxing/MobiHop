@@ -397,20 +397,19 @@ const STDERR_TAIL_BYTES: usize = 8 * 1024;
 fn kill_tree(child: &mut Child) {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        // Linux/macOS 下 companion 在独立进程组里（`process_group(0)`），先整组 SIGKILL：
-        // 经 runuser 或 launchctl asuser + sudo 拉起的 companion 若只杀父进程，
-        // 孙进程会继续持有 stdout/stderr 管道，导致 stop() join 读线程永久死锁。
-        let pid = child.id();
-        if let Ok(pid) = i32::try_from(pid) {
-            let killed = std::process::Command::new("kill")
-                .args(["-KILL", &format!("-{pid}")])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .map(|status| status.success())
-                .unwrap_or(false);
-            if killed {
-                return;
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const SIGKILL: i32 = 9;
+        // Linux/macOS 下 companion 在独立进程组里（`process_group(0)`），直接用
+        // POSIX `kill(-pgid, SIGKILL)` 终止整棵进程树；避免调用外部 `/usr/bin/kill -KILL -<pid>`
+        // 时因缺少 `--` 被 procps-ng 当成选项解析而静默返回 0 却未杀掉任何进程。
+        // 随后始终回落到 `child.kill()` 兜底。
+        if let Ok(pid) = i32::try_from(child.id()) {
+            if pid > 0 {
+                unsafe {
+                    let _ = kill(-pid, SIGKILL);
+                }
             }
         }
     }
@@ -1029,16 +1028,45 @@ impl NativeCompanion {
         matches!(self.child.try_wait(), Ok(None))
     }
 
-    /// 终止进程并回收资源；幂等。
+    /// 终止进程并回收资源；幂等且带超时保护，避免子进程异常驻留时永久阻塞。
     pub fn stop(&mut self) {
         self.alive = false;
         kill_tree(&mut self.child);
-        let _ = self.child.wait();
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
-        }
-        if let Some(reader) = self.stderr_reader.take() {
-            let _ = reader.join();
+        let started = Instant::now();
+        let deadline = Duration::from_secs(2);
+        let mut retried_kill = false;
+        let exited = loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => break true,
+                Ok(None) => {
+                    let elapsed = started.elapsed();
+                    if elapsed >= deadline {
+                        break false;
+                    }
+                    if !retried_kill && elapsed >= Duration::from_millis(200) {
+                        kill_tree(&mut self.child);
+                        retried_kill = true;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break true,
+            }
+        };
+        if exited {
+            if let Some(reader) = self.reader.take() {
+                let _ = reader.join();
+            }
+            if let Some(reader) = self.stderr_reader.take() {
+                let _ = reader.join();
+            }
+        } else {
+            tracing::warn!(
+                plugin_id = %self.plugin.manifest().id,
+                pid = self.child.id(),
+                "native companion did not exit within 2s after kill_tree; detaching pipe readers"
+            );
+            let _ = self.reader.take();
+            let _ = self.stderr_reader.take();
         }
     }
 }
@@ -1344,5 +1372,49 @@ mod guard_tests {
         assert_eq!(picked.user, "alice");
         assert!(!picked.is_greeter);
         assert_eq!(picked.session_key, "user:alice::0:/home/alice/.Xauthority");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn kill_tree_terminates_process_group_including_grandchild() {
+        use std::os::unix::process::CommandExt;
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        let mut child = Command::new("sh")
+            .args(["-c", "sleep 30 & wait"])
+            .process_group(0)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn process group");
+        let pgid = i32::try_from(child.id()).expect("valid pgid");
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            unsafe { kill(-pgid, 0) },
+            0,
+            "process group should exist before kill_tree"
+        );
+        kill_tree(&mut child);
+        let start = Instant::now();
+        let exited = loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break true,
+                Ok(None) if start.elapsed() < Duration::from_secs(1) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => break false,
+            }
+        };
+        assert!(exited, "child did not exit within 1s after kill_tree");
+        let group_gone = (0..50).any(|_| {
+            if unsafe { kill(-pgid, 0) } != 0 {
+                true
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+                false
+            }
+        });
+        assert!(group_gone, "grandchild process group still alive");
     }
 }

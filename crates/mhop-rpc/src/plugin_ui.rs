@@ -278,6 +278,17 @@ impl PluginUiState {
         }
     }
 
+    /// 异步路径停止 Native Companion，避免子进程回收阻塞 Tokio 工作线程。
+    pub async fn stop_native_async(&self, plugin_id: &str) {
+        if let Some(handler) = self.native_handler.get().cloned() {
+            let id = plugin_id.to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                handler.stop_plugin(&id);
+            })
+            .await;
+        }
+    }
+
     /// 停止全部已启动的 Native Companion。
     pub fn stop_all_native(&self) {
         if let Some(handler) = self.native_handler.get() {
@@ -853,8 +864,10 @@ pub async fn close_ui_session(
 pub async fn plugin_ui_index(
     State(state): State<std::sync::Arc<ApiState>>,
     AxumPath((id, session)): AxumPath<(String, String)>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
-    serve_plugin_asset(&state, &id, &session, None)
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    serve_plugin_asset(&state, &id, &session, None, host)
 }
 
 /// `GET /api/v1/plugins/{id}/ui/{session}/{*path}`：插件 UI 静态资源。
@@ -864,8 +877,10 @@ pub async fn plugin_ui_index(
 pub async fn plugin_ui_asset(
     State(state): State<std::sync::Arc<ApiState>>,
     AxumPath((id, session, path)): AxumPath<(String, String, String)>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
-    serve_plugin_asset(&state, &id, &session, Some(&path))
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    serve_plugin_asset(&state, &id, &session, Some(&path), host)
 }
 
 /// UI 的 JSON-RPC 代理：控制台先鉴权，再携带 session 调用。
@@ -1803,7 +1818,11 @@ pub(crate) async fn ensure_remote_desktop_host_synced(state: &ApiState, force_st
             // 服务会话（session 0）下采集不可用：丢弃该 companion 进程，返回 false 交给重试；
             // 用户登录交互会话后，巡检/开机加载会重新拉起 companion 并 relaunch 到桌面会话。
             if blocker.get("code").and_then(Value::as_str) == Some("not_interactive_session") {
-                handler.stop_plugin(RD_PLUGIN_ID);
+                let h = handler.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    h.stop_plugin(RD_PLUGIN_ID);
+                })
+                .await;
                 return false;
             }
             return true;
@@ -2148,7 +2167,50 @@ fn federated_agents(state: &ApiState) -> Vec<Value> {
         .collect()
 }
 
-fn serve_plugin_asset(state: &ApiState, id: &str, session: &str, path: Option<&str>) -> Response {
+/// 生成插件 UI 静态资源的 Content-Security-Policy。
+///
+/// 在 WebKit（Linux WebKitGTK / macOS WKWebView）下，`sandbox allow-scripts` 会让
+/// 文档变为 opaque origin（`null`），`'self'` 会按 opaque origin 匹配而被拒绝加载
+/// 同路径下的 `./app.js` 等资源。因此当 `Host` 与路径参数通过严格白名单校验时，
+/// 额外显式放行当前插件当前 session 自身的 URL 前缀，既兼容 WebKit 又保持跨插件/
+/// 跨站严格隔离。
+fn plugin_asset_csp(host: Option<&str>, id: &str, session: &str) -> String {
+    let valid_host = host.filter(|h| {
+        !h.is_empty()
+            && h.len() <= 128
+            && h.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'[' | b']' | b'-')
+            })
+    });
+    let valid_seg = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    let asset_src = match (valid_host, valid_seg(id), valid_seg(session)) {
+        (Some(h), true, true) => format!(
+            "'self' http://{h}/api/v1/plugins/{id}/ui/{session}/ https://{h}/api/v1/plugins/{id}/ui/{session}/"
+        ),
+        _ => "'self'".to_string(),
+    };
+    format!(
+        "sandbox allow-scripts; \
+         default-src {asset_src}; script-src {asset_src}; style-src {asset_src} 'unsafe-inline'; \
+         img-src {asset_src} data:; connect-src 'none'; \
+         frame-src http://127.0.0.1:* http://localhost:*; \
+         frame-ancestors 'self' http://localhost:* http://127.0.0.1:* \
+         https://localhost:* https://127.0.0.1:*; \
+         base-uri 'none'; form-action 'none'; object-src 'none'"
+    )
+}
+
+fn serve_plugin_asset(
+    state: &ApiState,
+    id: &str,
+    session: &str,
+    path: Option<&str>,
+    host: Option<&str>,
+) -> Response {
     let plugin = match session_plugin(state, id, session) {
         Ok(plugin) => plugin,
         Err(error) => return error.into_response(),
@@ -2208,8 +2270,8 @@ fn serve_plugin_asset(state: &ApiState, id: &str, session: &str, path: Option<&s
     // 白名单，浏览器会把它和 CSP 叠加执行，Vite 开发态（控制台在 5173、插件资源在
     // 控制面端口）以及桌面壳打开的非同源页面都会被直接拒绝。防内嵌交给下面的
     // `frame-ancestors`：只允许同源与回环地址，公网页面仍然不能嵌入插件 UI。
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
+    let csp = plugin_asset_csp(host, id, session);
+    let csp_value = HeaderValue::from_str(&csp).unwrap_or_else(|_| {
         HeaderValue::from_static(
             "sandbox allow-scripts; \
              default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
@@ -2218,8 +2280,9 @@ fn serve_plugin_asset(state: &ApiState, id: &str, session: &str, path: Option<&s
              frame-ancestors 'self' http://localhost:* http://127.0.0.1:* \
              https://localhost:* https://127.0.0.1:*; \
              base-uri 'none'; form-action 'none'; object-src 'none'",
-        ),
-    );
+        )
+    });
+    headers.insert(header::CONTENT_SECURITY_POLICY, csp_value);
     response
 }
 
@@ -2565,5 +2628,32 @@ mod tests {
             derive_peer_path_tier(false, false, false, Some(peer), peer, false),
             "unknown"
         );
+    }
+
+    #[test]
+    fn plugin_asset_csp_scopes_prefix_and_rejects_injection() {
+        let csp = plugin_asset_csp(
+            Some("127.0.0.1:19900"),
+            "com.mobihop.remote-desktop",
+            "abc123",
+        );
+        assert!(csp.contains("sandbox allow-scripts;"));
+        assert!(csp.contains("connect-src 'none';"));
+        assert!(csp.contains(
+            "script-src 'self' http://127.0.0.1:19900/api/v1/plugins/com.mobihop.remote-desktop/ui/abc123/ https://127.0.0.1:19900/api/v1/plugins/com.mobihop.remote-desktop/ui/abc123/;"
+        ));
+
+        for bad in [
+            "127.0.0.1:19900; evil",
+            "127.0.0.1:19900 'unsafe-eval'",
+            "a\"b",
+        ] {
+            let fallback = plugin_asset_csp(Some(bad), "com.mobihop.remote-desktop", "abc123");
+            assert!(
+                fallback.contains("script-src 'self';"),
+                "bad host={bad} -> {fallback}"
+            );
+            assert!(!fallback.contains("evil") && !fallback.contains("unsafe-eval"));
+        }
     }
 }

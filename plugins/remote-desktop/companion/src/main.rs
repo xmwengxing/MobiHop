@@ -312,13 +312,14 @@ fn main() {
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(5));
                 let cur_sid = mrd_companion::win::dxgi::current_session_id();
-                let locked = mrd_companion::win::session::session_is_locked(cur_sid);
+                let ready_handback =
+                    mrd_companion::win::session::session_ready_for_user_handback(cur_sid);
                 let active = mrd_companion::active_session_count();
-                if !locked && active == 0 {
+                if ready_handback && active == 0 {
                     unlocked_idle_secs += 5;
                     if unlocked_idle_secs >= 15 {
                         mrd_companion::log_diag(&format!(
-                            "[rd] SYSTEM 代理检测到会话已解锁且空闲 15s (session={cur_sid})，退出以交回用户态进程"
+                            "[rd] SYSTEM 代理检测到会话已登录解锁且空闲 15s (session={cur_sid})，退出以交回用户态进程"
                         ));
                         std::process::exit(0);
                     }

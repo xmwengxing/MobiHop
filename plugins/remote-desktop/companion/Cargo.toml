@@ -1,9 +1,9 @@
 [package]
 name = "mobihop-rd-companion"
-version = "0.11.88"
+version = "0.11.91"
 edition = "2021"
 license = "AGPL-3.0-only"
-description = "MobiHop remote desktop native companion (v0.11.88: Linux native viewer subprocess via dlopen GTK3/Cairo + GStreamer H.264/HEVC decode + pw-cat/pacat/aplay Opus/PCM audio with volume/mute + shared IPC framing with macOS; retains macOS scroll/HUD settings, cold-boot login-screen resilience, bilingual UI, legacy/hybrid HEVC fallback, clipboard sync, and transport tuning)"
+description = "MobiHop remote desktop native companion (v0.11.91: fix Windows Winlogon->Default capture freeze via clean thread respawn and drop-before-recreate, stop cold-boot LogonUI 15s restart loop, unify machine host-identity.json across SYSTEM/user handover, and add explicit host_key_changed confirmation; retains Linux rawvideoparse packed stride fix, GTK3/Cairo visual fixes, macOS scroll/HUD settings, bilingual UI, clipboard sync, and transport tuning)"
 publish = false
 
 [lib]

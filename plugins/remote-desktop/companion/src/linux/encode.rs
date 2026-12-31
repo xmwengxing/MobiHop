@@ -314,6 +314,10 @@ impl GstEncoder {
             PixelFormat::Yuv444 => "y444",
             PixelFormat::Nv12 => "nv12",
         };
+        // 显式传紧致 plane-strides / plane-offsets / frame-size：
+        // GStreamer rawvideoparse 默认把宽度按 4 字节对齐（例如 1898 → 1900），
+        // 而采集侧输出紧致平面缓冲（NV12/Y444/P010 无行尾 padding），
+        // 宽度非 4 的倍数时会导致逐行斜向错位和逐帧晃动。
         let mut args: Vec<String> = vec![
             "-q".into(),
             "fdsrc".into(),
@@ -324,10 +328,13 @@ impl GstEncoder {
             format!("width={}", config.width),
             format!("height={}", config.height),
             format!("framerate={}/1", config.fps),
-            "!".into(),
-            "videoconvert".into(),
-            "!".into(),
         ];
+        args.extend(rawvideoparse_layout_args(
+            config.pixel_format,
+            config.width,
+            config.height,
+        ));
+        args.extend(["!".into(), "videoconvert".into(), "!".into()]);
         if let Some(caps) = &sink_caps {
             args.push(caps.clone());
             args.push("!".into());
@@ -667,9 +674,74 @@ impl Drop for GstEncoder {
     }
 }
 
+/// 返回与采集侧紧致平面缓冲布局一致的 `rawvideoparse` 属性参数。
+/// GStreamer `rawvideoparse` 默认按 4 字节对齐行步长（`GST_ROUND_UP_4(width)`），
+/// 若不显式指定 `plane-strides` / `plane-offsets` / `frame-size`，当编码宽度
+/// 不是 4 的倍数（如 1898×1080）时会出现逐行斜向错位与逐帧偏移晃动。
+fn rawvideoparse_layout_args(fmt: PixelFormat, width: u32, height: u32) -> [String; 3] {
+    let w = width as usize;
+    let h = height as usize;
+    let total = fmt.frame_len(width, height);
+    match fmt {
+        PixelFormat::Nv12 => {
+            let y_bytes = w * h;
+            [
+                format!("plane-strides=<{w},{w}>"),
+                format!("plane-offsets=<0,{y_bytes}>"),
+                format!("frame-size={total}"),
+            ]
+        }
+        PixelFormat::Yuv444 => {
+            let plane = w * h;
+            [
+                format!("plane-strides=<{w},{w},{w}>"),
+                format!("plane-offsets=<0,{plane},{}>", plane * 2),
+                format!("frame-size={total}"),
+            ]
+        }
+        PixelFormat::P010 => {
+            let row = w * 2;
+            let y_bytes = row * h;
+            [
+                format!("plane-strides=<{row},{row}>"),
+                format!("plane-offsets=<0,{y_bytes}>"),
+                format!("frame-size={total}"),
+            ]
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rawvideoparse_layout_args_uses_packed_strides_for_non_mod4_width() {
+        assert_eq!(
+            rawvideoparse_layout_args(PixelFormat::Nv12, 1898, 1080),
+            [
+                "plane-strides=<1898,1898>".to_string(),
+                "plane-offsets=<0,2049840>".to_string(),
+                "frame-size=3074760".to_string(),
+            ]
+        );
+        assert_eq!(
+            rawvideoparse_layout_args(PixelFormat::Yuv444, 1898, 1080),
+            [
+                "plane-strides=<1898,1898,1898>".to_string(),
+                "plane-offsets=<0,2049840,4099680>".to_string(),
+                "frame-size=6149520".to_string(),
+            ]
+        );
+        assert_eq!(
+            rawvideoparse_layout_args(PixelFormat::P010, 1898, 1080),
+            [
+                "plane-strides=<3796,3796>".to_string(),
+                "plane-offsets=<0,4099680>".to_string(),
+                "frame-size=6149520".to_string(),
+            ]
+        );
+    }
 
     #[test]
     fn drain_complete_aus_splits_sps_idr_and_p_slices() {

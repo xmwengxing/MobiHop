@@ -262,13 +262,40 @@ fn should_attach_input_desktop(input_name: &str, can_access_secure_desktop: bool
 
 /// 供采集线程在 `SYSTEM` 模式下无条件重新附着到当前允许的输入桌面（`Default` 或 `Winlogon`），
 /// 防止登录切换瞬间受 250ms 节流影响仍挂在旧桌面上导致重建采集失败。
-pub fn ensure_capture_thread_desktop() {
+/// 返回 `true` 表示当前线程已确认附着到最新输入桌面；返回 `false` 时调用方应上报瞬态
+/// `AccessLost`，交由采集监督线程销毁旧线程并在全新的 OS 线程上重建。
+pub fn ensure_capture_thread_desktop() -> bool {
     if !crate::win::session::current_process_is_system() {
-        return;
+        return true;
     }
-    if let Some(a) = api() {
-        let _ = reattach_thread_on_input_desktop(a);
+    let Some(a) = api() else {
+        crate::log_diag("[rd-capture] ensure_capture_thread_desktop: user32 api unavailable");
+        return false;
+    };
+    let Some(input_name) = crate::win::dxgi::input_desktop_name() else {
+        crate::log_diag(
+            "[rd-capture] ensure_capture_thread_desktop: input_desktop_name unavailable",
+        );
+        return false;
+    };
+    if !reattach_thread_on_input_desktop(a) {
+        let err = unsafe { windows::Win32::Foundation::GetLastError().0 };
+        let thread_name = crate::win::dxgi::thread_desktop_name();
+        crate::log_diag(&format!(
+            "[rd-capture] SetThreadDesktop failed input={input_name} thread={thread_name:?} win32_err={err}"
+        ));
+        return false;
     }
+    let thread_name = crate::win::dxgi::thread_desktop_name();
+    let matched = thread_name
+        .as_deref()
+        .is_some_and(|n| n.eq_ignore_ascii_case(&input_name));
+    if !matched {
+        crate::log_diag(&format!(
+            "[rd-capture] thread desktop mismatch after reattach input={input_name} thread={thread_name:?}"
+        ));
+    }
+    matched
 }
 
 /// 强制重新附着当前线程到最新活跃输入桌面（释放旧桌面句柄，防止锁屏/UAC/息屏后输入永久失效）。

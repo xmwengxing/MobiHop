@@ -1,4 +1,4 @@
-/* 远程桌面插件 UI — RD21 (v0.11.88)，独立窗左导航四页重写。
+/* 远程桌面插件 UI — RD21 (v0.11.91)，独立窗左导航四页重写。
  *
  * 1. 回应宿主 plugin.hello / plugin.ping 握手；host.ready 后读配置并自动按设置启被控（D6）；
  * 2. 左导航四页：桌面墙（收藏巡检，单击观看 / 双击控制）、设备（组网列表直控 + 入站会话卡片）、
@@ -165,6 +165,7 @@
     credFor: null, // 展开凭据框的设备 IP
     lastAuth: {}, // 最近一次成功连接使用的凭据（仅内存保存，用于电源动作回退）
     credDraft: { mode: "access_password", username: "", password: "" },
+    hostKeyConfirm: null, // {ip, name, options, raw}
     powerConfirm: null, // {ip, action}
     inboundConfirm: null, // inbound session id
     hostStopConfirm: false,
@@ -254,6 +255,9 @@
     const text = String(message || "");
     if (text.includes("连接超时")) {
       return text;
+    }
+    if (text.includes("host_key_changed")) {
+      return "对端主机指纹已变更（常见于重装、升级或切换系统登录态）；如确认仍是同一台设备，请在设备卡片上点击「信任新指纹并重连」。";
     }
     if (text.includes("mesh_trust_rejected")) {
       return "对方没有信任直连（未开启组网互信或本机不在其信任集），请改用访问密码/系统账号连接。";
@@ -619,6 +623,9 @@
     } else {
       args.authMode = "mesh_trusted";
     }
+    if (opts.trustNewHostKey) {
+      args.trustNewHostKey = true;
+    }
     // 主控端「初始画质预设」：非只读预览的连接把设置里的档位随建连请求发给 Host，
     // 握手后由查看器立即应用，而不是沿用被控端启动时的分辨率。
     if (!opts.watchOnly) {
@@ -681,6 +688,7 @@
         return;
       }
       state.credDraft.password = "";
+      if (state.hostKeyConfirm && state.hostKeyConfirm.ip === ip) state.hostKeyConfirm = null;
       if (cred) state.lastAuth[ip] = { authMode: cred.mode || "access_password", username: cred.username || "", password: cred.password || "" };
       if (opened) {
         if (nativeWindow) {
@@ -710,6 +718,11 @@
         showActionMsg("", state.page === "wall"
           ? "对方未信任直连，请到「设备」页填写访问密码或系统账号后连接。"
           : "对方未信任直连，请在下方填写凭据后连接。");
+      } else if (raw.includes("host_key_changed")) {
+        state.hostKeyConfirm = { ip, name, options: opts, raw };
+        showActionMsg("", state.page === "wall"
+          ? "对端主机指纹已变更，请到「设备」页确认后点击「信任新指纹并重连」。"
+          : (explained || raw));
       } else {
         showActionMsg("", explained || raw);
       }
@@ -728,7 +741,7 @@
       ? "宿主已连接 · 协议 v" + (state.protocol || "?") + (state.nodeRunning ? " · 节点运行中" : " · 节点未运行")
       : "等待宿主握手…";
     $("plugin-version").textContent =
-      "v" + ((state.plugin && state.plugin.version) || "0.11.88") +
+      "v" + ((state.plugin && state.plugin.version) || "0.11.91") +
       (state.plugin ? " · " + (state.plugin.state === "enabled" ? "已启用" : String(state.plugin.state || "")) : "");
     $("local-vip").textContent = state.virtualIp || "—";
     $("inbound-count").textContent = String(inboundSessions().length);
@@ -1235,6 +1248,23 @@
         actions.appendChild(star);
       }
       row.appendChild(actions);
+
+      // 主机指纹变更二次确认条（用户显式确认后覆盖 known-hosts.json 并重连）
+      if (state.hostKeyConfirm && state.hostKeyConfirm.ip === ip) {
+        const confirm = state.hostKeyConfirm;
+        const menu = el("div", "power-menu");
+        menu.appendChild(el("span", null, name + " 的主机 TLS 指纹已变更（常见于重装、升级或切换系统登录态）。若确认仍是同一台设备，可更新本地记录并重连。"));
+        menu.appendChild(smallBtn("信任新指纹并重连", "danger", busy, () => {
+          const prevOpts = confirm.options || {};
+          state.hostKeyConfirm = null;
+          void openPeerViewer(peer, { ...prevOpts, trustNewHostKey: true });
+        }));
+        menu.appendChild(smallBtn("取消", "ghost", false, () => {
+          state.hostKeyConfirm = null;
+          renderDevices();
+        }));
+        row.appendChild(menu);
+      }
 
       // 电源二次确认条
       if (state.powerConfirm && state.powerConfirm.ip === ip && !state.powerConfirm.action) {

@@ -213,7 +213,7 @@ pub async fn upgrade_plugin(
         Source::Files(files) => lifecycle.upgrade_upload(&files),
     }
     .map_err(lifecycle_error)?;
-    after_upgrade_restart(&state, &id, &outcome.plugin);
+    after_upgrade_restart(&state, &id, &outcome.plugin).await;
     let response = mutation(&state, "upgrade", outcome);
     Ok(Json(response))
 }
@@ -327,7 +327,7 @@ pub async fn disable_plugin(
     let lifecycle = require_lifecycle(&state)?;
     // H-5：先停 Companion（触发其 `shutdown` 清理 detached 后台服务），再落盘停用。
     // 停用失败时 Companion 会在下次调用按需重新拉起，不影响插件可用性。
-    state.plugins.stop_native(&id);
+    state.plugins.stop_native_async(&id).await;
     let outcome = lifecycle.disable(&id).map_err(lifecycle_error)?;
     Ok(Json(mutation(&state, "disable", outcome)))
 }
@@ -355,7 +355,7 @@ pub async fn remove_plugin(
         .get(&id)
         .map_err(lifecycle_error)?
         .ok_or_else(|| ApiError::NotFound(format!("plugin {id} is not installed")))?;
-    state.plugins.stop_native(&id);
+    state.plugins.stop_native_async(&id).await;
     lifecycle.remove(&id).map_err(lifecycle_error)?;
     announce(&state, "remove", &plugin);
     Ok(Json(PluginRemoveResponse { removed: id }))
@@ -504,8 +504,12 @@ pub(crate) fn mutation(
 /// 升级完成后的统一收尾：停掉旧版本 Native Companion（避免页面显示新版本但后台仍跑旧进程），
 /// 并在插件仍启用时为远程桌面 / 文件传输拉起新版被控端。
 /// `/upgrade`、内置目录升级与插件索引升级共用，避免索引升级漏停旧进程。
-pub(crate) fn after_upgrade_restart(state: &Arc<ApiState>, id: &str, plugin: &InstalledPlugin) {
-    state.plugins.stop_native(id);
+pub(crate) async fn after_upgrade_restart(
+    state: &Arc<ApiState>,
+    id: &str,
+    plugin: &InstalledPlugin,
+) {
+    state.plugins.stop_native_async(id).await;
     if plugin.state == mhop_plugin::PluginState::Enabled {
         if id == "com.mobihop.remote-desktop" {
             crate::plugin_ui::spawn_remote_desktop_autostart(state.clone());

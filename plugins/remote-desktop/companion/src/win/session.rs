@@ -109,6 +109,37 @@ enum LaunchTarget {
     SystemConsole(u32),
 }
 
+/// 查询指定会话当前是否已有已登录用户令牌（冷开机 LogonUI 界面返回 `false`）。
+pub fn session_has_user_token(session_id: u32) -> bool {
+    let mut token = HANDLE::default();
+    let ok = unsafe { WTSQueryUserToken(session_id, &mut token) }.is_ok();
+    if ok && !token.is_invalid() && !token.0.is_null() {
+        unsafe {
+            let _ = CloseHandle(token);
+        }
+    }
+    ok
+}
+
+fn should_handback_to_user_session(
+    has_user_token: bool,
+    locked: bool,
+    input_desktop: Option<&str>,
+) -> bool {
+    has_user_token && !locked && input_desktop.is_some_and(|n| n.eq_ignore_ascii_case("default"))
+}
+
+/// 仅当控制台已登录（可取到用户令牌）、未锁屏且当前输入桌面是 `Default` 时，
+/// `SYSTEM` 登录代理才应退出交回最小权限用户态进程。冷开机 LogonUI 阶段
+/// `WTSSessionInfoEx` 不报 `WTS_SESSIONSTATE_LOCK`，必须结合令牌与桌面名判断，
+/// 防止每 15 秒无意义重启循环。
+pub fn session_ready_for_user_handback(session_id: u32) -> bool {
+    let has_token = session_has_user_token(session_id);
+    let locked = has_token && session_is_locked(session_id);
+    let desktop = crate::win::dxgi::input_desktop_name();
+    should_handback_to_user_session(has_token, locked, desktop.as_deref())
+}
+
 /// 通过 `WTSSessionInfoEx` 判断会话是否处于锁屏态（`WTS_SESSIONSTATE_LOCK == 0`）。
 /// 查询失败时保守返回 `false`，避免误杀正常的用户态会话。
 pub fn session_is_locked(session_id: u32) -> bool {
@@ -696,13 +727,98 @@ fn record_last_user_data_dir(machine_dir: &std::path::Path, user_dir: &str) {
     }
 }
 
+fn copy_file_atomic(src: &std::path::Path, dst: &std::path::Path) {
+    let Some(parent) = dst.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let Ok(bytes) = std::fs::read(src) else {
+        return;
+    };
+    let tmp = dst.with_extension(format!("json.tmp-{}", std::process::id()));
+    if std::fs::write(&tmp, &bytes).is_ok() {
+        if std::fs::rename(&tmp, dst).is_err() {
+            let _ = std::fs::copy(&tmp, dst);
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// 在机器级目录（`%ProgramData%\MobiHop\remote-desktop`）与用户/代理目录之间
+/// 原子同步 `host-identity.json`（及缺失时的 `host-autostart.json`），确保冷开机
+/// 首次启动与首次用户登录看到同一份 TLS 身份证书指纹，不再出现 `host_key_changed`。
+fn sync_machine_host_identity(machine_dir: &std::path::Path, target_dir: &std::path::Path) {
+    if target_dir == machine_dir {
+        return;
+    }
+    let machine_id = machine_dir.join("host-identity.json");
+    let target_id = target_dir.join("host-identity.json");
+    match (target_id.is_file(), machine_id.is_file()) {
+        (true, false) => copy_file_atomic(&target_id, &machine_id),
+        (false, true) => copy_file_atomic(&machine_id, &target_id),
+        _ => {}
+    }
+    let machine_auto = machine_dir.join("host-autostart.json");
+    let target_auto = target_dir.join("host-autostart.json");
+    if !target_auto.is_file() && machine_auto.is_file() {
+        copy_file_atomic(&machine_auto, &target_auto);
+    }
+}
+
+/// 冷开机且尚无 `last-user-data-dir.txt` 指针时，扫描 `C:\Users\*` 查找已有
+/// `host-identity.json` 的真实用户目录（优先同时含 `host-autostart.json`，其次取最新修改时间）。
+fn scan_existing_user_data_dir(users_root: Option<&std::path::Path>) -> Option<String> {
+    let root = users_root?;
+    let entries = std::fs::read_dir(root).ok()?;
+    let mut best: Option<(bool, std::time::SystemTime, std::path::PathBuf)> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_s = name.to_string_lossy();
+        if ["public", "default", "default user", "all users"]
+            .iter()
+            .any(|skip| name_s.eq_ignore_ascii_case(skip))
+        {
+            continue;
+        }
+        let dir = entry
+            .path()
+            .join("AppData")
+            .join("Local")
+            .join("MobiHop")
+            .join("remote-desktop");
+        let id_path = dir.join("host-identity.json");
+        let Ok(meta) = std::fs::metadata(&id_path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let has_auto = dir.join("host-autostart.json").is_file();
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        let better = match &best {
+            None => true,
+            Some((best_auto, best_mtime, _)) => (has_auto, mtime) > (*best_auto, *best_mtime),
+        };
+        if better {
+            best = Some((has_auto, mtime, dir));
+        }
+    }
+    best.map(|(_, _, p)| p.to_string_lossy().into_owned())
+}
+
 /// 解析 `SYSTEM` 控制台登录代理应使用的共享数据目录（纯逻辑，便于单测）：
 /// 1) 当前已登录锁屏会话的 `<LOCALAPPDATA>\MobiHop\remote-desktop`；
 /// 2) 冷开机尚未登录时，回退 `last-user-data-dir.txt` 中记录且存在的目录；
-/// 3) 全新装机无记录时回退 `%ProgramData%\MobiHop\remote-desktop`。
+/// 3) 尚无指针文件（首次从旧版升级后冷开机）时，扫描 `C:\Users\*\AppData\Local\MobiHop\remote-desktop`；
+/// 4) 全新装机无任何用户目录时回退 `%ProgramData%\MobiHop\remote-desktop`。
 fn resolve_system_console_data_dir_with(
     locked_session_dir: Option<String>,
     machine_dir: &std::path::Path,
+    users_root: Option<&std::path::Path>,
 ) -> String {
     if let Some(dir) = locked_session_dir {
         let trimmed = dir.trim();
@@ -716,13 +832,26 @@ fn resolve_system_console_data_dir_with(
             return trimmed.to_string();
         }
     }
+    if let Some(scanned) = scan_existing_user_data_dir(users_root) {
+        return scanned;
+    }
     machine_dir.to_string_lossy().into_owned()
+}
+
+fn default_users_root() -> Option<std::path::PathBuf> {
+    let sys_drive = std::env::var_os("SystemDrive")
+        .filter(|v| !v.is_empty())
+        .map(|v| format!("{}\\", v.to_string_lossy().trim_end_matches('\\')))
+        .unwrap_or_else(|| r"C:\".to_string());
+    let path = std::path::PathBuf::from(sys_drive).join("Users");
+    path.is_dir().then_some(path)
 }
 
 fn resolve_system_console_data_dir(session_id: u32) -> String {
     let locked = unsafe { shared_data_dir_for_locked_session(session_id) };
     let machine_dir = machine_data_dir();
-    resolve_system_console_data_dir_with(locked, &machine_dir)
+    let users_root = default_users_root();
+    resolve_system_console_data_dir_with(locked, &machine_dir, users_root.as_deref())
 }
 
 /// 当以 `SYSTEM` 代理接管一个已登录但锁屏的用户会话时，提取该用户的
@@ -912,12 +1041,15 @@ pub fn relaunch_in_interactive_session() -> Result<(), String> {
         // - UserSession：记录该用户的数据目录到 ProgramData 指针文件，供下次冷开机未登录时复用 TLS 指纹与配置；
         // - SystemConsole：依次复用锁屏会话目录 → 上次用户目录 → ProgramData 机器目录。
         let mut extra_overlays: Vec<(String, String)> = Vec::new();
+        let machine_dir = machine_data_dir();
         if is_system_console {
             let dir = resolve_system_console_data_dir(session_id);
+            sync_machine_host_identity(&machine_dir, std::path::Path::new(&dir));
             eprintln!("[rd] SYSTEM Winlogon 代理复用数据目录：{dir}");
             extra_overlays.push(("MRD_DATA_DIR".into(), dir));
         } else if let Some(user_dir) = shared_data_dir_for_locked_session(session_id) {
-            record_last_user_data_dir(&machine_data_dir(), &user_dir);
+            record_last_user_data_dir(&machine_dir, &user_dir);
+            sync_machine_host_identity(&machine_dir, std::path::Path::new(&user_dir));
         }
         let merged_env = build_interactive_env_block(primary.get(), &extra_overlays);
         let env_arg = merged_env.as_ref().map(|b| b.as_ptr() as *const _);
@@ -1306,28 +1438,141 @@ mod pick_session_tests {
 
         // 1) No locked session, no pointer file -> falls back to machine dir.
         assert_eq!(
-            resolve_system_console_data_dir_with(None, &machine),
+            resolve_system_console_data_dir_with(None, &machine, None),
             machine.to_string_lossy()
         );
         // 2) Pointer file points to an existing dir -> reuses last user dir on cold boot.
         record_last_user_data_dir(&machine, &last_user.to_string_lossy());
         assert_eq!(
-            resolve_system_console_data_dir_with(None, &machine),
+            resolve_system_console_data_dir_with(None, &machine, None),
             last_user.to_string_lossy()
         );
         // 3) Locked session dir takes highest precedence over pointer file.
         assert_eq!(
             resolve_system_console_data_dir_with(
                 Some(locked_user.to_string_lossy().into_owned()),
-                &machine
+                &machine,
+                None
             ),
             locked_user.to_string_lossy()
         );
         // 4) Stale pointer file -> falls back to machine dir.
         record_last_user_data_dir(&machine, &tmp.join("missing").to_string_lossy());
         assert_eq!(
-            resolve_system_console_data_dir_with(None, &machine),
+            resolve_system_console_data_dir_with(None, &machine, None),
             machine.to_string_lossy()
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn should_handback_to_user_session_blocks_cold_boot_logonui() {
+        use super::should_handback_to_user_session;
+        assert!(!should_handback_to_user_session(
+            false,
+            false,
+            Some("Winlogon")
+        ));
+        assert!(!should_handback_to_user_session(
+            false,
+            false,
+            Some("Default")
+        ));
+        assert!(!should_handback_to_user_session(
+            true,
+            true,
+            Some("Default")
+        ));
+        assert!(!should_handback_to_user_session(
+            true,
+            false,
+            Some("Winlogon")
+        ));
+        assert!(!should_handback_to_user_session(true, false, None));
+        assert!(should_handback_to_user_session(
+            true,
+            false,
+            Some("Default")
+        ));
+        assert!(should_handback_to_user_session(
+            true,
+            false,
+            Some("default")
+        ));
+    }
+
+    #[test]
+    fn resolve_system_console_data_dir_scans_existing_users_before_machine_fallback() {
+        use super::resolve_system_console_data_dir_with;
+        let tmp = std::env::temp_dir().join(format!(
+            "mrd-sess-scan-test-{}-{}",
+            std::process::id(),
+            crate::session::now_epoch_ms()
+        ));
+        let machine = tmp.join("machine");
+        let users = tmp.join("Users");
+        let pub_dir = users
+            .join("Public")
+            .join("AppData")
+            .join("Local")
+            .join("MobiHop")
+            .join("remote-desktop");
+        let alice_dir = users
+            .join("Alice")
+            .join("AppData")
+            .join("Local")
+            .join("MobiHop")
+            .join("remote-desktop");
+        let bob_dir = users
+            .join("Bob")
+            .join("AppData")
+            .join("Local")
+            .join("MobiHop")
+            .join("remote-desktop");
+        std::fs::create_dir_all(&pub_dir).unwrap();
+        std::fs::create_dir_all(&alice_dir).unwrap();
+        std::fs::create_dir_all(&bob_dir).unwrap();
+        std::fs::write(pub_dir.join("host-identity.json"), "pub").unwrap();
+        std::fs::write(alice_dir.join("host-identity.json"), "alice").unwrap();
+        std::fs::write(bob_dir.join("host-identity.json"), "bob").unwrap();
+        std::fs::write(bob_dir.join("host-autostart.json"), "{}").unwrap();
+
+        let got = resolve_system_console_data_dir_with(None, &machine, Some(&users));
+        assert_eq!(got, bob_dir.to_string_lossy());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sync_machine_host_identity_keeps_cert_consistent_between_cold_boot_and_user_login() {
+        use super::sync_machine_host_identity;
+        let tmp = std::env::temp_dir().join(format!(
+            "mrd-sess-sync-test-{}-{}",
+            std::process::id(),
+            crate::session::now_epoch_ms()
+        ));
+        let machine = tmp.join("machine");
+        let user_a = tmp.join("user-a");
+        let user_b = tmp.join("user-b");
+        std::fs::create_dir_all(&user_a).unwrap();
+        std::fs::write(user_a.join("host-identity.json"), "cert-a").unwrap();
+
+        // User A -> machine
+        sync_machine_host_identity(&machine, &user_a);
+        assert_eq!(
+            std::fs::read_to_string(machine.join("host-identity.json")).unwrap(),
+            "cert-a"
+        );
+
+        // Machine -> new User B
+        std::fs::write(machine.join("host-autostart.json"), "{\"ok\":true}").unwrap();
+        sync_machine_host_identity(&machine, &user_b);
+        assert_eq!(
+            std::fs::read_to_string(user_b.join("host-identity.json")).unwrap(),
+            "cert-a"
+        );
+        assert_eq!(
+            std::fs::read_to_string(user_b.join("host-autostart.json")).unwrap(),
+            "{\"ok\":true}"
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }

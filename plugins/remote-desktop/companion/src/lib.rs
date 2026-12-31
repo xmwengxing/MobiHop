@@ -1272,6 +1272,15 @@ impl Companion {
                 None => return tool_error("invalid_arguments", "watchOnly must be a boolean"),
             },
         };
+        let trust_new_host_key = match args.get("trustNewHostKey") {
+            None | Some(Value::Null) => false,
+            Some(v) => match v.as_bool() {
+                Some(b) => b,
+                None => {
+                    return tool_error("invalid_arguments", "trustNewHostKey must be a boolean")
+                }
+            },
+        };
         if let Err((_, msg)) = self.admit_viewer_with_role(&format!("{host}:{port}"), !watch_only) {
             // RD21.21：同 IP 旧会话无浏览器（窗口已关）直接替换，不再挡重连。
             let replaced =
@@ -1293,6 +1302,7 @@ impl Companion {
             username,
             mode: auth_mode,
             watch_only,
+            trust_new_host_key,
         };
         match self.rt.block_on(viewer::open_viewer_direct(
             host,
@@ -1694,6 +1704,7 @@ impl Companion {
             username,
             mode: auth_mode,
             watch_only: false,
+            trust_new_host_key: false,
         };
         match self.rt.block_on(viewer::open_viewer_direct(
             host,
@@ -2586,6 +2597,7 @@ fn tool_definitions() -> Value {
                         "password": {"type": "string", "minLength": 1, "description": "Required unless authMode=mesh_trusted."},
                         "authMode": {"type": "string", "enum": ["access_password", "device_account", "mesh_trusted"], "description": "Which credential to use. Default access_password (device access password). device_account = the controlled machine's operating-system account and password. mesh_trusted = credential-less mesh-trust direct control (password must be omitted)."},
                         "watchOnly": {"type": "boolean", "description": "RD21: view-only session; the host never grants input control to this session. Default false."},
+                        "trustNewHostKey": {"type": "boolean", "description": "Explicitly accept and overwrite a changed peer TLS SPKI fingerprint in known-hosts.json after user confirmation. Default false."},
                         "username": {"type": "string", "minLength": 1, "description": "Operating-system account of the controlled machine. Required when authMode=device_account, rejected otherwise."},
                         "transport": {"type": "string", "enum": ["quic", "tcp"]},
                         "windowMode": {"type": "string", "enum": ["native", "app", "browser", "none"]},
@@ -3732,5 +3744,26 @@ mod tests {
             .find(|t| t["name"] == "desktop_host_settings_update")
             .unwrap();
         assert_eq!(upd["inputSchema"]["properties"]["preset"]["type"], "string");
+    }
+
+    #[test]
+    fn trust_new_host_key_is_validated_and_exposed_in_schema() {
+        let mut c = Companion::new();
+        let bad = rpc(
+            &mut c,
+            json!({"jsonrpc":"2.0","id":114,"method":"tools/call","params":{"name":"desktop_viewer_connect","arguments":{"host":"127.0.0.1","port":1,"authMode":"mesh_trusted","windowMode":"none","trustNewHostKey":"yes"}}}),
+        );
+        assert_eq!(bad["result"]["code"], "invalid_arguments", "{bad}");
+        let defs = tool_definitions();
+        let t = defs["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "desktop_viewer_connect")
+            .unwrap();
+        assert_eq!(
+            t["inputSchema"]["properties"]["trustNewHostKey"]["type"],
+            "boolean"
+        );
     }
 }

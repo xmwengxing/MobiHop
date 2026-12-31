@@ -521,18 +521,83 @@ pub fn run_dynamic(
             controls.clone(),
         );
         std::thread::Builder::new()
-            .name("mrd-capture".into())
+            .name("mrd-capture-sup".into())
             .spawn(move || {
-                capture_loop(
-                    cfg,
-                    first_source,
-                    make_source,
-                    shared,
-                    queue,
-                    stop,
-                    keyframe_req,
-                    ctrls,
-                )
+                let mut cur_source: Option<Box<dyn FrameSource>> = Some(first_source);
+                let mut cur_make = make_source;
+                let mut cur_gen = 0u64;
+                let mut cur_blocked_since: Option<Instant> = None;
+                let mut cur_backoff = Duration::from_millis(100);
+                let mut last_recover_log: Option<Instant> = None;
+                loop {
+                    let (shared_w, queue_w, stop_w, kf_w, ctrls_w) = (
+                        shared.clone(),
+                        queue.clone(),
+                        stop.clone(),
+                        keyframe_req.clone(),
+                        ctrls.clone(),
+                    );
+                    let worker = std::thread::Builder::new()
+                        .name("mrd-capture".into())
+                        .spawn(move || {
+                            capture_loop(
+                                cfg,
+                                cur_source,
+                                cur_make,
+                                shared_w,
+                                queue_w,
+                                stop_w,
+                                kf_w,
+                                ctrls_w,
+                                cur_gen,
+                                cur_blocked_since,
+                                cur_backoff,
+                                last_recover_log,
+                            )
+                        });
+                    let exit = match worker {
+                        Ok(handle) => match handle.join() {
+                            Ok(exit) => exit,
+                            Err(_) => {
+                                fail(
+                                    &shared,
+                                    &stop,
+                                    PipelineError::Internal("capture thread panicked".into()),
+                                );
+                                break;
+                            }
+                        },
+                        Err(e) => {
+                            fail(&shared, &stop, PipelineError::Internal(e.to_string()));
+                            break;
+                        }
+                    };
+                    match exit {
+                        CaptureExit::Done => break,
+                        #[cfg(windows)]
+                        CaptureExit::Respawn {
+                            make_source,
+                            generation,
+                            blocked_since,
+                            backoff,
+                            last_log,
+                        } => {
+                            if stop.load(Ordering::Relaxed) {
+                                if let Some(since) = blocked_since {
+                                    shared.stats.lock().unwrap().capture_blocked_ms +=
+                                        since.elapsed().as_millis() as u64;
+                                }
+                                break;
+                            }
+                            cur_source = None;
+                            cur_make = make_source;
+                            cur_gen = generation;
+                            cur_blocked_since = blocked_since;
+                            cur_backoff = backoff;
+                            last_recover_log = last_log;
+                        }
+                    }
+                }
             })
             .map_err(|e| PipelineError::Internal(e.to_string()))?
     };
@@ -712,22 +777,38 @@ fn sleep_unless_stopped(stop: &AtomicBool, dur: Duration) -> bool {
     }
 }
 
+enum CaptureExit {
+    Done,
+    #[cfg(windows)]
+    Respawn {
+        make_source: SourceFactory,
+        generation: u64,
+        blocked_since: Option<Instant>,
+        backoff: Duration,
+        last_log: Option<Instant>,
+    },
+}
+
 #[allow(clippy::too_many_arguments)]
 fn capture_loop(
     _cfg: PipelineConfig,
-    mut source: Box<dyn FrameSource>,
+    mut source: Option<Box<dyn FrameSource>>,
     mut make_source: SourceFactory,
     shared: Arc<Shared>,
     queue: Arc<DropOldestQueue<Nv12Frame>>,
     stop: Arc<AtomicBool>,
     keyframe_req: Arc<AtomicBool>,
     controls: Arc<DynamicStreamControls>,
-) {
+    mut generation: u64,
+    mut blocked_since: Option<Instant>,
+    mut backoff: Duration,
+    mut last_recover_log: Option<Instant>,
+) -> CaptureExit {
     let mut next_tick = Instant::now();
-    let mut blocked_since: Option<Instant> = None;
-    let mut backoff = Duration::from_millis(100);
+    #[cfg(windows)]
+    let seen_display_seq = controls.display_switch_seq.load(Ordering::Acquire);
+    #[cfg(not(windows))]
     let mut seen_display_seq = controls.display_switch_seq.load(Ordering::Acquire);
-    let mut generation = 0u64;
     #[cfg(windows)]
     let allow_gpu = std::env::var_os("MRD_DISABLE_GPU_PIPELINE").is_none();
     let mut seen_reconfig_seq = controls.encoder_reconfigure_seq.load(Ordering::Acquire);
@@ -739,16 +820,85 @@ fn capture_loop(
     let mut idle_poll = false;
 
     while !stop.load(Ordering::Relaxed) {
+        if source.is_none() {
+            match make_source() {
+                Ok(new_source) => {
+                    if let Some(since) = blocked_since.take() {
+                        shared.stats.lock().unwrap().capture_blocked_ms +=
+                            since.elapsed().as_millis() as u64;
+                    }
+                    controls.capture_blocked.store(false, Ordering::Release);
+                    keyframe_req.store(true, Ordering::Release);
+                    source = Some(new_source);
+                    cached_nv12 = None;
+                    last_emitted_at = None;
+                    consecutive_unchanged = 0;
+                    backoff = Duration::from_millis(100);
+                    next_tick = Instant::now();
+                    crate::log_diag(&format!(
+                        "[rd-capture] capture source recovered (gen={generation})"
+                    ));
+                }
+                Err(e2) if is_transient_source_error(&e2) => {
+                    controls.capture_blocked.store(true, Ordering::Release);
+                    blocked_since.get_or_insert_with(Instant::now);
+                    {
+                        let mut stats = shared.stats.lock().unwrap();
+                        stats.last_capture_error = Some(format!("{}: {e2}", e2.code()));
+                    }
+                    if last_recover_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
+                        last_recover_log = Some(Instant::now());
+                        crate::log_diag(&format!(
+                            "[rd-capture] make_source transient error ({}): {e2}",
+                            e2.code()
+                        ));
+                    }
+                    if sleep_unless_stopped(stop.as_ref(), backoff) {
+                        break;
+                    }
+                    backoff = (backoff * 2).min(Duration::from_secs(1));
+                    #[cfg(windows)]
+                    return CaptureExit::Respawn {
+                        make_source,
+                        generation,
+                        blocked_since,
+                        backoff,
+                        last_log: last_recover_log,
+                    };
+                    #[cfg(not(windows))]
+                    continue;
+                }
+                Err(e2) => {
+                    fail(&shared, &stop, PipelineError::Capture(e2));
+                    if let Some(since) = blocked_since.take() {
+                        shared.stats.lock().unwrap().capture_blocked_ms +=
+                            since.elapsed().as_millis() as u64;
+                    }
+                    return CaptureExit::Done;
+                }
+            }
+        }
         let cur_seq = controls.display_switch_seq.load(Ordering::Acquire);
         if cur_seq != seen_display_seq {
-            seen_display_seq = cur_seq;
-            if let Ok(new_source) = make_source() {
-                source = new_source;
-                generation = generation.wrapping_add(2);
+            // 先释放旧采集源再创建新采集源，避免同一输出同时持有两份 DXGI Duplication。
+            drop(source.take());
+            generation = generation.wrapping_add(2);
+            #[cfg(windows)]
+            return CaptureExit::Respawn {
+                make_source,
+                generation,
+                blocked_since,
+                backoff: Duration::from_millis(100),
+                last_log: last_recover_log,
+            };
+            #[cfg(not(windows))]
+            {
+                seen_display_seq = cur_seq;
                 cached_nv12 = None;
                 last_emitted_at = None;
                 consecutive_unchanged = 0;
                 next_tick = Instant::now();
+                continue;
             }
         }
         let fps = controls.target_fps.load(Ordering::Relaxed).clamp(1, 144);
@@ -780,7 +930,8 @@ fn capture_loop(
             }
         }
         let capture_start = Instant::now();
-        source.set_hide_video_cursor(controls.hide_video_cursor.load(Ordering::Relaxed));
+        let src_ref = source.as_mut().expect("source present");
+        src_ref.set_hide_video_cursor(controls.hide_video_cursor.load(Ordering::Relaxed));
         // 事件驱动短等 VBlank（2–6ms）：若 DWM 刚好在拍点后 1–2ms 提交新帧，立即唤醒不再白等一整帧；
         // 同时仍由 next_tick 严格约束 target_fps 上限，避免高刷屏超出设定帧率。
         let vblank_wait_ms = if consecutive_unchanged > 0 {
@@ -793,15 +944,15 @@ fn capture_loop(
             let gpu_ok = allow_gpu
                 && !shared.disable_gpu.load(Ordering::Acquire)
                 && *controls.encoder_preference.lock().unwrap() != EncoderPreference::Software;
-            source
+            src_ref
                 .gpu_mode(gpu_ok)
-                .and_then(|_| source.next_frame(vblank_wait_ms))
+                .and_then(|_| src_ref.next_frame(vblank_wait_ms))
         };
         #[cfg(not(windows))]
-        let status = source.next_frame(vblank_wait_ms);
+        let status = src_ref.next_frame(vblank_wait_ms);
         shared.capture_ms.record(capture_start.elapsed());
 
-        if let Some(cur) = source.take_cursor_shape() {
+        if let Some(cur) = src_ref.take_cursor_shape() {
             if let Some(tx) = controls.cursor_tx.lock().unwrap().as_ref() {
                 let _ = tx.try_send(cur);
             }
@@ -815,12 +966,13 @@ fn capture_loop(
                 }
                 backoff = Duration::from_millis(100);
                 let now = Instant::now();
-                if !source.has_frame() {
+                let src_ro = source.as_ref().expect("source present");
+                if !src_ro.has_frame() {
                     // 还没拿到过任何画面：继续等，不发黑帧。
                     next_tick = now + interval;
                     continue;
                 }
-                let frame = source.frame();
+                let frame = src_ro.frame();
                 let max_w = controls.target_max_width.load(Ordering::Relaxed).max(320);
                 let max_h = controls.target_max_height.load(Ordering::Relaxed).max(240);
                 let (w, h) = fit_even(frame.width, frame.height, max_w, max_h);
@@ -866,11 +1018,11 @@ fn capture_loop(
                     PixelFormat::from_code(controls.pixel_format.load(Ordering::Relaxed));
                 // Phase 1：HDR 源（scRGB FP16 或 10 位帧）才允许 P010 透传；源为 SDR 或编码
                 // 不是 HEVC 时自动复位为 NV12（HEVC 10 位能力只挂在 HEVC 上）。
-                let hdr10 = source.frame10();
+                let hdr10 = src_ro.frame10();
                 // GPU 直通采集时像素留在 D3D11 纹理里，BgraFrame::scrgb/frame10 均为空；
                 // 需要检查采集纹理本身是否为 HDR 格式（FP16 scRGB / R10G10B10A2）。
                 #[cfg(windows)]
-                let gpu_texture_hdr = source.texture().is_some() && source.texture_is_hdr();
+                let gpu_texture_hdr = src_ro.texture().is_some() && src_ro.texture_is_hdr();
                 #[cfg(not(windows))]
                 let gpu_texture_hdr = false;
                 let source_is_hdr = frame.scrgb.is_some() || hdr10.is_some() || gpu_texture_hdr;
@@ -915,26 +1067,31 @@ fn capture_loop(
                     && w == frame.width
                     && h == frame.height
                 {
-                    source.dirty_rect().and_then(|rect| {
-                        if rect.is_empty() {
-                            return None;
-                        }
-                        let cache_matches = cached_nv12
-                            .as_ref()
-                            .is_some_and(|(cw, ch, _, cf)| *cw == w && *ch == h && *cf == format);
-                        if !cache_matches {
-                            return None;
-                        }
-                        // Wave 5：把缓存所有权直接交给增量转换，避免持有额外 Arc 引用导致
-                        // `Arc::make_mut` 在每次脏区更新时复制整帧 NV12。
-                        cached_nv12.take().map(|(_, _, buf, _)| (rect, buf))
-                    })
+                    source
+                        .as_ref()
+                        .expect("source present")
+                        .dirty_rect()
+                        .and_then(|rect| {
+                            if rect.is_empty() {
+                                return None;
+                            }
+                            let cache_matches =
+                                cached_nv12.as_ref().is_some_and(|(cw, ch, _, cf)| {
+                                    *cw == w && *ch == h && *cf == format
+                                });
+                            if !cache_matches {
+                                return None;
+                            }
+                            // Wave 5：把缓存所有权直接交给增量转换，避免持有额外 Arc 引用导致
+                            // `Arc::make_mut` 在每次脏区更新时复制整帧 NV12。
+                            cached_nv12.take().map(|(_, _, buf, _)| (rect, buf))
+                        })
                 } else {
                     None
                 };
                 #[cfg(windows)]
                 // GPU 转换器支持 BGRA/scRGB → NV12/P010/AYUV 4:4:4。
-                let texture = source.texture();
+                let texture = source.as_ref().expect("source present").texture();
                 #[cfg(windows)]
                 let gpu = texture.is_some()
                     && matches!(
@@ -1044,6 +1201,9 @@ fn capture_loop(
                 }
             }
             Err(e) if is_transient_source_error(&e) => {
+                // 先销毁旧采集源（释放 DXGI OutputDuplication / D3D11 设备）再退避重建，
+                // 并在 Windows 下退出当前工作线程，由监督线程在全新 OS 线程上重附着桌面并打开新源。
+                drop(source.take());
                 controls.capture_blocked.store(true, Ordering::Release);
                 blocked_since.get_or_insert_with(Instant::now);
                 {
@@ -1051,40 +1211,46 @@ fn capture_loop(
                     stats.capture_recoveries += 1;
                     stats.last_capture_error = Some(format!("{}: {e}", e.code()));
                 }
-                // 退避后重建 Duplication；重建本身也可能因锁屏 / 显示器暂时消失而失败，继续退避。
-                let until = Instant::now() + backoff;
-                while Instant::now() < until && !stop.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(20));
+                if last_recover_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
+                    last_recover_log = Some(Instant::now());
+                    crate::log_diag(&format!(
+                        "[rd-capture] capture error ({}): {e}; dropping source to recover",
+                        e.code()
+                    ));
+                }
+                if sleep_unless_stopped(stop.as_ref(), backoff) {
+                    break;
                 }
                 backoff = (backoff * 2).min(Duration::from_secs(1));
-                match make_source() {
-                    Ok(new_source) => {
-                        source = new_source;
-                        generation = generation.wrapping_add(2);
-                        cached_nv12 = None;
-                        last_emitted_at = None;
-                        consecutive_unchanged = 0;
-                    }
-                    Err(e2) if is_transient_source_error(&e2) => {
-                        let mut stats = shared.stats.lock().unwrap();
-                        stats.last_capture_error = Some(format!("{}: {e2}", e2.code()));
-                    }
-                    Err(e2) => {
-                        fail(&shared, &stop, PipelineError::Capture(e2));
-                        return;
-                    }
+                generation = generation.wrapping_add(2);
+                #[cfg(windows)]
+                return CaptureExit::Respawn {
+                    make_source,
+                    generation,
+                    blocked_since,
+                    backoff,
+                    last_log: last_recover_log,
+                };
+                #[cfg(not(windows))]
+                {
+                    cached_nv12 = None;
+                    next_tick = Instant::now();
                 }
-                next_tick = Instant::now();
             }
             Err(e) => {
                 fail(&shared, &stop, PipelineError::Capture(e));
-                return;
+                if let Some(since) = blocked_since.take() {
+                    shared.stats.lock().unwrap().capture_blocked_ms +=
+                        since.elapsed().as_millis() as u64;
+                }
+                return CaptureExit::Done;
             }
         }
     }
     if let Some(since) = blocked_since {
         shared.stats.lock().unwrap().capture_blocked_ms += since.elapsed().as_millis() as u64;
     }
+    CaptureExit::Done
 }
 
 /// Phase 2：判断编码器输入像素格式是否为 HDR（P010）。
@@ -2263,5 +2429,143 @@ mod tests {
         )
         .expect_err("explicit Hardware mode must not silently fall back to software");
         assert!(matches!(err, PipelineError::Encode(EncodeError::Os(_))));
+    }
+
+    struct CountingSource {
+        inner: FakeSource,
+        active: Arc<AtomicUsize>,
+        thread_ids: Arc<Mutex<Vec<std::thread::ThreadId>>>,
+        recorded: bool,
+    }
+
+    impl Drop for CountingSource {
+        fn drop(&mut self) {
+            self.active.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl FrameSource for CountingSource {
+        fn next_frame(&mut self, timeout_ms: u32) -> Result<FrameStatus, CaptureError> {
+            if !self.recorded {
+                self.recorded = true;
+                self.thread_ids
+                    .lock()
+                    .unwrap()
+                    .push(std::thread::current().id());
+            }
+            self.inner.next_frame(timeout_ms)
+        }
+        fn frame(&self) -> &BgraFrame {
+            self.inner.frame()
+        }
+        fn has_frame(&self) -> bool {
+            self.inner.has_frame()
+        }
+    }
+
+    #[test]
+    fn transient_recovery_drops_old_source_before_recreating() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let builds = Arc::new(AtomicUsize::new(0));
+        let active_at_recreate = Arc::new(Mutex::new(Vec::new()));
+        let thread_ids = Arc::new(Mutex::new(Vec::new()));
+
+        let (a2, b2, obs2, tids2) = (
+            active.clone(),
+            builds.clone(),
+            active_at_recreate.clone(),
+            thread_ids.clone(),
+        );
+        let stats = run(
+            cfg(),
+            Box::new(move || {
+                let n = b2.fetch_add(1, Ordering::SeqCst);
+                let cur_active = a2.load(Ordering::SeqCst);
+                if n > 0 {
+                    obs2.lock().unwrap().push(cur_active);
+                }
+                a2.fetch_add(1, Ordering::SeqCst);
+                let fail = if n == 0 {
+                    Some((4, CaptureError::AccessLost))
+                } else {
+                    None
+                };
+                Ok(Box::new(CountingSource {
+                    inner: FakeSource {
+                        frame: BgraFrame::new(1280, 720),
+                        calls: 0,
+                        fail_at: fail,
+                        fresh_every: 1,
+                        has_frame: false,
+                        vary: false,
+                    },
+                    active: a2.clone(),
+                    thread_ids: tids2.clone(),
+                    recorded: false,
+                }))
+            }),
+            encoder_factory(Arc::new(AtomicUsize::new(0))),
+            Box::new(|_| Ok(())),
+            Duration::from_millis(700),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert!(stats.capture_recoveries >= 1);
+        let obs = active_at_recreate.lock().unwrap().clone();
+        assert!(!obs.is_empty(), "expected at least one source rebuild");
+        assert!(
+            obs.iter().all(|&count| count == 0),
+            "old source must be dropped before make_source() runs, saw active counts: {obs:?}"
+        );
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn transient_recovery_respawns_fresh_capture_thread() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let builds = Arc::new(AtomicUsize::new(0));
+        let thread_ids = Arc::new(Mutex::new(Vec::new()));
+        let (a2, b2, tids2) = (active.clone(), builds.clone(), thread_ids.clone());
+        let stats = run(
+            cfg(),
+            Box::new(move || {
+                let n = b2.fetch_add(1, Ordering::SeqCst);
+                a2.fetch_add(1, Ordering::SeqCst);
+                let fail = if n == 0 {
+                    Some((3, CaptureError::AccessLost))
+                } else {
+                    None
+                };
+                Ok(Box::new(CountingSource {
+                    inner: FakeSource {
+                        frame: BgraFrame::new(1280, 720),
+                        calls: 0,
+                        fail_at: fail,
+                        fresh_every: 1,
+                        has_frame: false,
+                        vary: false,
+                    },
+                    active: a2.clone(),
+                    thread_ids: tids2.clone(),
+                    recorded: false,
+                }))
+            }),
+            encoder_factory(Arc::new(AtomicUsize::new(0))),
+            Box::new(|_| Ok(())),
+            Duration::from_millis(700),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert!(stats.capture_recoveries >= 1);
+        let tids = thread_ids.lock().unwrap().clone();
+        assert!(
+            tids.len() >= 2,
+            "expected >=2 capture thread runs: {tids:?}"
+        );
+        assert_ne!(
+            tids[0], tids[1],
+            "Windows capture recovery must respawn a fresh OS thread"
+        );
     }
 }

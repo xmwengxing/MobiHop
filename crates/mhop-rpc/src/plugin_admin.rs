@@ -121,7 +121,7 @@ pub async fn rollback(
     let lifecycle = require_lifecycle(&state)?;
     // 先回滚再停 Companion：回滚失败（例如没有历史版本 → 409）时不能把正在正常服务的进程杀掉。
     let outcome = lifecycle.rollback(&id).map_err(lifecycle_error)?;
-    state.plugins.stop_native(&id);
+    state.plugins.stop_native_async(&id).await;
     Ok(Json(mutation(&state, "rollback", outcome)))
 }
 
@@ -138,7 +138,7 @@ pub async fn revoke(
     let lifecycle = require_lifecycle(&state)?;
     // 同样先完成撤销再停进程：store.revoke 失败（如插件未安装 → 404）时保持现有 Companion 不变。
     let plugin = lifecycle.store().revoke(&id).map_err(lifecycle_error)?;
-    state.plugins.stop_native(&id);
+    state.plugins.stop_native_async(&id).await;
     Ok(Json(mutation(
         &state,
         "revoke",
@@ -166,7 +166,7 @@ pub async fn enforce(
     let lifecycle = require_lifecycle(&state)?;
     let report = lifecycle.enforce_revocations().map_err(lifecycle_error)?;
     for id in &report.revoked {
-        state.plugins.stop_native(id);
+        state.plugins.stop_native_async(id).await;
     }
     if !report.revoked.is_empty() {
         state.record_event(

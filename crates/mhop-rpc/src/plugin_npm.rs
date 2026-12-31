@@ -405,7 +405,7 @@ async fn install_from_npm(
         let outcome = lifecycle
             .upgrade_npm_upload(&prepared.files, npm_source)
             .map_err(lifecycle_error)?;
-        after_upgrade_restart(&state, &prepared.manifest.id, &outcome.plugin);
+        after_upgrade_restart(&state, &prepared.manifest.id, &outcome.plugin).await;
         outcome
     } else {
         lifecycle

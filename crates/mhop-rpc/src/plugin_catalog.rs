@@ -706,7 +706,7 @@ pub async fn install_bundled(
     .map_err(lifecycle_error)?;
     if was_installed {
         // 与 `/upgrade` 一致：升级后停旧 Companion 并按需拉起新版被控端。
-        after_upgrade_restart(&state, &id, &outcome.plugin);
+        after_upgrade_restart(&state, &id, &outcome.plugin).await;
     }
     let action = if was_installed { "upgrade" } else { "install" };
     let mut response = mutation(&state, action, outcome);

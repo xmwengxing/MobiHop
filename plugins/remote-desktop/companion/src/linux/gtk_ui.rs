@@ -22,7 +22,7 @@ use crate::native_viewer_shared::{plan_viewport, ViewportMode};
 const GTK_WINDOW_TOPLEVEL: c_int = 0;
 const GTK_ORIENTATION_VERTICAL: c_int = 1;
 const GTK_ORIENTATION_HORIZONTAL: c_int = 0;
-const GTK_STYLE_PROVIDER_PRIORITY_APPLICATION: c_uint = 600;
+const GTK_STYLE_PROVIDER_PRIORITY_USER: c_uint = 800;
 const GTK_RESPONSE_ACCEPT: c_int = -3;
 const GTK_RESPONSE_OK: c_int = -5;
 const GTK_FILE_CHOOSER_ACTION_OPEN: c_int = 0;
@@ -255,6 +255,8 @@ struct GtkApi {
     cairo_scale: unsafe extern "C" fn(*mut c_void, c_double, c_double),
     cairo_set_source_surface: unsafe extern "C" fn(*mut c_void, *mut c_void, c_double, c_double),
     cairo_rectangle: unsafe extern "C" fn(*mut c_void, c_double, c_double, c_double, c_double),
+    cairo_clip: unsafe extern "C" fn(*mut c_void),
+    cairo_new_path: unsafe extern "C" fn(*mut c_void),
     cairo_new_sub_path: unsafe extern "C" fn(*mut c_void),
     cairo_arc: unsafe extern "C" fn(*mut c_void, c_double, c_double, c_double, c_double, c_double),
     cairo_close_path: unsafe extern "C" fn(*mut c_void),
@@ -475,6 +477,8 @@ fn gtk_api() -> Result<&'static GtkApi, String> {
                 .ok_or("missing cairo_set_source_surface")?,
             cairo_rectangle: dl_sym(cairo, b"cairo_rectangle\0")
                 .ok_or("missing cairo_rectangle")?,
+            cairo_clip: dl_sym(cairo, b"cairo_clip\0").ok_or("missing cairo_clip")?,
+            cairo_new_path: dl_sym(cairo, b"cairo_new_path\0").ok_or("missing cairo_new_path")?,
             cairo_new_sub_path: dl_sym(cairo, b"cairo_new_sub_path\0")
                 .ok_or("missing cairo_new_sub_path")?,
             cairo_arc: dl_sym(cairo, b"cairo_arc\0").ok_or("missing cairo_arc")?,
@@ -865,6 +869,7 @@ unsafe extern "C" fn cb_idle_apply_cursor(_ud: *mut c_void) -> c_int {
 
 unsafe fn draw_round_rect(cr: *mut c_void, api: &GtkApi, x: f64, y: f64, w: f64, h: f64, r: f64) {
     let pi = std::f64::consts::PI;
+    (api.cairo_new_path)(cr);
     (api.cairo_new_sub_path)(cr);
     (api.cairo_arc)(cr, x + w - r, y + r, r, -pi * 0.5, 0.0);
     (api.cairo_arc)(cr, x + w - r, y + h - r, r, 0.0, pi * 0.5);
@@ -909,6 +914,7 @@ unsafe extern "C" fn cb_draw(widget: *mut c_void, cr: *mut c_void, _ud: *mut c_v
                 if !surf.is_null() {
                     (api.cairo_save)(cr);
                     (api.cairo_rectangle)(cr, dst.left, dst.top, dst.width, dst.height);
+                    (api.cairo_clip)(cr);
                     (api.cairo_translate)(cr, dst.left, dst.top);
                     let sx = dst.width / src.width.max(1.0);
                     let sy = dst.height / src.height.max(1.0);
@@ -1974,13 +1980,26 @@ unsafe extern "C" fn cb_open_menu(btn: *mut c_void, ud: *mut c_void) {
 
 const DARK_CSS: &str = "\
 window, #mrd-root { background-color: #0a101e; color: #e2e8f0; }\
-#mrd-toolbar { background-color: #0d1526; border-bottom: 1px solid rgba(148,163,184,0.16); padding: 4px 10px; }\
+#mrd-toolbar { background-color: #0d1526; background-image: none; border-bottom: 1px solid rgba(148,163,184,0.16); padding: 4px 10px; }\
 #mrd-dot { background-color: #34d399; border-radius: 4px; min-width: 8px; min-height: 8px; }\
 #mrd-title { color: #e2e8f0; font-weight: 600; font-size: 12px; margin-left: 6px; }\
-button.mrd-btn { background: transparent; border: none; color: #e2e8f0; border-radius: 6px; padding: 3px 8px; font-size: 12px; box-shadow: none; }\
-button.mrd-btn:hover { background: rgba(148,163,184,0.16); }\
-button#mrd-fs { background: rgba(56,189,248,0.16); color: #7dd3fc; }\
-button#mrd-disc { background: rgba(244,63,94,0.16); color: #fb7185; }\
+#mrd-toolbar button { background-color: transparent; background-image: none; border: none; color: #e2e8f0; border-radius: 6px; padding: 3px 8px; font-size: 12px; box-shadow: none; text-shadow: none; }\
+#mrd-toolbar button label { color: #e2e8f0; }\
+#mrd-toolbar button:hover { background-color: rgba(148,163,184,0.18); background-image: none; }\
+#mrd-toolbar button#mrd-fs { background-color: rgba(56,189,248,0.18); background-image: none; color: #7dd3fc; }\
+#mrd-toolbar button#mrd-fs label { color: #7dd3fc; }\
+#mrd-toolbar button#mrd-disc { background-color: rgba(244,63,94,0.18); background-image: none; color: #fb7185; }\
+#mrd-toolbar button#mrd-disc label { color: #fb7185; }\
+menu, .menu, .context-menu { background-color: #0f172a; background-image: none; color: #f1f5f9; border: 1px solid #334155; padding: 4px 0; }\
+menuitem { background-color: transparent; background-image: none; color: #f1f5f9; padding: 6px 12px; }\
+menuitem label { color: #f1f5f9; }\
+menuitem:hover { background-color: #1e3a5f; background-image: none; color: #ffffff; }\
+menuitem:hover label { color: #ffffff; }\
+menuitem:disabled { color: #64748b; }\
+menuitem:disabled label { color: #64748b; }\
+menuitem check { color: #38bdf8; }\
+menuitem arrow { color: #94a3b8; }\
+menu separator { background-color: rgba(148,163,184,0.22); min-height: 1px; margin: 4px 8px; }\
 ";
 
 /// Probe whether GTK3/GDK3/Cairo runtime libraries can be loaded via `dlopen`.
@@ -2027,11 +2046,7 @@ pub fn run_viewer_ui(
             let css = (api.css_provider_new)();
             let ccss = CString::new(DARK_CSS).unwrap();
             (api.css_provider_load_from_data)(css, ccss.as_ptr(), -1, ptr::null_mut());
-            (api.style_context_add_provider_for_screen)(
-                scr,
-                css,
-                GTK_STYLE_PROVIDER_PRIORITY_APPLICATION,
-            );
+            (api.style_context_add_provider_for_screen)(scr, css, GTK_STYLE_PROVIDER_PRIORITY_USER);
             (api.object_unref)(css);
         }
 
