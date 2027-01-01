@@ -219,7 +219,13 @@ test('插件配置：WebUI 四类控件与 GUI 仅 enum，均走同一 Bearer �
   assert.ok(dialog.includes('disabled={!snapshot || !dirty || saving || loading}'), '未改动或保存中不得重复提交');
   assert.ok(guiConfig.includes("item.type === 'enum'"), 'GUI 快速设置只允许 enum');
   assert.ok(!guiConfig.includes("item.type === 'boolean'") && !guiConfig.includes("item.type === 'number'") && !guiConfig.includes("item.type === 'string'"), 'GUI 不得展示专业/自由文本配置');
-  assert.ok(guiConfig.includes('{ ...snapshot.values, [key]: value }'), 'GUI 保存时必须携带全部有效值，不能只发改动项');
+  assert.ok(
+    guiConfig.includes('if (!item.hidden && item.key in snapshot.values)') &&
+      guiConfig.includes('nextValues[key] = value') &&
+      guiConfig.includes('updatePluginConfig(plugin.id, nextValues)'),
+    'GUI 保存必须提交全部可见项的有效值并覆盖本次改动项，避免只发改动项导致其他可见项回退默认值'
+  );
+  assert.ok(!guiConfig.includes('...snapshot.values'), 'GUI 不得回写快照里的 hidden 旧值，隐藏项由后端保留磁盘当前值');
   assert.ok(guiConfig.includes('保存失败：') && guiConfig.includes('配置读取失败：'), 'GUI 必须区分读取失败与保存失败');
   assert.ok(!/secret|password|token/i.test(dialog + guiConfig), '配置界面不得出现密钥/口令字段');
 });
