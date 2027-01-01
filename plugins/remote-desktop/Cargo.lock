@@ -300,7 +300,7 @@ dependencies = [
 
 [[package]]
 name = "mobihop-rd-companion"
-version = "0.11.93"
+version = "0.11.94"
 dependencies = [
  "amffi",
  "base64",

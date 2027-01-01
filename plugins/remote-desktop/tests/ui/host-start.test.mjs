@@ -338,8 +338,8 @@ test("设置页补齐 Phase 2~4 启动项入口：多端观摩、分辨率跟随
   assert.ok(appJs.includes("args.zakoDisplayMode = zako.value"), "被控启动参数缺少 zakoDisplayMode");
   assert.ok(appJs.includes("liveHost.shared_dir_names"), "设置页未对比运行中共享目录");
   assert.ok(appJs.includes("liveHost.zako_display_mode"), "设置页未对比运行中 ZakoDisplay 模式");
-  assert.ok(manifest.includes('version = "0.11.93"'), "插件版本应统一为 0.11.93");
-  assert.ok(html.includes("v0.11.93") && !html.includes("0.11.92"), "UI 版本号未刷新");
+  assert.ok(manifest.includes('version = "0.11.94"'), "插件版本应统一为 0.11.94");
+  assert.ok(html.includes("v0.11.94") && !html.includes("0.11.92"), "UI 版本号未刷新");
   assert.ok(
     appJs.includes("host_key_changed") && appJs.includes("trustNewHostKey") && appJs.includes("信任新指纹并重连"),
     "UI 应包含 host_key_changed 解释与显式信任新指纹并重连确认入口",
@@ -481,5 +481,35 @@ test("host_key_changed / mesh_trust_rejected 保留 res.code 且 openPeerViewer 
   assert.ok(
     appJs.includes("state.hostKeyConfirm = { ip, name, options: options || {}, raw };"),
     "openPeerViewer 必须用 options || {} 写入 hostKeyConfirm",
+  );
+});
+
+test("桌面墙收藏配置持久化：仅显式保存时写入 wall_favorites、未加载完成时阻断覆盖并在 refresh 重试", () => {
+  const appJs = readFileSync(appJsPath, "utf8");
+  const manifest = readFileSync(
+    new URL("../../plugin/mhop-plugin.toml", import.meta.url),
+    "utf8",
+  );
+  assert.ok(
+    appJs.includes("if (opts && opts.saveFavorites === true)"),
+    "saveConfig 必须仅在显式 saveFavorites 时才提交 wall_favorites",
+  );
+  const saveFavCalls = appJs.match(/saveConfig\(\{\},\s*\{\s*saveFavorites:\s*true\s*\}\)/g) || [];
+  assert.ok(
+    saveFavCalls.length >= 4,
+    `toggleFavorite 与两处移出桌面墙均应显式传 saveFavorites: true，实得 ${saveFavCalls.length}`,
+  );
+  assert.ok(
+    appJs.includes("配置尚未加载完成，暂无法保存桌面墙，请刷新重试。"),
+    "未加载完成时必须阻止用空收藏覆盖磁盘",
+  );
+  assert.ok(
+    appJs.includes("if (!state.configLoaded) {\n        await loadConfig();") ||
+      appJs.includes("if (!state.configLoaded) {\r\n        await loadConfig();"),
+    "refresh() 应在 configLoaded 为 false 时自动重试 loadConfig()",
+  );
+  assert.ok(
+    /key = "wall_favorites"[\s\S]*?max_length = 1024[\s\S]*?hidden = true/.test(manifest),
+    "mhop-plugin.toml 必须声明 wall_favorites (hidden = true, max_length = 1024)",
   );
 });

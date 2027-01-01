@@ -354,6 +354,7 @@ const VIEWER_CLASS_NAME: PCWSTR = w!("MobiHopNativeViewerClass");
 const OVERLAY_CLASS_NAME: PCWSTR = w!("MobiHopNativeOverlayClass");
 const OVERLAY_KIND_FSBAR: isize = 1;
 const OVERLAY_KIND_HUD: isize = 3;
+const OVERLAY_KIND_TOAST: isize = 4;
 /// 窗口态顶部 D2D 柔和工具栏子窗。
 const OVERLAY_KIND_TOOLBAR: isize = 6;
 /// D2D 柔和下拉菜单弹出窗（替代旧 7 页签 GDI 控制中心）。
@@ -2611,6 +2612,10 @@ struct WindowState {
     fsbar_hwnd: Option<HWND>,
     float_hwnd: Option<HWND>,
     hud_hwnd: Option<HWND>,
+    toast_hwnd: Option<HWND>,
+    toast_text: String,
+    toast_last_seen: String,
+    toast_hide_at: Option<Instant>,
     hud_visible: bool,
     /// 已应用到 HUD 分层窗口的透明度值（避免每次同步重复设置）。
     hud_alpha_applied: u32,
@@ -2713,6 +2718,7 @@ struct WindowState {
     fs_surface: D2dSurface,
     menu_surface: D2dSurface,
     hud_surface: D2dSurface,
+    toast_surface: D2dSurface,
     toolbar_hwnd: Option<HWND>,
     menu_hwnd: Option<HWND>,
     open_menu: Option<MenuGroup>,
@@ -3838,6 +3844,45 @@ impl WindowState {
             }
         }
 
+        // 2.5) 底部居中操作/剪贴板浮动提示条（Toast）：可见展示剪贴板就绪/传输进度/错误，无需点开菜单。
+        if let Some(popup) = self.toast_hwnd {
+            let show = !self.toast_text.is_empty()
+                && !iconic
+                && active_fg
+                && self.toast_hide_at.is_none_or(|t| Instant::now() < t);
+            if show {
+                let mut cr = RECT::default();
+                let _ = GetClientRect(self.hwnd, &mut cr);
+                let mut tl = POINT { x: 0, y: 0 };
+                let _ = windows::Win32::Graphics::Gdi::ClientToScreen(self.hwnd, &mut tl);
+                let client_w_px = (cr.right - cr.left).max(200);
+                let client_h_px = (cr.bottom - cr.top).max(120);
+                let max_w_dip = ((client_w_px - 48).max(220) as f32) / scale;
+                let (w_dip, h_dip) = self
+                    .d2d
+                    .as_ref()
+                    .map(|d| d.measure_hud_dip(&self.toast_text, max_w_dip))
+                    .unwrap_or((max_w_dip.min(480.0), 32.0));
+                let tw = (w_dip * scale).round() as i32;
+                let th = (h_dip * scale).round() as i32;
+                let tx = tl.x + (client_w_px - tw) / 2;
+                let ty = tl.y + client_h_px - th - 28;
+                let _ = SetWindowPos(
+                    popup,
+                    Some(HWND_TOPMOST),
+                    tx,
+                    ty,
+                    tw.max(160),
+                    th.max(26),
+                    SWP_NOACTIVATE,
+                );
+                let _ = ShowWindow(popup, SW_SHOW);
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(popup), None, false);
+            } else {
+                let _ = ShowWindow(popup, SW_HIDE);
+            }
+        }
+
         // 3) 若窗口最小化则同步收起下拉菜单
         if iconic && self.open_menu.is_some() {
             self.close_dropdown();
@@ -4089,7 +4134,7 @@ unsafe fn create_overlay(
         return Some(hwnd);
     }
     let mut ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
-    if kind == OVERLAY_KIND_HUD {
+    if kind == OVERLAY_KIND_HUD || kind == OVERLAY_KIND_TOAST {
         ex = ex
             | windows::Win32::UI::WindowsAndMessaging::WS_EX_LAYERED
             | windows::Win32::UI::WindowsAndMessaging::WS_EX_TRANSPARENT;
@@ -4133,7 +4178,7 @@ unsafe extern "system" fn overlay_wnd_proc(
     };
 
     match msg {
-        WM_NCHITTEST if kind == OVERLAY_KIND_HUD => LRESULT(-1),
+        WM_NCHITTEST if kind == OVERLAY_KIND_HUD || kind == OVERLAY_KIND_TOAST => LRESULT(-1),
         WM_MOUSEACTIVATE if kind != OVERLAY_KIND_TOOLBAR => LRESULT(3), // MA_NOACTIVATE 不抢焦点
         WM_SETCURSOR
             if kind == OVERLAY_KIND_TOOLBAR
@@ -4378,6 +4423,11 @@ unsafe extern "system" fn overlay_wnd_proc(
                     let text = s.build_hud_text();
                     if let Some(d2d) = &s.d2d {
                         d2d.paint_hud(&mut s.hud_surface, hwnd, rc, dpi, &text);
+                    }
+                } else if kind == OVERLAY_KIND_TOAST {
+                    let text = s.toast_text.clone();
+                    if let Some(d2d) = &s.d2d {
+                        d2d.paint_hud(&mut s.toast_surface, hwnd, rc, dpi, &text);
                     }
                 }
             }
@@ -5111,6 +5161,13 @@ fn run_viewer_thread(
             let _ = SetLayeredWindowAttributes(hud, COLORREF(0), 184, LWA_ALPHA);
         }
     }
+    let toast_hwnd =
+        unsafe { create_overlay(hwnd, OVERLAY_KIND_TOAST, sc(420.0), sc(32.0), hinstance) };
+    if let Some(t) = toast_hwnd {
+        unsafe {
+            let _ = SetLayeredWindowAttributes(t, COLORREF(0), 230, LWA_ALPHA);
+        }
+    }
     let lbl_fs_status: Option<HWND> = None;
     let float_hwnd: Option<HWND> = None;
     let lbl_status: Option<HWND> = None;
@@ -5161,6 +5218,10 @@ fn run_viewer_thread(
         fsbar_hwnd,
         float_hwnd,
         hud_hwnd,
+        toast_hwnd,
+        toast_text: String::new(),
+        toast_last_seen: String::new(),
+        toast_hide_at: None,
         hud_visible: hud_visible0,
         hud_alpha_applied: 0,
         pending_move: None,
@@ -5249,6 +5310,7 @@ fn run_viewer_thread(
         fs_surface: D2dSurface::new(),
         menu_surface: D2dSurface::new(),
         hud_surface: D2dSurface::new(),
+        toast_surface: D2dSurface::new(),
         toolbar_hwnd,
         menu_hwnd,
         open_menu: None,
@@ -7319,7 +7381,8 @@ unsafe extern "system" fn viewer_wnd_proc(
                         || IsChild(hwnd, other).as_bool()
                         || state.fsbar_hwnd == Some(other)
                         || state.menu_hwnd == Some(other)
-                        || state.hud_hwnd == Some(other));
+                        || state.hud_hwnd == Some(other)
+                        || state.toast_hwnd == Some(other));
                 if !is_own_overlay {
                     state.stop_mic_and_notify();
                     state.release_all();
@@ -7330,6 +7393,9 @@ unsafe extern "system" fn viewer_wnd_proc(
                     }
                     if let Some(hud) = state.hud_hwnd {
                         let _ = ShowWindow(hud, SW_HIDE);
+                    }
+                    if let Some(t) = state.toast_hwnd {
+                        let _ = ShowWindow(t, SW_HIDE);
                     }
                     if let Some(fs) = state.fsbar_hwnd {
                         let _ = ShowWindow(fs, SW_HIDE);
@@ -7384,6 +7450,25 @@ unsafe extern "system" fn viewer_wnd_proc(
             } else if wparam.0 == TIMER_FS_HIDE_ID {
                 let _ = KillTimer(Some(hwnd), TIMER_FS_HIDE_ID);
             } else if wparam.0 == TIMER_WATCHDOG_ID {
+                // 同步剪贴板/操作提示浮窗（Toast）：新提示立刻弹出，稳态 4s 后自动收起。
+                let cur_hint = state.metrics.action_hint.lock().unwrap().clone();
+                if cur_hint != state.toast_last_seen {
+                    state.toast_last_seen = cur_hint.clone();
+                    state.toast_text = cur_hint.clone();
+                    let persistent_hint = cur_hint.contains("正在")
+                        || cur_hint.contains("读取")
+                        || cur_hint.contains("拉取");
+                    state.toast_hide_at = if cur_hint.is_empty() || persistent_hint {
+                        None
+                    } else {
+                        Some(Instant::now() + Duration::from_secs(4))
+                    };
+                    state.sync_overlays();
+                } else if state.toast_hide_at.is_some_and(|t| Instant::now() >= t) {
+                    state.toast_hide_at = None;
+                    state.toast_text.clear();
+                    state.sync_overlays();
+                }
                 // 权限可能由远端 Permissions 消息随时变更：定时同步钩子捕获状态。
                 if let Some(g) = &state.hook_guard {
                     g.set_capture(state.settings.capture_hotkeys && state.can_control());

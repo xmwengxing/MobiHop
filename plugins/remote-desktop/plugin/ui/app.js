@@ -1,4 +1,4 @@
-/* 远程桌面插件 UI — RD21 (v0.11.93)，独立窗左导航四页重写。
+/* 远程桌面插件 UI — RD21 (v0.11.94)，独立窗左导航四页重写。
  *
  * 1. 回应宿主 plugin.hello / plugin.ping 握手；host.ready 后读配置并自动按设置启被控（D6）；
  * 2. 左导航四页：桌面墙（收藏巡检，单击观看 / 双击控制）、设备（组网列表直控 + 入站会话卡片）、
@@ -499,20 +499,24 @@
     }
   }
 
-  async function saveConfig(patch) {
+  async function saveConfig(patch, opts) {
     const values = {};
     for (const key of Object.keys(DEFAULT_CONFIG)) {
       values[CONFIG_KEY_MAP[key]] =
         patch && patch[key] !== undefined ? patch[key] : state.config[key];
     }
-    values.wall_favorites = JSON.stringify(state.favorites || []);
+    if (opts && opts.saveFavorites === true) {
+      values.wall_favorites = JSON.stringify(state.favorites || []);
+    }
     const snap = await rpcCall("plugin.config.set", { values });
     const applied = (snap && snap.values) || values;
     for (const key of Object.keys(DEFAULT_CONFIG)) {
       const wireKey = CONFIG_KEY_MAP[key];
       if (applied[wireKey] !== undefined) state.config[key] = applied[wireKey];
     }
-    state.favorites = parseFavorites(applied.wall_favorites);
+    if (applied.wall_favorites !== undefined) {
+      state.favorites = parseFavorites(applied.wall_favorites);
+    }
     return snap;
   }
 
@@ -764,7 +768,7 @@
       ? "宿主已连接 · 协议 v" + (state.protocol || "?") + (state.nodeRunning ? " · 节点运行中" : " · 节点未运行")
       : "等待宿主握手…";
     $("plugin-version").textContent =
-      "v" + ((state.plugin && state.plugin.version) || "0.11.93") +
+      "v" + ((state.plugin && state.plugin.version) || "0.11.94") +
       (state.plugin ? " · " + (state.plugin.state === "enabled" ? "已启用" : String(state.plugin.state || "")) : "");
     $("local-vip").textContent = state.virtualIp || "—";
     $("inbound-count").textContent = String(inboundSessions().length);
@@ -811,12 +815,19 @@
   async function toggleFavorite(peer) {
     const ip = peer.virtualIpv4 || peer.virtualIpv6 || "";
     if (!ip) return;
+    if (!state.configLoaded) {
+      await loadConfig();
+      if (!state.configLoaded) {
+        showActionMsg("", "配置尚未加载完成，暂无法保存桌面墙，请刷新重试。");
+        return;
+      }
+    }
     const prev = state.favorites.slice();
     if (isFavorite(ip)) {
       state.favorites = state.favorites.filter((f) => f.host !== ip);
       await stopWallTile(ip);
       try {
-        await saveConfig({});
+        await saveConfig({}, { saveFavorites: true });
         showActionMsg("已从桌面墙移除 " + peerName(peer) + "。", "");
       } catch (e) {
         state.favorites = prev;
@@ -829,7 +840,7 @@
       }
       state.favorites.push({ host: ip, name: peerName(peer) });
       try {
-        await saveConfig({});
+        await saveConfig({}, { saveFavorites: true });
         showActionMsg("已加入桌面墙：" + peerName(peer) + "。", "");
       } catch (e) {
         state.favorites = prev;
@@ -954,9 +965,22 @@
     removeBtn.title = "移出桌面墙";
     removeBtn.addEventListener("click", async (ev) => {
       ev.stopPropagation();
+      if (!state.configLoaded) {
+        await loadConfig();
+        if (!state.configLoaded) {
+          showActionMsg("", "配置尚未加载完成，暂无法保存桌面墙，请刷新重试。");
+          return;
+        }
+      }
+      const prev = state.favorites.slice();
       state.favorites = state.favorites.filter((f) => f.host !== fav.host);
       await stopWallTile(fav.host);
-      await saveConfig({});
+      try {
+        await saveConfig({}, { saveFavorites: true });
+      } catch (e) {
+        state.favorites = prev;
+        showActionMsg("", "保存桌面墙失败：" + errorText(e));
+      }
       renderWall();
       renderDevices();
     });
@@ -1085,11 +1109,24 @@
       }));
     }
     actions.appendChild(smallBtn("移出桌面墙", "ghost", false, async () => {
+      if (!state.configLoaded) {
+        await loadConfig();
+        if (!state.configLoaded) {
+          showActionMsg("", "配置尚未加载完成，暂无法保存桌面墙，请刷新重试。");
+          return;
+        }
+      }
+      const prev = state.favorites.slice();
       state.favorites = state.favorites.filter((f) => f.host !== fav.host);
       if (outbound) {
         try { await nativeCall("desktop_session_stop", { sessionId: outbound.session_id }); } catch (_) {}
       }
-      await saveConfig({});
+      try {
+        await saveConfig({}, { saveFavorites: true });
+      } catch (e) {
+        state.favorites = prev;
+        showActionMsg("", "保存桌面墙失败：" + errorText(e));
+      }
       renderWall();
       renderDevices();
     }));
@@ -1695,6 +1732,10 @@
     $("refresh").disabled = true;
     state.error = null;
     try {
+      if (!state.configLoaded) {
+        await loadConfig();
+        if (state.configLoaded && !state.settingsDirty) fillSettingsForm();
+      }
       // 建连期间 companion 单线程正在等远端握手，此时再发 desktop_status 会排队并可能超时，
       // 导致面板误显示「本机被控未启动」；直接沿用上一次快照，连接结束后下一轮自动刷新。
       const statusCall = state.busyKey && state.busyKey.startsWith("connect:")

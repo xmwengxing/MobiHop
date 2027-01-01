@@ -8,7 +8,7 @@
 //!   - 复用同一每会话证书与 SPKI pin，单流按 `chan(1) | len(4) | payload` 复用控制与视频。
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -242,12 +242,437 @@ pub async fn read_control<R: AsyncRead + Unpin>(r: &mut R) -> Result<ControlMsg,
     parsed
 }
 
+/// 低优先级大块通道消息（BLK2 传输原始二进制零 Base64；BLK1/控制流回退时自动切片为 24 KiB Base64 JSON）。
+#[derive(Debug, Clone)]
+pub enum BulkMsg {
+    Control(ControlMsg),
+    FileChunk {
+        offer_id: String,
+        entry_id: String,
+        rel_path: String,
+        offset: u64,
+        total_bytes: u64,
+        data: Vec<u8>,
+        eof: bool,
+        sha256: Option<String>,
+    },
+    UploadChunk {
+        transfer_id: String,
+        offset: u64,
+        data: Vec<u8>,
+    },
+    ImageChunk {
+        offer_id: String,
+        offset: u64,
+        total_bytes: u64,
+        width: u32,
+        height: u32,
+        mime: String,
+        data: Vec<u8>,
+        eof: bool,
+        sha256: Option<String>,
+    },
+}
+
+const MAX_BULK_FRAME_BYTES: usize = 512 * 1024;
+const BULK_TAG_CONTROL: u8 = 0;
+const BULK_TAG_FILE_CHUNK: u8 = 1;
+const BULK_TAG_UPLOAD_CHUNK: u8 = 2;
+const BULK_TAG_IMAGE_CHUNK: u8 = 3;
+
+impl BulkMsg {
+    /// 供旧版 BLK1 / 控制流回退路径转换：自动按 24 KiB 原始字节切片保证单条 JSON < 64 KiB。
+    pub fn into_control_chunks(self) -> Vec<ControlMsg> {
+        use base64::Engine as _;
+        let step = crate::clipboard_offer::CLIPBOARD_CHUNK_BYTES;
+        match self {
+            BulkMsg::Control(msg) => vec![msg],
+            BulkMsg::FileChunk {
+                offer_id,
+                entry_id,
+                rel_path,
+                offset,
+                total_bytes,
+                data,
+                eof,
+                sha256,
+            } => {
+                if data.is_empty() {
+                    return vec![ControlMsg::ClipboardFileChunk {
+                        offer_id,
+                        entry_id,
+                        rel_path,
+                        offset,
+                        total_bytes,
+                        data_b64: String::new(),
+                        eof,
+                        sha256,
+                    }];
+                }
+                let count = data.len().div_ceil(step);
+                let mut out = Vec::with_capacity(count);
+                let mut pos = 0usize;
+                for i in 0..count {
+                    let end = (pos + step).min(data.len());
+                    let is_last = i + 1 == count;
+                    out.push(ControlMsg::ClipboardFileChunk {
+                        offer_id: offer_id.clone(),
+                        entry_id: entry_id.clone(),
+                        rel_path: rel_path.clone(),
+                        offset: offset + pos as u64,
+                        total_bytes,
+                        data_b64: base64::engine::general_purpose::STANDARD.encode(&data[pos..end]),
+                        eof: eof && is_last,
+                        sha256: if eof && is_last { sha256.clone() } else { None },
+                    });
+                    pos = end;
+                }
+                out
+            }
+            BulkMsg::UploadChunk {
+                transfer_id,
+                offset,
+                data,
+            } => {
+                if data.is_empty() {
+                    return vec![ControlMsg::ClipboardUploadChunk {
+                        transfer_id,
+                        offset,
+                        data_b64: String::new(),
+                    }];
+                }
+                let count = data.len().div_ceil(step);
+                let mut out = Vec::with_capacity(count);
+                let mut pos = 0usize;
+                for _ in 0..count {
+                    let end = (pos + step).min(data.len());
+                    out.push(ControlMsg::ClipboardUploadChunk {
+                        transfer_id: transfer_id.clone(),
+                        offset: offset + pos as u64,
+                        data_b64: base64::engine::general_purpose::STANDARD.encode(&data[pos..end]),
+                    });
+                    pos = end;
+                }
+                out
+            }
+            BulkMsg::ImageChunk {
+                offer_id,
+                offset,
+                total_bytes,
+                width,
+                height,
+                mime,
+                data,
+                eof,
+                sha256,
+            } => {
+                if data.is_empty() {
+                    return vec![ControlMsg::ClipboardImageChunk {
+                        offer_id,
+                        offset,
+                        total_bytes,
+                        width,
+                        height,
+                        mime,
+                        data_b64: String::new(),
+                        eof,
+                        sha256,
+                    }];
+                }
+                let count = data.len().div_ceil(step);
+                let mut out = Vec::with_capacity(count);
+                let mut pos = 0usize;
+                for i in 0..count {
+                    let end = (pos + step).min(data.len());
+                    let is_last = i + 1 == count;
+                    out.push(ControlMsg::ClipboardImageChunk {
+                        offer_id: offer_id.clone(),
+                        offset: offset + pos as u64,
+                        total_bytes,
+                        width,
+                        height,
+                        mime: mime.clone(),
+                        data_b64: base64::engine::general_purpose::STANDARD.encode(&data[pos..end]),
+                        eof: eof && is_last,
+                        sha256: if eof && is_last { sha256.clone() } else { None },
+                    });
+                    pos = end;
+                }
+                out
+            }
+        }
+    }
+}
+
+fn push_str(out: &mut Vec<u8>, s: &str) -> Result<(), String> {
+    let b = s.as_bytes();
+    let len = u16::try_from(b.len()).map_err(|_| "bulk string field too long".to_string())?;
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(b);
+    Ok(())
+}
+
+fn read_str(buf: &[u8], pos: &mut usize) -> Result<String, String> {
+    if buf.len().saturating_sub(*pos) < 2 {
+        return Err("bulk string header truncated".into());
+    }
+    let len = u16::from_be_bytes([buf[*pos], buf[*pos + 1]]) as usize;
+    *pos += 2;
+    if buf.len().saturating_sub(*pos) < len {
+        return Err("bulk string body truncated".into());
+    }
+    let s = std::str::from_utf8(&buf[*pos..*pos + len])
+        .map_err(|e| format!("bulk string utf8: {e}"))?
+        .to_string();
+    *pos += len;
+    Ok(s)
+}
+
+fn read_u64(buf: &[u8], pos: &mut usize) -> Result<u64, String> {
+    if buf.len().saturating_sub(*pos) < 8 {
+        return Err("bulk u64 truncated".into());
+    }
+    let v = u64::from_be_bytes(buf[*pos..*pos + 8].try_into().unwrap());
+    *pos += 8;
+    Ok(v)
+}
+
+fn read_u32(buf: &[u8], pos: &mut usize) -> Result<u32, String> {
+    if buf.len().saturating_sub(*pos) < 4 {
+        return Err("bulk u32 truncated".into());
+    }
+    let v = u32::from_be_bytes(buf[*pos..*pos + 4].try_into().unwrap());
+    *pos += 4;
+    Ok(v)
+}
+
+fn read_u8(buf: &[u8], pos: &mut usize) -> Result<u8, String> {
+    if buf.len().saturating_sub(*pos) < 1 {
+        return Err("bulk u8 truncated".into());
+    }
+    let v = buf[*pos];
+    *pos += 1;
+    Ok(v)
+}
+
+fn read_bytes(buf: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
+    let len = read_u32(buf, pos)? as usize;
+    if len > MAX_BULK_FRAME_BYTES || buf.len().saturating_sub(*pos) < len {
+        return Err("bulk raw bytes truncated or oversized".into());
+    }
+    let v = buf[*pos..*pos + len].to_vec();
+    *pos += len;
+    Ok(v)
+}
+
+/// 编码 BLK2 二进制帧（`[1B tag][4B len][payload]`），返回实际写入的线上字节数。
+pub async fn write_bulk_v2<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    msg: &BulkMsg,
+) -> Result<usize, String> {
+    let (tag, payload): (u8, Vec<u8>) = match msg {
+        BulkMsg::Control(ctrl) => {
+            let bytes = serde_json::to_vec(ctrl).map_err(|e| format!("encode bulk ctrl: {e}"))?;
+            if bytes.len() > MAX_CONTROL_MSG_BYTES {
+                return Err(format!(
+                    "control message exceeds {} B",
+                    MAX_CONTROL_MSG_BYTES
+                ));
+            }
+            (BULK_TAG_CONTROL, bytes)
+        }
+        BulkMsg::FileChunk {
+            offer_id,
+            entry_id,
+            rel_path,
+            offset,
+            total_bytes,
+            data,
+            eof,
+            sha256,
+        } => {
+            let mut p = Vec::with_capacity(64 + offer_id.len() + rel_path.len() + data.len());
+            push_str(&mut p, offer_id)?;
+            push_str(&mut p, entry_id)?;
+            push_str(&mut p, rel_path)?;
+            p.extend_from_slice(&offset.to_be_bytes());
+            p.extend_from_slice(&total_bytes.to_be_bytes());
+            let flags = u8::from(*eof) | (u8::from(sha256.is_some()) << 1);
+            p.push(flags);
+            if let Some(s) = sha256 {
+                push_str(&mut p, s)?;
+            }
+            let len = u32::try_from(data.len()).map_err(|_| "bulk chunk too large".to_string())?;
+            p.extend_from_slice(&len.to_be_bytes());
+            p.extend_from_slice(data);
+            (BULK_TAG_FILE_CHUNK, p)
+        }
+        BulkMsg::UploadChunk {
+            transfer_id,
+            offset,
+            data,
+        } => {
+            let mut p = Vec::with_capacity(16 + transfer_id.len() + data.len());
+            push_str(&mut p, transfer_id)?;
+            p.extend_from_slice(&offset.to_be_bytes());
+            let len = u32::try_from(data.len()).map_err(|_| "bulk chunk too large".to_string())?;
+            p.extend_from_slice(&len.to_be_bytes());
+            p.extend_from_slice(data);
+            (BULK_TAG_UPLOAD_CHUNK, p)
+        }
+        BulkMsg::ImageChunk {
+            offer_id,
+            offset,
+            total_bytes,
+            width,
+            height,
+            mime,
+            data,
+            eof,
+            sha256,
+        } => {
+            let mut p = Vec::with_capacity(48 + offer_id.len() + mime.len() + data.len());
+            push_str(&mut p, offer_id)?;
+            p.extend_from_slice(&offset.to_be_bytes());
+            p.extend_from_slice(&total_bytes.to_be_bytes());
+            p.extend_from_slice(&width.to_be_bytes());
+            p.extend_from_slice(&height.to_be_bytes());
+            push_str(&mut p, mime)?;
+            let flags = u8::from(*eof) | (u8::from(sha256.is_some()) << 1);
+            p.push(flags);
+            if let Some(s) = sha256 {
+                push_str(&mut p, s)?;
+            }
+            let len = u32::try_from(data.len()).map_err(|_| "bulk chunk too large".to_string())?;
+            p.extend_from_slice(&len.to_be_bytes());
+            p.extend_from_slice(data);
+            (BULK_TAG_IMAGE_CHUNK, p)
+        }
+    };
+    if payload.len() > MAX_BULK_FRAME_BYTES {
+        return Err(format!("bulk frame exceeds {MAX_BULK_FRAME_BYTES} B"));
+    }
+    let mut hdr = [0u8; 5];
+    hdr[0] = tag;
+    hdr[1..5].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+    w.write_all(&hdr)
+        .await
+        .map_err(|e| format!("write bulk hdr: {e}"))?;
+    w.write_all(&payload)
+        .await
+        .map_err(|e| format!("write bulk body: {e}"))?;
+    Ok(5 + payload.len())
+}
+
+/// 解码 BLK2 二进制帧。
+pub async fn read_bulk_v2<R: AsyncRead + Unpin>(r: &mut R) -> Result<BulkMsg, String> {
+    let mut hdr = [0u8; 5];
+    r.read_exact(&mut hdr)
+        .await
+        .map_err(|e| format!("read bulk hdr: {e}"))?;
+    let tag = hdr[0];
+    let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+    if len == 0 || len > MAX_BULK_FRAME_BYTES {
+        return Err(format!("invalid bulk frame length: {len}"));
+    }
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf)
+        .await
+        .map_err(|e| format!("read bulk body: {e}"))?;
+    let mut pos = 0usize;
+    let res = match tag {
+        BULK_TAG_CONTROL => {
+            if len > MAX_CONTROL_MSG_BYTES {
+                Err("bulk control exceeds limit".into())
+            } else {
+                let parsed = serde_json::from_slice::<ControlMsg>(&buf)
+                    .map_err(|e| format!("decode bulk ctrl: {e}"));
+                buf.zeroize();
+                return parsed.map(BulkMsg::Control);
+            }
+        }
+        BULK_TAG_FILE_CHUNK => {
+            let offer_id = read_str(&buf, &mut pos)?;
+            let entry_id = read_str(&buf, &mut pos)?;
+            let rel_path = read_str(&buf, &mut pos)?;
+            let offset = read_u64(&buf, &mut pos)?;
+            let total_bytes = read_u64(&buf, &mut pos)?;
+            let flags = read_u8(&buf, &mut pos)?;
+            let eof = (flags & 1) != 0;
+            let sha256 = if (flags & 2) != 0 {
+                Some(read_str(&buf, &mut pos)?)
+            } else {
+                None
+            };
+            let data = read_bytes(&buf, &mut pos)?;
+            Ok(BulkMsg::FileChunk {
+                offer_id,
+                entry_id,
+                rel_path,
+                offset,
+                total_bytes,
+                data,
+                eof,
+                sha256,
+            })
+        }
+        BULK_TAG_UPLOAD_CHUNK => {
+            let transfer_id = read_str(&buf, &mut pos)?;
+            let offset = read_u64(&buf, &mut pos)?;
+            let data = read_bytes(&buf, &mut pos)?;
+            Ok(BulkMsg::UploadChunk {
+                transfer_id,
+                offset,
+                data,
+            })
+        }
+        BULK_TAG_IMAGE_CHUNK => {
+            let offer_id = read_str(&buf, &mut pos)?;
+            let offset = read_u64(&buf, &mut pos)?;
+            let total_bytes = read_u64(&buf, &mut pos)?;
+            let width = read_u32(&buf, &mut pos)?;
+            let height = read_u32(&buf, &mut pos)?;
+            let mime = read_str(&buf, &mut pos)?;
+            let flags = read_u8(&buf, &mut pos)?;
+            let eof = (flags & 1) != 0;
+            let sha256 = if (flags & 2) != 0 {
+                Some(read_str(&buf, &mut pos)?)
+            } else {
+                None
+            };
+            let data = read_bytes(&buf, &mut pos)?;
+            Ok(BulkMsg::ImageChunk {
+                offer_id,
+                offset,
+                total_bytes,
+                width,
+                height,
+                mime,
+                data,
+                eof,
+                sha256,
+            })
+        }
+        other => Err(format!("unknown bulk frame tag: {other}")),
+    };
+    if res.is_ok() && pos != buf.len() {
+        return Err("bulk frame has trailing bytes".into());
+    }
+    res
+}
+
 /// 已建立连接后的统一双向通道（Host 与 Viewer 共用）。
 pub struct PeerChannel {
     pub ctrl_tx: mpsc::Sender<ControlMsg>,
     pub ctrl_rx: mpsc::Receiver<ControlMsg>,
     /// 专用低优先级大块数据通道（剪贴板文件/文件夹/图片分块），与交互控制流物理隔离。
-    pub bulk_tx: mpsc::Sender<ControlMsg>,
+    pub bulk_tx: mpsc::Sender<BulkMsg>,
+    /// BLK2 零 Base64 二进制分块接收通道（旧版 BLK1/控制流回退消息仍走 `ctrl_rx`）。
+    pub bulk_rx: mpsc::Receiver<BulkMsg>,
+    /// 当前连接是否成功协商零 Base64 二进制 `BLK2` 通道。
+    pub bulk_proto_v2: Arc<AtomicBool>,
+    /// 最近一次发送大块数据后的保护窗口截止时间戳（epoch ms），供 Host ABR 区分视频拥塞与 bulk 探测。
+    pub bulk_active_until_ms: Arc<AtomicU64>,
     pub video_tx: mpsc::Sender<WireVideoFrame>,
     pub video_rx: mpsc::Receiver<WireVideoFrame>,
     /// 当接收端因 datagram 丢片丢弃帧时触发（供 Viewer 自动请求关键帧）。
@@ -607,22 +1032,26 @@ fn prioritize_and_coalesce_controls(batch: Vec<ControlMsg>) -> Vec<ControlMsg> {
     coalesced
 }
 
-const BULK_STREAM_MAGIC: &[u8; 4] = b"BLK1";
-const BULK_MIN_BPS: u64 = 1_000_000;
-const BULK_INITIAL_BPS: u64 = 6_000_000;
-const BULK_DEFAULT_MAX_BPS: u64 = 32_000_000;
-const BULK_RAMP_STEP_BPS: u64 = 2_000_000;
+const BULK_STREAM_MAGIC_V2: &[u8; 4] = b"BLK2";
+const BULK_STREAM_MAGIC_V1: &[u8; 4] = b"BLK1";
+const BULK_MIN_BPS: u64 = 2_000_000;
+const BULK_INITIAL_BPS: u64 = 12_000_000;
+const BULK_DEFAULT_MAX_BPS: u64 = 100_000_000;
+const BULK_RAMP_STEP_BPS: u64 = 4_000_000;
+const BULK_SLEEP_QUANTUM: Duration = Duration::from_millis(16);
 
 fn bulk_max_bps_from_env() -> u64 {
     std::env::var("MRD_BULK_MAX_MBPS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .map(|mbps| mbps.clamp(1, 200) * 1_000_000)
+        .map(|mbps| mbps.clamp(1, 500) * 1_000_000)
         .unwrap_or(BULK_DEFAULT_MAX_BPS)
 }
 
-/// 专用 Bulk 流 AIMD 限速器：在视频队列高水位或丢包/拥塞时乘性退避并让路，
-/// 链路空闲且无丢包时平滑爬坡，避免剪贴板大文件冲垮 MobiHop 虚拟隧道队列。
+/// 专用 Bulk 流方向感知 Deficit 令牌桶限速器：
+/// - 无视频发送方向（如 Viewer → Host）：不人为限速，交给 QUIC 拥塞控制与流优先级跑满真实带宽；
+/// - 有视频发送方向（如 Host → Viewer）：仅在真实视频排队延迟升高时退避，避免误杀大文件吞吐；
+/// - 累加 `next_send_at` 且仅当超前 >16ms 才休眠，彻底消除 Windows 15.6ms 定时器量化上限。
 #[derive(Debug, Clone)]
 pub(crate) struct BulkPacer {
     min_bps: u64,
@@ -631,6 +1060,7 @@ pub(crate) struct BulkPacer {
     last_lost: u64,
     last_cong: u64,
     last_ramp_at: tokio::time::Instant,
+    next_send_at: tokio::time::Instant,
 }
 
 impl BulkPacer {
@@ -643,6 +1073,7 @@ impl BulkPacer {
             last_lost: 0,
             last_cong: 0,
             last_ramp_at: now,
+            next_send_at: now,
         }
     }
 
@@ -651,21 +1082,29 @@ impl BulkPacer {
         self.rate_bps
     }
 
-    /// 结合当前传输遥测更新发送速率，返回需要额外让路给视频流的休眠时长。
+    /// 结合当前传输遥测与本端是否有视频发送更新速率；返回需要额外让路给视频流的休眠时长。
     pub(crate) fn observe(
         &mut self,
         now: tokio::time::Instant,
+        has_video: bool,
         qd_ms: u32,
         lost: u64,
         cong: u64,
     ) -> Duration {
         let d_lost = lost.saturating_sub(self.last_lost);
-        let d_cong = cong.saturating_sub(self.last_cong);
+        let _d_cong = cong.saturating_sub(self.last_cong);
         self.last_lost = lost;
         self.last_cong = cong;
 
+        if !has_video {
+            self.next_send_at = now;
+            return Duration::ZERO;
+        }
+
         let qd_known = qd_ms != QUEUE_DELAY_UNSET;
-        if d_lost >= 4 || d_cong > 0 || (qd_known && qd_ms >= 35) {
+        let video_under_pressure =
+            (qd_known && qd_ms >= 35) || (d_lost >= 20 && qd_known && qd_ms >= 20);
+        if video_under_pressure {
             self.rate_bps = ((self.rate_bps as f64) * 0.6).round() as u64;
             if self.rate_bps < self.min_bps {
                 self.rate_bps = self.min_bps;
@@ -688,10 +1127,31 @@ impl BulkPacer {
         }
     }
 
-    pub(crate) fn pacing_delay(&self, wire_bytes: usize) -> Duration {
+    /// 记账 `wire_bytes`；只有累计赤字超前 `now` 超过 16ms 时才返回需 `sleep_until` 的时间点，
+    /// 消除每小块都 `sleep()` 导致的 Windows 15.6ms 量化天花板。
+    pub(crate) fn charge_deficit(
+        &mut self,
+        now: tokio::time::Instant,
+        has_video: bool,
+        wire_bytes: usize,
+    ) -> Option<tokio::time::Instant> {
+        if !has_video {
+            self.next_send_at = now;
+            return None;
+        }
         let rate = self.rate_bps.max(self.min_bps) as f64;
         let secs = ((wire_bytes as f64 * 8.0) / rate).min(0.5);
-        Duration::from_secs_f64(secs)
+        let base = if self.next_send_at > now {
+            self.next_send_at
+        } else {
+            now
+        };
+        self.next_send_at = base + Duration::from_secs_f64(secs);
+        if self.next_send_at.saturating_duration_since(now) > BULK_SLEEP_QUANTUM {
+            Some(self.next_send_at)
+        } else {
+            None
+        }
     }
 }
 
@@ -704,8 +1164,12 @@ fn spawn_quic_pumps(
 ) -> PeerChannel {
     let (ctrl_tx, mut ctrl_out_rx) = mpsc::channel::<ControlMsg>(256);
     let (ctrl_in_tx, ctrl_rx) = mpsc::channel::<ControlMsg>(256);
-    let (bulk_tx, mut bulk_out_rx) = mpsc::channel::<ControlMsg>(16);
-    let (bulk_fallback_tx, mut bulk_fallback_rx) = mpsc::channel::<ControlMsg>(4);
+    let (bulk_tx, mut bulk_out_rx) = mpsc::channel::<BulkMsg>(32);
+    let (bulk_in_tx, bulk_rx) = mpsc::channel::<BulkMsg>(32);
+    let (bulk_fallback_tx, mut bulk_fallback_rx) = mpsc::channel::<ControlMsg>(8);
+    let bulk_proto_v2 = Arc::new(AtomicBool::new(false));
+    let bulk_active_until_ms = Arc::new(AtomicU64::new(0));
+    let bulk_bytes_written = Arc::new(AtomicU64::new(0));
     let (video_tx, mut video_out_rx) = mpsc::channel::<WireVideoFrame>(16);
     let (video_in_tx, video_rx) = mpsc::channel::<WireVideoFrame>(8);
     let (lost_tx, lost_rx) = mpsc::channel::<u64>(8);
@@ -805,70 +1269,119 @@ fn spawn_quic_pumps(
     let video_bytes_written = Arc::new(AtomicU64::new(0));
     let video_bytes_written_task = video_bytes_written.clone();
 
-    // 专用低优先级 QUIC 双向 Bulk 流（BLK1，priority=-10 < 视频 0 < 控制 10）。
-    // 服务端发起第二条双向流、客户端接受，避免 Stream ID 竞态；旧对端不支持时自动回退到
-    // ctrl_send 空闲穿插 + 同款 BulkPacer 限速。
+    // 专用低优先级 QUIC 双向 Bulk 流（优先协商 BLK2 零 Base64 二进制帧，向后兼容 BLK1 JSON 帧，
+    // priority=-10 < 视频 0 < 控制 10）；旧对端不支持时自动回退至 ctrl_send 空闲穿插 + 24 KiB Base64 切片。
     {
         let conn_bulk = conn.clone();
-        let bulk_in_tx = ctrl_in_tx;
+        let ctrl_in_tx_bulk = ctrl_in_tx;
+        let bulk_in_tx_task = bulk_in_tx;
         let mut closed_rx = ctrl_closed_rx.clone();
         let mut closed_recv_rx = ctrl_closed_rx;
         let qd_bulk = queue_delay_ms.clone();
         let lost_bulk = transport_lost_packets.clone();
         let cong_bulk = transport_congestion_events.clone();
+        let vwritten_bulk = video_bytes_written.clone();
+        let bwritten_bulk = bulk_bytes_written.clone();
+        let bactive_bulk = bulk_active_until_ms.clone();
+        let bproto_bulk = bulk_proto_v2.clone();
         tokio::spawn(async move {
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum BulkProto {
+                V2,
+                V1,
+            }
             let handshake = tokio::select! {
                 _ = closed_rx.wait_for(|&c| c) => return,
-                _ = bulk_in_tx.closed() => return,
+                _ = ctrl_in_tx_bulk.closed() => return,
                 res = tokio::time::timeout(Duration::from_secs(3), async {
-                    let (send, recv) = if !is_client {
+                    if !is_client {
                         let (mut s, mut r) = conn_bulk.open_bi().await.ok()?;
                         let _ = s.set_priority(-10);
-                        s.write_all(BULK_STREAM_MAGIC).await.ok()?;
+                        s.write_all(BULK_STREAM_MAGIC_V2).await.ok()?;
                         let mut ack = [0u8; 4];
                         r.read_exact(&mut ack).await.ok()?;
-                        if &ack != BULK_STREAM_MAGIC {
+                        let proto = if &ack == BULK_STREAM_MAGIC_V2 {
+                            BulkProto::V2
+                        } else if &ack == BULK_STREAM_MAGIC_V1 {
+                            BulkProto::V1
+                        } else {
                             return None;
-                        }
-                        (s, r)
+                        };
+                        Some((s, r, proto))
                     } else {
                         let (mut s, mut r) = conn_bulk.accept_bi().await.ok()?;
                         let _ = s.set_priority(-10);
                         let mut magic = [0u8; 4];
                         r.read_exact(&mut magic).await.ok()?;
-                        if &magic != BULK_STREAM_MAGIC {
+                        let proto = if &magic == BULK_STREAM_MAGIC_V2 {
+                            s.write_all(BULK_STREAM_MAGIC_V2).await.ok()?;
+                            BulkProto::V2
+                        } else if &magic == BULK_STREAM_MAGIC_V1 {
+                            s.write_all(BULK_STREAM_MAGIC_V1).await.ok()?;
+                            BulkProto::V1
+                        } else {
                             return None;
-                        }
-                        s.write_all(BULK_STREAM_MAGIC).await.ok()?;
-                        (s, r)
-                    };
-                    Some((send, recv))
+                        };
+                        Some((s, r, proto))
+                    }
                 }) => res,
             };
 
             let mut pacer = BulkPacer::new(bulk_max_bps_from_env(), tokio::time::Instant::now());
-            if let Ok(Some((mut bulk_send, mut bulk_recv))) = handshake {
+            if let Ok(Some((mut bulk_send, mut bulk_recv, proto))) = handshake {
                 drop(bulk_fallback_tx);
-                crate::log_diag("[rd-transport] bulk stream BLK1 ready (priority=-10)");
-                let in_tx = bulk_in_tx.clone();
+                if proto == BulkProto::V2 {
+                    bproto_bulk.store(true, Ordering::Release);
+                    crate::log_diag("[rd-transport] bulk stream BLK2 binary ready (priority=-10)");
+                } else {
+                    crate::log_diag("[rd-transport] bulk stream BLK1 json ready (priority=-10)");
+                }
+                let ctrl_tx_in = ctrl_in_tx_bulk.clone();
+                let bulk_tx_in = bulk_in_tx_task;
                 tokio::spawn(async move {
-                    while let Ok(msg) = tokio::select! {
-                        _ = closed_recv_rx.wait_for(|&c| c) => return,
-                        _ = in_tx.closed() => return,
-                        msg = read_control(&mut bulk_recv) => msg,
-                    } {
-                        if in_tx.send(msg).await.is_err() {
-                            break;
+                    match proto {
+                        BulkProto::V2 => {
+                            while let Ok(msg) = tokio::select! {
+                                _ = closed_recv_rx.wait_for(|&c| c) => return,
+                                _ = ctrl_tx_in.closed() => return,
+                                msg = read_bulk_v2(&mut bulk_recv) => msg,
+                            } {
+                                match msg {
+                                    BulkMsg::Control(c) => {
+                                        if ctrl_tx_in.send(c).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    chunk => {
+                                        if bulk_tx_in.send(chunk).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        BulkProto::V1 => {
+                            while let Ok(msg) = tokio::select! {
+                                _ = closed_recv_rx.wait_for(|&c| c) => return,
+                                _ = ctrl_tx_in.closed() => return,
+                                msg = read_control(&mut bulk_recv) => msg,
+                            } {
+                                if ctrl_tx_in.send(msg).await.is_err() {
+                                    break;
+                                }
+                            }
                         }
                     }
                 });
                 while let Some(msg) = tokio::select! {
                     _ = closed_rx.wait_for(|&c| c) => None,
-                    _ = bulk_in_tx.closed() => None,
+                    _ = ctrl_in_tx_bulk.closed() => None,
                     m = bulk_out_rx.recv() => m,
                 } {
+                    let has_video = vwritten_bulk.load(Ordering::Relaxed) > 0;
                     let extra_wait = pacer.observe(
                         tokio::time::Instant::now(),
+                        has_video,
                         qd_bulk.load(Ordering::Relaxed),
                         lost_bulk.load(Ordering::Relaxed),
                         cong_bulk.load(Ordering::Relaxed),
@@ -879,61 +1392,129 @@ fn spawn_quic_pumps(
                             _ = tokio::time::sleep(extra_wait) => {}
                         }
                     }
-                    let write_res = tokio::select! {
-                        _ = closed_rx.wait_for(|&c| c) => break,
-                        res = tokio::time::timeout(
-                            Duration::from_secs(30),
-                            write_control_len(&mut bulk_send, &msg),
-                        ) => res,
-                    };
-                    match write_res {
-                        Ok(Ok(wire_bytes)) => {
-                            let delay = pacer.pacing_delay(wire_bytes);
-                            if !delay.is_zero() {
-                                tokio::select! {
-                                    _ = closed_rx.wait_for(|&c| c) => break,
-                                    _ = tokio::time::sleep(delay) => {}
+                    bactive_bulk.store(now_epoch_ms().saturating_add(1500), Ordering::Relaxed);
+                    match proto {
+                        BulkProto::V2 => {
+                            let write_res = tokio::select! {
+                                _ = closed_rx.wait_for(|&c| c) => break,
+                                res = tokio::time::timeout(
+                                    Duration::from_secs(30),
+                                    write_bulk_v2(&mut bulk_send, &msg),
+                                ) => res,
+                            };
+                            match write_res {
+                                Ok(Ok(wire_bytes)) => {
+                                    bwritten_bulk.fetch_add(wire_bytes as u64, Ordering::Relaxed);
+                                    bactive_bulk.store(
+                                        now_epoch_ms().saturating_add(1500),
+                                        Ordering::Relaxed,
+                                    );
+                                    if let Some(until) = pacer.charge_deficit(
+                                        tokio::time::Instant::now(),
+                                        has_video,
+                                        wire_bytes,
+                                    ) {
+                                        tokio::select! {
+                                            _ = closed_rx.wait_for(|&c| c) => break,
+                                            _ = tokio::time::sleep_until(until) => {}
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    crate::log_diag("[rd-transport] bulk stream BLK2 write closed");
+                                    break;
                                 }
                             }
                         }
-                        _ => {
-                            crate::log_diag("[rd-transport] bulk stream BLK1 write closed");
-                            break;
+                        BulkProto::V1 => {
+                            let mut closed_now = false;
+                            for cmsg in msg.into_control_chunks() {
+                                let write_res = tokio::select! {
+                                    _ = closed_rx.wait_for(|&c| c) => { closed_now = true; break; },
+                                    res = tokio::time::timeout(
+                                        Duration::from_secs(30),
+                                        write_control_len(&mut bulk_send, &cmsg),
+                                    ) => res,
+                                };
+                                match write_res {
+                                    Ok(Ok(wire_bytes)) => {
+                                        bwritten_bulk
+                                            .fetch_add(wire_bytes as u64, Ordering::Relaxed);
+                                        bactive_bulk.store(
+                                            now_epoch_ms().saturating_add(1500),
+                                            Ordering::Relaxed,
+                                        );
+                                        if let Some(until) = pacer.charge_deficit(
+                                            tokio::time::Instant::now(),
+                                            has_video,
+                                            wire_bytes,
+                                        ) {
+                                            tokio::select! {
+                                                _ = closed_rx.wait_for(|&c| c) => { closed_now = true; break; },
+                                                _ = tokio::time::sleep_until(until) => {}
+                                            }
+                                        }
+                                    }
+                                    _ => {
+                                        crate::log_diag(
+                                            "[rd-transport] bulk stream BLK1 write closed",
+                                        );
+                                        closed_now = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if closed_now {
+                                break;
+                            }
                         }
                     }
                 }
                 let _ = bulk_send.finish();
             } else {
-                crate::log_diag(
-                    "[rd-transport] bulk stream BLK1 unavailable, using paced fallback",
-                );
+                drop(bulk_in_tx_task);
+                crate::log_diag("[rd-transport] bulk stream unavailable, using paced fallback");
                 while let Some(msg) = tokio::select! {
                     _ = closed_rx.wait_for(|&c| c) => None,
-                    _ = bulk_in_tx.closed() => None,
+                    _ = ctrl_in_tx_bulk.closed() => None,
                     m = bulk_out_rx.recv() => m,
                 } {
-                    let extra_wait = pacer.observe(
-                        tokio::time::Instant::now(),
-                        qd_bulk.load(Ordering::Relaxed),
-                        lost_bulk.load(Ordering::Relaxed),
-                        cong_bulk.load(Ordering::Relaxed),
-                    );
-                    if !extra_wait.is_zero() {
-                        tokio::select! {
-                            _ = closed_rx.wait_for(|&c| c) => break,
-                            _ = tokio::time::sleep(extra_wait) => {}
+                    let has_video = vwritten_bulk.load(Ordering::Relaxed) > 0;
+                    let mut closed_now = false;
+                    for cmsg in msg.into_control_chunks() {
+                        let extra_wait = pacer.observe(
+                            tokio::time::Instant::now(),
+                            has_video,
+                            qd_bulk.load(Ordering::Relaxed),
+                            lost_bulk.load(Ordering::Relaxed),
+                            cong_bulk.load(Ordering::Relaxed),
+                        );
+                        if !extra_wait.is_zero() {
+                            tokio::select! {
+                                _ = closed_rx.wait_for(|&c| c) => { closed_now = true; break; },
+                                _ = tokio::time::sleep(extra_wait) => {}
+                            }
+                        }
+                        let wire_bytes = serde_json::to_vec(&cmsg)
+                            .map(|v| v.len() + 4)
+                            .unwrap_or(256);
+                        bactive_bulk.store(now_epoch_ms().saturating_add(1500), Ordering::Relaxed);
+                        if bulk_fallback_tx.send(cmsg).await.is_err() {
+                            closed_now = true;
+                            break;
+                        }
+                        bwritten_bulk.fetch_add(wire_bytes as u64, Ordering::Relaxed);
+                        if let Some(until) =
+                            pacer.charge_deficit(tokio::time::Instant::now(), has_video, wire_bytes)
+                        {
+                            tokio::select! {
+                                _ = closed_rx.wait_for(|&c| c) => { closed_now = true; break; },
+                                _ = tokio::time::sleep_until(until) => {}
+                            }
                         }
                     }
-                    let wire_bytes = serde_json::to_vec(&msg).map(|v| v.len() + 4).unwrap_or(256);
-                    if bulk_fallback_tx.send(msg).await.is_err() {
+                    if closed_now {
                         break;
-                    }
-                    let delay = pacer.pacing_delay(wire_bytes);
-                    if !delay.is_zero() {
-                        tokio::select! {
-                            _ = closed_rx.wait_for(|&c| c) => break,
-                            _ = tokio::time::sleep(delay) => {}
-                        }
                     }
                 }
             }
@@ -949,6 +1530,7 @@ fn spawn_quic_pumps(
         let cong_slot = transport_congestion_events.clone();
         let acked_bps_slot = transport_acked_bps.clone();
         let written_slot = video_bytes_written.clone();
+        let bulk_written_slot = bulk_bytes_written.clone();
         let alive_tx = video_in_tx.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(200));
@@ -971,10 +1553,14 @@ fn spawn_quic_pumps(
                 let now_t = std::time::Instant::now();
                 let dt = now_t.saturating_duration_since(last_at).as_secs_f64();
                 if dt >= 0.15 {
-                    let cur_written = written_slot.load(Ordering::Relaxed);
+                    // 同时计入 video 与 bulk 已发送字节，避免 bulk 并发时 `st.path.lost_bytes`
+                    // 只从视频字节里扣减造成虚假极低 `delivered_kbps`。
+                    let cur_written = written_slot
+                        .load(Ordering::Relaxed)
+                        .saturating_add(bulk_written_slot.load(Ordering::Relaxed));
                     let d_written = cur_written.saturating_sub(last_written);
                     let d_lost = st.path.lost_bytes.saturating_sub(last_lost_bytes);
-                    // 仅在窗口内确实有视频数据发出时更新交付速率 EWMA，避免静止桌面把估计拉成 0。
+                    // 仅在窗口内确实有数据发出时更新交付速率 EWMA，避免静止桌面把估计拉成 0。
                     if d_written >= 16 * 1024 {
                         let delivered = d_written.saturating_sub(d_lost);
                         let inst_bps = (delivered as f64 * 8.0 / dt) as u64;
@@ -1450,6 +2036,9 @@ fn spawn_quic_pumps(
         ctrl_tx,
         ctrl_rx,
         bulk_tx,
+        bulk_rx,
+        bulk_proto_v2,
+        bulk_active_until_ms,
         video_tx,
         video_rx,
         lost_rx,
@@ -1571,7 +2160,10 @@ where
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (ctrl_tx, mut ctrl_out_rx) = mpsc::channel::<ControlMsg>(256);
     let (ctrl_in_tx, ctrl_rx) = mpsc::channel::<ControlMsg>(256);
-    let (bulk_tx, mut bulk_out_rx) = mpsc::channel::<ControlMsg>(16);
+    let (bulk_tx, mut bulk_out_rx) = mpsc::channel::<BulkMsg>(32);
+    let (_bulk_in_tx, bulk_rx) = mpsc::channel::<BulkMsg>(32);
+    let bulk_proto_v2 = Arc::new(AtomicBool::new(false));
+    let bulk_active_until_ms = Arc::new(AtomicU64::new(0));
     let (video_tx, mut video_out_rx) = mpsc::channel::<WireVideoFrame>(16);
     let (video_in_tx, video_rx) = mpsc::channel::<WireVideoFrame>(8);
     let (lost_tx, lost_rx) = mpsc::channel::<u64>(4);
@@ -1659,29 +2251,41 @@ where
                     pending = Some(frame);
                 }
                 Some(msg) = bulk_out_rx.recv(), if pending.is_none() => {
-                    let now = tokio::time::Instant::now();
-                    if bulk_next_at > now {
-                        tokio::time::sleep_until(bulk_next_at).await;
+                    let has_video = datagrams_sent_task.load(Ordering::Relaxed) > 0;
+                    for cmsg in msg.into_control_chunks() {
+                        let now = tokio::time::Instant::now();
+                        if bulk_next_at > now {
+                            tokio::time::sleep_until(bulk_next_at).await;
+                        }
+                        let extra = pacer.observe(
+                            tokio::time::Instant::now(),
+                            has_video,
+                            qd_tcp_bulk.load(Ordering::Relaxed),
+                            0,
+                            0,
+                        );
+                        if !extra.is_zero() {
+                            tokio::time::sleep(extra).await;
+                        }
+                        let Ok(bytes) = serde_json::to_vec(&cmsg) else { continue; };
+                        let bytes = zeroize::Zeroizing::new(bytes);
+                        if bytes.len() > MAX_CONTROL_MSG_BYTES { continue; }
+                        let mut hdr = [0u8; 5];
+                        hdr[0] = CHAN_CONTROL;
+                        hdr[1..5].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
+                        if !write_tcp_packet(&mut writer, &hdr, &bytes).await {
+                            return;
+                        }
+                        if let Some(until) = pacer.charge_deficit(
+                            tokio::time::Instant::now(),
+                            has_video,
+                            5 + bytes.len(),
+                        ) {
+                            bulk_next_at = until;
+                        } else {
+                            bulk_next_at = tokio::time::Instant::now();
+                        }
                     }
-                    let extra = pacer.observe(
-                        tokio::time::Instant::now(),
-                        qd_tcp_bulk.load(Ordering::Relaxed),
-                        0,
-                        0,
-                    );
-                    if !extra.is_zero() {
-                        tokio::time::sleep(extra).await;
-                    }
-                    let Ok(bytes) = serde_json::to_vec(&msg) else { continue; };
-                    let bytes = zeroize::Zeroizing::new(bytes);
-                    if bytes.len() > MAX_CONTROL_MSG_BYTES { continue; }
-                    let mut hdr = [0u8; 5];
-                    hdr[0] = CHAN_CONTROL;
-                    hdr[1..5].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
-                    if !write_tcp_packet(&mut writer, &hdr, &bytes).await {
-                        break;
-                    }
-                    bulk_next_at = tokio::time::Instant::now() + pacer.pacing_delay(5 + bytes.len());
                 }
                 else => break,
             }
@@ -1762,6 +2366,9 @@ where
         ctrl_tx,
         ctrl_rx,
         bulk_tx,
+        bulk_rx,
+        bulk_proto_v2,
+        bulk_active_until_ms,
         video_tx,
         video_rx,
         lost_rx,
@@ -2169,29 +2776,61 @@ mod tests {
     #[test]
     fn bulk_pacer_backs_off_on_loss_and_ramps_up_when_clean() {
         let base = tokio::time::Instant::now();
-        let mut pacer = BulkPacer::new(32_000_000, base);
-        assert_eq!(pacer.rate_bps(), 6_000_000);
+        let mut pacer = BulkPacer::new(100_000_000, base);
+        assert_eq!(pacer.rate_bps(), BULK_INITIAL_BPS);
 
-        // Clean after 250ms -> additive increase +2 Mbps
-        let y = pacer.observe(base + Duration::from_millis(250), 5, 0, 0);
+        // No video on this direction -> zero pacing delay regardless of loss/qd
+        let y = pacer.observe(base + Duration::from_millis(100), false, 90, 500, 10);
         assert!(y.is_zero());
-        assert_eq!(pacer.rate_bps(), 8_000_000);
+        assert!(pacer.charge_deficit(base, false, 64 * 1024).is_none());
 
-        // Loss burst (>=4) -> multiplicative backoff x0.6
-        let y = pacer.observe(base + Duration::from_millis(300), 10, 10, 0);
+        // With video: clean after 250ms -> additive increase +4 Mbps
+        let y = pacer.observe(base + Duration::from_millis(250), true, 5, 500, 10);
         assert!(y.is_zero());
-        assert_eq!(pacer.rate_bps(), 4_800_000);
+        assert_eq!(pacer.rate_bps(), BULK_INITIAL_BPS + BULK_RAMP_STEP_BPS);
+
+        // Small loss burst with low queue delay (qd=2ms) must NOT choke bulk
+        let y = pacer.observe(base + Duration::from_millis(300), true, 2, 510, 11);
+        assert!(y.is_zero());
+        assert_eq!(pacer.rate_bps(), BULK_INITIAL_BPS + BULK_RAMP_STEP_BPS);
+
+        // Real video queue pressure (qd=40ms) -> multiplicative backoff x0.6
+        let y = pacer.observe(base + Duration::from_millis(350), true, 40, 510, 11);
+        assert!(y.is_zero());
+        assert_eq!(
+            pacer.rate_bps(),
+            (((BULK_INITIAL_BPS + BULK_RAMP_STEP_BPS) as f64) * 0.6).round() as u64
+        );
 
         // High queue delay >=60ms -> backoff + 40ms yield
-        let y = pacer.observe(base + Duration::from_millis(350), 80, 10, 0);
+        let y = pacer.observe(base + Duration::from_millis(400), true, 80, 510, 11);
         assert_eq!(y, Duration::from_millis(40));
-        assert_eq!(pacer.rate_bps(), 2_880_000);
 
-        // Clamped at min 1 Mbps
-        let _ = pacer.observe(base + Duration::from_millis(400), 10, 20, 1);
-        let _ = pacer.observe(base + Duration::from_millis(450), 10, 30, 2);
-        let _ = pacer.observe(base + Duration::from_millis(500), 10, 40, 3);
+        // Clamped at min 2 Mbps
+        for i in 1..=8u64 {
+            let _ = pacer.observe(
+                base + Duration::from_millis(400 + i * 50),
+                true,
+                40,
+                510,
+                11,
+            );
+        }
         assert_eq!(pacer.rate_bps(), BULK_MIN_BPS);
+
+        // Deficit token bucket avoids sleeping for tiny individual chunks
+        let mut dp = BulkPacer::new(100_000_000, base);
+        // At 12 Mbps, 4 KiB = 2.7ms -> below 16ms quantum, returns None
+        assert!(dp.charge_deficit(base, true, 4 * 1024).is_none());
+        // Enough chunks to exceed 16ms deficit -> returns Some(until)
+        let mut woke = false;
+        for _ in 0..10 {
+            if dp.charge_deficit(base, true, 4 * 1024).is_some() {
+                woke = true;
+                break;
+            }
+        }
+        assert!(woke, "deficit token bucket should sleep once >16ms ahead");
     }
 
     #[tokio::test]
@@ -2207,34 +2846,38 @@ mod tests {
             let mut ch = listener.accept().await.unwrap();
             let mut got_ping = false;
             let mut got_chunks = 0usize;
-            for _ in 0..8 {
-                let msg = tokio::time::timeout(Duration::from_secs(5), ch.ctrl_rx.recv())
-                    .await
-                    .expect("server recv timeout")
-                    .expect("server ctrl_rx closed");
-                match msg {
-                    ControlMsg::Ping { seq, sent_ms } => {
-                        got_ping = true;
-                        ch.ctrl_tx
-                            .send(ControlMsg::Pong { seq, sent_ms })
-                            .await
-                            .unwrap();
+            let mut got_bytes = 0usize;
+            while !(got_ping && got_chunks == 4) {
+                tokio::select! {
+                    msg = tokio::time::timeout(Duration::from_secs(5), ch.ctrl_rx.recv()) => {
+                        let msg = msg.expect("server ctrl timeout").expect("server ctrl_rx closed");
+                        if let ControlMsg::Ping { seq, sent_ms } = msg {
+                            got_ping = true;
+                            ch.ctrl_tx.send(ControlMsg::Pong { seq, sent_ms }).await.unwrap();
+                        }
                     }
-                    ControlMsg::ClipboardFileChunk { .. } => {
-                        got_chunks += 1;
+                    bmsg = tokio::time::timeout(Duration::from_secs(5), ch.bulk_rx.recv()) => {
+                        let bmsg = bmsg.expect("server bulk timeout").expect("server bulk_rx closed");
+                        if let BulkMsg::FileChunk { data, .. } = bmsg {
+                            got_chunks += 1;
+                            got_bytes += data.len();
+                        }
                     }
-                    _ => {}
-                }
-                if got_ping && got_chunks == 4 {
-                    break;
                 }
             }
+            assert!(
+                ch.bulk_proto_v2.load(Ordering::Acquire),
+                "BLK2 must negotiate"
+            );
             assert!(got_ping, "ping must arrive over priority control stream");
-            assert_eq!(got_chunks, 4, "all bulk chunks must arrive over BLK1");
+            assert_eq!(
+                got_chunks, 4,
+                "all binary bulk chunks must arrive over BLK2"
+            );
+            assert_eq!(got_bytes, 4 * 64 * 1024);
         });
 
         let mut client = connect(TransportMode::Quic, addr, spki).await.unwrap();
-        // Prime stream 0 so server's accept_bi returns the control stream cleanly.
         client
             .ctrl_tx
             .send(ControlMsg::Ping {
@@ -2243,19 +2886,19 @@ mod tests {
             })
             .await
             .unwrap();
-        let chunk_data = "A".repeat(32 * 1024);
+        let chunk_data = vec![0x5Au8; 64 * 1024];
         for i in 0..4u64 {
             client
                 .bulk_tx
-                .send(ControlMsg::ClipboardFileChunk {
-                    offer_id: "bulk-test".into(),
+                .send(BulkMsg::FileChunk {
+                    offer_id: "bulk-v2-test".into(),
                     entry_id: "e0".into(),
                     rel_path: "big.bin".into(),
-                    offset: i * 24 * 1024,
-                    total_bytes: 4 * 24 * 1024,
-                    data_b64: chunk_data.clone(),
+                    offset: i * 64 * 1024,
+                    total_bytes: 4 * 64 * 1024,
+                    data: chunk_data.clone(),
                     eof: i == 3,
-                    sha256: None,
+                    sha256: (i == 3).then(|| "0".repeat(64)),
                 })
                 .await
                 .unwrap();
@@ -2272,5 +2915,6 @@ mod tests {
             }
         ));
         server_task.await.unwrap();
+        assert!(client.bulk_proto_v2.load(Ordering::Acquire));
     }
 }

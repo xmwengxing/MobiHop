@@ -512,6 +512,7 @@ pub fn run_dynamic(
     #[cfg(windows)]
     let _timer_guard = crate::win::HighResTimerGuard::acquire(1);
 
+    #[cfg_attr(not(windows), allow(unused_mut, clippy::never_loop))]
     let capture = {
         let (shared, queue, stop, keyframe_req, ctrls) = (
             shared.clone(),

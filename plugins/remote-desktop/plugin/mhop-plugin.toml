@@ -1,8 +1,8 @@
 manifest_version = 1
 id = "com.mobihop.remote-desktop"
 name = "远程桌面"
-version = "0.11.93"
-description = "MobiHop 官方远程桌面插件（v0.11.93：新增低优先级 QUIC 专用 Bulk 流（BLK1）与 AIMD 限速器，彻底隔离大文件剪贴板与交互控制流/视频流，避免复制大文件导致画面卡死与超时断链；分块调至 24 KiB 并增加进度提示；修复 WM_ACTIVATE 获焦重扫反向回传远端暂存文件死循环与旧拉取未取消误杀新拉取问题）。"
+version = "0.11.94"
+description = "MobiHop 官方远程桌面插件（v0.11.94：BLK2 零 Base64 二进制分块与方向感知限速彻底解决 MB/GB 级双向文件剪贴板慢与卡顿；Windows 新增 RDP 风格延迟渲染虚拟文件剪贴板与查看器底部进度 Toast；修复桌面墙收藏卡片升级/重装丢失问题）。"
 author = "MobiHop"
 license = "AGPL-3.0-only"
 supported_os = ["windows"]

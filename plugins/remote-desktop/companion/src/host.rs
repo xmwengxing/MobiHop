@@ -2216,9 +2216,11 @@ fn is_hub_broadcast_msg(msg: &ControlMsg) -> bool {
     )
 }
 
+/// 使用单个 `spawn_blocking` 顺序读盘线程 + 64 KiB 原始二进制分块向低优先级 `bulk_tx` 流式推送。
+/// 消除旧版每块一次 `spawn_blocking` 线程切换与 +38% Base64 膨胀；Host 与 Viewer 对称共用。
 #[allow(clippy::too_many_arguments)]
-async fn stream_clipboard_file(
-    bulk_tx: tokio::sync::mpsc::Sender<ControlMsg>,
+pub(crate) async fn stream_clipboard_file(
+    bulk_tx: tokio::sync::mpsc::Sender<crate::transport::BulkMsg>,
     ctrl_tx: tokio::sync::mpsc::Sender<ControlMsg>,
     cancel: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -2230,103 +2232,151 @@ async fn stream_clipboard_file(
     path: PathBuf,
     total_bytes: u64,
 ) {
-    use base64::Engine;
     use sha2::Digest;
     use std::io::Read;
     let started = std::time::Instant::now();
     crate::log_diag(&format!(
-        "[rd-clip-pull] host stream start id={offer_id} entry={entry_id} total={total_bytes}"
+        "[rd-clip-pull] stream start id={offer_id} entry={entry_id} total={total_bytes}"
     ));
-    let path = path.clone();
-    let opened = tokio::task::spawn_blocking(move || std::fs::File::open(&path)).await;
-    let Ok(Ok(mut file)) = opened else {
-        let _ = ctrl_tx
-            .send(ControlMsg::ClipboardTransferDone {
-                transfer_id: entry_id,
-                offer_id,
-                ok: false,
-                saved_path: None,
-                message: "failed to open clipboard source".into(),
-            })
-            .await;
-        return;
-    };
-    let mut hasher = sha2::Sha256::new();
-    let mut offset = 0u64;
-    let mut buf = vec![0u8; crate::clipboard_offer::CLIPBOARD_CHUNK_BYTES];
-    loop {
+    let (read_tx, mut read_rx) =
+        tokio::sync::mpsc::channel::<Result<(u64, Vec<u8>, bool, Option<String>), String>>(16);
+    let cancel_rd = cancel.clone();
+    let stop_rd = stop.clone();
+    let gstop_rd = global_stop.clone();
+    let control_rd = control.clone();
+    let path_rd = path.clone();
+    let reader_task = tokio::task::spawn_blocking(move || {
+        let mut file = match std::fs::File::open(&path_rd) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = read_tx.blocking_send(Err(format!("open failed: {e}")));
+                return;
+            }
+        };
+        let mut hasher = sha2::Sha256::new();
+        let mut offset = 0u64;
+        let chunk_size = crate::clipboard_offer::CLIPBOARD_BINARY_CHUNK_BYTES;
+        let mut buf = vec![0u8; chunk_size];
+        loop {
+            if cancel_rd.load(Ordering::Acquire)
+                || stop_rd.load(Ordering::Relaxed)
+                || gstop_rd.load(Ordering::Relaxed)
+                || !control_rd.load(Ordering::Relaxed)
+            {
+                return;
+            }
+            let n = match file.read(&mut buf) {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = read_tx.blocking_send(Err(format!("read failed: {e}")));
+                    return;
+                }
+            };
+            if n > 0 {
+                hasher.update(&buf[..n]);
+            }
+            let eof = n == 0 || offset + n as u64 >= total_bytes;
+            let sha = if eof {
+                Some(
+                    hasher
+                        .clone()
+                        .finalize()
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect(),
+                )
+            } else {
+                None
+            };
+            let data = if n == 0 {
+                Vec::new()
+            } else {
+                buf[..n].to_vec()
+            };
+            if read_tx.blocking_send(Ok((offset, data, eof, sha))).is_err() {
+                return;
+            }
+            offset += n as u64;
+            if eof {
+                return;
+            }
+        }
+    });
+
+    let mut sent = 0u64;
+    while let Some(item) = read_rx.recv().await {
         if cancel.load(Ordering::Acquire)
             || stop.load(Ordering::Relaxed)
             || global_stop.load(Ordering::Relaxed)
             || !control.load(Ordering::Relaxed)
         {
             crate::log_diag(&format!(
-                "[rd-clip-pull] host stream aborted id={offer_id} entry={entry_id} sent={offset}/{total_bytes} elapsed_ms={}",
+                "[rd-clip-pull] stream aborted id={offer_id} entry={entry_id} sent={sent}/{total_bytes} elapsed_ms={}",
                 started.elapsed().as_millis()
             ));
+            cancel.store(true, Ordering::Release);
+            drop(read_rx);
+            let _ = reader_task.await;
             return;
         }
-        let read_res = tokio::task::spawn_blocking(move || {
-            let n = file.read(&mut buf);
-            (file, buf, n)
-        })
-        .await;
-        let Ok((next_file, next_buf, Ok(n))) = read_res else {
-            return;
+        let (offset, data, eof, sha256) = match item {
+            Ok(v) => v,
+            Err(e) => {
+                crate::log_diag(&format!(
+                    "[rd-clip-pull] stream read error id={offer_id} entry={entry_id}: {e}"
+                ));
+                let _ = ctrl_tx
+                    .send(ControlMsg::ClipboardTransferDone {
+                        transfer_id: entry_id,
+                        offer_id,
+                        ok: false,
+                        saved_path: None,
+                        message: e,
+                    })
+                    .await;
+                return;
+            }
         };
-        file = next_file;
-        buf = next_buf;
-        if n > 0 {
-            hasher.update(&buf[..n]);
-        }
-        let eof = n == 0 || offset + n as u64 >= total_bytes;
-        let sha = if eof {
-            use sha2::Digest;
-            Some(
-                hasher
-                    .clone()
-                    .finalize()
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect(),
-            )
-        } else {
-            None
-        };
-        let chunk = if n == 0 { &buf[..0] } else { &buf[..n] };
+        let n = data.len() as u64;
         if bulk_tx
-            .send(ControlMsg::ClipboardFileChunk {
+            .send(crate::transport::BulkMsg::FileChunk {
                 offer_id: offer_id.clone(),
                 entry_id: entry_id.clone(),
                 rel_path: rel_path.clone(),
                 offset,
                 total_bytes,
-                data_b64: base64::engine::general_purpose::STANDARD.encode(chunk),
+                data,
                 eof,
-                sha256: sha,
+                sha256,
             })
             .await
             .is_err()
         {
             crate::log_diag(&format!(
-                "[rd-clip-pull] host stream closed id={offer_id} entry={entry_id} sent={offset}/{total_bytes}"
+                "[rd-clip-pull] stream closed id={offer_id} entry={entry_id} sent={sent}/{total_bytes}"
             ));
+            cancel.store(true, Ordering::Release);
+            drop(read_rx);
+            let _ = reader_task.await;
             return;
         }
-        offset += n as u64;
+        sent = sent.saturating_add(n);
         if eof {
+            let elapsed_ms = started.elapsed().as_millis().max(1);
+            let mbps = (sent as f64 * 8.0) / (elapsed_ms as f64 * 1000.0);
             crate::log_diag(&format!(
-                "[rd-clip-pull] host stream done id={offer_id} entry={entry_id} bytes={offset} elapsed_ms={}",
-                started.elapsed().as_millis()
+                "[rd-clip-pull] stream done id={offer_id} entry={entry_id} bytes={sent} elapsed_ms={elapsed_ms} mbps={mbps:.2}"
             ));
+            let _ = reader_task.await;
             return;
         }
     }
+    let _ = reader_task.await;
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn stream_clipboard_image(
-    bulk_tx: tokio::sync::mpsc::Sender<ControlMsg>,
+pub(crate) async fn stream_clipboard_image(
+    bulk_tx: tokio::sync::mpsc::Sender<crate::transport::BulkMsg>,
     cancel: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     global_stop: Arc<AtomicBool>,
@@ -2334,7 +2384,6 @@ async fn stream_clipboard_image(
     offer_id: String,
     image: crate::clipboard_offer::ClipboardImageData,
 ) {
-    use base64::Engine;
     let total_bytes = image.data.len() as u64;
     let sha = crate::clipboard_offer::sha256_hex(&image.data);
     let mut offset = 0usize;
@@ -2346,18 +2395,19 @@ async fn stream_clipboard_image(
         {
             break;
         }
-        let end = (offset + crate::clipboard_offer::CLIPBOARD_CHUNK_BYTES).min(image.data.len());
+        let end =
+            (offset + crate::clipboard_offer::CLIPBOARD_BINARY_CHUNK_BYTES).min(image.data.len());
         let eof = end >= image.data.len();
-        let data = &image.data[offset..end];
+        let data = image.data[offset..end].to_vec();
         if bulk_tx
-            .send(ControlMsg::ClipboardImageChunk {
+            .send(crate::transport::BulkMsg::ImageChunk {
                 offer_id: offer_id.clone(),
                 offset: offset as u64,
                 total_bytes,
                 width: image.width,
                 height: image.height,
                 mime: image.mime.clone(),
-                data_b64: base64::engine::general_purpose::STANDARD.encode(data),
+                data,
                 eof,
                 sha256: if eof { Some(sha.clone()) } else { None },
             })
@@ -3069,8 +3119,26 @@ async fn run_streaming_session(
     let mut last_capture_status_at: Option<std::time::Instant> = None;
     // Phase 3：延迟拉取式剪贴板——复制只发清单，拉取时再按块传输。
     let mut outgoing_clip_offer: Option<Arc<crate::clipboard_offer::LocalClipboardOffer>> = None;
-    let mut clip_pull_cancel: Option<Arc<AtomicBool>> = None;
+    let mut clip_pull_cancels: std::collections::HashMap<(String, String), Arc<AtomicBool>> =
+        std::collections::HashMap::new();
     let mut viewer_clip_offer: Option<crate::clipboard_offer::ClipboardOffer> = None;
+    #[cfg(windows)]
+    let host_vclip = crate::win::virtual_clipboard::VirtualClipboardHost::start().ok();
+    #[cfg(windows)]
+    let (vclip_pull_tx, mut vclip_pull_rx) =
+        tokio::sync::mpsc::unbounded_channel::<crate::win::virtual_clipboard::VirtualPullRequest>();
+    #[cfg(windows)]
+    let (vclip_cancel_tx, mut vclip_cancel_rx) = tokio::sync::mpsc::unbounded_channel::<
+        crate::win::virtual_clipboard::VirtualCancelRequest,
+    >();
+    #[cfg(windows)]
+    let mut virtual_streams: std::collections::HashMap<
+        (String, String),
+        (
+            tokio::sync::mpsc::Sender<crate::win::virtual_clipboard::VirtualChunk>,
+            Arc<AtomicBool>,
+        ),
+    > = std::collections::HashMap::new();
     let mut clipboard_uploads: std::collections::HashMap<String, HostClipUpload> =
         std::collections::HashMap::new();
     let mut clipboard_batch_dir: Option<PathBuf> = None;
@@ -3255,8 +3323,8 @@ async fn run_streaming_session(
                         .unwrap_or_else(|e| Err(format!("clipboard offer task failed: {e}")));
                         match built {
                             Ok(local) => {
-                                if let Some(prev) = clip_pull_cancel.take() {
-                                    prev.store(true, Ordering::Release);
+                                for prev in clip_pull_cancels.drain() {
+                                    prev.1.store(true, Ordering::Release);
                                 }
                                 let offer = local.offer.clone();
                                 outgoing_clip_offer = Some(Arc::new(local));
@@ -3304,8 +3372,17 @@ async fn run_streaming_session(
                     clipboard_batch_paths.clear();
                     clipboard_upload_image = None;
                     clipboard_batch_offer_id = None;
-                    if let Some(prev) = clip_pull_cancel.take() {
-                        prev.store(true, Ordering::Release);
+                    for prev in clip_pull_cancels.drain() {
+                        prev.1.store(true, Ordering::Release);
+                    }
+                    #[cfg(windows)]
+                    {
+                        if let Some(vc) = host_vclip.as_ref() {
+                            vc.clear();
+                        }
+                        for (_, (_, c)) in virtual_streams.drain() {
+                            c.store(true, Ordering::Release);
+                        }
                     }
                     outgoing_clip_offer = None;
                     if let Some(dir) = clipboard_batch_dir.take() {
@@ -3399,6 +3476,258 @@ async fn run_streaming_session(
                                     .encode(&opus),
                             });
                         }
+                    }
+                }
+            }
+            Some(req) = async {
+                #[cfg(windows)]
+                { vclip_pull_rx.recv().await }
+                #[cfg(not(windows))]
+                { std::future::pending::<Option<std::convert::Infallible>>().await }
+            } => {
+                #[cfg(windows)]
+                {
+                    let (bridge_tx, mut bridge_rx) =
+                        tokio::sync::mpsc::channel::<crate::win::virtual_clipboard::VirtualChunk>(32);
+                    let std_tx = req.chunk_tx;
+                    let cancel_bridge = req.cancel.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("mrd-vclip-bridge".into())
+                        .spawn(move || {
+                            while let Some(chunk) = bridge_rx.blocking_recv() {
+                                if cancel_bridge.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                if std_tx.send(chunk).is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                    virtual_streams.insert(
+                        (req.offer_id.clone(), req.entry_id.clone()),
+                        (bridge_tx, req.cancel),
+                    );
+                    let _ = channel.ctrl_tx.try_send(ControlMsg::ClipboardPull {
+                        offer_id: req.offer_id,
+                        want_files: true,
+                        want_image: false,
+                        entry_id: Some(req.entry_id),
+                    });
+                }
+                #[cfg(not(windows))]
+                {
+                    match req {}
+                }
+            }
+            Some(creq) = async {
+                #[cfg(windows)]
+                { vclip_cancel_rx.recv().await }
+                #[cfg(not(windows))]
+                { std::future::pending::<Option<std::convert::Infallible>>().await }
+            } => {
+                #[cfg(windows)]
+                {
+                    if let Some((_, c)) = virtual_streams.remove(&(creq.offer_id.clone(), creq.entry_id.clone())) {
+                        c.store(true, Ordering::Release);
+                    }
+                    let _ = channel.ctrl_tx.try_send(ControlMsg::ClipboardPullCancel {
+                        offer_id: creq.offer_id,
+                        entry_id: Some(creq.entry_id),
+                    });
+                }
+                #[cfg(not(windows))]
+                {
+                    match creq {}
+                }
+            }
+            b = channel.bulk_rx.recv() => {
+                if let Some(bmsg) = b {
+                    match bmsg {
+                        crate::transport::BulkMsg::FileChunk {
+                            offer_id,
+                            entry_id,
+                            offset,
+                            data,
+                            eof,
+                            sha256,
+                            ..
+                        } => {
+                            #[cfg(windows)]
+                            {
+                                let key = (offer_id.clone(), entry_id.clone());
+                                if let Some((tx, cancel)) = virtual_streams.get(&key).cloned() {
+                                    let send_res = if cancel.load(Ordering::Acquire) {
+                                        Err(())
+                                    } else {
+                                        tx.send(crate::win::virtual_clipboard::VirtualChunk::Data {
+                                            offset,
+                                            bytes: data,
+                                            eof,
+                                            sha256,
+                                        })
+                                        .await
+                                        .map_err(|_| ())
+                                    };
+                                    if send_res.is_err() {
+                                        virtual_streams.remove(&key);
+                                        let _ = channel.ctrl_tx.try_send(
+                                            ControlMsg::ClipboardPullCancel {
+                                                offer_id,
+                                                entry_id: Some(entry_id),
+                                            },
+                                        );
+                                    } else if eof {
+                                        virtual_streams.remove(&key);
+                                    }
+                                }
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                let _ = (offer_id, entry_id, offset, data, eof, sha256);
+                            }
+                        }
+                        crate::transport::BulkMsg::UploadChunk {
+                            transfer_id,
+                            offset,
+                            data,
+                        } => {
+                            if session_control.load(Ordering::Acquire) {
+                                if let Some(mut up) = clipboard_uploads.remove(&transfer_id) {
+                                    if offset == up.written
+                                        && up.written.saturating_add(data.len() as u64)
+                                            <= up.total_bytes
+                                    {
+                                        let chunk_len = data.len() as u64;
+                                        let written = tokio::task::spawn_blocking(move || {
+                                            use std::io::Write as _;
+                                            let res = up.file.write_all(&data);
+                                            if res.is_ok() {
+                                                up.written += chunk_len;
+                                            }
+                                            (up, res)
+                                        })
+                                        .await;
+                                        if let Ok((up, Ok(()))) = written {
+                                            clipboard_uploads.insert(transfer_id, up);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        crate::transport::BulkMsg::ImageChunk {
+                            offer_id,
+                            offset,
+                            total_bytes,
+                            width,
+                            height,
+                            mime,
+                            data,
+                            eof,
+                            sha256,
+                        } => {
+                            if session_control.load(Ordering::Acquire) {
+                                let meta_match = viewer_clip_offer.as_ref().and_then(|o| {
+                                    o.image.as_ref().filter(|m| {
+                                        o.offer_id == offer_id
+                                            && m.width == width
+                                            && m.height == height
+                                            && m.mime == mime
+                                            && m.size == total_bytes
+                                    })
+                                });
+                                let mut fail: Option<String> = None;
+                                if meta_match.is_none() {
+                                    fail = Some("clipboard image does not match a known offer".into());
+                                } else {
+                                    let entry = clipboard_upload_image.get_or_insert_with(|| {
+                                        (offer_id.clone(), total_bytes, Vec::new())
+                                    });
+                                    if entry.0 != offer_id || entry.1 != total_bytes {
+                                        fail = Some("clipboard image transfer mismatch".into());
+                                    } else if offset != entry.2.len() as u64 {
+                                        fail = Some("out-of-order clipboard image chunk".into());
+                                    } else if entry.2.len() + data.len() > total_bytes as usize
+                                        || entry.2.len() + data.len()
+                                            > crate::clipboard_offer::MAX_CLIPBOARD_IMAGE_BYTES
+                                    {
+                                        fail = Some("clipboard image exceeds declared size".into());
+                                    } else {
+                                        entry.2.extend_from_slice(&data);
+                                        if eof {
+                                            if entry.2.len() as u64 != total_bytes {
+                                                fail = Some("clipboard image incomplete at eof".into());
+                                            } else if let Some(expected) = sha256.as_deref() {
+                                                match crate::clipboard_offer::parse_sha256_hex(expected) {
+                                                    Ok(expected)
+                                                        if crate::clipboard_offer::sha256_hex(&entry.2)
+                                                            == expected => {}
+                                                    _ => {
+                                                        fail = Some("clipboard image checksum mismatch".into());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(err) = fail {
+                                    clipboard_upload_image = None;
+                                    let _ = channel
+                                        .ctrl_tx
+                                        .send(ControlMsg::ClipboardTransferDone {
+                                            transfer_id: "clipboard-image".into(),
+                                            offer_id,
+                                            ok: false,
+                                            saved_path: None,
+                                            message: err,
+                                        })
+                                        .await;
+                                } else if eof {
+                                    if let Some((offer_id_done, _, data)) = clipboard_upload_image.take() {
+                                        let img = crate::clipboard_offer::ClipboardImageData {
+                                            mime,
+                                            width,
+                                            height,
+                                            data,
+                                        };
+                                        let write_res = tokio::task::spawn_blocking(move || {
+                                            crate::clipboard::write_system_image(&img)
+                                        })
+                                        .await
+                                        .unwrap_or_else(|e| Err(format!("write image task failed: {e}")));
+                                        let (ok, message) = match write_res {
+                                            Ok(()) => {
+                                                let cur_img = tokio::task::spawn_blocking(|| {
+                                                    let paths = crate::clipboard::read_system_clipboard_paths()
+                                                        .unwrap_or_default();
+                                                    let image = crate::clipboard::read_system_image()
+                                                        .ok()
+                                                        .flatten();
+                                                    clipboard_fingerprint(&paths, image.as_ref())
+                                                })
+                                                .await
+                                                .unwrap_or_default();
+                                                last_clip_seq = crate::clipboard::clipboard_sequence_number();
+                                                last_clip_fp = Some(cur_img);
+                                                suppress_clipboard_offer_once = false;
+                                                (true, "host clipboard image updated".to_string())
+                                            }
+                                            Err(e) => (false, e),
+                                        };
+                                        let _ = channel
+                                            .ctrl_tx
+                                            .send(ControlMsg::ClipboardTransferDone {
+                                                transfer_id: "clipboard-image".into(),
+                                                offer_id: offer_id_done,
+                                                ok,
+                                                saved_path: None,
+                                                message,
+                                            })
+                                            .await;
+                                    }
+                                }
+                            }
+                        }
+                        crate::transport::BulkMsg::Control(_) => {}
                     }
                 }
             }
@@ -4206,21 +4535,95 @@ async fn run_streaming_session(
                                         .await;
                                     }
                                 }
+                                let offer_id_ack = offer.offer_id.clone();
+                                #[cfg_attr(not(windows), allow(unused_mut))]
+                                let mut virtual_ready = false;
+                                #[cfg(windows)]
+                                {
+                                    if channel.bulk_proto_v2.load(Ordering::Acquire)
+                                        && !offer.files.is_empty()
+                                        && offer.total_bytes
+                                            > crate::clipboard_offer::EAGER_CLIPBOARD_MAX_BYTES
+                                        && crate::win::virtual_clipboard::can_publish_virtual_offer(
+                                            &offer,
+                                        )
+                                    {
+                                        if let Some(vc) = host_vclip.as_ref() {
+                                            match vc.publish(
+                                                offer.clone(),
+                                                vclip_pull_tx.clone(),
+                                                Some(vclip_cancel_tx.clone()),
+                                            ) {
+                                                Ok(()) => {
+                                                    virtual_ready = true;
+                                                    last_clip_seq =
+                                                        crate::clipboard::clipboard_sequence_number(
+                                                        );
+                                                    let cur_fp = tokio::task::spawn_blocking(|| {
+                                                        let p = crate::clipboard::read_system_clipboard_paths()
+                                                            .unwrap_or_default();
+                                                        let img = crate::clipboard::read_system_image()
+                                                            .ok()
+                                                            .flatten();
+                                                        clipboard_fingerprint(&p, img.as_ref())
+                                                    })
+                                                    .await
+                                                    .unwrap_or_default();
+                                                    last_clip_fp = Some(cur_fp);
+                                                    suppress_clipboard_offer_once = false;
+                                                    crate::log_diag(&format!(
+                                                        "[rd-clip-offer] host published virtual clipboard id={} files={} total={}",
+                                                        offer.offer_id,
+                                                        offer.file_count(),
+                                                        offer.total_bytes
+                                                    ));
+                                                }
+                                                Err(e) => {
+                                                    crate::log_diag(&format!(
+                                                        "[rd-clip-offer] host virtual clipboard publish failed: {e}"
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 crate::log_diag(&format!(
-                                    "[rd-clip-offer] host accepted viewer offer id={} files={} image={} total={}",
+                                    "[rd-clip-offer] host accepted viewer offer id={} files={} image={} total={} virtual={}",
                                     offer.offer_id,
                                     offer.file_count(),
                                     offer.image.is_some(),
-                                    offer.total_bytes
+                                    offer.total_bytes,
+                                    virtual_ready
                                 ));
                                 viewer_clip_offer = Some(offer);
+                                let _ = channel.ctrl_tx.try_send(ControlMsg::ClipboardOfferAck {
+                                    offer_id: offer_id_ack,
+                                    virtual_ready,
+                                });
                             }
+                        }
+                    }
+                    ControlMsg::ClipboardPullCancel { offer_id, entry_id } => {
+                        if let Some(eid) = entry_id {
+                            if let Some(c) = clip_pull_cancels.remove(&(offer_id, eid)) {
+                                c.store(true, Ordering::Release);
+                            }
+                        } else {
+                            clip_pull_cancels.retain(|(oid, _), c| {
+                                if oid == &offer_id {
+                                    c.store(true, Ordering::Release);
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
                         }
                     }
                     ControlMsg::ClipboardPull {
                         offer_id,
                         want_files,
                         want_image,
+                        entry_id,
                     } => {
                         if !session_control.load(Ordering::Acquire) {
                             continue;
@@ -4231,17 +4634,18 @@ async fn run_streaming_session(
                         if local.offer.offer_id != offer_id {
                             continue;
                         }
-                        if let Some(prev) = clip_pull_cancel.take() {
-                            prev.store(true, Ordering::Release);
-                        }
-                        let pull_cancel = Arc::new(AtomicBool::new(false));
-                        clip_pull_cancel = Some(pull_cancel.clone());
                         if want_files {
+                            let target_entry = entry_id.clone();
                             let file_jobs: Vec<(String, String, PathBuf, u64)> = local
                                 .offer
                                 .files
                                 .iter()
-                                .filter(|e| !e.is_dir)
+                                .filter(|e| {
+                                    !e.is_dir
+                                        && target_entry
+                                            .as_deref()
+                                            .is_none_or(|want| want == e.entry_id)
+                                })
                                 .filter_map(|entry| {
                                     local.path_for(&entry.entry_id).map(|p| {
                                         (
@@ -4253,45 +4657,90 @@ async fn run_streaming_session(
                                     })
                                 })
                                 .collect();
+                            if target_entry.is_none() {
+                                for prev in clip_pull_cancels.drain() {
+                                    prev.1.store(true, Ordering::Release);
+                                }
+                            }
                             if !file_jobs.is_empty() {
-                                let bulk_tx = channel.bulk_tx.clone();
-                                let ctrl_tx = channel.ctrl_tx.clone();
-                                let cancel = pull_cancel.clone();
-                                let stop = session_stop.clone();
-                                let gstop = global_stop.clone();
-                                let control = session_control.clone();
-                                let offer_id = offer_id.clone();
-                                tokio::spawn(async move {
-                                    for (entry_id, rel_path, path, total) in file_jobs {
-                                        if cancel.load(Ordering::Acquire)
-                                            || stop.load(Ordering::Relaxed)
-                                            || gstop.load(Ordering::Relaxed)
-                                            || !control.load(Ordering::Relaxed)
-                                        {
-                                            break;
-                                        }
-                                        stream_clipboard_file(
-                                            bulk_tx.clone(),
-                                            ctrl_tx.clone(),
-                                            cancel.clone(),
-                                            stop.clone(),
-                                            gstop.clone(),
-                                            control.clone(),
-                                            offer_id.clone(),
-                                            entry_id,
-                                            rel_path,
-                                            path,
-                                            total,
-                                        )
-                                        .await;
+                                if let Some(ref eid) = target_entry {
+                                    let key = (offer_id.clone(), eid.clone());
+                                    if let Some(prev) = clip_pull_cancels.remove(&key) {
+                                        prev.store(true, Ordering::Release);
                                     }
-                                });
+                                    let pull_cancel = Arc::new(AtomicBool::new(false));
+                                    clip_pull_cancels.insert(key, pull_cancel.clone());
+                                    let bulk_tx = channel.bulk_tx.clone();
+                                    let ctrl_tx = channel.ctrl_tx.clone();
+                                    let stop = session_stop.clone();
+                                    let gstop = global_stop.clone();
+                                    let control = session_control.clone();
+                                    let offer_id = offer_id.clone();
+                                    tokio::spawn(async move {
+                                        for (eid, rel_path, path, total) in file_jobs {
+                                            if pull_cancel.load(Ordering::Acquire) {
+                                                break;
+                                            }
+                                            stream_clipboard_file(
+                                                bulk_tx.clone(),
+                                                ctrl_tx.clone(),
+                                                pull_cancel.clone(),
+                                                stop.clone(),
+                                                gstop.clone(),
+                                                control.clone(),
+                                                offer_id.clone(),
+                                                eid,
+                                                rel_path,
+                                                path,
+                                                total,
+                                            )
+                                            .await;
+                                        }
+                                    });
+                                } else {
+                                    let pull_cancel = Arc::new(AtomicBool::new(false));
+                                    clip_pull_cancels
+                                        .insert((offer_id.clone(), "*".into()), pull_cancel.clone());
+                                    let bulk_tx = channel.bulk_tx.clone();
+                                    let ctrl_tx = channel.ctrl_tx.clone();
+                                    let stop = session_stop.clone();
+                                    let gstop = global_stop.clone();
+                                    let control = session_control.clone();
+                                    let offer_id = offer_id.clone();
+                                    tokio::spawn(async move {
+                                        for (eid, rel_path, path, total) in file_jobs {
+                                            if pull_cancel.load(Ordering::Acquire)
+                                                || stop.load(Ordering::Relaxed)
+                                                || gstop.load(Ordering::Relaxed)
+                                                || !control.load(Ordering::Relaxed)
+                                            {
+                                                break;
+                                            }
+                                            stream_clipboard_file(
+                                                bulk_tx.clone(),
+                                                ctrl_tx.clone(),
+                                                pull_cancel.clone(),
+                                                stop.clone(),
+                                                gstop.clone(),
+                                                control.clone(),
+                                                offer_id.clone(),
+                                                eid,
+                                                rel_path,
+                                                path,
+                                                total,
+                                            )
+                                            .await;
+                                        }
+                                    });
+                                }
                             }
                         }
                         if want_image {
                             if let Some(image) = local.image().cloned() {
+                                let pull_cancel = Arc::new(AtomicBool::new(false));
+                                clip_pull_cancels
+                                    .insert((offer_id.clone(), "image".into()), pull_cancel.clone());
                                 let bulk_tx = channel.bulk_tx.clone();
-                                let cancel = pull_cancel.clone();
                                 let stop = session_stop.clone();
                                 let gstop = global_stop.clone();
                                 let control = session_control.clone();
@@ -4299,7 +4748,7 @@ async fn run_streaming_session(
                                 tokio::spawn(async move {
                                     stream_clipboard_image(
                                         bulk_tx,
-                                        cancel,
+                                        pull_cancel,
                                         stop,
                                         gstop,
                                         control,
@@ -5978,14 +6427,21 @@ async fn run_streaming_session(
                             })
                             .map(|(r, _)| r)
                     });
+                    let bulk_active = now_epoch_ms()
+                        <= channel.bulk_active_until_ms.load(Ordering::Relaxed);
+                    let bulk_shield = bulk_active && qd_sample.unwrap_or(0) < 35;
                     let cong_now = channel
                         .transport_congestion_events
                         .load(Ordering::Relaxed);
-                    let transport_loss_events =
-                        cong_now.saturating_sub(last_transport_cong_events);
+                    let raw_loss_events = cong_now.saturating_sub(last_transport_cong_events);
                     last_transport_cong_events = cong_now;
+                    let transport_loss_events = if bulk_shield { 0 } else { raw_loss_events };
                     let acked_bps_raw = channel.transport_acked_bps.load(Ordering::Relaxed);
-                    let delivered_bps = (acked_bps_raw > 0).then_some(acked_bps_raw);
+                    let delivered_bps = if bulk_shield {
+                        None
+                    } else {
+                        (acked_bps_raw > 0).then_some(acked_bps_raw)
+                    };
                     let signals = crate::abr::Signals {
                         congestion: drops_now > last_drops
                             || send_failed
@@ -6164,6 +6620,18 @@ async fn run_streaming_session(
 
     // 关键安全不变量：任何退出/断线路径必须释放所有按住的键鼠、停止音频并恢复静音！
     tracker.release_all();
+    for (_, c) in clip_pull_cancels.drain() {
+        c.store(true, Ordering::Release);
+    }
+    #[cfg(windows)]
+    {
+        if let Some(vc) = host_vclip.as_ref() {
+            vc.clear();
+        }
+        for (_, (_, c)) in virtual_streams.drain() {
+            c.store(true, Ordering::Release);
+        }
+    }
     if let Some(dsu) = shared.dsu_state.as_ref() {
         dsu.reset();
     }
@@ -9228,7 +9696,6 @@ mod tests {
 
     #[tokio::test]
     async fn host_clipboard_pull_streams_multi_chunk_over_bulk_channel() {
-        use base64::Engine as _;
         let dir = std::env::temp_dir().join(format!(
             "mrd-clip-pull-test-{}-{}",
             std::process::id(),
@@ -9295,14 +9762,14 @@ mod tests {
         let mut chunks = 0usize;
         let got_sha;
         loop {
-            let msg = tokio::time::timeout(Duration::from_secs(10), client.ctrl_rx.recv())
+            let msg = tokio::time::timeout(Duration::from_secs(10), client.bulk_rx.recv())
                 .await
                 .expect("pull chunk timeout")
-                .expect("ctrl_rx closed");
-            if let ControlMsg::ClipboardFileChunk {
+                .expect("bulk_rx closed");
+            if let crate::transport::BulkMsg::FileChunk {
                 offset,
                 total_bytes,
-                data_b64,
+                data,
                 eof,
                 sha256,
                 ..
@@ -9310,9 +9777,6 @@ mod tests {
             {
                 assert_eq!(offset, received.len() as u64);
                 assert_eq!(total_bytes, payload.len() as u64);
-                let data = base64::engine::general_purpose::STANDARD
-                    .decode(data_b64.as_bytes())
-                    .unwrap();
                 received.extend_from_slice(&data);
                 chunks += 1;
                 if eof {
@@ -9322,8 +9786,8 @@ mod tests {
             }
         }
         assert!(
-            chunks >= 5,
-            "120 KiB / 24 KiB should yield >=5 chunks, got {chunks}"
+            chunks >= 2,
+            "120 KiB / 64 KiB binary BLK2 should yield >=2 chunks, got {chunks}"
         );
         assert_eq!(received, payload);
         assert_eq!(got_sha.as_deref(), Some(expected_sha.as_str()));

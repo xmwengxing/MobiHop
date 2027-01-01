@@ -1059,12 +1059,509 @@ mod windows_main {
         }
     }
 
+    fn run_bulk_bench(args: &Args) -> Result<(), String> {
+        use mrd_companion::clipboard_offer::{
+            sha256_hex, ClipboardFileEntry, ClipboardOffer, CLIPBOARD_BINARY_CHUNK_BYTES,
+        };
+        use mrd_companion::session::{ControlMsg, EphemeralCert};
+        use mrd_companion::transport::{connect, BulkMsg, Listener, TransportMode};
+        use std::sync::atomic::AtomicU64;
+
+        let listen_addr = args.value("--listen").map(str::to_string);
+        let connect_addr = args.value("--connect").map(str::to_string);
+        let spki_hex = args.value("--spki").map(str::to_string);
+        let size_mb: u64 = args.num("--size-mb", 10)?;
+        let use_virtual_clip = args.0.iter().any(|a| a == "--virtual-clip");
+
+        fn parse_hex32(s: &str) -> Result<[u8; 32], String> {
+            let t = s.trim();
+            if t.len() != 64 {
+                return Err("spki must be 64 hex chars".into());
+            }
+            let mut out = [0u8; 32];
+            for i in 0..32 {
+                out[i] = u8::from_str_radix(&t[i * 2..i * 2 + 2], 16)
+                    .map_err(|e| format!("invalid hex: {e}"))?;
+            }
+            Ok(out)
+        }
+        fn make_payload(bytes: usize) -> Vec<u8> {
+            (0..bytes).map(|i| ((i * 31 + 17) & 0xFF) as u8).collect()
+        }
+        fn hex32(b: &[u8; 32]) -> String {
+            b.iter().map(|v| format!("{v:02x}")).collect()
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("tokio runtime: {e}"))?;
+
+        if let Some(addr_s) = listen_addr {
+            let addr: std::net::SocketAddr = addr_s.parse().map_err(|e| format!("addr: {e}"))?;
+            rt.block_on(async move {
+                let cert = EphemeralCert::generate()?;
+                let listener = Listener::bind(TransportMode::Quic, addr, &cert).await?;
+                println!(
+                    "listening={} spki={}",
+                    listener.local_addr(),
+                    hex32(&cert.spki_sha256)
+                );
+                let _ = std::io::stdout().flush();
+
+                let mut ch = listener.accept().await?;
+                let v2 = tokio::time::timeout(Duration::from_secs(5), async {
+                    while !ch.bulk_proto_v2.load(Ordering::Acquire) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .is_ok();
+                println!("accepted peer={} bulk_proto_v2={v2}", ch.peer_addr);
+                let _ = std::io::stdout().flush();
+
+                let mut up_buf: Vec<u8> = Vec::new();
+                let mut up_offer_id = String::new();
+                let mut up_started = Instant::now();
+                loop {
+                    tokio::select! {
+                        c = ch.ctrl_rx.recv() => {
+                            let Some(msg) = c else { break; };
+                            match msg {
+                                ControlMsg::Ping { seq, sent_ms } => {
+                                    let _ = ch.ctrl_tx.try_send(ControlMsg::Pong { seq, sent_ms });
+                                }
+                                ControlMsg::ClipboardPull { offer_id, entry_id, .. } => {
+                                    let total_bytes: usize = if let Some(rest) = offer_id.strip_prefix("bench-bytes-") {
+                                        rest.parse().unwrap_or(10 * 1024 * 1024)
+                                    } else {
+                                        (size_mb as usize) * 1024 * 1024
+                                    };
+                                    let btx = ch.bulk_tx.clone();
+                                    let eid = entry_id.unwrap_or_else(|| "e0".into());
+                                    tokio::spawn(async move {
+                                        let payload = make_payload(total_bytes);
+                                        let sha = sha256_hex(&payload);
+                                        let mut off = 0usize;
+                                        while off < payload.len() {
+                                            let end = (off + CLIPBOARD_BINARY_CHUNK_BYTES).min(payload.len());
+                                            let eof = end == payload.len();
+                                            if btx.send(BulkMsg::FileChunk {
+                                                offer_id: offer_id.clone(),
+                                                entry_id: eid.clone(),
+                                                rel_path: "bench.bin".into(),
+                                                offset: off as u64,
+                                                total_bytes: payload.len() as u64,
+                                                data: payload[off..end].to_vec(),
+                                                eof,
+                                                sha256: eof.then(|| sha.clone()),
+                                            }).await.is_err() {
+                                                break;
+                                            }
+                                            off = end;
+                                        }
+                                    });
+                                }
+                                ControlMsg::Stop { .. } => break,
+                                _ => {}
+                            }
+                        }
+                        b = ch.bulk_rx.recv() => {
+                            let Some(bmsg) = b else { break; };
+                            if let BulkMsg::FileChunk { offer_id, offset, total_bytes, data, eof, sha256, .. } = bmsg {
+                                if offset == 0 {
+                                    up_buf.clear();
+                                    up_buf.reserve(total_bytes as usize);
+                                    up_offer_id = offer_id.clone();
+                                    up_started = Instant::now();
+                                }
+                                up_buf.extend_from_slice(&data);
+                                if eof {
+                                    let elapsed_ms = up_started.elapsed().as_millis().max(1);
+                                    let actual = sha256_hex(&up_buf);
+                                    let ok = up_buf.len() as u64 == total_bytes
+                                        && sha256.as_deref() == Some(actual.as_str());
+                                    let mbps = (up_buf.len() as f64 * 8.0) / (elapsed_ms as f64 * 1000.0);
+                                    println!("server_rx_done id={up_offer_id} bytes={} ok={ok} ms={elapsed_ms} mbps={mbps:.2}", up_buf.len());
+                                    let _ = std::io::stdout().flush();
+                                    let _ = ch.ctrl_tx.send(ControlMsg::ClipboardTransferDone {
+                                        transfer_id: "bench-up".into(),
+                                        offer_id: up_offer_id.clone(),
+                                        ok,
+                                        saved_path: None,
+                                        message: format!("bytes={} ms={elapsed_ms} mbps={mbps:.2} sha={actual}", up_buf.len()),
+                                    }).await;
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })
+        } else if let (Some(addr_s), Some(spki_s)) = (connect_addr, spki_hex) {
+            let addr: std::net::SocketAddr = addr_s.parse().map_err(|e| format!("addr: {e}"))?;
+            let spki = parse_hex32(&spki_s)?;
+            rt.block_on(async move {
+                let mut ch = connect(TransportMode::Quic, addr, spki).await?;
+                ch.ctrl_tx
+                    .send(ControlMsg::Ping { seq: 0, sent_ms: 0 })
+                    .await
+                    .map_err(|e| e.to_string())?;
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !ch.bulk_proto_v2.load(Ordering::Acquire) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .map_err(|_| "BLK2 did not negotiate".to_string())?;
+
+                async fn run_down(
+                    bytes: usize,
+                    use_vclip: bool,
+                    ch: &mut mrd_companion::transport::PeerChannel,
+                ) -> Result<serde_json::Value, String> {
+                    let offer_id = format!("bench-bytes-{bytes}");
+                    let expected_sha = sha256_hex(&make_payload(bytes));
+                    let max_rtt_ms = Arc::new(AtomicU64::new(0));
+                    let pings_ok = Arc::new(AtomicU64::new(0));
+                    let mut ping_tick = tokio::time::interval(Duration::from_millis(200));
+                    let mut ping_seq = 1u64;
+                    let now_ms = || {
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0)
+                    };
+
+                    let started = Instant::now();
+                    if use_vclip {
+                        let h = mrd_companion::win::virtual_clipboard::VirtualClipboardHost::start()?;
+                        let offer = ClipboardOffer {
+                            offer_id: offer_id.clone(),
+                            files: vec![ClipboardFileEntry {
+                                entry_id: "e0".into(),
+                                rel_path: "bench.bin".into(),
+                                size: bytes as u64,
+                                is_dir: false,
+                            }],
+                            image: None,
+                            total_bytes: bytes as u64,
+                        };
+                        let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel();
+                        h.publish(offer, ptx, None)?;
+                        let (tx_std, rx_std) =
+                            std::sync::mpsc::sync_channel::<Result<(Vec<u8>, u64), String>>(1);
+                        let reader_thread = std::thread::spawn(move || {
+                            use windows::core::PCWSTR;
+                            use windows::Win32::Foundation::{S_FALSE, S_OK};
+                            use windows::Win32::System::Com::{
+                                DVASPECT_CONTENT, FORMATETC, STATFLAG_NONAME, STATSTG,
+                                TYMED_ISTREAM,
+                            };
+                            use windows::Win32::System::LibraryLoader::{
+                                GetProcAddress, LoadLibraryW,
+                            };
+                            use windows::Win32::System::Ole::{
+                                OleGetClipboard, OleInitialize, OleUninitialize,
+                                ReleaseStgMedium,
+                            };
+                            let res = (|| -> Result<(Vec<u8>, u64), String> {
+                                unsafe {
+                                    let _ = OleInitialize(None);
+                                    let wide_dll: Vec<u16> =
+                                        "user32.dll\0".encode_utf16().collect();
+                                    let wide_name: Vec<u16> =
+                                        "FileContents\0".encode_utf16().collect();
+                                    let hdll = LoadLibraryW(PCWSTR(wide_dll.as_ptr()))
+                                        .map_err(|e| e.to_string())?;
+                                    let sym = GetProcAddress(
+                                        hdll,
+                                        windows::core::s!("RegisterClipboardFormatW"),
+                                    )
+                                    .ok_or("no RegisterClipboardFormatW")?;
+                                    let reg: unsafe extern "system" fn(*const u16) -> u32 =
+                                        std::mem::transmute(sym);
+                                    let cf = reg(wide_name.as_ptr()) as u16;
+                                    let obj = OleGetClipboard()
+                                        .map_err(|e| format!("OleGetClipboard: {e}"))?;
+                                    let fmt = FORMATETC {
+                                        cfFormat: cf,
+                                        ptd: std::ptr::null_mut(),
+                                        dwAspect: DVASPECT_CONTENT.0,
+                                        lindex: 0,
+                                        tymed: TYMED_ISTREAM.0 as u32,
+                                    };
+                                    let mut med = obj
+                                        .GetData(&fmt)
+                                        .map_err(|e| format!("GetData: {e}"))?;
+                                    let stm =
+                                        med.u.pstm.as_ref().cloned().ok_or("no IStream")?;
+                                    let mut stat = STATSTG::default();
+                                    stm.Stat(&mut stat, STATFLAG_NONAME)
+                                        .map_err(|e| format!("Stat: {e}"))?;
+                                    let mut out = Vec::with_capacity(stat.cbSize as usize);
+                                    let mut buf = vec![0u8; 64 * 1024];
+                                    loop {
+                                        let mut got = 0u32;
+                                        let hr = stm.Read(
+                                            buf.as_mut_ptr() as *mut std::ffi::c_void,
+                                            buf.len() as u32,
+                                            Some(&mut got),
+                                        );
+                                        if hr == S_OK && got > 0 {
+                                            out.extend_from_slice(&buf[..got as usize]);
+                                        } else if hr == S_FALSE {
+                                            if got > 0 {
+                                                out.extend_from_slice(&buf[..got as usize]);
+                                            }
+                                            break;
+                                        } else {
+                                            ReleaseStgMedium(&mut med);
+                                            OleUninitialize();
+                                            return Err(format!(
+                                                "IStream::Read hr=0x{:08X}",
+                                                hr.0 as u32
+                                            ));
+                                        }
+                                    }
+                                    ReleaseStgMedium(&mut med);
+                                    OleUninitialize();
+                                    Ok((out, stat.cbSize))
+                                }
+                            })();
+                            let _ = tx_std.send(res);
+                        });
+                        let req = tokio::time::timeout(Duration::from_secs(5), prx.recv())
+                            .await
+                            .map_err(|_| "no VirtualPullRequest")?
+                            .ok_or("pull_rx closed")?;
+                        ch.ctrl_tx
+                            .send(ControlMsg::ClipboardPull {
+                                offer_id: req.offer_id,
+                                want_files: true,
+                                want_image: false,
+                                entry_id: Some(req.entry_id),
+                            })
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        loop {
+                            tokio::select! {
+                                _ = ping_tick.tick() => {
+                                    let _ = ch.ctrl_tx.try_send(ControlMsg::Ping { seq: ping_seq, sent_ms: now_ms() });
+                                    ping_seq += 1;
+                                }
+                                c = ch.ctrl_rx.recv() => {
+                                    if let Some(ControlMsg::Pong { sent_ms, .. }) = c {
+                                        if sent_ms > 0 {
+                                            let rtt = now_ms().saturating_sub(sent_ms);
+                                            max_rtt_ms.fetch_max(rtt, Ordering::Relaxed);
+                                            pings_ok.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                    }
+                                }
+                                b = ch.bulk_rx.recv() => {
+                                    let Some(BulkMsg::FileChunk { offset, data, eof, sha256, .. }) = b else {
+                                        return Err("bulk_rx closed".into());
+                                    };
+                                    let _ = req.chunk_tx.send(
+                                        mrd_companion::win::virtual_clipboard::VirtualChunk::Data {
+                                            offset,
+                                            bytes: data,
+                                            eof,
+                                            sha256,
+                                        },
+                                    );
+                                    if eof { break; }
+                                }
+                            }
+                        }
+                        let (got, declared) = tokio::task::spawn_blocking(move || {
+                            let r = rx_std.recv().map_err(|_| "reader dropped".to_string())?;
+                            let _ = reader_thread.join();
+                            r
+                        })
+                        .await
+                        .map_err(|e| e.to_string())??;
+                        let elapsed_ms = started.elapsed().as_millis().max(1);
+                        let actual_sha = sha256_hex(&got);
+                        let ok = declared == bytes as u64
+                            && got.len() == bytes
+                            && actual_sha == expected_sha;
+                        let mbps = (got.len() as f64 * 8.0) / (elapsed_ms as f64 * 1000.0);
+                        h.clear();
+                        return Ok(json!({
+                            "dir": "server_to_client_vclip_istream",
+                            "bytes": got.len(),
+                            "ms": elapsed_ms,
+                            "mbps": (mbps * 100.0).round() / 100.0,
+                            "sha_ok": ok,
+                            "pings_ok": pings_ok.load(Ordering::Relaxed),
+                            "max_ping_rtt_ms": max_rtt_ms.load(Ordering::Relaxed),
+                        }));
+                    }
+                    ch.ctrl_tx
+                        .send(ControlMsg::ClipboardPull {
+                            offer_id: offer_id.clone(),
+                            want_files: true,
+                            want_image: false,
+                            entry_id: Some("e0".into()),
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let mut got = Vec::with_capacity(bytes);
+                    loop {
+                        tokio::select! {
+                            _ = ping_tick.tick() => {
+                                let _ = ch.ctrl_tx.try_send(ControlMsg::Ping { seq: ping_seq, sent_ms: now_ms() });
+                                ping_seq += 1;
+                            }
+                            c = ch.ctrl_rx.recv() => {
+                                if let Some(ControlMsg::Pong { sent_ms, .. }) = c {
+                                    if sent_ms > 0 {
+                                        let rtt = now_ms().saturating_sub(sent_ms);
+                                        max_rtt_ms.fetch_max(rtt, Ordering::Relaxed);
+                                        pings_ok.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                            b = ch.bulk_rx.recv() => {
+                                let Some(BulkMsg::FileChunk { data, eof, .. }) = b else {
+                                    return Err("bulk_rx closed".into());
+                                };
+                                got.extend_from_slice(&data);
+                                if eof { break; }
+                            }
+                        }
+                    }
+                    let elapsed_ms = started.elapsed().as_millis().max(1);
+                    let ok = got.len() == bytes && sha256_hex(&got) == expected_sha;
+                    let mbps = (got.len() as f64 * 8.0) / (elapsed_ms as f64 * 1000.0);
+                    Ok(json!({
+                        "dir": "server_to_client_blk2",
+                        "bytes": got.len(),
+                        "ms": elapsed_ms,
+                        "mbps": (mbps * 100.0).round() / 100.0,
+                        "sha_ok": ok,
+                        "pings_ok": pings_ok.load(Ordering::Relaxed),
+                        "max_ping_rtt_ms": max_rtt_ms.load(Ordering::Relaxed),
+                    }))
+                }
+
+                async fn run_up(
+                    bytes: usize,
+                    ch: &mut mrd_companion::transport::PeerChannel,
+                ) -> Result<serde_json::Value, String> {
+                    let payload = make_payload(bytes);
+                    let sha = sha256_hex(&payload);
+                    let offer_id = format!("bench-up-{bytes}");
+                    let max_rtt_ms = Arc::new(AtomicU64::new(0));
+                    let pings_ok = Arc::new(AtomicU64::new(0));
+                    let now_ms = || {
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0)
+                    };
+                    let btx = ch.bulk_tx.clone();
+                    let oid_send = offer_id.clone();
+                    let sha_send = sha.clone();
+                    let started = Instant::now();
+                    let sender = tokio::spawn(async move {
+                        let mut off = 0usize;
+                        while off < payload.len() {
+                            let end = (off + CLIPBOARD_BINARY_CHUNK_BYTES).min(payload.len());
+                            let eof = end == payload.len();
+                            btx.send(BulkMsg::FileChunk {
+                                offer_id: oid_send.clone(),
+                                entry_id: "e0".into(),
+                                rel_path: "bench.bin".into(),
+                                offset: off as u64,
+                                total_bytes: payload.len() as u64,
+                                data: payload[off..end].to_vec(),
+                                eof,
+                                sha256: eof.then(|| sha_send.clone()),
+                            })
+                            .await
+                            .map_err(|_| "bulk_tx closed".to_string())?;
+                            off = end;
+                        }
+                        Ok::<(), String>(())
+                    });
+                    let mut ping_tick = tokio::time::interval(Duration::from_millis(200));
+                    let mut ping_seq = 1u64;
+                    let ack_ok = loop {
+                        tokio::select! {
+                            _ = ping_tick.tick() => {
+                                let _ = ch.ctrl_tx.try_send(ControlMsg::Ping { seq: ping_seq, sent_ms: now_ms() });
+                                ping_seq += 1;
+                            }
+                            c = tokio::time::timeout(Duration::from_secs(90), ch.ctrl_rx.recv()) => {
+                                let msg = c.map_err(|_| "upload ack timeout".to_string())?.ok_or("ctrl_rx closed")?;
+                                match msg {
+                                    ControlMsg::Pong { sent_ms, .. } => {
+                                        if sent_ms > 0 {
+                                            let rtt = now_ms().saturating_sub(sent_ms);
+                                            max_rtt_ms.fetch_max(rtt, Ordering::Relaxed);
+                                            pings_ok.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                    }
+                                    ControlMsg::ClipboardTransferDone { ok, message, .. } => {
+                                        break (ok, message);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    };
+                    sender.await.map_err(|e| e.to_string())??;
+                    let elapsed_ms = started.elapsed().as_millis().max(1);
+                    let mbps = (bytes as f64 * 8.0) / (elapsed_ms as f64 * 1000.0);
+                    Ok(json!({
+                        "dir": "client_to_server_blk2",
+                        "bytes": bytes,
+                        "ms": elapsed_ms,
+                        "mbps": (mbps * 100.0).round() / 100.0,
+                        "sha_ok": ack_ok.0,
+                        "server_msg": ack_ok.1,
+                        "pings_ok": pings_ok.load(Ordering::Relaxed),
+                        "max_ping_rtt_ms": max_rtt_ms.load(Ordering::Relaxed),
+                    }))
+                }
+
+                let small = 500 * 1024usize;
+                let large = (size_mb as usize) * 1024 * 1024;
+                let r1 = run_down(small, false, &mut ch).await?;
+                let r2 = run_up(small, &mut ch).await?;
+                let r3 = run_down(large, use_virtual_clip, &mut ch).await?;
+                let r4 = run_up(large, &mut ch).await?;
+                let _ = ch
+                    .ctrl_tx
+                    .send(ControlMsg::Stop {
+                        reason: "bench_done".into(),
+                    })
+                    .await;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "bulk_proto_v2": true,
+                        "results": [r1, r2, r3, r4],
+                    }))
+                    .unwrap()
+                );
+                Ok(())
+            })
+        } else {
+            Err("usage: mrd-probe bulk-bench --listen <addr:port> | --connect <addr:port> --spki <hex> [--size-mb 10] [--virtual-clip]".into())
+        }
+    }
+
     pub fn run() -> Result<(), String> {
         dxgi::enable_dpi_awareness();
         let raw: Vec<String> = std::env::args().skip(1).collect();
         let command = raw.first().cloned().unwrap_or_default();
         let args = Args(raw);
         match command.as_str() {
+            "bulk-bench" => run_bulk_bench(&args),
             "displays" => {
                 let displays = dxgi::list_displays().map_err(|e| e.to_string())?;
                 let value = json!({

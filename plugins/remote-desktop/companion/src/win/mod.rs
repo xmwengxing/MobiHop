@@ -14,6 +14,7 @@ pub mod session;
 pub mod viewer;
 pub mod viewer_status;
 pub mod viewer_ui;
+pub mod virtual_clipboard;
 pub mod wgc;
 
 use windows::core::PCSTR;

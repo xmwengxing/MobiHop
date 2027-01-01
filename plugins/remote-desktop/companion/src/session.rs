@@ -1463,13 +1463,27 @@ pub enum ControlMsg {
     ClipboardOffer {
         offer: crate::clipboard_offer::ClipboardOffer,
     },
-    /// Phase 3：按需拉取清单中的文件与/或图片。
+    /// Phase 3：按需拉取清单中的文件与/或图片（`entry_id = Some(...)` 为单文件按需拉取）。
     ClipboardPull {
         offer_id: String,
         #[serde(default = "default_true")]
         want_files: bool,
         #[serde(default)]
         want_image: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entry_id: Option<String>,
+    },
+    /// 取消进行中的剪贴板按需拉取（Explorer 点取消或会话切换时立即中止对端读盘）。
+    ClipboardPullCancel {
+        offer_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entry_id: Option<String>,
+    },
+    /// 接收端已收到 `ClipboardOffer`（`virtual_ready = true` 表示延迟渲染虚拟剪贴板已注册，可直接 `Ctrl+V`）。
+    ClipboardOfferAck {
+        offer_id: String,
+        #[serde(default)]
+        virtual_ready: bool,
     },
     /// Phase 3：剪贴板文件分块（由清单持有方向拉取方发送）。
     ClipboardFileChunk {
