@@ -1110,6 +1110,10 @@ impl PluginStore {
     /// **顺序**：先提交 registry（唯一事实源），再删包目录。这样即使删目录中途
     /// 失败/断电，也不会留下“registry 说有插件、磁盘上没有文件”的脏状态；
     /// 残留目录由下次安装的 [`Self::clear_stale_target`] 回收。
+    ///
+    /// **配置保留**：保留 `plugins/config/<id>.json`，与安装包卸载保留用户数据约定一致，
+    /// 避免“卸载重装 / 覆盖升级”清空插件配置与内部状态（如桌面墙收藏）；需要彻底清除
+    /// 配置时请显式调用 [`Self::purge_config`]。
     pub fn remove(&self, id: &str) -> Result<(), PluginError> {
         let _lock = self.lock_registry()?;
         let mut registry = self.load_registry()?;
@@ -1133,11 +1137,6 @@ impl PluginStore {
                 leftovers.push(format!("{version}: {error}"));
             }
         }
-        match std::fs::remove_file(self.config_path(id)) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => leftovers.push(format!("config: {error}")),
-        }
         self.audit("remove", &plugin.manifest, plugin.state, plugin.trust)?;
         if !leftovers.is_empty() {
             // registry 已经提交，插件确实已卸载；这里只报告残留文件，便于手工清理。
@@ -1147,6 +1146,15 @@ impl PluginStore {
             )));
         }
         Ok(())
+    }
+
+    /// 显式删除插件持久化配置文件（`plugins/config/<id>.json`）；文件不存在视为成功。
+    pub fn purge_config(&self, id: &str) -> Result<(), PluginError> {
+        match std::fs::remove_file(self.config_path(id)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(PluginError::io(self.config_path(id), error)),
+        }
     }
 
     fn current_package_hash(
@@ -2280,7 +2288,17 @@ mod tests {
             Err(PluginError::InvalidState { .. })
         ));
         store.remove("com.example.config").unwrap();
-        assert!(!path.exists());
+        assert!(path.exists(), "卸载重装必须保留插件配置文件");
+
+        // 重装后仍能读回原配置，显式 purge_config 才删除文件。
+        store.install(&source).unwrap();
+        let restored = store.read_config("com.example.config").unwrap();
+        assert_eq!(restored.values["label"], serde_json::json!("hello"));
+        assert_eq!(restored.values["mode"], serde_json::json!("safe"));
+
+        store.purge_config("com.example.config").unwrap();
+        assert!(!path.exists(), "显式 purge_config 应删除配置文件");
+        store.purge_config("com.example.config").unwrap();
     }
 
     #[test]

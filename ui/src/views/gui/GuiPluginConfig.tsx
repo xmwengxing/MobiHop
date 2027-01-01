@@ -9,7 +9,7 @@ import { useEffect, useState } from 'react';
 import { Loader2, RefreshCw, Settings2, ShieldAlert } from 'lucide-react';
 import { fetchPluginConfig, updatePluginConfig } from '../../api/client';
 import { bumpRefreshVersion } from '../../api/fallback';
-import type { PluginConfigSnapshot, PluginSummary } from '../../api/types';
+import type { PluginConfigSnapshot, PluginConfigValue, PluginSummary } from '../../api/types';
 import { useI18n } from '../../i18n';
 import { tPg } from '../../i18n/pluginsGui.ts';
 
@@ -62,7 +62,15 @@ export function GuiPluginConfig({ plugin }: { plugin: PluginSummary }) {
     setSaveError(null);
     setSaved(false);
     try {
-      const next = await updatePluginConfig(plugin.id, { ...snapshot.values, [key]: value });
+      // 仅提交可见非 hidden 项，避免用挂载时的旧 snapshot 覆盖插件后台刚写入的 hidden 内部状态（如桌面墙收藏）。
+      const nextValues: Record<string, PluginConfigValue> = {};
+      for (const item of snapshot.items) {
+        if (!item.hidden && item.key in snapshot.values) {
+          nextValues[item.key] = snapshot.values[item.key];
+        }
+      }
+      nextValues[key] = value;
+      const next = await updatePluginConfig(plugin.id, nextValues);
       setSnapshot(next);
       setSaved(true);
       // 插件配置写入要跨窗口同步（另一侧的插件面板也得看到新值）。
