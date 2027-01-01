@@ -41,8 +41,8 @@ android {
         applicationId = "com.mobihop.android"
         minSdk = 26
         targetSdk = 34
-        versionCode = (project.findProperty("mhopVersionCode") as String?)?.toIntOrNull() ?: 400
-        versionName = (project.findProperty("mhopVersionName") as String?) ?: "0.4.0-beta.2"
+        versionCode = (project.findProperty("mhopVersionCode") as String?)?.toIntOrNull() ?: 500
+        versionName = (project.findProperty("mhopVersionName") as String?) ?: "0.5.0-beta.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
