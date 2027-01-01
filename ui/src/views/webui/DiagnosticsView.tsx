@@ -781,7 +781,7 @@ export function DiagnosticsView({ socket, tab = 'doctor' }: { socket: UseWebSock
               description={ta('diag.manual.desc')}
               icon={<ShieldCheck className="h-4 w-4" />}
             >
-              <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+              <div className="columns-1 gap-3 lg:columns-2">
                 {manualRecs.map((rec) => {
                   const prio = MANUAL_PRIORITY_META[rec.priority] ?? MANUAL_PRIORITY_META.medium;
                   const prioKey = MANUAL_PRIORITY_KEY[rec.priority];
@@ -789,7 +789,7 @@ export function DiagnosticsView({ socket, tab = 'doctor' }: { socket: UseWebSock
                   return (
                     <div
                       key={rec.id}
-                      className="rounded-xl border border-amber-500/25 bg-amber-500/5 p-3"
+                      className="mb-3 break-inside-avoid rounded-xl border border-amber-500/25 bg-amber-500/5 p-3"
                     >
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span className={`rounded border px-1.5 py-0.5 text-[10px] ${prio.className}`}>
@@ -898,9 +898,9 @@ export function DiagnosticsView({ socket, tab = 'doctor' }: { socket: UseWebSock
               </button>
             }
           >
-            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 lg:items-start">
+            <div className="columns-1 gap-4 lg:columns-2">
               {grouped.map((group) => (
-                <div key={group.category}>
+                <div key={group.category} className="mb-4 break-inside-avoid">
                   <h4 className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
                     {group.label}
                   </h4>

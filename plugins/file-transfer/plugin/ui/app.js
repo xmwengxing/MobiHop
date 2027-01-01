@@ -15,6 +15,24 @@
   let retryCount = 0;
   const $ = (id) => document.getElementById(id);
 
+  let currentTheme = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+  function applyTheme(theme) {
+    currentTheme = theme === "light" ? "light" : "dark";
+    document.documentElement.dataset.mhopTheme = currentTheme;
+    document.documentElement.style.colorScheme = currentTheme;
+  }
+  function withTheme(url) {
+    try {
+      const target = new URL(String(url), location.href);
+      target.searchParams.set("theme", currentTheme);
+      return target.toString();
+    } catch (_) {
+      const sep = String(url).includes("?") ? "&" : "?";
+      return String(url) + sep + "theme=" + currentTheme;
+    }
+  }
+  applyTheme(currentTheme);
+
   function post(message) { parent.postMessage(message, "*"); }
   function rpcCall(api, args, timeoutMs) {
     return new Promise((resolve, reject) => {
@@ -102,15 +120,16 @@
         showError(explain(result && result.code, result && result.message), "请确认已安装最新版插件后重试。", result && result.logTail ? result.logTail : "");
         return;
       }
-      const url = result.url;
-      if (!url) { showError("后台服务未返回面板地址", "请重试。"); return; }
+      const rawUrl = result.url;
+      if (!rawUrl) { showError("后台服务未返回面板地址", "请重试。"); return; }
+      const url = withTheme(rawUrl);
       setLoading("正在进入文件传输面板…");
       const opened = await hostOpenUrl(url, "MobiHop 文件传输");
       if (opened && opened.opened) { finished = true; return; }
       try {
         const panel = await nativeCall("open_panel", { view: "panel" }, 8000);
         if (panel && panel.ok) { finished = true; return; }
-        showError((panel && panel.message) || "无法自动打开窗口", "请重试，或把下面的地址复制到浏览器打开。", (panel && panel.url) || url);
+        showError((panel && panel.message) || "无法自动打开窗口", "请重试，或把下面的地址复制到浏览器打开。", panel && panel.url ? withTheme(panel.url) : url);
       } catch (error) {
         showError(String((error && error.message) || error), "请重试，或把下面的地址复制到浏览器打开。", url);
       }
@@ -141,6 +160,7 @@
     if (data.method === "plugin.hello") { post({ jsonrpc: "2.0", method: "plugin.hello", params: { protocolVersion: 2 } }); return; }
     if (data.method === "plugin.ping") { post({ jsonrpc: "2.0", method: "plugin.pong", params: { seq: data.params && data.params.seq } }); return; }
     if (data.method === "host.ready") { onReady(); return; }
+    if (data.method === "host.theme") { applyTheme(data.params && data.params.theme); return; }
     if (data.id === undefined || data.id === null) return;
     const waiter = pending.get(data.id);
     if (!waiter) return;

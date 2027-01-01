@@ -203,6 +203,14 @@
 
   const $ = (id) => document.getElementById(id);
 
+  // 跟随宿主外观：host.theme 写入 data-mhop-theme，CSS 令牌统一切浅色/深色。
+  function applyTheme(theme) {
+    const t = theme === "light" ? "light" : "dark";
+    document.documentElement.dataset.mhopTheme = t;
+    document.documentElement.style.colorScheme = t;
+  }
+  applyTheme(window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+
   // P1-4：首次收到宿主消息后锁定父窗来源（回环 HTTP 或 Tauri 壳），此后只向该来源投递。
   let parentOrigin = "*";
   function isTrustedParentOrigin(origin) {
@@ -2146,6 +2154,10 @@
     }
     if (data.method === "host.ready") {
       onReady(data.params && data.params.protocolVersion);
+      return;
+    }
+    if (data.method === "host.theme") {
+      applyTheme(data.params && data.params.theme);
       return;
     }
     if (data.id === undefined || data.id === null) return;

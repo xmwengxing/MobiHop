@@ -28,11 +28,12 @@
   --danger-border: rgba(244, 63, 94, 0.45);
   --danger-text: #fecdd3;
   --shadow: rgba(0, 0, 0, 0.45);
+  --overlay: rgba(2, 6, 23, 0.72);
 }
 
 [data-theme="light"] {
   color-scheme: light;
-  --bg: #f8fafc;
+  --bg: #f4f6fa;
   --bg-header: #ffffff;
   --bg-card: #ffffff;
   --bg-input: #ffffff;
@@ -58,6 +59,7 @@
   --danger-border: #f43f5e;
   --danger-text: #9f1239;
   --shadow: rgba(15, 23, 42, 0.12);
+  --overlay: rgba(15, 23, 42, 0.38);
 }
 
 * { box-sizing: border-box; }
@@ -208,7 +210,7 @@ details.edge-src-group > summary { min-height: 40px; display: flex; align-items:
 .step-pill { padding: 6px 12px; border-radius: 999px; border: 1px solid var(--border-strong); color: var(--text-muted); font-size: 12px; }
 .step-pill.active { border-color: var(--accent); color: var(--accent-text); background: var(--primary-bg); }
 
-.dialog-mask { position: fixed; inset: 0; background: rgba(2, 6, 23, 0.72); display: flex; align-items: center; justify-content: center; z-index: 50; padding: 16px; }
+.dialog-mask { position: fixed; inset: 0; background: var(--overlay); display: flex; align-items: center; justify-content: center; z-index: 50; padding: 16px; }
 .dialog { width: min(460px, 100%); background: var(--bg-card); border: 1px solid var(--border-strong); border-radius: 12px; padding: 16px 18px; box-shadow: 0 20px 60px var(--shadow); }
 .dialog h3 { margin: 0 0 8px; font-size: 14px; color: var(--text-strong); }
 .dialog p { margin: 0 0 10px; color: var(--text); font-size: 13px; }

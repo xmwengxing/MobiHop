@@ -6,21 +6,22 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>文件传输 · MobiHop</title>
 <style>
-:root { color-scheme: dark; --bg:#070c16; --line:#1e3a5f; --text:#e2e8f0; --muted:#94a3b8; --cyan:#22d3ee; --amber:#fbbf24; --red:#fb7185; }
+:root { color-scheme: dark; --body-bg: radial-gradient(900px 420px at 12% -8%, rgba(34,211,238,.14), transparent 60%), linear-gradient(145deg,#050810,#0a1120 55%,#070b14); --text:#e2e8f0; --heading:#f8fafc; --muted:#94a3b8; --cyan:#22d3ee; --spinner-track:rgba(148,163,184,.25); --error-bg:rgba(127,29,29,.16); --error-border:rgba(251,113,133,.4); --error-text:#fecdd3; --hint:#fcd34d; --url:#bae6fd; --btn-bg:rgba(8,145,178,.24); --btn-hover:rgba(8,145,178,.4); --btn-border:rgba(34,211,238,.55); --btn-text:#cffafe; }
+[data-mhop-theme="light"] { color-scheme: light; --body-bg: radial-gradient(900px 420px at 12% -8%, rgba(8,145,178,.10), transparent 60%), radial-gradient(800px 380px at 90% -8%, rgba(79,70,229,.08), transparent 55%), linear-gradient(160deg,#f8fafc,#f1f5f9 55%,#f4f6fa); --text:#0f172a; --heading:#0f172a; --muted:#475569; --cyan:#0e7490; --spinner-track:#cbd5e1; --error-bg:#fff1f2; --error-border:#fda4af; --error-text:#9f1239; --hint:#92400e; --url:#0c4a6e; --btn-bg:#e0f2fe; --btn-hover:#bae6fd; --btn-border:#0284c7; --btn-text:#0c4a6e; }
 * { box-sizing: border-box; }
 html, body { height: 100%; }
-body { margin:0; background: radial-gradient(900px 420px at 12% -8%, rgba(34,211,238,.14), transparent 60%), linear-gradient(145deg,#050810,#0a1120 55%,#070b14); color:var(--text); font:14px/1.65 "Segoe UI","Microsoft YaHei",system-ui,sans-serif; display:flex; align-items:center; justify-content:center; }
+body { margin:0; background:var(--body-bg); color:var(--text); font:14px/1.65 "Segoe UI","Microsoft YaHei",system-ui,sans-serif; display:flex; align-items:center; justify-content:center; }
 main { width:100%; max-width:560px; padding:24px; text-align:center; }
-.spinner { width:34px; height:34px; margin:0 auto 16px; border:3px solid rgba(148,163,184,.25); border-top-color:var(--cyan); border-radius:50%; animation:spin .9s linear infinite; }
+.spinner { width:34px; height:34px; margin:0 auto 16px; border:3px solid var(--spinner-track); border-top-color:var(--cyan); border-radius:50%; animation:spin .9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
-h1 { margin:0 0 6px; font-size:20px; color:#f8fafc; }
+h1 { margin:0 0 6px; font-size:20px; color:var(--heading); }
 #loading-text { margin:0; color:var(--muted); font-size:13px; word-break:break-word; }
-.error-box { margin-top:8px; border:1px solid rgba(251,113,133,.4); border-radius:12px; padding:16px; background:rgba(127,29,29,.16); text-align:left; }
-.error-box p { margin:0 0 8px; color:#fecdd3; white-space:pre-wrap; word-break:break-word; }
-.hint { color:#fcd34d; font-size:12px; margin:6px 0 10px; word-break:break-word; }
-.url { color:#bae6fd; font:12px/1.5 ui-monospace,"Cascadia Code",monospace; word-break:break-all; user-select:all; margin:8px 0; }
-button { border:1px solid rgba(34,211,238,.55); border-radius:8px; padding:8px 16px; background:rgba(8,145,178,.24); color:#cffafe; cursor:pointer; font:inherit; }
-button:hover:not(:disabled) { background:rgba(8,145,178,.4); }
+.error-box { margin-top:8px; border:1px solid var(--error-border); border-radius:12px; padding:16px; background:var(--error-bg); text-align:left; }
+.error-box p { margin:0 0 8px; color:var(--error-text); white-space:pre-wrap; word-break:break-word; }
+.hint { color:var(--hint); font-size:12px; margin:6px 0 10px; word-break:break-word; }
+.url { color:var(--url); font:12px/1.5 ui-monospace,"Cascadia Code",monospace; word-break:break-all; user-select:all; margin:8px 0; }
+button { border:1px solid var(--btn-border); border-radius:8px; padding:8px 16px; background:var(--btn-bg); color:var(--btn-text); cursor:pointer; font:inherit; }
+button:hover:not(:disabled) { background:var(--btn-hover); }
 button:disabled { opacity:.45; cursor:not-allowed; }
 .hidden { display:none !important; }
 </style>

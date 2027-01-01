@@ -481,3 +481,27 @@ test('Phase 6：surface 注入、GUI 只读边界、宿主顶层秘密 Modal（�
   assert.ok(gateScript.includes('relay-deploy ui logic') && gateScript.includes('logic.test.cjs'), 'gate.ps1 必须运行 logic.test.cjs');
   assert.ok(linStage.includes('cp -R "$ROOT/plugin/ui/."') && macStage.includes('cp -R "$ROOT/plugin/ui/."'), 'Linux/macOS 打包必须复制整个 ui 目录以包含 logic.js/style.css');
 });
+
+test('三个内置插件界面统一响应 host.theme 并提供同色系浅色主题', () => {
+  const relayCss = read('../plugins/relay-deploy/plugin/ui/style.css');
+  const relayJs = read('../plugins/relay-deploy/plugin/ui/app.js');
+  const rdHtml = read('../plugins/remote-desktop/plugin/ui/index.html');
+  const rdJs = read('../plugins/remote-desktop/plugin/ui/app.js');
+  const ftHtml = read('../plugins/file-transfer/plugin/ui/index.html');
+  const ftJs = read('../plugins/file-transfer/plugin/ui/app.js');
+  const ftPanel = read('../plugins/file-transfer/companion/assets/index.html');
+
+  for (const [name, css, selector] of [
+    ['relay-deploy', relayCss, '[data-theme="light"]'],
+    ['remote-desktop', rdHtml, '[data-mhop-theme="light"]'],
+    ['file-transfer', ftHtml, '[data-mhop-theme="light"]'],
+    ['file-transfer panel', ftPanel, '[data-mhop-theme="light"]'],
+  ]) {
+    assert.ok(css.includes(selector), `${name} 必须提供浅色主题选择器`);
+    assert.ok(css.includes('#f4f6fa') && css.includes('#0f172a') && css.includes('#cbd5e1') && css.includes('#0e7490'), `${name} 浅色主题色板应与宿主统一`);
+  }
+  assert.ok(relayJs.includes('host.theme') && relayJs.includes('dataset.mhopTheme'), 'relay-deploy 必须响应 host.theme 并写入统一主题属性');
+  assert.ok(rdJs.includes('host.theme') && rdJs.includes('dataset.mhopTheme'), 'remote-desktop 必须响应 host.theme 并写入统一主题属性');
+  assert.ok(ftJs.includes('host.theme') && ftJs.includes('dataset.mhopTheme') && ftJs.includes('searchParams.set("theme"'), 'file-transfer 入口必须响应 host.theme 并把主题带入面板 URL');
+  assert.ok(ftPanel.includes('mhop.panelTheme') && ftPanel.includes('dataset.mhopTheme') && ftPanel.includes('host.theme') === false, 'file-transfer 面板必须读取主题参数并记住主题');
+});

@@ -920,7 +920,9 @@ test('网络体检页签更名、历史报告改为本次报告弹窗、解释�
   assert.doesNotMatch(view, /<Section\s+title=\{ta\('diag\.history\.title'\)\}/);
   assert.match(view, /title=\{ta\('diag\.relayCard\.title'\)\}[\s\S]*?title=\{ta\('diag\.privacy\.title'\)\}/);
   assert.match(view, /grid grid-cols-1 gap-5 lg:grid-cols-2 lg:items-stretch/);
-  assert.match(view, /title=\{ta\('diag\.checks\.title'\)\}[\s\S]*?grid grid-cols-1 gap-4 lg:grid-cols-2/);
+  assert.match(view, /title=\{ta\('diag\.checks\.title'\)\}[\s\S]*?columns-1 gap-4 lg:columns-2/);
+  assert.match(view, /columns-1 gap-3 lg:columns-2/);
+  assert.match(view, /break-inside-avoid/);
 });
 
 test('拓扑脉冲序号回退后重新接续，且丢弃序号不大于已见值的事件', () => {

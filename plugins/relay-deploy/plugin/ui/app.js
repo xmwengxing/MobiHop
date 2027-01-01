@@ -418,6 +418,7 @@
     const t = theme === "light" ? "light" : "dark";
     state.theme = t;
     document.documentElement.dataset.theme = t;
+    document.documentElement.dataset.mhopTheme = t;
     document.documentElement.style.colorScheme = t;
   }
 
