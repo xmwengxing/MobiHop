@@ -102,16 +102,20 @@ const MAX_PROBE_BACK_TRACKED: usize = 256;
 
 /// Phase 2：网络变化防抖合并窗口（ms），避免接口抖动瞬间触发多次全量扫描。
 pub const DEFAULT_NET_CHANGE_DEBOUNCE_MS: u64 = 300;
-/// Phase 2：连续零回包轮数达到该值后进入长冷却（指数退避 60s → 120s → 240s → 300s）。
+/// Phase 2：连续零回包轮数达到该值后进入长冷却（指数退避 60s → 120s → 240s → 480s → 600s）。
 pub const LONG_COOLDOWN_FAILURE_THRESHOLD: u32 = 2;
 pub const INITIAL_LONG_COOLDOWN_MS: u64 = 60_000;
-pub const MAX_LONG_COOLDOWN_MS: u64 = 300_000;
+pub const MAX_LONG_COOLDOWN_MS: u64 = 600_000;
+/// 连续失败达到该轮数后暂停多 socket 生日悖论扫描与硬对称洗牌扫描，避免 UDP 风暴触发宽带限速。
+pub const BIRTHDAY_SCAN_MAX_FAILED_ROUNDS: u32 = 2;
+/// 同一公网 IPv4 保留的反射候选端口上限，防止对称 NAT 端口轮换导致候选集无界膨胀。
+const MAX_REFLEXIVE_PORTS_PER_IPV4: usize = 4;
 /// Phase 2：两级 Token Bucket 默认全局发包速率上限（pkt/s）。
-pub const DEFAULT_GLOBAL_PUNCH_PPS: f64 = 600.0;
+pub const DEFAULT_GLOBAL_PUNCH_PPS: f64 = 150.0;
 /// Phase 2：移动端/省电模式全局发包速率上限（pkt/s）。
-pub const POWER_SAVE_GLOBAL_PUNCH_PPS: f64 = 120.0;
+pub const POWER_SAVE_GLOBAL_PUNCH_PPS: f64 = 60.0;
 /// Phase 2：单对端默认子预算速率上限（pkt/s），防止单难穿透对端饿死其余对端。
-pub const DEFAULT_PEER_PUNCH_PPS: f64 = 200.0;
+pub const DEFAULT_PEER_PUNCH_PPS: f64 = 50.0;
 /// Phase 2：候选默认 TTL（ms）。
 pub const DEFAULT_CANDIDATE_TTL_MS: u64 = 300_000;
 
@@ -236,6 +240,23 @@ impl PunchBudget {
         *ptok -= need;
         self.global_tokens -= need;
         true
+    }
+
+    /// 尝试为 `peer` 最多扣减 `want` 个探测包令牌，返回实际获得的令牌数（可用于分波次平滑发送）。
+    pub fn try_acquire_up_to(&mut self, peer: NodeId, want: u32, now_ms: u64) -> u32 {
+        self.refill(now_ms);
+        if want == 0 {
+            return 0;
+        }
+        let ptok = self.peer_tokens.entry(peer).or_insert(self.peer_burst);
+        let avail = self.global_tokens.min(*ptok).floor().max(0.0) as u32;
+        let granted = want.min(avail);
+        if granted > 0 {
+            let cost = granted as f64;
+            *ptok -= cost;
+            self.global_tokens -= cost;
+        }
+        granted
     }
 
     /// 查询某对端当前立即可用的最小令牌数。
@@ -470,7 +491,11 @@ impl PunchCoordinator {
         }
     }
 
-    /// Phase 2：记录一轮打洞结束结果（连续零回包 ≥ 2 轮进入指数长冷却 60s–300s）。
+    /// Phase 2：记录一轮打洞结束结果。
+    ///
+    /// - 直连成功：立即清零连续失败轮数与长冷却；
+    /// - 未直连且零直连 UDP 回包：≥ 2 轮进入指数长冷却（`60s → 120s → 240s → 480s → 600s`）；
+    /// - 未直连但收到过直连 UDP Ack（单边/抖动未能升级）：≥ 3 轮同样进入指数长冷却（`30s → 60s → ... → 600s`）。
     pub fn record_round_result(
         &mut self,
         peer: NodeId,
@@ -481,20 +506,55 @@ impl PunchCoordinator {
         let Some(entry) = self.peers.get_mut(&peer) else {
             return;
         };
-        if is_direct || got_any_reply {
+        if is_direct {
             entry.consecutive_zero_reply_rounds = 0;
             entry.long_cooldown_until_ms = 0;
             return;
         }
         entry.consecutive_zero_reply_rounds = entry.consecutive_zero_reply_rounds.saturating_add(1);
-        if entry.consecutive_zero_reply_rounds >= LONG_COOLDOWN_FAILURE_THRESHOLD {
-            let shift =
-                (entry.consecutive_zero_reply_rounds - LONG_COOLDOWN_FAILURE_THRESHOLD).min(4);
-            let wait = INITIAL_LONG_COOLDOWN_MS
+        let rounds = entry.consecutive_zero_reply_rounds;
+        if !got_any_reply {
+            if rounds >= LONG_COOLDOWN_FAILURE_THRESHOLD {
+                let shift = (rounds - LONG_COOLDOWN_FAILURE_THRESHOLD).min(4);
+                let wait = INITIAL_LONG_COOLDOWN_MS
+                    .saturating_mul(1u64 << shift)
+                    .min(MAX_LONG_COOLDOWN_MS);
+                entry.long_cooldown_until_ms = now_ms.saturating_add(wait);
+            }
+        } else if rounds >= 3 {
+            let shift = (rounds - 3).min(4);
+            let wait = 30_000u64
                 .saturating_mul(1u64 << shift)
                 .min(MAX_LONG_COOLDOWN_MS);
             entry.long_cooldown_until_ms = now_ms.saturating_add(wait);
         }
+    }
+
+    /// 读取指定对端当前连续未直连失败轮数。
+    pub fn consecutive_failed_rounds(&self, peer: NodeId) -> u32 {
+        self.peers
+            .get(&peer)
+            .map(|e| e.consecutive_zero_reply_rounds)
+            .unwrap_or(0)
+    }
+
+    /// 是否允许对该对端启用多 socket 生日悖论池或硬对称洗牌扫描。
+    pub fn birthday_scan_allowed(&self, peer: NodeId) -> bool {
+        self.consecutive_failed_rounds(peer) < BIRTHDAY_SCAN_MAX_FAILED_ROUNDS
+    }
+
+    /// 检查本机当前已知的公网反射候选是否已包含该 IP（忽略对称 NAT 临时端口轮换）。
+    pub fn has_reflexive_ip(&self, ip: IpAddr) -> bool {
+        self.static_reflexive
+            .iter()
+            .any(|a| SocketAddr::from(*a).ip() == ip)
+            || self
+                .reflexive
+                .iter()
+                .any(|a| SocketAddr::from(*a).ip() == ip)
+            || self.local.candidates().iter().any(|c| {
+                c.kind == CandidateKind::ServerReflexive && SocketAddr::from(c.addr).ip() == ip
+            })
     }
 
     /// Phase 2：认证 NAT 重绑定迁移成功后原地更新协调器记录的已验证直连地址（不重置会话）。
@@ -829,6 +889,23 @@ impl PunchCoordinator {
         if known {
             return false;
         }
+        let sock = SocketAddr::from(addr);
+        if sock.is_ipv4() {
+            let same_ip_count = self
+                .reflexive
+                .iter()
+                .filter(|a| SocketAddr::from(**a).ip() == sock.ip())
+                .count();
+            if same_ip_count >= MAX_REFLEXIVE_PORTS_PER_IPV4 {
+                if let Some(pos) = self
+                    .reflexive
+                    .iter()
+                    .position(|a| SocketAddr::from(*a).ip() == sock.ip())
+                {
+                    self.reflexive.remove(pos);
+                }
+            }
+        }
         self.reflexive.push(addr);
         true
     }
@@ -969,24 +1046,49 @@ impl PunchCoordinator {
             .entry(peer)
             .or_insert_with(|| PeerPunch::new(now, cooldown, window));
         let mut added = false;
+        let mut meaningful_change = false;
         let gen = self.network_generation;
         for candidate in non_relayed {
+            let sock = SocketAddr::from(candidate.addr);
             let source = match candidate.kind {
                 CandidateKind::Host => CandidateSource::Host,
                 CandidateKind::ServerReflexive => CandidateSource::Stun,
                 CandidateKind::Relayed => CandidateSource::RelayObserved,
             };
-            self.remote_meta.insert(
-                (peer, SocketAddr::from(candidate.addr)),
-                CandidateMeta::new(gen, source, now),
-            );
+            self.remote_meta
+                .insert((peer, sock), CandidateMeta::new(gen, source, now));
             if !entry.remote.iter().any(|c| c.addr == candidate.addr) {
+                let is_new_ip = !entry
+                    .remote
+                    .iter()
+                    .any(|c| SocketAddr::from(c.addr).ip() == sock.ip());
+                if candidate.kind == CandidateKind::Host || sock.is_ipv6() || is_new_ip {
+                    meaningful_change = true;
+                }
+                if candidate.kind == CandidateKind::ServerReflexive && sock.is_ipv4() {
+                    let same_ip_count = entry
+                        .remote
+                        .iter()
+                        .filter(|c| {
+                            c.kind == CandidateKind::ServerReflexive
+                                && SocketAddr::from(c.addr).ip() == sock.ip()
+                        })
+                        .count();
+                    if same_ip_count >= MAX_REFLEXIVE_PORTS_PER_IPV4 {
+                        if let Some(pos) = entry.remote.iter().position(|c| {
+                            c.kind == CandidateKind::ServerReflexive
+                                && SocketAddr::from(c.addr).ip() == sock.ip()
+                        }) {
+                            entry.remote.remove(pos);
+                        }
+                    }
+                }
                 entry.remote.push(candidate);
                 added = true;
             }
         }
-        if added {
-            // 新端点出现时立即解除长冷却，允许重新验证直连。
+        if meaningful_change {
+            // 仅在出现新 Host / 新 IPv6 / 新公网 IP 时解除长冷却；对称 NAT 同 IPv4 临时端口轮换不得打断退避。
             entry.consecutive_zero_reply_rounds = 0;
             entry.long_cooldown_until_ms = 0;
         }
@@ -2533,7 +2635,7 @@ mod tests {
             assert!(c.add_reflexive(v4([222, 76, 198, 43], port)));
         }
         let endpoints = c.profile_endpoints(6);
-        assert_eq!(endpoints.len(), 6);
+        assert_eq!(endpoints.len(), 1 + MAX_REFLEXIVE_PORTS_PER_IPV4);
         assert_eq!(
             SocketAddr::from(endpoints[0].addr),
             sa("192.168.77.19:52027"),
@@ -2893,5 +2995,124 @@ mod tests {
             }],
         );
         assert!(c.punch_allowed(sym), "新候选出现应立即解除长冷却");
+    }
+
+    #[test]
+    fn failed_rounds_enter_exponential_long_cooldown_even_after_relay_reply() {
+        let mut c = PunchCoordinator::new(nid(1), vec![], 1_000);
+        let peer = nid(2);
+        let _ = c.start_punch(peer);
+
+        // 第 1 轮失败：尚未到阈值
+        c.record_round_result(peer, false, false, 1_000);
+        assert_eq!(c.consecutive_failed_rounds(peer), 1);
+        assert!(c.birthday_scan_allowed(peer));
+        assert!(c.punch_allowed(peer));
+
+        // 连续失败 2→6 轮：冷却指数退避 60s → 120s → 240s → 480s → 600s 封顶，且关闭生日扫描
+        let expected_waits = [60_000u64, 120_000, 240_000, 480_000, 600_000];
+        let mut now = 10_000u64;
+        for wait in expected_waits {
+            c.record_round_result(peer, false, false, now);
+            assert!(!c.birthday_scan_allowed(peer));
+            c.sync_now(now + wait - 1);
+            assert!(
+                !c.punch_allowed(peer),
+                "wait={wait}ms 前 1ms 仍应处于长冷却"
+            );
+            c.sync_now(now + wait);
+            assert!(c.punch_allowed(peer), "wait={wait}ms 到达后应允许重试");
+            now += wait;
+        }
+
+        // 第 7 轮（有直连 Ack 但仍未升级）同样保持长冷却封顶
+        c.record_round_result(peer, true, false, now);
+        c.sync_now(now + 480_000 - 1);
+        assert!(!c.punch_allowed(peer));
+
+        // 网络变化后重置失败计数与生日扫描门控
+        assert!(c.on_network_change(now + 600_000));
+        assert_eq!(c.consecutive_failed_rounds(peer), 0);
+        assert!(c.birthday_scan_allowed(peer));
+        assert!(c.punch_allowed(peer));
+    }
+
+    #[test]
+    fn same_ipv4_port_rotation_does_not_clear_long_cooldown() {
+        let mut c = PunchCoordinator::new(nid(1), vec![], 1_000);
+        let peer = nid(2);
+        c.seed_remote_candidates(
+            peer,
+            &[Candidate::new(
+                v4([198, 51, 100, 5], 40000),
+                CandidateKind::ServerReflexive,
+            )],
+        );
+        c.record_round_result(peer, false, false, 1_000);
+        c.record_round_result(peer, false, false, 2_000);
+        assert!(!c.punch_allowed(peer));
+
+        // 同 IPv4 不断轮换端口：不得打断长冷却，且每 IPv4 存储端口数受限 ≤ 4
+        for p in 40001..=40010u16 {
+            c.seed_remote_candidates(
+                peer,
+                &[Candidate::new(
+                    v4([198, 51, 100, 5], p),
+                    CandidateKind::ServerReflexive,
+                )],
+            );
+            assert!(
+                !c.punch_allowed(peer),
+                "同 IPv4 端口轮换 {p} 不得解除长冷却"
+            );
+        }
+        let stored_v4 = c.peers[&peer]
+            .remote
+            .iter()
+            .filter(|cand| {
+                cand.kind == CandidateKind::ServerReflexive
+                    && SocketAddr::from(cand.addr).ip() == IpAddr::from([198, 51, 100, 5])
+            })
+            .count();
+        assert_eq!(stored_v4, MAX_REFLEXIVE_PORTS_PER_IPV4);
+
+        // 真正的新公网 IP 或 IPv6/Host 到达时立即解除冷却
+        c.seed_remote_candidates(
+            peer,
+            &[Candidate::new(
+                CandidateAddr::from(sa("[2001:db8::9]:52018")),
+                CandidateKind::ServerReflexive,
+            )],
+        );
+        assert!(c.punch_allowed(peer), "新 IPv6 候选应立即解除长冷却");
+    }
+
+    #[test]
+    fn add_reflexive_bounds_same_ipv4_ports_and_tracks_known_ip() {
+        let mut c = PunchCoordinator::new(nid(1), vec![], 0);
+        assert!(!c.has_reflexive_ip(IpAddr::from([203, 0, 113, 8])));
+        for p in 50000..50008u16 {
+            assert!(c.add_reflexive(v4([203, 0, 113, 8], p)));
+        }
+        assert!(c.has_reflexive_ip(IpAddr::from([203, 0, 113, 8])));
+        assert_eq!(c.reflexive_candidates().len(), MAX_REFLEXIVE_PORTS_PER_IPV4);
+        assert_eq!(
+            c.reflexive_candidates().first().copied(),
+            Some(v4([203, 0, 113, 8], 50004))
+        );
+    }
+
+    #[test]
+    fn punch_budget_try_acquire_up_to_caps_global_and_peer() {
+        let a = nid(1);
+        let b = nid(2);
+        let mut budget = PunchBudget::new(30.0, 20.0, 0);
+        assert_eq!(budget.try_acquire_up_to(a, 50, 0), 20);
+        assert_eq!(budget.try_acquire_up_to(a, 5, 0), 0);
+        assert_eq!(budget.try_acquire_up_to(b, 50, 0), 10);
+        assert_eq!(budget.try_acquire_up_to(b, 1, 0), 0);
+        // 100ms 补充：global +3，peer +2
+        assert_eq!(budget.try_acquire_up_to(a, 10, 100), 2);
+        assert_eq!(budget.try_acquire_up_to(b, 10, 100), 1);
     }
 }

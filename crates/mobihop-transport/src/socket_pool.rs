@@ -29,9 +29,9 @@ use crate::link::{BoxFuture, LinkTransportKind, PeerLink};
 /// 多 socket 池硬上限，防止单节点耗尽系统临时端口或压爆家用路由器 NAT 表。
 pub const MAX_POOL_SOCKETS: usize = 84;
 /// `Sym ↔ Cone` 场景建议 socket 数量。
-pub const DEFAULT_SYM_TO_CONE_SOCKETS: usize = 64;
+pub const DEFAULT_SYM_TO_CONE_SOCKETS: usize = 32;
 /// `Sym ↔ Sym` 场景建议 socket 数量。
-pub const DEFAULT_BOTH_SYM_SOCKETS: usize = 32;
+pub const DEFAULT_BOTH_SYM_SOCKETS: usize = 16;
 /// 单数据报最大接收缓冲区（与 `UdpHub` / `UdpLink` 保持一致）。
 const MAX_DATAGRAM: usize = 65_535;
 
@@ -142,19 +142,53 @@ impl UdpSocketPool {
         self.sockets.iter().map(|(addr, _)| *addr).collect()
     }
 
-    /// 从池内每个 socket 向 `targets` 中的每个 IPv4 目标发送 `payload`（返回成功发送包数）。
+    /// 从池内每个 socket 向 `targets` 中的每个 IPv4 目标限速发送 `payload`，严格受 `max_packets` 约束。
     ///
-    /// 为避免瞬时洪泛触发家用路由器/CGNAT 限速，当总包数较多时在目标间做轻微让出。
-    pub async fn send_all_to(&self, payload: &[u8], targets: &[SocketAddr]) -> usize {
+    /// 每发送 `pace_batch` 包让出 `pace_delay`，避免微秒级突发压爆家用路由器或触发宽带 UDP 整形。
+    pub async fn send_paced_to(
+        &self,
+        payload: &[u8],
+        targets: &[SocketAddr],
+        max_packets: usize,
+        pace_batch: usize,
+        pace_delay: std::time::Duration,
+    ) -> usize {
+        if max_packets == 0 {
+            return 0;
+        }
         let mut sent = 0usize;
         for target in targets.iter().copied().filter(|a| a.is_ipv4()) {
             for (_, sock) in &self.sockets {
+                if sent >= max_packets {
+                    return sent;
+                }
                 if sock.send_to(payload, target).await.is_ok() {
                     sent += 1;
+                    if pace_batch > 0
+                        && !pace_delay.is_zero()
+                        && sent < max_packets
+                        && sent.is_multiple_of(pace_batch)
+                    {
+                        tokio::time::sleep(pace_delay).await;
+                    }
                 }
             }
         }
         sent
+    }
+
+    /// 从池内每个 socket 向 `targets` 中的每个 IPv4 目标发送 `payload`（返回成功发送包数）。
+    ///
+    /// 默认按 8 包 / 2ms 平滑发送，避免瞬时洪泛触发家用路由器/CGNAT 限速。
+    pub async fn send_all_to(&self, payload: &[u8], targets: &[SocketAddr]) -> usize {
+        self.send_paced_to(
+            payload,
+            targets,
+            usize::MAX,
+            8,
+            std::time::Duration::from_millis(2),
+        )
+        .await
     }
 
     /// 等待下一个命中对端的获胜 socket（非阻塞尝试）。
@@ -620,5 +654,27 @@ mod tests {
 
         assert!(link.demote_direct());
         assert!(link.is_relayed());
+    }
+
+    #[tokio::test]
+    async fn send_paced_to_respects_max_packets() {
+        let target = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let target_addr = target.local_addr().unwrap();
+        let pool = UdpSocketPool::bind_v4(6, |_, _| false).await.unwrap();
+        let sent = pool
+            .send_paced_to(
+                b"probe",
+                &[target_addr, target_addr],
+                4,
+                2,
+                Duration::from_millis(1),
+            )
+            .await;
+        assert_eq!(sent, 4);
+        assert_eq!(
+            pool.send_paced_to(b"probe", &[target_addr], 0, 2, Duration::ZERO)
+                .await,
+            0
+        );
     }
 }

@@ -5692,15 +5692,16 @@ fn apply_relay_feedback(fb: &RelayPunchFeedback, relay: NodeId, effect: RelayRep
     if let Some(observed) = effect.observed_addr {
         let sock = SocketAddr::from(observed);
         if crate::portmap::is_public_ip(sock.ip()) {
-            let injected = {
+            let (injected, is_new_ip) = {
                 let mut pc = fb.coordinator.lock().unwrap_or_else(|e| e.into_inner());
+                let is_new_ip = !pc.has_reflexive_ip(sock.ip());
                 let added = pc.add_reflexive(observed);
-                if added {
+                if added && is_new_ip {
                     pc.reset_non_direct_cooldowns();
                 }
-                added
+                (added, is_new_ip)
             };
-            if injected {
+            if injected && is_new_ip {
                 tracing::info!(
                     %relay,
                     observed = %sock,

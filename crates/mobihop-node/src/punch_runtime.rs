@@ -59,12 +59,23 @@ const MULTI_SOCKET_PUNCH_WINDOW_MS: u64 = 5_000;
 /// Phase B：发起方等待 `PunchReply(nonce)` 的上限（毫秒），确保对端已收到本轮 `PunchRequest`
 /// 并同步切换到同一 `nonce` 后再打开多 socket 池，避免高抖动 WSS 下直连探测先到被拒或空耗 CGNAT 端口。
 const MULTI_SOCKET_REPLY_WAIT_MS: u64 = 2_500;
-/// Phase B：锥形侧响应对称对端时的微型限速批大小与批间隔（8 包 / 16ms ≈ 500 pkt/s）。
+/// Phase B：锥形侧响应对称对端时的微型限速批大小与批间隔（4 包 / 40ms ≈ 100 pkt/s）。
 ///
-/// 采用 16ms 批间隔而非 2ms 单包睡眠，避免 Windows 默认 15.6ms 时钟粒度把扫描退化为 64 pkt/s，
-/// 同时保持平滑发包速率、防止瞬时突发触发家用路由或 CGNAT 限速丢包。
-const BIRTHDAY_SCAN_MINI_BATCH: u64 = 8;
-const BIRTHDAY_SCAN_PACE_MS: u64 = 16;
+/// 避免 Windows 默认 15.6ms 时钟粒度造成发包抖动，同时严控速率防止触发家用路由或宽带 UDP 整形。
+const BIRTHDAY_SCAN_MINI_BATCH: u64 = 4;
+const BIRTHDAY_SCAN_PACE_MS: u64 = 40;
+/// 周期 STUN 映射刷新间隔（秒）：既能跟踪家用路由器映射漂移，又避免高频刷新惊扰退避冷却。
+const STUN_PERIODIC_REFRESH_SECS: u64 = 180;
+/// 单轮探测包上限（Initiator / Responder / 多 socket 池均受同一 `PunchBudget` 约束）。
+const INITIATOR_STAGE0_MAX_PROBES: u32 = 64;
+const INITIATOR_STAGE2_MAX_PROBES: u32 = 240;
+const MULTI_SOCKET_MAX_PROBES: u32 = 160;
+const RESPONDER_STAGE0_MAX_PROBES: u32 = 48;
+const RESPONDER_STAGE2_MAX_PROBES: u32 = 200;
+const RESPONDER_MULTI_SOCKET_MAX_PROBES: u32 = 128;
+/// 响应方连续未直连时的指数退避冷却（10s → 20s → 40s → 80s → 160s → 300s）。
+const RESPONDER_BASE_COOLDOWN_MS: u64 = 10_000;
+const RESPONDER_MAX_COOLDOWN_MS: u64 = 300_000;
 
 /// P0：打洞观测计数（进程级，`status` 只读）。
 ///
@@ -216,9 +227,16 @@ fn record_peer_attempt(peer: NodeId) {
 }
 
 fn record_peer_probe_sent(peer: NodeId) {
-    metrics().probes_sent.fetch_add(1, Ordering::Relaxed);
+    record_peer_probes_sent(peer, 1);
+}
+
+fn record_peer_probes_sent(peer: NodeId, count: u64) {
+    if count == 0 {
+        return;
+    }
+    metrics().probes_sent.fetch_add(count, Ordering::Relaxed);
     update_peer_stats(peer, |s, _| {
-        s.probes_sent = s.probes_sent.saturating_add(1);
+        s.probes_sent = s.probes_sent.saturating_add(count);
     });
 }
 
@@ -675,26 +693,40 @@ async fn run_stun_detection(
             .into_iter()
             .filter(|addr| SocketAddr::from(*addr).is_ipv4())
             .collect();
-        let (injected_count, observed_step) = {
+        let (injected_count, observed_step, new_ip_appeared) = {
             let mut pc = coordinator.lock().unwrap_or_else(|e| e.into_inner());
             if pc.port_scan() == 0 {
                 pc.set_port_scan(8);
             }
             let before = pc.reflexive_candidates();
+            let prev_v4_ips: HashSet<std::net::IpAddr> = before
+                .iter()
+                .map(|a| SocketAddr::from(*a).ip())
+                .filter(|ip| ip.is_ipv4())
+                .collect();
             let changed = pc.replace_reflexive(v4_candidates);
             let after = pc.reflexive_candidates();
+            let new_v4_ips: HashSet<std::net::IpAddr> = after
+                .iter()
+                .map(|a| SocketAddr::from(*a).ip())
+                .filter(|ip| ip.is_ipv4())
+                .collect();
             let count = after.iter().filter(|addr| !before.contains(addr)).count();
+            let new_ip_appeared = (prev_v4_ips.is_empty() && !new_v4_ips.is_empty())
+                || new_v4_ips.iter().any(|ip| !prev_v4_ips.contains(ip));
             (
                 if changed { count.max(1) } else { 0 },
                 pc.observed_port_step(),
+                new_ip_appeared,
             )
         };
-        if injected_count > 0 {
+        if new_ip_appeared {
             candidate_added = true;
         }
         tracing::info!(
             pattern = pattern.map(|p| p.label()).unwrap_or("unknown"),
             injected = injected_count,
+            new_ip_appeared,
             port_step = ?observed_step,
             "对称 NAT（APDM）公网 IPv4 观测映射已注入打洞候选"
         );
@@ -1044,13 +1076,16 @@ fn install_punch(
         tokio::spawn(async move {
             use mhop_rpc::server::StunControl;
             loop {
-                tokio::time::sleep(Duration::from_secs(60)).await;
+                tokio::time::sleep(Duration::from_secs(STUN_PERIODIC_REFRESH_SECS)).await;
                 if let Err(error) = refresh.probe().await {
                     tracing::debug!(%error, "周期 STUN 刷新跳过");
                 }
             }
         });
     }
+    let shared_budget = Arc::new(StdMutex::new(crate::punch::PunchBudget::default_desktop(
+        unix_now_ms(),
+    )));
     spawn_clock(coordinator.clone());
     spawn_profile_publisher(router.clone(), runner.status_handle(), coordinator.clone());
     spawn_initiator(
@@ -1065,6 +1100,7 @@ fn install_punch(
         relay_rtt_ms,
         decisions.clone(),
         boot_stun_budget,
+        shared_budget.clone(),
     );
     spawn_observer(
         self_id,
@@ -1076,6 +1112,7 @@ fn install_punch(
         stun_tx,
         runner.status_handle(),
         decisions,
+        shared_budget,
     );
     runner
 }
@@ -1128,6 +1165,7 @@ fn spawn_initiator(
     relay_rtt_ms: Option<Arc<AtomicU64>>,
     decisions: Option<Arc<mhop_rpc::PolicyState>>,
     boot_stun_budget: Option<Duration>,
+    budget: Arc<StdMutex<crate::punch::PunchBudget>>,
 ) {
     tokio::spawn(async move {
         // 等待启动 STUN 完成（或到达上限），避免对称 NAT 节点在 STUN 测出当前端口基准前
@@ -1164,15 +1202,10 @@ fn spawn_initiator(
             Duration::from_secs(10),
             retry_interval.max(Duration::from_secs(10)),
         ];
-        // Phase 2：并发调度上限 + 两级 Token Bucket 预算 + 在途对端去重。
+        // Phase 2：并发调度上限 + 共享两级 Token Bucket 预算 + 在途对端去重。
         const MAX_CONCURRENT_PUNCHES: usize = 4;
-        const STAGE0_ROUND_MAX_PROBES: u32 = 120;
-        const STAGE2_ROUND_MAX_PROBES: u32 = 400;
         let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PUNCHES));
         let in_flight: Arc<StdMutex<HashSet<NodeId>>> = Arc::new(StdMutex::new(HashSet::new()));
-        let budget = Arc::new(StdMutex::new(crate::punch::PunchBudget::default_desktop(
-            unix_now_ms(),
-        )));
 
         let mut backoff_idx = 0usize;
         loop {
@@ -1281,8 +1314,12 @@ fn spawn_initiator(
                     let _permit = permit;
                     let hard_sym = peer_is_sym;
                     let round_max_probes = match stage {
-                        crate::punch::PunchStage::Stage2Symmetric => STAGE2_ROUND_MAX_PROBES,
-                        _ => STAGE0_ROUND_MAX_PROBES,
+                        crate::punch::PunchStage::Stage2Symmetric => INITIATOR_STAGE2_MAX_PROBES,
+                        _ => INITIATOR_STAGE0_MAX_PROBES,
+                    };
+                    let allow_birthday = {
+                        let pc = coordinator.lock().unwrap_or_else(|e| e.into_inner());
+                        pc.birthday_scan_allowed(peer)
                     };
                     let mut round_probes = 0u32;
                     let reply_before = peer_metrics_snapshot(peer)
@@ -1349,7 +1386,7 @@ fn spawn_initiator(
                         tokio::time::sleep(Duration::from_millis(punch_at - now)).await;
                     }
 
-                    let multi_socket_task = if local_is_sym {
+                    let multi_socket_task = if local_is_sym && allow_birthday {
                         let pool_size = if peer_is_sym {
                             DEFAULT_BOTH_SYM_SOCKETS
                         } else {
@@ -1358,6 +1395,7 @@ fn spawn_initiator(
                         let coord_clone = coordinator.clone();
                         let router_clone = router.clone();
                         let decisions_clone = decisions.clone();
+                        let budget_clone = budget.clone();
                         Some(tokio::spawn(async move {
                             let wait_start = tokio::time::Instant::now();
                             let reply_wait = Duration::from_millis(MULTI_SOCKET_REPLY_WAIT_MS);
@@ -1409,6 +1447,8 @@ fn spawn_initiator(
                                 coord_clone,
                                 router_clone,
                                 decisions_clone,
+                                Some(budget_clone),
+                                MULTI_SOCKET_MAX_PROBES,
                             )
                             .await
                         }))
@@ -1416,7 +1456,7 @@ fn spawn_initiator(
                         None
                     };
 
-                    let effective_window_ms = if local_is_sym {
+                    let effective_window_ms = if local_is_sym && allow_birthday {
                         cfg.window_ms
                             .max(MULTI_SOCKET_PUNCH_WINDOW_MS + MULTI_SOCKET_REPLY_WAIT_MS)
                     } else {
@@ -1464,7 +1504,11 @@ fn spawn_initiator(
                                     record_peer_probe_sent(peer);
                                 }
                             }
-                            if hard_sym && !local_is_sym && round_probes < round_max_probes {
+                            if hard_sym
+                                && !local_is_sym
+                                && allow_birthday
+                                && round_probes < round_max_probes
+                            {
                                 let sweep = {
                                     let mut pc =
                                         coordinator.lock().unwrap_or_else(|e| e.into_inner());
@@ -1496,25 +1540,36 @@ fn spawn_initiator(
                         }
                     }
                     if let Some(task) = multi_socket_task {
-                        let _ = tokio::time::timeout(Duration::from_millis(500), task).await;
+                        let abort_handle = task.abort_handle();
+                        if tokio::time::timeout(Duration::from_millis(150), task)
+                            .await
+                            .is_err()
+                        {
+                            abort_handle.abort();
+                        }
                     }
-                    let (direct, got_reply) = {
+                    let (direct, got_direct_reply) = {
                         let pc = coordinator.lock().unwrap_or_else(|e| e.into_inner());
                         let acks_after = peer_metrics_snapshot(peer)
                             .map(|s| s.acks_received)
                             .unwrap_or(0);
-                        (
-                            pc.is_direct(peer),
-                            acks_after > reply_before || pc.has_punch_reply(peer, nonce),
-                        )
+                        // 仅将真实直连 UDP Ack 计为回包；经中继转发的 PunchReply 不得清零长冷却退避。
+                        (pc.is_direct(peer), acks_after > reply_before)
                     };
                     {
                         let mut pc = coordinator.lock().unwrap_or_else(|e| e.into_inner());
-                        pc.record_round_result(peer, got_reply, direct, unix_now_ms());
+                        pc.record_round_result(peer, got_direct_reply, direct, unix_now_ms());
                     }
                     if !direct {
                         record_peer_failure(peer);
-                        tracing::info!(%peer, ?stage, probes = round_probes, got_reply, "同步打洞窗口结束未验证直连，保持中继");
+                        tracing::info!(
+                            %peer,
+                            ?stage,
+                            probes = round_probes,
+                            got_direct_reply,
+                            allow_birthday,
+                            "同步打洞窗口结束未验证直连，保持中继"
+                        );
                     }
                     in_flight
                         .lock()
@@ -1689,6 +1744,7 @@ fn spawn_observer(
     stun_tx: mpsc::Sender<(SocketAddr, Bytes)>,
     stun_status: StunStatusHandle,
     decisions: Option<Arc<mhop_rpc::PolicyState>>,
+    budget: Arc<StdMutex<crate::punch::PunchBudget>>,
 ) {
     tokio::spawn(async move {
         // UDP 中继场景下同一条 PunchRequest/PunchReply 可能同时经 `observer_rx` 与
@@ -1696,6 +1752,11 @@ fn spawn_observer(
         let mut seen_req: std::collections::HashMap<NodeId, u64> = std::collections::HashMap::new();
         let mut seen_reply: std::collections::HashMap<NodeId, u64> =
             std::collections::HashMap::new();
+        // 响应方并发去重与指数退避（防止远端持续重发 PunchRequest 驱动本地反复开生日扫描/多 socket 池）。
+        let responder_in_flight: Arc<StdMutex<HashSet<NodeId>>> =
+            Arc::new(StdMutex::new(HashSet::new()));
+        let responder_backoff: Arc<StdMutex<std::collections::HashMap<NodeId, (u32, u64)>>> =
+            Arc::new(StdMutex::new(std::collections::HashMap::new()));
         loop {
             let (udp_src, frame): (Option<SocketAddr>, Bytes) = match signaling_rx.as_mut() {
                 Some(sig_rx) => tokio::select! {
@@ -1856,6 +1917,55 @@ fn spawn_observer(
                 Some(_),
             ) = (&msg, &reply)
             {
+                let already_direct = {
+                    let pc = coordinator.lock().unwrap_or_else(|e| e.into_inner());
+                    pc.is_direct(from)
+                };
+                if already_direct {
+                    // 本端已处于 Direct：仅按预算回少量预热探测帮对端完成单边补齐，不再拉起多 socket/生日扫描。
+                    let probe = PunchMessage::PunchProbe {
+                        from: self_id,
+                        nonce: *nonce,
+                    };
+                    let warmup: Vec<SocketAddr> = {
+                        let pc = coordinator.lock().unwrap_or_else(|e| e.into_inner());
+                        pc.fast_warmup_targets(from).into_iter().take(2).collect()
+                    };
+                    for target in warmup {
+                        let ok = budget
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .try_acquire(from, 1, unix_now_ms());
+                        if !ok {
+                            break;
+                        }
+                        if send_probe_to(&hub, target, self_id, from, &probe).await {
+                            record_peer_probe_sent(from);
+                        }
+                    }
+                    continue;
+                }
+
+                // 响应方退避与在途去重：同一对端在冷却期内或已有响应任务在跑时，仅回复信令而不启动新一轮探测风暴。
+                let now_resp = unix_now_ms();
+                let in_cooldown = responder_backoff
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&from)
+                    .is_some_and(|(_, until)| now_resp < *until);
+                if in_cooldown {
+                    tracing::debug!(%from, "响应方处于退避冷却期，跳过本轮主动探测与生日扫描");
+                    continue;
+                }
+                let inserted = responder_in_flight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(from);
+                if !inserted {
+                    tracing::debug!(%from, "响应方已有在途打洞任务，跳过重复拉起");
+                    continue;
+                }
+
                 // 响应方同样同步对端签名描述符中的 NAT 画像与步长：
                 // 在 Sym → Cone 场景下，Cone 侧正是响应方，必须由响应方执行定向 easy-sym 与硬对称洗牌扫描；
                 // 若最新 Gossip 尚未送达，但 PunchRequest 候选已出现同 IPv4 多反射端口，同样立即视作对称 NAT 处理。
@@ -1878,22 +1988,19 @@ fn spawn_observer(
                     "PunchRequest 响应方对称判定"
                 );
 
-                // 响应方向对端候选发的是**探测**（不是重复的 PunchReply）：
-                // 探测能打开本端出向映射（对称 NAT 下这是对端回包的前提），并且同时
-                // 触发对端回 Ack —— 于是响应方也能拿到直连证据（①）。
                 let probe = PunchMessage::PunchProbe {
                     from: self_id,
                     nonce: *nonce,
                 };
-                // 使用协调器按本机时钟对齐后的 `punch_at_ms`（已消费相对延迟 `sync_delay_ms`，
-                // 免疫发送方墙钟偏差），而不是直接拿报文里的发起方墙钟时间戳。
                 let (
                     punch_at_ms,
+                    warmup_targets,
                     targets,
                     both_sym_targets,
                     window_ms,
                     interval_ms,
                     hard_sym_batch,
+                    birthday_allowed,
                 ) = {
                     let mut pc = coordinator.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(profile) = peer_profile.as_ref() {
@@ -1909,43 +2016,30 @@ fn spawn_observer(
                     }
                     (
                         pc.punch_at_ms(from).unwrap_or_else(unix_now_ms),
+                        pc.fast_warmup_targets(from),
                         pc.direct_probe_targets(from),
                         pc.both_sym_target_ports(from),
                         pc.window_ms(),
                         pc.probe_interval_ms().max(20),
                         pc.config().hard_sym_batch,
+                        pc.birthday_scan_allowed(from),
                     )
                 };
-                // 预热：响应方在约定窗口前先向每个候选发一帧。
-                for target in &targets {
+
+                // 预热：响应方最多向 4 个高确定性候选各发一帧（受共享预算约束）。
+                let mut sent_total = 0u32;
+                for target in &warmup_targets {
+                    let ok = budget
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .try_acquire(from, 1, unix_now_ms());
+                    if !ok {
+                        break;
+                    }
                     if send_probe_to(&hub, *target, self_id, from, &probe).await {
+                        sent_total += 1;
                         record_peer_probe_sent(from);
                     }
-                }
-                // Phase B：若双端均为对称 NAT，响应方同样启用 32-socket 池瞄准对端端口簇 ±16。
-                if local_is_sym && peer_is_sym && !both_sym_targets.is_empty() {
-                    let coord_clone = coordinator.clone();
-                    let router_clone = router.clone();
-                    let decisions_clone = decisions.clone();
-                    let nonce_val = *nonce;
-                    tokio::spawn(async move {
-                        let now = unix_now_ms();
-                        if punch_at_ms > now {
-                            tokio::time::sleep(Duration::from_millis(punch_at_ms - now)).await;
-                        }
-                        let _ = run_multi_socket_punch(
-                            self_id,
-                            from,
-                            nonce_val,
-                            DEFAULT_BOTH_SYM_SOCKETS,
-                            both_sym_targets,
-                            Duration::from_millis(MULTI_SOCKET_PUNCH_WINDOW_MS),
-                            coord_clone,
-                            router_clone,
-                            decisions_clone,
-                        )
-                        .await;
-                    });
                 }
                 if targets.is_empty() {
                     tracing::warn!(
@@ -1954,34 +2048,77 @@ fn spawn_observer(
                         peer_is_sym,
                         "PunchRequest 无可用直连探测目标，跳过响应方探测"
                     );
-                }
-                if !targets.is_empty() {
+                    responder_in_flight
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&from);
+                } else {
                     let hub = hub.clone();
                     let probe = probe.clone();
                     let coord = coordinator.clone();
+                    let router_clone = router.clone();
+                    let decisions_clone = decisions.clone();
+                    let budget_clone = budget.clone();
+                    let in_flight_clone = responder_in_flight.clone();
+                    let backoff_clone = responder_backoff.clone();
+                    let nonce_val = *nonce;
                     tokio::spawn(async move {
                         let now = unix_now_ms();
                         if punch_at_ms > now {
                             tokio::time::sleep(Duration::from_millis(punch_at_ms - now)).await;
                         }
-                        if !local_is_sym && peer_is_sym && hard_sym_batch > 0 {
+                        // Phase B：若双端均为对称 NAT 且允许生日扫描，响应方拉起受限多 socket 池。
+                        let ms_task = if local_is_sym
+                            && peer_is_sym
+                            && !both_sym_targets.is_empty()
+                            && birthday_allowed
+                        {
+                            Some(tokio::spawn(run_multi_socket_punch(
+                                self_id,
+                                from,
+                                nonce_val,
+                                DEFAULT_BOTH_SYM_SOCKETS,
+                                both_sym_targets,
+                                Duration::from_millis(MULTI_SOCKET_PUNCH_WINDOW_MS),
+                                coord.clone(),
+                                router_clone,
+                                decisions_clone,
+                                Some(budget_clone.clone()),
+                                RESPONDER_MULTI_SOCKET_MAX_PROBES,
+                            )))
+                        } else {
+                            None
+                        };
+
+                        if !local_is_sym && peer_is_sym && hard_sym_batch > 0 && birthday_allowed {
                             tracing::info!(
                                 %from,
                                 targets = targets.len(),
-                                "响应方对称扫描开始"
+                                max_probes = RESPONDER_STAGE2_MAX_PROBES,
+                                "响应方对称扫描开始（受预算与限频保护）"
                             );
-                            // Phase B：锥形侧响应对称对端 —— 先打一轮定向 ±32，再平滑限速（2ms/端口）
-                            // 扫描「50% 本地 ±2048 CGNAT 块 + 50% 全端口 1024..=65535」，配合对端
-                            // 64-socket 池实现生日悖论高概率碰撞，同时避免瞬时洪泛触发路由丢包。
-                            for target in &targets {
+                            for target in &warmup_targets {
+                                if sent_total >= RESPONDER_STAGE2_MAX_PROBES {
+                                    break;
+                                }
+                                let ok = budget_clone
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .try_acquire(from, 1, unix_now_ms());
+                                if !ok {
+                                    break;
+                                }
                                 if send_probe_to(&hub, *target, self_id, from, &probe).await {
+                                    sent_total += 1;
                                     record_peer_probe_sent(from);
                                 }
                             }
                             let scan_start = tokio::time::Instant::now();
                             let scan_budget = Duration::from_millis(MULTI_SOCKET_PUNCH_WINDOW_MS);
                             let mut sent_in_scan = 0u64;
-                            while scan_start.elapsed() < scan_budget {
+                            while scan_start.elapsed() < scan_budget
+                                && sent_total < RESPONDER_STAGE2_MAX_PROBES
+                            {
                                 let done = {
                                     let pc = coord.lock().unwrap_or_else(|e| e.into_inner());
                                     pc.is_direct(from)
@@ -1991,16 +2128,18 @@ fn spawn_observer(
                                 }
                                 let batch = {
                                     let mut pc = coord.lock().unwrap_or_else(|e| e.into_inner());
-                                    pc.birthday_sym_targets(from, 64)
+                                    pc.birthday_sym_targets(from, 32)
                                 };
                                 if batch.is_empty() {
                                     break;
                                 }
                                 for target in batch {
-                                    if scan_start.elapsed() >= scan_budget {
+                                    if scan_start.elapsed() >= scan_budget
+                                        || sent_total >= RESPONDER_STAGE2_MAX_PROBES
+                                    {
                                         break;
                                     }
-                                    if sent_in_scan.is_multiple_of(32) {
+                                    if sent_in_scan.is_multiple_of(16) {
                                         let done = {
                                             let pc =
                                                 coord.lock().unwrap_or_else(|e| e.into_inner());
@@ -2012,13 +2151,25 @@ fn spawn_observer(
                                                 sent = sent_in_scan,
                                                 "响应方对称扫描验证直连"
                                             );
-                                            return;
+                                            break;
                                         }
                                     }
+                                    let ok = budget_clone
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .try_acquire(from, 1, unix_now_ms());
+                                    if !ok {
+                                        tokio::time::sleep(Duration::from_millis(
+                                            BIRTHDAY_SCAN_PACE_MS,
+                                        ))
+                                        .await;
+                                        continue;
+                                    }
                                     if send_probe_to(&hub, target, self_id, from, &probe).await {
+                                        sent_total += 1;
+                                        sent_in_scan += 1;
                                         record_peer_probe_sent(from);
                                     }
-                                    sent_in_scan += 1;
                                     if sent_in_scan.is_multiple_of(BIRTHDAY_SCAN_MINI_BATCH) {
                                         tokio::time::sleep(Duration::from_millis(
                                             BIRTHDAY_SCAN_PACE_MS,
@@ -2034,7 +2185,9 @@ fn spawn_observer(
                             );
                         } else {
                             let start = unix_now_ms();
-                            while unix_now_ms().saturating_sub(start) <= window_ms {
+                            while unix_now_ms().saturating_sub(start) <= window_ms
+                                && sent_total < RESPONDER_STAGE0_MAX_PROBES
+                            {
                                 let done = {
                                     let pc = coord.lock().unwrap_or_else(|e| e.into_inner());
                                     pc.is_direct(from)
@@ -2043,19 +2196,67 @@ fn spawn_observer(
                                     break;
                                 }
                                 for target in &targets {
+                                    if sent_total >= RESPONDER_STAGE0_MAX_PROBES {
+                                        break;
+                                    }
+                                    let ok = budget_clone
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .try_acquire(from, 1, unix_now_ms());
+                                    if !ok {
+                                        break;
+                                    }
                                     if send_probe_to(&hub, *target, self_id, from, &probe).await {
+                                        sent_total += 1;
                                         record_peer_probe_sent(from);
                                     }
                                 }
                                 tokio::time::sleep(Duration::from_millis(interval_ms)).await;
                             }
                         }
+
+                        if let Some(task) = ms_task {
+                            let abort_handle = task.abort_handle();
+                            if tokio::time::timeout(Duration::from_millis(150), task)
+                                .await
+                                .is_err()
+                            {
+                                abort_handle.abort();
+                            }
+                        }
+                        let is_direct = {
+                            let pc = coord.lock().unwrap_or_else(|e| e.into_inner());
+                            pc.is_direct(from)
+                        };
+                        if is_direct {
+                            backoff_clone
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&from);
+                        } else {
+                            let mut map = backoff_clone.lock().unwrap_or_else(|e| e.into_inner());
+                            let entry = map.entry(from).or_insert((0, 0));
+                            entry.0 = entry.0.saturating_add(1);
+                            let shift = (entry.0 - 1).min(5);
+                            let wait = RESPONDER_BASE_COOLDOWN_MS
+                                .saturating_mul(1u64 << shift)
+                                .min(RESPONDER_MAX_COOLDOWN_MS);
+                            entry.1 = unix_now_ms().saturating_add(wait);
+                        }
+                        in_flight_clone
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&from);
                     });
                 }
             }
 
             // 只有「本轮首次合法 Ack」且状态机已进入 Direct 才升级链路（先探测后切换）。
             if let (true, Some(src)) = (became_direct, udp_src) {
+                responder_backoff
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&from);
                 let upgraded = {
                     let pc = coordinator.lock().unwrap_or_else(|e| e.into_inner());
                     pc.is_direct(from)
@@ -2131,6 +2332,8 @@ async fn run_multi_socket_punch(
     coordinator: Arc<StdMutex<PunchCoordinator>>,
     router: Router,
     decisions: Option<Arc<mhop_rpc::PolicyState>>,
+    budget: Option<Arc<StdMutex<crate::punch::PunchBudget>>>,
+    max_probes: u32,
 ) -> bool {
     let probe_msg = PunchMessage::PunchProbe {
         from: self_id,
@@ -2168,6 +2371,8 @@ async fn run_multi_socket_punch(
     );
 
     let deadline = tokio::time::Instant::now() + duration;
+    let max_probes = max_probes.max(1);
+    let mut total_sent = 0u32;
     loop {
         let already_direct = {
             let pc = coordinator.lock().unwrap_or_else(|e| e.into_inner());
@@ -2177,14 +2382,35 @@ async fn run_multi_socket_punch(
             return already_direct;
         }
 
-        let sent = pool.send_all_to(&probe_wire, &targets).await;
-        if sent > 0 {
-            metrics()
-                .probes_sent
-                .fetch_add(sent as u64, Ordering::Relaxed);
+        if total_sent < max_probes {
+            let wave_cap =
+                (pool.len().saturating_mul(targets.len().max(1))).min(u32::MAX as usize) as u32;
+            let wave_want = (max_probes - total_sent).min(wave_cap.max(1));
+            let granted = match budget.as_ref() {
+                Some(b) => b
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .try_acquire_up_to(peer, wave_want, unix_now_ms()),
+                None => wave_want,
+            };
+            if granted > 0 {
+                let sent = pool
+                    .send_paced_to(
+                        &probe_wire,
+                        &targets,
+                        granted as usize,
+                        8,
+                        Duration::from_millis(20),
+                    )
+                    .await;
+                if sent > 0 {
+                    total_sent = total_sent.saturating_add(sent as u32);
+                    record_peer_probes_sent(peer, sent as u64);
+                }
+            }
         }
 
-        let wait_step = Duration::from_millis(220)
+        let wait_step = Duration::from_millis(400)
             .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
         let hit = tokio::select! {
             item = pool.recv_hit() => item,
@@ -3278,6 +3504,8 @@ mod tests {
             coordinator.clone(),
             router.clone(),
             None,
+            None,
+            200,
         )
         .await;
         cone_task.abort();
@@ -3424,5 +3652,118 @@ mod tests {
         );
         assert!(hub_a.has_relay_leg(b_id).await, "迁移不得拆除原有中继腿");
         assert_eq!(ctrl_a.lock().unwrap().metrics().migrations_succeeded, 1);
+    }
+
+    #[tokio::test]
+    async fn multi_socket_punch_respects_max_probes_and_budget() {
+        use mobihop_crypto::identity::{IdentityKey, TunnelKey};
+
+        let id_self = IdentityKey::generate();
+        let tun_self = TunnelKey::generate();
+        let peer_id = NodeId([0x77; 8]);
+        let (router, _rx) = Router::new(id_self, tun_self).expect("router");
+        let self_id = router.self_id();
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = silent.local_addr().unwrap();
+
+        let coord = Arc::new(StdMutex::new(PunchCoordinator::new(
+            self_id,
+            vec![CandidateAddr::from(silent_addr)],
+            unix_now_ms(),
+        )));
+        let budget = Arc::new(StdMutex::new(crate::punch::PunchBudget::new(
+            30.0,
+            15.0,
+            unix_now_ms(),
+        )));
+        let before = peer_metrics_snapshot(peer_id)
+            .map(|s| s.probes_sent)
+            .unwrap_or(0);
+        let ok = run_multi_socket_punch(
+            self_id,
+            peer_id,
+            99,
+            16,
+            vec![silent_addr],
+            Duration::from_millis(1_100),
+            coord,
+            router,
+            None,
+            Some(budget),
+            20,
+        )
+        .await;
+        let after = peer_metrics_snapshot(peer_id)
+            .map(|s| s.probes_sent)
+            .unwrap_or(0);
+        let sent = after.saturating_sub(before);
+        assert!(!ok);
+        assert!(
+            sent > 0 && sent <= 20,
+            "实际发送 {sent} 包必须严格受 max_probes=20 限制"
+        );
+    }
+
+    #[tokio::test]
+    async fn apdm_same_ipv4_port_rotation_does_not_wake_repunch() {
+        let mapped_a1 = CandidateAddr::V4 {
+            ip: [203, 0, 113, 42],
+            port: 41000,
+        };
+        let mapped_b1 = CandidateAddr::V4 {
+            ip: [203, 0, 113, 42],
+            port: 41001,
+        };
+        let (addr_a, task_a) = spawn_fake_stun(mapped_a1).await;
+        let (addr_b, task_b) = spawn_fake_stun(mapped_b1).await;
+        let (hub, _inc) = UdpHub::bind("0.0.0.0:0".parse().unwrap()).await.unwrap();
+        let hub = Arc::new(hub);
+        let (tx, mut rx) = mpsc::channel(STUN_REPLY_CAP);
+        let mut observer = hub.observe_incoming_bounded();
+        let fwd = tokio::spawn(async move {
+            while let Some((src, frame)) = observer.recv().await {
+                if stun::looks_like_stun(&frame) {
+                    forward_stun_reply(&tx, (src, frame), metrics());
+                }
+            }
+        });
+        let coord = Arc::new(StdMutex::new(PunchCoordinator::new(
+            NodeId([0x55; 8]),
+            Vec::new(),
+            0,
+        )));
+        let startup = StunStartup {
+            servers: vec![addr_a.to_string(), addr_b.to_string()],
+            timeout: Duration::from_millis(200),
+            probe_filtering: false,
+        };
+
+        let (_, _, first_added) = run_stun_detection(&startup, &hub, &coord, &mut rx).await;
+        assert!(first_added, "首次探测到新公网 IPv4 必须唤醒重打洞");
+        task_a.abort();
+        task_b.abort();
+
+        // 模拟对称 NAT 同 IPv4 轮换端口
+        let mapped_a2 = CandidateAddr::V4 {
+            ip: [203, 0, 113, 42],
+            port: 42000,
+        };
+        let mapped_b2 = CandidateAddr::V4 {
+            ip: [203, 0, 113, 42],
+            port: 42001,
+        };
+        let (addr_a2, task_a2) = spawn_fake_stun(mapped_a2).await;
+        let (addr_b2, task_b2) = spawn_fake_stun(mapped_b2).await;
+        let startup2 = StunStartup {
+            servers: vec![addr_a2.to_string(), addr_b2.to_string()],
+            timeout: Duration::from_millis(200),
+            probe_filtering: false,
+        };
+        let (_, _, second_added) = run_stun_detection(&startup2, &hub, &coord, &mut rx).await;
+        assert!(!second_added, "同公网 IPv4 仅端口轮换不得反复唤醒重打洞");
+
+        task_a2.abort();
+        task_b2.abort();
+        fwd.abort();
     }
 }
